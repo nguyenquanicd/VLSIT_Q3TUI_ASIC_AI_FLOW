@@ -75,6 +75,14 @@ reviews/{parse,config}_reviews.json     your per-item reviews (project.reviews_d
 | parse | `vlsit_parse` | `parse_spec`: REQs (`REQ-NNN`, category, `ambiguity_score`, `sva_hint`, feature / parameters affected), parameters, module mapping, ambiguity questions | assemble + validate `structured_spec.json`; `needs_review` when score > 0.3; ambiguous REQs become questions (`spec_gap`; blocking when score ≥ 0.6 after answers cannot settle it), with 2–4 suggested answers each giving its design impact (area / speed / power / complexity), like the spec's; keep / delete / split after 3 rounds; stable ids across updates | 1 human |
 | config | `vlsit_config` | `config_overrides` (only when the spec / feedback asks for non-default values) | parameters locked (defaults unless overridden), constraints C1–C5 evaluated by code (`flows/spec/lib/constraints.py`), `final_config.json` | 2 auto (only when all constraints pass) |
 
+### VLSIT template additions (2026-12, from the companion skill `vlsit-asic-ip-microspec`)
+`flows/spec/spec/vlsit_template.yaml`: 10.1 a compact Mermaid stateDiagram per FSM (short straight arrows along the main path; self-loops,
+two-way pairs and skips curve around, nothing crosses); 13 the combinational depth target per clock domain (PPA-001a) next to the frequency;
+14.1 the rules baseline without generate-time `$error` checks (PAR-04 v3) and without `` `default_nettype ``; 14.2 a source column
+(top / new / structural / reused / generated) and the module count told before 14.4; 14.4 one compact module specification per new or
+structural module, with a Mermaid block diagram where function blocks (logic written in the module's RTL) have a dashed outline and child
+instances a solid one. The spec stays one file: `parse` reads it as before.
+
 ### Review API (code)
 `flows/spec/parse/review.py` and `flows/spec/config/review.py`: `reviews`, `review_requirement` / `review_parameter`,
 `confirm_all` for the requirements flagged for review (Gate 1) and the parameters changed from their default (Gate 2). `Ops`

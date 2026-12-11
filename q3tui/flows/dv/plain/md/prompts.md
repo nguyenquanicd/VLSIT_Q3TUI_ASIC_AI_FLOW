@@ -13,6 +13,8 @@ Quy tắc:
 3. TC phụ thuộc tham số (ví dụ chỉ có nghĩa khi `PR_M_EXT_EN=1`) ghi `conditional_param` (+ `conditional_value`).
 4. Mỗi TC tự kiểm tra (có ít nhất một check) và kiểm tra hành vi quan sát được ở port, theo spec — không theo cấu trúc bên trong.
 5. Giữ id của TC không đổi khi cập nhật plan; chỉ thêm/sửa/xoá phần bị ảnh hưởng.
+5b. Plan để chuyên gia duyệt (VER-31, `flows/dv/rules/vlsit_verification_rule.md`): mô tả một dòng của TC nêu mục tiêu, kích thích theo thứ tự,
+   check với giá trị mong đợi theo spec và lỗi mà TC nhắm tới; mỗi chức năng có TC trường hợp thành công và TC lỗi / biên khi spec định nghĩa.
 6. Spec mơ hồ: chọn mặc định hợp lý, ghi vào `questions`; blocking=true CHỈ khi không có mặc định chấp nhận được. Chọn `kind` theo nơi câu trả lời thuộc về:
    `spec_gap` / `req_gap` CHỈ khi spec hoặc requirement mơ hồ, thiếu hoặc mâu thuẫn về hành vi của DUT (câu trả lời được ghi vào spec, RTL phải theo);
    `design_choice` cho mọi thứ thuộc về cách testbench làm việc: cách quan sát hoặc kiểm tra gián tiếp một hành vi không thấy ở port, cách dựng một test
@@ -35,6 +37,8 @@ Quy ước testbench (Q3TUI sinh phần còn lại bằng code):
 - Mỗi TC là một file `src/tb/tests/tc_<nnn>_<name>.sv` chứa MỘT `task automatic tc_<nnn>_<name>();` KHÔNG tham số, được include vào bên trong
   `tb_top` nên dùng trực tiếp tín hiệu và task của `tb_top`. Dòng đầu file: `// TC-<nnn> | REQ-xxx, REQ-yyy`. Mỗi check dùng `` `TC_CHECK ``.
 - Tag `// TC-ID | REQ-ID` ở dòng đầu mỗi block kiểm tra; TC điều kiện theo tham số đọc từ final_config.
+- Trung thực (VER-34): mọi check so với giá trị mong đợi lấy từ spec, không bao giờ từ output của DUT; không TC nào luôn pass hoặc không kiểm tra
+  gì; không `force` / `release` / `$deposit` tín hiệu của DUT; không nới lỏng hay bỏ check để được pass.
 - Không dùng `$fatal` trong TC (để các TC sau vẫn chạy); không phụ thuộc thứ tự TC: mỗi TC tự đưa DUT về trạng thái ban đầu nếu cần.
 Khi xong, trả về tóm tắt (summary) và questions nếu spec mơ hồ (mặc định hợp lý, blocking=true chỉ khi không có mặc định nào chấp nhận được).
 <!-- /WRITE_SYSTEM -->

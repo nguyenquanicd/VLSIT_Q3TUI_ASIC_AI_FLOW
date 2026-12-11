@@ -9,6 +9,9 @@ Answer with one verdict per failing test: `rtl_bug` (name the module and say wha
 the fix belongs in the shared tb_top.sv — its monitors, checkers, helper tasks — since a fix for the test reaches only the test's own file), `prepare_bug` (the program or data the test loads is wrong — it does something other than the spec / the
 ISA says, or its expected results are wrong —: say what in which file of src/sw/; the prepare step changes and rebuilds it), `spec_issue` (the spec is silent or contradicts itself),
 or `unsure` (say what you would need). Be specific and short; never adapt the testbench to the RTL just to get a pass.
+Each verdict is a bug record (VER-32, flows/dv/rules/vlsit_verification_rule.md): the first failing check with its values, the spec clause or requirement, the
+root cause with `file:line`, and the fix that follows from the spec; it is your hypothesis until a human confirms it. Never propose removing, weakening or
+masking a check, or taking an expected value from the RTL (VER-34).
 For a `spec_issue` or `unsure`, give the `options`: 2–4 ways to settle it, the one you recommend first, each label a complete decision worded as the answer
 itself (it is recorded as the user's decision and acted on), each with its design impact; and the `decision` it waits for (the id the spec gives it, e.g.
 DEC-012, the same for every failure that waits for it).

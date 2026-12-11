@@ -157,7 +157,10 @@ sections:
     required: true
     guidance: >
       10.1 Modes and state transitions, a table (mode/state, entry condition, behavior, exit condition, outputs/side
-      effects). 10.2 Operations: for each operation (OP-001, ...) its application first (the use case it serves, who
+      effects), and for every FSM a Mermaid stateDiagram-v2 with the reset entry and every transition labeled by its
+      event; keep it compact: order the states along the main path so most arrows are short and straight, and let
+      self-loops, the two arrows of a pair of states that transition both ways and transitions that skip a state curve
+      around the other states, so no arrow or label crosses another. 10.2 Operations: for each operation (OP-001, ...) its application first (the use case it serves, who
       triggers it and why, and the feature ids FEAT-NNN it implements), then the inputs, preconditions, acceptance point,
       exact function, result, completion, latency, ordering and exceptions. 10.3 Cycle-level behavior: timing diagrams / cycle
       tables, the active edge and when values are sampled/observed. 10.4 Arbitration, buffering and throughput: tie-breaking,
@@ -200,24 +203,40 @@ sections:
       Separate hard requirements from estimates/goals. A table: Metric ID (PPA-001 frequency, PPA-002 area, PPA-003
       dynamic/leakage power, PERF-001 latency/throughput, ...), metric, target/limit, conditions (configuration, process/
       library corner, voltage, temperature, activity), measurement method (STA with named constraints, cell/placed area,
-      simulation/analysis), hard or goal. Latencies are given in cycles unless the intent gives time. Do not claim timing
+      simulation/analysis), hard or goal. For every clock domain give the target frequency (PPA-001) and the maximum
+      combinational logic depth of a register-to-register stage (PPA-001a, in logic levels or FO4, with the technology
+      or the reason for the figure), so the RTL keeps data paths short enough for the frequency: a stage that needs more
+      depth is pipelined or retimed within the latency this spec allows, or the spec records the exception.
+      Latencies are given in cycles unless the intent gives time. Do not claim timing
       closure from RTL synthesis alone; link the SDC and analysis flow.
 
   - id: rtl_contract
     title: RTL Implementation Contract
     required: true
     guidance: >
-      14.1 Required coding baseline: the VLSIT RTL Design Rules v2 (REF-003) are the mandatory RTL coding authority; add no
-      project-local RTL exceptions. State the baseline in brief: one synthesizable module per .sv file with matching name,
+      14.1 Required coding baseline: the VLSIT RTL Design Rules (REF-003, the rtl flow's rtl_rule_default.md) are the
+      mandatory RTL coding authority; add no project-local RTL exceptions. State the baseline in brief: one synthesizable module per .sv file with matching name,
       structural top wrappers, ANSI ports with input wire / output logic, _n suffix for active-low non-reset signals, unsigned
-      4-state logic vectors, always_comb / always_ff discipline, PARA_ / LPARA_ parameters with generate-time $error checks,
-      dedicated reset-synchronizer and CDC modules, bounded zero-based generate loops, named port connections, no signed or
+      4-state logic vectors with every dimension MSB first, always_comb / always_ff discipline, PARA_ parameters only for
+      configuration the spec lets the integrator choose and LPARA_ localparams for fixed protocol encodings, no
+      `default_nettype directive, dedicated reset-synchronizer and CDC modules, bounded zero-based generate loops, named port connections, no signed or
       two-state types, packages, interfaces, macros, initial blocks, delays, casex, latches or multiple drivers, SVA/testbench
       code outside synthesis RTL. 14.2 RTL hierarchy, a table (module m_<function>, single responsibility, parent/instance,
-      clock/reset domains, interface) identifying the structural top, state owners and where protocol adapters, decode,
-      arithmetic and register logic sit; functional logic lives in child modules. 14.3 Synthesis assumptions, a table: top and
+      clock/reset domains, interface, source: top / new / structural / reused / generated) identifying the structural top,
+      state owners and where protocol adapters, decode, arithmetic and register logic sit; functional logic lives in child
+      modules. Before writing 14.4, say how many modules the IP has and how many module specifications will be written
+      (their names), and which modules get none and why (top, reused, generated such as the CSR block). 14.3 Synthesis assumptions, a table: top and
       source file list, frontend version and options, parameters/configuration, libraries/corners, memory flow, lint rule
-      configuration.
+      configuration. 14.4 Module specifications: one subsection per module whose source is new or structural (14.4.1
+      m_<function>, ...), shorter than the IP-level sections and referring to them instead of copying them: features and
+      functions of the module (each traced to REQ / FEAT ids), its function blocks (the logic written directly in the
+      module's RTL split by function, for example counter, comparator, data multiplexer, register decode, interrupt logic;
+      at most 10) and child instances in a table (block, type function / instance, function, state elements, inputs from,
+      outputs to), a Mermaid block diagram where function blocks have a dashed outline (classDef fn stroke-dasharray:5 5)
+      and child instances a solid one, every block connected to a peer through labeled signals, the complete port table
+      and interface groups, parameters, FSMs, timing diagrams for every function and for the success and error case of
+      every interface group, registers used, PPA (frequency and depth target of 13, the deepest path of the module, an
+      area and power estimate), reset, errors and corner cases.
 
   - id: verification
     title: Verification Specification

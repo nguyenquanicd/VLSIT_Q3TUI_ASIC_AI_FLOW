@@ -240,7 +240,7 @@ def test_rule_checker_default_profile_and_universal():
 
 
 def test_rule_checker_enum_member_by_ternary_needs_a_cast():
-    """ENM-06: Icarus rejects an enum member chosen by `? :` ("This assignment requires an explicit cast"); Verilator does not."""
+    """ENM-CAST: Icarus rejects an enum member chosen by `? :` ("This assignment requires an explicit cast"); Verilator does not."""
     src = textwrap.dedent("""\
         module m_x (input logic i_a, output logic o_b);
           typedef enum logic [1:0] {ENUM_ST_IDLE = 2'd0, ENUM_ST_RUN = 2'd1} st_type_def;
@@ -254,7 +254,7 @@ def test_rule_checker_enum_member_by_ternary_needs_a_cast():
         endmodule
         """)
     assert rules_check.enum_ternaries(rules_check.strip_comments(src)) == [5]
-    assert any(v.rule == "ENM-06" and v.line == 5 for v in rules_check.check_source(src, "m_x", rules_check.profile_for([])))
+    assert any(v.rule == "ENM-CAST" and v.line == 5 for v in rules_check.check_source(src, "m_x", rules_check.profile_for([])))
 
 
 def test_icarus_sorry_is_a_note_and_compile_errors_are_listed_once():
@@ -498,3 +498,20 @@ def test_design_compiler_without_a_library_is_not_run_and_its_setup_errors_are_n
     with pytest.raises(StepFailed) as exc:
         run_step(eng, "rtl")
     assert "OPT-1312" in str(exc.value) and "no fix round was spent" in str(exc.value)
+
+
+def test_rule_checker_vlsit_v3_declarations_and_operators():
+    """P30 / P31 / P32 / P36 of the VLSIT rules v3: default profile only (a project profile may still ask for `default_nettype)."""
+    src = textwrap.dedent("""\
+        `default_nettype none
+        module m_x (input logic [0:3] i_a, input logic [0:0] i_b, output logic o_y, output logic o_z, output logic [3:0] o_w);
+          assign o_y = i_a[0] && i_b;
+          assign o_z = (i_a[1] && i_b) ? 1'b1 : 1'b0;
+          assign o_w = i_a & {4{i_b}};
+        endmodule
+        """)
+    rules = [(v.rule, v.line) for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule_default.md"]))]
+    assert ("P36", 1) in rules and ("P31", 2) in rules and ("P30", 2) in rules and ("P32", 3) in rules
+    assert not any(r == "P32" and ln == 4 for r, ln in rules) and not any(ln == 5 for _, ln in rules)
+    proj = [v.rule for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule.md"]))]
+    assert not {"P30", "P31", "P32", "P36"} & set(proj)

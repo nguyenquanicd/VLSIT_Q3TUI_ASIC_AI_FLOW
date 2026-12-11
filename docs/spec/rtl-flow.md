@@ -98,7 +98,16 @@ your file is also one of its inputs, so editing it updates the modules), the `ru
 `rules` step warns about it. The judge is not shown the raw profile flags: `rules_check.describe` gives it what each on/off check does exactly
 (`forbid_wire_reg`: a declaration starting with `reg` / `wire` / `integer` is a violation, `wire` on a port is accepted; `forbid_two_state`: a signal
 declared `int` / `bit` … is a violation, a for-header loop index is not), so it does not call the rule text a contradiction of the code.
-Portability checks by code that no rule file states (always on, the generator's instructions say them): **ENM-06**, an enum member chosen by `? :`
+`rtl_rule_default.md` is the VLSIT RTL Design Rule of the companion skills (`vlsit-rtl-generator`), copied as it is (2026-12: the v3 rules SCP-03,
+NAM-09 / NAM-10, TYP-06 / TYP-07, ENM-06 (the FSM current-state register in an `always_ff` of its own), COM-07 to COM-12, the new PAR-04 (fixed
+protocol encodings are `LPARA_` localparams) and P30 to P36, P36 forbidding `` `default_nettype ``). Updating it changes every module's snapshot:
+each project's modules are checked again on their next run and patched where a rule now differs. The default profile of `rules_check.py` checks by
+code: P36 (`` `default_nettype ``), P31 (an ascending range `[0:N]` in a declaration), P30 (a one-bit range `[0:0]` / `[i:i]`) and P32 (`&&` / `||` /
+`!` in the value of a continuous `assign` without `? :`); the project profile (`rtl_rule.md`, which asks for `` `default_nettype none ``) does not.
+The generator's instructions (`rtl/md/skill.md`) say the rest: no simulation branch in RTL (SCP-03: this flow defines no `VLSIT_SYNTHESIS`), no
+elaboration `$fatal` / `$error` checks (P14), and the combinational depth target of the spec (PPA-001a) when it has one.
+Portability checks by code that no rule file states (always on, the generator's instructions say them): **ENM-CAST** (named ENM-06 before; renamed
+because ENM-06 is now a VLSIT rule of its own), an enum member chosen by `? :`
 without a cast (`w_st_nxt = c ? ENUM_ST_A : ENUM_ST_B`) — Verilator accepts it, Icarus (the smoke compile) does not ("requires an explicit cast"). Kept
 out of `rtl_rule_default.md` on purpose: the rule text is part of every module's snapshot, and a new line there would re-check every module of every project.
 
