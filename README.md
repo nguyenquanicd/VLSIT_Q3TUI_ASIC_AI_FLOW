@@ -1,60 +1,72 @@
-# Q3TUI
+<p align="center">
+  <img src="docs/images/q3tui-logo-vlsit.png" alt="Q3TUI logo" width="560">
+</p>
 
-<img src="docs/images/q3tui-logo-vlsit.png" alt="Q3TUI logo" width="440">
+<h1 align="center">Q3TUI</h1>
+
+<h3 align="center">Multi-agent design and verification flows for ASIC IP</h3>
+
+<p align="center">
+  Luồng thiết kế và kiểm chứng IP ASIC bằng nhiều agent
+</p>
+
+---
 
 Q3TUI (**Quality · Quick · Quorum**) is a terminal UI and CLI that takes an application-specific integrated circuit (ASIC) intellectual-property (IP) block from an intent or a specification to checked, synthesizable register-transfer level (RTL) code, a testbench, and clock/reset domain crossing (CDC / RDC) and power-performance-area (PPA) results. It works through gated, agentic flows built on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk); electronic design automation (EDA) tools sit behind vendor-neutral adapters.
 
 Q3TUI (**Quality · Quick · Quorum**) là giao diện terminal (TUI) và công cụ dòng lệnh (CLI) đưa một khối IP ASIC từ ý tưởng hoặc đặc tả đến RTL tổng hợp được và đã kiểm tra, testbench, cùng kết quả CDC / RDC và PPA. Công cụ làm việc qua các flow agent có cổng duyệt, xây trên Claude Agent SDK; công cụ EDA được gắn qua lớp adapter không phụ thuộc hãng.
 
-Product of **VLSI Technology**. Status: **Beta** (0.1.0). / Sản phẩm của **VLSI Technology**. Trạng thái: **Beta** (0.1.0).
+| | |
+| --- | --- |
+| **Product / Sản phẩm** | VLSI Technology |
+| **Release / Bản phát hành** | 0.1.0 (Beta) |
+| **Platforms / Nền tảng** | [Linux; Windows via WSL2 / Linux; Windows qua WSL2](#platforms-and-providers--nền-tảng-và-provider) |
+| **License / Giấy phép** | [Apache License 2.0](LICENSE) |
 
-[Install / Cài đặt](#install--cài-đặt) · [Quick start / Chạy thử](#quick-start--chạy-thử-nhanh) · [Flows / Các flow](#flows--các-flow) · [User guide / Hướng dẫn sử dụng](docs/user_guide.md) · [Design reference / Tài liệu thiết kế](docs/spec/README.md)
+## Contents / Mục lục
+
+1. [Terminal UI / Giao diện terminal](#terminal-ui--giao-diện-terminal)
+2. [Version and documentation / Phiên bản và tài liệu](#version-and-documentation--phiên-bản-và-tài-liệu)
+3. [Platforms and providers / Nền tảng và provider](#platforms-and-providers--nền-tảng-và-provider)
+4. [Capabilities / Chức năng](#capabilities--chức-năng)
+5. [Install / Cài đặt](#install--cài-đặt) · [Quick start / Chạy thử nhanh](#quick-start--chạy-thử-nhanh)
+6. [AXI4 SRAM controller example / Ví dụ AXI4 SRAM controller](#axi4-sram-controller-example--ví-dụ-axi4-sram-controller)
+7. [Repository layout / Cấu trúc repository](#repository-layout--cấu-trúc-repository)
+8. [Release qualification / Nghiệm thu bản phát hành](#release-qualification--nghiệm-thu-bản-phát-hành)
+
+[User Guide / Hướng dẫn sử dụng](docs/user_guide.md)
+
+---
 
 ## Terminal UI / Giao diện terminal
 
-![Q3TUI stopped at Gate 1 on an APB slave: requirements to review](docs/images/tui-parse.svg)
+<p align="center">
+  <img src="docs/images/tui-parse.svg" alt="Q3TUI stopped at Gate 1 on an APB slave: the extracted requirements wait for review">
+</p>
 
-*Q3TUI stopped at Gate 1 on an APB slave: the extracted requirements wait for review. / Q3TUI dừng tại Gate 1 với khối APB slave: các requirement đã trích xuất đang chờ duyệt.*
+<p align="center"><em>
+  Q3TUI stopped at Gate 1 on an APB slave. / Q3TUI dừng tại Gate 1 với khối APB slave.
+</em></p>
 
-Run `q3tui` inside a project folder to open it. Press `r` to run, `a` to review a gate, `o` for open questions and `?` for every key. The CLI and the built-in chat assistant do the same things on the same engine.
+Run `q3tui` inside a project folder to open the terminal UI. Press `r` to run, `a` to review a gate, `o` for open questions and `?` for every key. The CLI and the built-in chat assistant do the same things on the same engine.
 
-Chạy `q3tui` trong thư mục dự án để mở giao diện. Nhấn `r` để chạy, `a` để duyệt cổng, `o` để xem câu hỏi đang mở và `?` để xem toàn bộ phím. CLI và trợ lý chat dùng chung một engine, làm được cùng các việc.
+Chạy `q3tui` trong thư mục dự án để mở giao diện. Nhấn `r` để chạy, `a` để duyệt cổng, `o` để xem câu hỏi đang mở và `?` để xem toàn bộ phím. CLI và trợ lý chat dùng chung một engine, làm được cùng các việc. [Màn hình và phím / The screen and keys](docs/user_guide.md#the-screen)
 
-## How it behaves / Cách hoạt động
+## Version and documentation / Phiên bản và tài liệu
 
-| Principle / Nguyên tắc | What it means / Ý nghĩa |
-| --- | --- |
-| Gated, not a black box / Có cổng duyệt | A step that needs a human decision stops at a gate; each gate's mode is `human`, `auto`, `auto_answer` or `none`. / Bước cần người quyết định sẽ dừng tại cổng; mỗi cổng có một chế độ. |
-| Deterministic first / Ưu tiên phần tất định | Parsing, rule checks, lint, formatting, simulation and synthesis are code and tools; the model receives their results as facts and never has the final word on compliance. / Phân tích, kiểm tra luật, lint, định dạng, mô phỏng và tổng hợp do mã và công cụ thực hiện; mô hình nhận kết quả như dữ kiện và không tự phán quyết đạt/không đạt. |
-| Updates, not re-runs / Cập nhật thay vì chạy lại | Change one requirement and only what it touches is updated; your approvals stay. / Sửa một requirement thì chỉ phần liên quan được cập nhật, các phê duyệt giữ nguyên. |
-| Independent verification / Kiểm chứng độc lập | The RTL never sees the testbench, and the testbench is written without the RTL (until the last integration phase of the UVM backend). / RTL không được thấy testbench; testbench được viết mà không đọc RTL (trừ pha tích hợp cuối của backend UVM). |
-| One engine, three front ends / Một engine, ba giao diện | TUI, CLI and chat assistant. / TUI, CLI và trợ lý chat. |
+- **0.1.0 (Beta)** is the current version. Changes since then are listed under "Unreleased" in the changelog. / 0.1.0 (Beta) là phiên bản hiện tại. Thay đổi sau đó được ghi ở mục "Unreleased" trong changelog. [Changelog](CHANGELOG.md)
+- **User Guide / Hướng dẫn sử dụng** covers installation, flows, gates and review, RTL rules, settings, commands and keys, unattended runs, history and troubleshooting. / Hướng dẫn gồm cài đặt, các flow, cổng duyệt, luật RTL, cấu hình, lệnh và phím, chạy tự động, lịch sử và xử lý lỗi. [User Guide](docs/user_guide.md)
+- **Design reference / Tài liệu thiết kế** describes the architecture and each flow. / Mô tả kiến trúc và từng flow. [Design reference](docs/spec/README.md) · [Architecture](docs/spec/architecture.md) · [Flows as data](docs/spec/flows.md) · [Configuration](docs/spec/config.md)
 
-## Flows / Các flow
+## Platforms and providers / Nền tảng và provider
 
-```text
-spec ──► rtl ──► dv ──► sanity ──► fpga / asic
-```
+| Platform / Hệ điều hành | Status / Trạng thái | Install / Cài đặt |
+| --- | --- | --- |
+| Linux | Supported and tested. / Được hỗ trợ và kiểm thử. | `install.sh` |
+| Windows | Not supported natively; use WSL2 (Ubuntu). / Chưa chạy trực tiếp; dùng WSL2 (Ubuntu). | `install.sh` in / trong WSL2 |
+| macOS | Not tested. / Chưa kiểm thử. | — |
 
-| Flow | Result / Kết quả |
-| --- | --- |
-| [`spec`](docs/spec/spec-flow.md) (default / mặc định) | A reviewed spec, numbered requirements (`REQ-NNN`), parameters and the module map. / Đặc tả đã duyệt, requirement đánh số, tham số và bản đồ module. |
-| [`rtl`](docs/spec/rtl-flow.md) | RTL checked against your coding rules, formatted, style-linted and smoke-tested; registers from a CSR generator. / RTL được kiểm theo bộ luật code của bạn, định dạng, lint và smoke test; thanh ghi sinh từ bộ tạo CSR. |
-| [`dv`](docs/spec/dv-flow.md) | A testbench written from the spec alone (plain SystemVerilog, or UVM from an existing verification IP), run in your simulator. / Testbench viết từ đặc tả (SystemVerilog thuần hoặc UVM dùng VIP có sẵn), chạy trên simulator của bạn. |
-| [`sanity`](docs/spec/sanity-flow.md) | CDC / RDC analysis, every violation sorted into a waiver, an RTL fix or a question. / Phân tích CDC / RDC, mỗi vi phạm được phân loại: waiver, sửa RTL hoặc câu hỏi. |
-| [`fpga`](docs/spec/fpga-flow.md), [`asic`](docs/spec/asic-flow.md) | PPA estimation on an FPGA part; synthesis to a standard-cell netlist with an equivalence check. / Ước lượng PPA trên FPGA; tổng hợp ra netlist standard-cell kèm kiểm tra tương đương. |
-
-Flows are data: you can write your own from the registered step kinds ([flows.md](docs/spec/flows.md)). / Flow là dữ liệu: bạn có thể tự viết flow từ các loại bước đã đăng ký.
-
-## Platforms / Nền tảng
-
-| Platform / Hệ điều hành | Status / Trạng thái |
-| --- | --- |
-| Linux | Supported and tested. / Được hỗ trợ và kiểm thử. |
-| Windows | Not supported natively; use WSL2 (Ubuntu). / Chưa chạy trực tiếp; dùng WSL2 (Ubuntu). |
-| macOS | Not tested. / Chưa kiểm thử. |
-
-**LLM access / Truy cập LLM.** Choose a provider in Settings → Provider or with `llm.provider` ([details / chi tiết](docs/user_guide.md#provider)).
+### LLM providers / Nhà cung cấp LLM
 
 | `llm.provider` | You need / Cần có |
 | --- | --- |
@@ -63,18 +75,49 @@ Flows are data: you can write your own from the registered step kinds ([flows.md
 | `openai` | A ChatGPT login (`q3tui gateway login`). / Đăng nhập ChatGPT. |
 | `openai_api` | `OPENAI_API_KEY`, or an endpoint that speaks the OpenAI API. / Khóa API hoặc endpoint tương thích OpenAI API. |
 
-The OpenAI providers run through a local gateway that Q3TUI starts itself. How well a model follows the flows varies, and their cost may show as $0. / Hai provider OpenAI đi qua gateway cục bộ do Q3TUI tự bật. Mức độ tuân theo flow khác nhau tùy model, và chi phí có thể hiện $0.
+The OpenAI providers run through a local gateway that Q3TUI starts itself. How well a model follows the flows varies, and its cost may show as $0. / Hai provider OpenAI đi qua gateway cục bộ do Q3TUI tự bật. Mức độ tuân theo flow khác nhau tùy model, và chi phí có thể hiện $0. [Provider settings / Cấu hình provider](docs/user_guide.md#provider)
+
+### Host requirements / Yêu cầu máy
+
+[`uv`](https://docs.astral.sh/uv/) and Python 3.12 or later (`uv` fetches it when yours is older), LLM access from the table above, and the EDA tools of your site. / Cần `uv`, Python ≥ 3.12 (`uv` tự tải nếu máy dùng bản cũ), quyền truy cập LLM theo bảng trên và công cụ EDA của bạn.
+
+## Capabilities / Chức năng
+
+| Area / Hạng mục | What the tool supports / Chức năng |
+| --- | --- |
+| Specification (`spec`) | A reviewed spec, numbered requirements (`REQ-NNN`), parameters and the module map. / Đặc tả đã duyệt, requirement đánh số, tham số và bản đồ module. [Flow](docs/spec/spec-flow.md) |
+| RTL (`rtl`) | RTL checked against your coding rules, formatted, style-linted and smoke-tested; registers from a CSR generator. / RTL được kiểm theo bộ luật code của bạn, định dạng, lint và smoke test; thanh ghi sinh từ bộ tạo CSR. [Flow](docs/spec/rtl-flow.md) |
+| Design verification (`dv`) | A testbench written from the spec alone (plain SystemVerilog, or UVM from an existing verification IP), run in your simulator. / Testbench viết từ đặc tả (SystemVerilog thuần hoặc UVM dùng VIP có sẵn), chạy trên simulator của bạn. [Flow](docs/spec/dv-flow.md) |
+| CDC / RDC (`sanity`) | Analysis with every violation sorted into a waiver, an RTL fix or a question. / Phân tích và phân loại mỗi vi phạm: waiver, sửa RTL hoặc câu hỏi. [Flow](docs/spec/sanity-flow.md) |
+| Implementation (`fpga`, `asic`) | PPA estimation on an FPGA part; synthesis to a standard-cell netlist with an equivalence check. / Ước lượng PPA trên FPGA; tổng hợp ra netlist standard-cell kèm kiểm tra tương đương. [FPGA](docs/spec/fpga-flow.md) · [ASIC](docs/spec/asic-flow.md) |
+| Review gates / Cổng duyệt | A step that needs a decision stops; each gate is `human`, `auto`, `auto_answer` or `none`. / Bước cần quyết định sẽ dừng; mỗi cổng có một chế độ. |
+| Deterministic checks / Kiểm tra tất định | Parsing, rule checks, lint, formatting, simulation and synthesis are code and tools; the model does not decide compliance. / Phân tích, kiểm luật, lint, định dạng, mô phỏng, tổng hợp do mã và công cụ làm; mô hình không tự phán quyết đạt/không đạt. |
+| Incremental updates / Cập nhật tăng dần | Change one requirement and only what it touches is updated; approvals stay. / Sửa một requirement thì chỉ phần liên quan được cập nhật, phê duyệt giữ nguyên. |
+| Independent verification / Kiểm chứng độc lập | The RTL never sees the testbench; the testbench is written without the RTL (until the last integration phase of the UVM backend). / RTL không thấy testbench; testbench viết mà không đọc RTL (trừ pha tích hợp cuối của backend UVM). |
+| Unattended runs / Chạy tự động | `q3tui auto` runs every flow of the chain; flows are data and you can write your own. / `q3tui auto` chạy cả chuỗi flow; bạn có thể tự viết flow. |
+
+```text
+spec ──► rtl ──► dv ──► sanity ──► fpga / asic
+```
+
+**EDA tools are yours to bring.** Q3TUI installs none. Each flow asks for tool *roles*, and you give every role the command of your site's tool in `config/tools.json`. `q3tui tools init` writes a suggested reference set; `q3tui tools check` shows what the current flow needs. A role without a tool is reported **N/A**, never silently passed.
+
+**Công cụ EDA do bạn cung cấp.** Q3TUI không cài sẵn công cụ nào. Mỗi flow yêu cầu các *vai trò* công cụ; bạn khai lệnh của công cụ đang dùng trong `config/tools.json`. `q3tui tools init` tạo bộ tham khảo; `q3tui tools check` cho biết còn thiếu gì. Vai trò không có công cụ được báo **N/A**, không bao giờ âm thầm coi là đạt.
 
 ## Install / Cài đặt
 
-You need [`uv`](https://docs.astral.sh/uv/) (the installer offers to install it, and it fetches Python ≥ 3.12 when yours is older). / Cần `uv` (trình cài sẽ đề nghị cài; `uv` tự tải Python ≥ 3.12 nếu máy đang có bản cũ).
+1. On Linux or inside WSL2, run the installer. It offers to install `uv`, and puts the `q3tui` command into `~/.local/bin`.
 
-~~~bash
-curl -fsSL https://raw.githubusercontent.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/main/install.sh | bash
-q3tui --version
-~~~
+   ~~~bash
+   curl -fsSL https://raw.githubusercontent.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/main/install.sh | bash
+   ~~~
 
-It installs the `q3tui` command into `~/.local/bin`; run the same line again to update. / Lệnh `q3tui` được cài vào `~/.local/bin`; chạy lại cùng lệnh để cập nhật.
+2. Check the installation with `q3tui --version`.
+3. Set up LLM access (see [providers](#platforms-and-providers--nền-tảng-và-provider)) and, in each project, the EDA tool roles with `q3tui tools init`.
+
+Run the installer line again to update. Defaults for every project go in `~/.q3tui/q3tui.yaml`; start from [`q3tui.example.yaml`](q3tui.example.yaml).
+
+**Tiếng Việt.** Trên Linux hoặc trong WSL2, chạy lệnh cài ở bước 1 rồi kiểm tra bằng `q3tui --version`. Sau đó cấu hình quyền truy cập LLM, và khai vai trò công cụ EDA cho từng dự án bằng `q3tui tools init`. Chạy lại lệnh cài để cập nhật. Cấu hình chung đặt tại `~/.q3tui/q3tui.yaml`.
 
 | Other ways / Cách khác | Command / Lệnh |
 | --- | --- |
@@ -83,50 +126,60 @@ It installs the `q3tui` command into `~/.local/bin`; run the same line again to 
 | Preview or remove / Xem trước hoặc gỡ | `./install.sh --dry-run`, `./install.sh --uninstall` |
 | Without the script / Không dùng script | `uv tool install git+https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW.git` |
 
-### EDA tools / Công cụ EDA
-
-**EDA tools are yours to bring.** Q3TUI installs none and requires no particular set. Each flow asks for tool *roles* (a linter and formatter for `rtl`, a simulator for the smoke test and `dv`, lint / synthesis / CDC tools for the later flows), and you give every role the command of your site's tool in the project's `config/tools.json`. `q3tui tools init` writes a suggested reference set to adapt; `q3tui tools check` shows what the current flow needs. A role without a tool is reported **N/A**, never silently passed.
-
-**Công cụ EDA do bạn cung cấp.** Q3TUI không cài sẵn và không bắt buộc bộ công cụ nào. Mỗi flow yêu cầu các *vai trò* công cụ; bạn khai lệnh của công cụ đang dùng cho từng vai trò trong `config/tools.json`. `q3tui tools init` tạo bộ tham khảo để chỉnh lại; `q3tui tools check` cho biết flow hiện tại còn thiếu gì. Vai trò không có công cụ được báo **N/A**, không bao giờ âm thầm coi là đạt.
-
-Defaults for every project go in `~/.q3tui/q3tui.yaml`; start from [`q3tui.example.yaml`](q3tui.example.yaml). / Cấu hình chung đặt tại `~/.q3tui/q3tui.yaml`, bắt đầu từ file mẫu.
-
 ## Quick start / Chạy thử nhanh
+
+Create a project, describe the block, and run. The `spec` step drafts a specification from the intent; `parse` extracts the requirements and stops at **Gate 1**, where you approve, answer questions, edit or ask for changes.
+
+Tạo dự án, mô tả khối cần thiết kế rồi chạy. Bước `spec` soạn đặc tả từ ý tưởng; `parse` trích requirement và dừng ở **Gate 1**, nơi bạn phê duyệt, trả lời câu hỏi, sửa hoặc yêu cầu thay đổi.
+
+### Windows (WSL2)
+
+~~~powershell
+wsl --install -d Ubuntu
+~~~
+
+Then open Ubuntu and follow the Linux steps. / Sau đó mở Ubuntu và làm theo các bước cho Linux.
+
+### Linux shell
 
 ~~~bash
 mkdir my_block && cd my_block
 q3tui init            # writes spec/intent.md: describe the block (or put your own spec in spec/)
-q3tui                 # opens the TUI
+q3tui                 # opens the TUI: press r to run, a to review
+q3tui --flow rtl run  # the same project, now writing and checking the RTL
+q3tui status          # steps, gates, open questions
+q3tui auto            # or: every flow of the chain, unattended
 ~~~
 
-In the TUI press **`r`**. The `spec` step drafts a spec from the intent; `parse` extracts the requirements and stops at **Gate 1**. Press **`a`** to review: approve, answer questions, edit, or ask for changes. Then run the next flow.
+Ready-made projects: [apb_slave](examples/apb_slave/), [apb_dual_clk](examples/apb_dual_clk/), [apb_dual_clk_b](examples/apb_dual_clk_b/). Copy a folder, `cd` into it and run `q3tui`. / Các dự án mẫu: chép một thư mục, `cd` vào rồi chạy `q3tui`.
 
-Trong TUI nhấn **`r`**. Bước `spec` soạn đặc tả từ ý tưởng; `parse` trích requirement rồi dừng ở **Gate 1**. Nhấn **`a`** để duyệt: phê duyệt, trả lời câu hỏi, sửa hoặc yêu cầu thay đổi. Sau đó chạy flow tiếp theo.
+## AXI4 SRAM controller example / Ví dụ AXI4 SRAM controller
 
-~~~bash
-q3tui --flow rtl run          # the same project, now writing and checking the RTL
-q3tui status                  # steps, gates, open questions
-q3tui auto                    # or: every flow of the chain, unattended
-~~~
+An AXI4 slave that reads and writes synchronous SRAM banks, taken through the `dv` flow: a UVM environment built from the approved specification and an existing AXI verification IP, with the RTL integrated as the design under test and simulated under VCS X-2025.06.
 
-## Examples / Ví dụ
+AXI4 slave đọc/ghi các bank SRAM đồng bộ, chạy qua flow `dv`: môi trường UVM dựng từ đặc tả đã duyệt và AXI VIP có sẵn, sau đó gắn RTL làm DUT và mô phỏng bằng VCS X-2025.06.
 
-Copy a folder, `cd` into it and run `q3tui`. / Chép một thư mục, `cd` vào đó rồi chạy `q3tui`.
-
-| Example / Ví dụ | Contents / Nội dung |
+| Evidence / Bằng chứng | Result, release V0.1 / Kết quả |
 | --- | --- |
-| [examples/apb_slave](examples/apb_slave/) | Intent for a small APB slave. / Ý tưởng cho một khối APB slave nhỏ. |
-| [examples/apb_dual_clk](examples/apb_dual_clk/), [apb_dual_clk_b](examples/apb_dual_clk_b/) | Intents for an APB event counter with two asynchronous clock domains. / Bộ đếm sự kiện APB có hai miền clock bất đồng bộ. |
-| [examples/axi4_sram_ctrl](examples/axi4_sram_ctrl/README.md) | AXI4 SRAM controller worked through the `dv` flow with a UVM / VIP testbench; its README records what is verified so far. / Bộ điều khiển SRAM AXI4 chạy flow `dv` với testbench UVM / VIP; README ghi rõ phần đã kiểm chứng. |
+| Tests passing / Test đạt | 10 of 12 / 10 trên 12 |
+| Passing without checking timing / Đạt nhưng không kiểm timing | TC-011 |
+| Incomplete / Chưa hoàn tất | TC-007 backpressure, 0 checks |
+| Scoreboard rules with checks / Luật scoreboard có kiểm tra | SBR-001–005, SBR-008 |
+| Not checked / Chưa kiểm tra | SBR-006, SBR-007, SBR-009 |
+| Functional coverage and assertions / Coverage và assertion | Not done / Chưa làm |
+
+**Overall status / Kết quả tổng thể.** Verification is partial. / Kiểm chứng mới đạt một phần.
+
+[Example and current status / Ví dụ và trạng thái hiện tại](examples/axi4_sram_ctrl/README.md)
 
 ## Projects and results / Dự án và kết quả
 
-One project folder per design block. Everything is a reviewable Markdown, JSON or SystemVerilog file. / Mỗi khối thiết kế một thư mục; mọi kết quả là file Markdown, JSON hoặc SystemVerilog có thể đọc và duyệt.
+One project folder per design block. Results are Markdown, JSON and SystemVerilog files that you can read, edit and review. / Mỗi khối thiết kế một thư mục; kết quả là file Markdown, JSON và SystemVerilog có thể đọc, sửa và duyệt.
 
 ~~~text
 <project>/
-├── q3tui.yaml       project config / cấu hình dự án
-├── config/          tools.json, RTL rules, skills            (yours / của bạn)
+├── q3tui.yaml       project config
+├── config/          tools.json, RTL rules, skills   (yours)
 ├── spec/            intent.md, spec.md, ref/
 ├── constraints/sdc/ timing constraints
 ├── src/{rtl,tb}/    generated RTL and testbench
@@ -136,20 +189,24 @@ One project folder per design block. Everything is a reviewable Markdown, JSON o
 └── build/           disposable tool output
 ~~~
 
-Details / Chi tiết: [project-layout.md](docs/spec/project-layout.md).
+[Project layout / Bố cục dự án](docs/spec/project-layout.md)
 
-## Documentation / Tài liệu
-
-- **[User guide / Hướng dẫn sử dụng](docs/user_guide.md)** — installing, flows, gates and review, RTL rules, settings, commands and keys, unattended runs, history and import, troubleshooting.
-- **[Design reference / Tài liệu thiết kế](docs/spec/README.md)** — [architecture](docs/spec/architecture.md), one document per flow, [flows as data](docs/spec/flows.md), [configuration](docs/spec/config.md).
-- **[Changelog](CHANGELOG.md)**
-
-## Development / Phát triển
+## Run from source / Chạy từ mã nguồn
 
 ~~~bash
+git clone https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW.git
+cd VLSIT_Q3TUI_ASIC_AI_FLOW
 uv sync
-uv run pytest        # no live LLM and no EDA tools needed / không cần LLM thật hay công cụ EDA
+uv run q3tui --version
 ~~~
+
+## Run the tests / Chạy kiểm thử
+
+~~~bash
+uv run pytest
+~~~
+
+The tests need no live LLM and no EDA tools; tests of real tools are skipped when the tool is absent. / Bộ test không cần LLM thật hay công cụ EDA; test dùng công cụ thật được bỏ qua khi máy không có công cụ đó.
 
 ## Repository layout / Cấu trúc repository
 
@@ -162,13 +219,15 @@ uv run pytest        # no live LLM and no EDA tools needed / không cần LLM th
 | [q3tui/eda/](q3tui/eda/), [q3tui/hdl/](q3tui/hdl/) | Tool adapters by role; file lists and `pyslang` parsing. / Adapter công cụ theo vai trò; filelist và phân tích bằng `pyslang`. |
 | [q3tui/tui/](q3tui/tui/) | Textual application. / Ứng dụng giao diện Textual. |
 | [tests/](tests/) | Test suite. / Bộ kiểm thử. |
-| [docs/](docs/), [examples/](examples/) | Documentation and example projects. / Tài liệu và dự án mẫu. |
+| [docs/](docs/) | User guide and design documents. / Hướng dẫn sử dụng và tài liệu thiết kế. |
+| [examples/](examples/) | Example projects. / Dự án mẫu. |
+| [CLAUDE.md](CLAUDE.md) | Code layout and conventions. / Cấu trúc mã và quy ước. |
 
-[CLAUDE.md](CLAUDE.md) holds the code layout and conventions. / `CLAUDE.md` ghi cấu trúc mã và quy ước.
+## Release qualification / Nghiệm thu bản phát hành
 
-## Known limitations / Giới hạn hiện tại
+0.1.0 is a beta: no release qualification has been published for it. Read the [known limitations](docs/user_guide.md#known-limitations-beta) and the `rtl` flow's [known issues](docs/spec/rtl-flow.md) before relying on a result.
 
-The product is in beta; see [Known limitations](docs/user_guide.md#known-limitations-beta) and the `rtl` flow's [known issues](docs/spec/rtl-flow.md). / Sản phẩm đang ở bản beta; xem danh sách giới hạn và lỗi đã biết của flow `rtl`.
+0.1.0 là bản beta: chưa có hồ sơ nghiệm thu phát hành. Hãy đọc [giới hạn hiện tại](docs/user_guide.md#known-limitations-beta) và [lỗi đã biết](docs/spec/rtl-flow.md) của flow `rtl` trước khi dựa vào kết quả.
 
 ## License / Giấy phép
 
