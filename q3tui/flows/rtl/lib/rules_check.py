@@ -53,6 +53,7 @@ class Profile:
     forbid_two_state: bool = False  # P21
     forbid_define: bool = False  # P12
     forbid_casez: bool = False
+    vlsit_v3: bool = False  # the declaration / operator checks of the VLSIT rules v3 (P30, P31, P32, P36)
     max_len: int | None = None
 
 
@@ -63,7 +64,7 @@ PROFILES = {
                        param_re=r"PARA_[A-Z0-9_]+", lparam_re=r"LPARA_[A-Z0-9_]+", type_re=r"[a-z0-9_]+_type_def",
                        enum_re=r"ENUM_[A-Z0-9_]+", inst_re=r"u_\w+", gen_re=r"gen_\w+", proc_ff_re=r"p_ff_\w+", proc_comb_re=r"p_com_\w+",
                        allow_package=False, forbid_wire_reg=True, forbid_signed=True, forbid_two_state=True, forbid_define=True,
-                       max_len=30),  # NAM-07 (v2): every RTL name, prefix/suffix included, at most 30 characters
+                       vlsit_v3=True, max_len=30),  # NAM-07 (v2): every RTL name, prefix/suffix included, at most 30 characters
     "universal": Profile("universal", state_prefix=False, in_re=r"\w+", out_re=r"\w+", inout_re=r"\w+", clk_re=r"\w+", rst_re=r"\w+",
                          inst_re=r"\w+", gen_re=r"\w+", proc_ff_re=r"\w+", proc_comb_re=r"\w+"),
 }
@@ -79,6 +80,8 @@ CHECK_MEANING = {
                         "(`for (int idx = 0; …)`) is not a signal and is accepted",
     "forbid_define": "`define / `undef are violations (P12); macros defined by the flow may be referenced",
     "forbid_casez": "`casez` is a violation (P3)",
+    "vlsit_v3": "a `default_nettype directive (P36), an ascending range `[0:N]` in a declaration (P31), a one-bit range `[0:0]` / `[i:i]` in a "
+                "declaration (P30) and `&&` / `||` / `!` in the value of a continuous `assign` without `? :` (P32) are violations",
     "state_prefix": "flop outputs must start with `reg_`, other internal signals with `w_`",
     "allow_package": "packages may be declared in RTL files",
 }
@@ -229,6 +232,8 @@ def _line_of(text: str, m: re.Match) -> int:
     return text.count("\n", 0, m.start()) + 1
 
 
+# a declaration up to its name: a port of the header (ends at `,` / `)`) or a body declaration (ends at `;`)
+_DECL = re.compile(r"\b(?:input|output|inout|logic|wire|reg|parameter|localparam)\b[^,;()=]*")
 _ENUM_BODY = re.compile(r"\benum\b[^{;]*\{([^}]*)\}")
 _TERNARY = re.compile(r"\?\s*(\w+)\s*:\s*(\w+)")
 
@@ -283,8 +288,22 @@ def check_source(text: str, module: str, prof: Profile, is_package: bool = False
             bad("R7/P20", f"`{m.group(1)}` declaration: declare signals as logic", _line_of(code, m))
     for m in re.finditer(r"\bassert\s+property\b|\bcover\s+property\b|\bassume\s+property\b", code):
         bad("P19", "SVA in the RTL source set (assertions belong to src/sva)", _line_of(code, m))
+    if prof.vlsit_v3:
+        for m in re.finditer(r"`default_nettype\b", code):
+            bad("P36", "`default_nettype directive in design RTL: declare every signal; lint finds undeclared identifiers (TYP-03)", _line_of(code, m))
+        for m in _DECL.finditer(code):
+            for r in re.finditer(r"\[\s*([^\]:\[]+?)\s*:\s*([^\]:\[]+?)\s*\]", m.group(0)):
+                lo, hi = r.group(1), r.group(2)
+                if lo == hi:
+                    bad("P30", f"one-bit range `[{lo}:{hi}]`: declare a one-bit signal without a range (TYP-06)", _line_of(code, m))
+                elif lo == "0":
+                    bad("P31", f"ascending range `[{lo}:{hi}]`: write every dimension MSB first, `[{hi}:0]` (TYP-07)", _line_of(code, m))
+        for m in re.finditer(r"\bassign\b[^=;]*=(?!=)([^;]*);", code):
+            rhs = m.group(1)
+            if "?" not in rhs and re.search(r"&&|\|\||!(?!=)", rhs):
+                bad("P32", "logical operator `&&` / `||` / `!` in a value: use the bitwise `&` / `|` / `~` (COM-09, COM-10)", _line_of(code, m))
     for ln in enum_ternaries(code):
-        bad("ENM-06", "an enum member chosen by `? :` without a cast (Icarus rejects it: \"requires an explicit cast\"): "
+        bad("ENM-CAST", "an enum member chosen by `? :` without a cast (Icarus rejects it: \"requires an explicit cast\"): "
                       "use if/else or case, or cast the whole expression `<type>'(...)`", ln)
 
     if not facts.parsed:

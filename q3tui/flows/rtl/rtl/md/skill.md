@@ -37,14 +37,19 @@ Bạn là kỹ sư thiết kế RTL trong flow VLSIT. Nhiệm vụ: viết MỘT
 8. Khi quy tắc dưới đây xung đột nhau, file đứng trước thắng.
 9. Gán giá trị enum: KHÔNG chọn member bằng `? :` (`w_st_nxt = c ? ENUM_ST_A : ENUM_ST_B;`) — Icarus báo "This assignment
    requires an explicit cast" (Verilator thì cho qua). Dùng `if/else` hoặc `case`, hoặc cast cả biểu thức `<type>'(c ? A : B)`.
-   `check` báo vi phạm này là [ENM-06].
+   `check` báo vi phạm này là [ENM-CAST] (mã riêng của Q3TUI; ENM-06 của quy tắc VLSIT là luật khác: thanh ghi trạng thái
+   hiện tại của FSM nằm trong một `always_ff` riêng).
+10. Với quy tắc mặc định VLSIT: không viết `` `default_nettype `` (P36, TYP-03); không viết nhánh mô phỏng trong file RTL
+   (SCP-03: flow này không định nghĩa `VLSIT_SYNTHESIS`, SVA và testbench nằm ngoài RTL); encoding cố định của giao thức là
+   `localparam logic` `LPARA_*` đúng độ rộng (PAR-04), không kiểm tra parameter bằng `$fatal`/`$error` (P14); mọi chiều khai
+   báo MSB trước (TYP-07); dùng toán tử bitwise cho giá trị (COM-09, COM-10); độ sâu logic tổ hợp giữa hai thanh ghi giữ trong
+   target của spec (mục PPA, PPA-001a) khi spec có target này. Quy tắc riêng của dự án (`config/rtl_rules.md`) vẫn thắng.
 
 <!-- /SYSTEM_HEAD -->
 
 <!-- FILE_TEMPLATE -->
 Template header cho file (điều chỉnh theo quy tắc; ví dụ):
 ```systemverilog
-`default_nettype none
 //==============================================================================
 // Module      : <module_name>
 // Description : <mô tả 1 dòng từ spec>
@@ -54,8 +59,8 @@ Template header cho file (điều chỉnh theo quy tắc; ví dụ):
 module <module_name> #(...) (...);
   ...
 endmodule
-`default_nettype wire
 ```
+(Quy tắc của dự án yêu cầu `` `default_nettype none `` / `` `default_nettype wire `` thì thêm hai dòng đó; quy tắc mặc định VLSIT cấm, P36.)
 <!-- /FILE_TEMPLATE -->
 
 <!-- PLAN_SYSTEM -->

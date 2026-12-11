@@ -123,6 +123,13 @@ before `simulate`; the plain kind only (a UVM testbench loads no programs).
 When the flow has `prepare` and its tools, `simulate` hands the missing files to it (a change request scoped to the test, the fix loop runs prepare and simulate
 again; the same test at most `pipeline.escalate_after_repeats` times, then a warning). Files prepare listed as only yours, or a prepare without tools: a warning only.
 
+## Verification rules (`flows/dv/rules/vlsit_verification_rule.md`)
+
+The simulation part of the VLSIT Verification Rule v3 (VER-26 to VER-35; the formal rules are not part of this flow), for both kinds of testbench:
+a test plan written for expert review (VER-31, in PLAN_SYSTEM), retests and rounds (VER-26 to VER-29, as the simulate step and the triage loop
+already run them), bug records (VER-32, in the triage verdict), honesty (VER-34, in WRITE_SYSTEM and TRIAGE). The code-coverage report reviewed by
+an engineer (VER-35) is not implemented: the `run` role has no coverage capability, so coverage is reported as not measured, never as met.
+
 ## A failing test is judged (`flows/dv/triage.py`)
 
 `simulate` does not stop at a failing test. A second LLM stage (`dv_triage`, a fresh read-only session that may read the RTL, which the testbench stages may not) decides whose fault each failure is, against the

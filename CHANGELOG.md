@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- RTL rules: `rtl_rule_default.md` updated to the VLSIT RTL Design Rule of the companion skills (v3: SCP-03, NAM-09/10, TYP-06/07, ENM-06,
+  COM-07..12, PAR-04, P30..P36). The default profile of `rules_check.py` checks P30, P31, P32 and P36 by code; the enum-ternary check is renamed
+  ENM-06 → ENM-CAST (ENM-06 is now a VLSIT rule). The generator template no longer writes `` `default_nettype ``. Existing projects re-check
+  their modules on the next run.
+- Spec template: compact FSM diagrams, combinational depth target (PPA-001a), source column in 14.2, module specifications (14.4) with
+  dashed function blocks.
+- dv flow: `flows/dv/rules/vlsit_verification_rule.md` (VER-26..35, simulation part) and its points in the test plan, testbench and triage
+  prompts. The code-coverage report (VER-35) is not implemented yet.
+
 ## 0.1.0 — 2026-10 (Beta)
 
 - Spec flow (spec → parse → config), rtl flow, dv flow, sanity, fpga and asic flows.
