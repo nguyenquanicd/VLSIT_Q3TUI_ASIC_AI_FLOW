@@ -255,8 +255,9 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   once"; empty = 80 % of the CPU cores); the results, the evidence and the report keep the plan's order.
   **A test that passed is not run again while nothing its run depends on changed** (`tb.rerun_passed: false`, the default; Settings → TB "Re-run
   passed tests"): `plain/simulate.fingerprints` digests, per test, the RTL, the testbench but the tests (src/tb without `tests/` and the generated
-  test lists `tb_tests.svh` / `tb_run.svh`), the programs' sources (src/sw) and prepare's manifest but its tests, the `compile` and `run` roles, then
-  the test's own file, its manifest entry, the files it lists and its plusargs (with the files they name). A test whose last result is PASS with the
+  test lists `tb_tests.svh` / `tb_run.svh`), the programs' sources (src/sw) and the manifest's `prog_dir`, the `compile` and `run` roles, then
+  the test's own file, its manifest entry's `files` / `external` / `plusargs` / `plusargs_file` and the files they name (never prepare's summary,
+  notes or statuses: they change with every update of prepare, and every test ran again). A test whose last result is PASS with the
   digest it has now (`passed.fp` in `dv_test_results.json`) keeps its result (`kept`, note "kept: …"), its evidence (its earlier entry again, `kept`),
   its checks (`dv_check_activity.json`; not handed to tb again) and its coverage; when every test is kept the simv is not compiled either. A test that
   failed, was blocked or did not run always runs; `--regenerate` and `tb.rerun_passed: true` run every test (rv32iv: each batch of a streamed plan,

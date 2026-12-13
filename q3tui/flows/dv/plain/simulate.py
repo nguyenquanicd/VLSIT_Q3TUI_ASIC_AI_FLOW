@@ -113,13 +113,14 @@ def _run_args(given: tuple[list[str], Path | None] | None) -> list[str]:
     return [*args, *more]
 
 
+RUN_KEYS = ("files", "external", "plusargs", "plusargs_file")  # (the fields of a test's manifest entry its run depends on)
 LISTS = ("tb_tests.svh", "tb_run.svh")  # (gen.write_framework: the lists of the selected tests — a new test changes them, not what another test runs)
 
 
 def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) -> dict[str, str]:
     """tc → a digest of what its run depends on: the RTL; the testbench but the tests (src/tb without tests/ and the generated test lists); the
-    sources of the programs (`sw_dir`) and the manifest but its tests; the simulator's compile and run commands — shared — and the test's own file,
-    its manifest entry, the files it lists and its plusargs (with the files they name). A test that passed with the same digest would run the same
+    sources of the programs (`sw_dir`) and the manifest's prog_dir; the simulator's compile and run commands — shared — and the test's own file,
+    its manifest entry's files and plusargs (`RUN_KEYS`), the files it lists and the files its plusargs name (with the files they name). A test that passed with the same digest would run the same
     again: `run` keeps its result (tb.rerun_passed: False)."""
     import hashlib
 
@@ -136,7 +137,8 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
     for f in [*tb_gen.rtl_files(project.root, lay.rtl), *tb, *sw]:
         add(shared, f)
     man = artifacts.read(project, "sw_manifest.json") or {}
-    shared.update(json.dumps({k: v for k, v in man.items() if k != "tests"}, sort_keys=True, default=str).encode())
+    shared.update(str(man.get("prog_dir") or "").encode())  # (only what a run reads: the summary, notes and statuses are prepare's words — rv32iv:
+    # each prepare rewrote its summary and every test ran again; the built files and the sources are hashed themselves)
     for r in ("compile", "run"):
         if r in tools.roles:
             shared.update(r.encode() + tools.roles[r].model_dump_json().encode())
@@ -150,7 +152,7 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
         h = hashlib.sha256(base.encode())
         add(h, tests_dir / file_name(c))
         e = entries.get(tc) or {}
-        h.update(json.dumps(e, sort_keys=True, default=str).encode())
+        h.update(json.dumps({k: e.get(k) for k in RUN_KEYS}, sort_keys=True, default=str).encode())
         args, more = plus.get(tc) or ([], None)
         named = [Path(a.partition("=")[2]) for a in args if a.partition("=")[2].startswith("/")]
         for f in [*(prog / x for x in [*(e.get("files") or []), *(e.get("external") or [])]), *named, *([more] if more else [])]:

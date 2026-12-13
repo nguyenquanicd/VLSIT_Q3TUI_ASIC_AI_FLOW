@@ -1365,6 +1365,11 @@ def test_a_test_that_passed_is_not_run_again_while_nothing_its_run_depends_on_ch
     t2 = next(tests.glob("tc_002_*.sv"))
     t2.write_text(t2.read_text() + "// changed\n")
     assert again() == {"TC-002"}                                             # its own test changed: only it runs
+    man = artifacts.read(eng.project, "sw_manifest.json") or {"tests": []}   # (prepare's words change on every update: no test runs for them)
+    man["summary"] = "said differently"
+    for t in man["tests"]:
+        t["note"] = "reworded"
+    artifacts.write(eng.project, "sw_manifest.json", man, check=False)
     assert again() == set()
     leaf = tmp_path / "src/rtl/leaf_b.sv"
     leaf.write_text(leaf.read_text() + "// changed by hand\n")
