@@ -178,10 +178,15 @@ def run_mutant(tools, project, lay, m: dict, tests: list[dict], rtl: list[Path],
         first = next((d.message for d in res.errors), "") or f"rc={res.returncode}"
         return {"status": "not_compiled", "note": first[:300], "log": project.rel(Path(res.log_path)) if res.log_path else ""}
     ok_codes = list(tools.roles["run"].ok_returncodes)
+    from q3tui.flows.dv.plain.simulate import _run_args, test_plusargs
+
+    plusargs, in_cmd = test_plusargs(project), "{plusargs}" in tools.roles["run"].cmd
     ran = []
     for t in order_tests(m, tests):
         tc = t["tc_id"]
-        r = run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root}, log_name=f"run_{tc}.log", stop=stop)
+        extra = _run_args(plusargs.get(tc))
+        r = run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root, "plusargs": extra},
+                     log_name=f"run_{tc}.log", stop=stop, extra_args=[] if in_cmd else extra)
         if getattr(r, "stopped", False):
             return {"status": "not_run", "note": "stopped", "ran": ran}
         ran.append(tc)

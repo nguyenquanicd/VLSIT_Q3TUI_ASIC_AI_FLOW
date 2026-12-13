@@ -10,8 +10,8 @@
     "sim":   {"cmd": "vcs -full64 -sverilog -timescale=1ns/1ps -debug_access+all -top {top} -f {filelist} -Mdir={workdir}/csrc -o {workdir}/simv", "parse": "vcs",
               "supports": ["sva"], "description": "compile RTL + SVA + testbench with VCS"},
     "run":   {"cmd": "{workdir}/simv +TC={tc} -assert nopostproc", "parse": "vcs", "description": "run one test case"},
-    "wave":  {"cmd": "sh -c \"{workdir}/simv +TC={tc} -ucli -do {script} && vpd2vcd {dump} {vcd}\"", "parse": "vcs",
-              "script": "dump -file {dump} -type VPD\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n",
-              "description": "debug run of one test case (the dv triage's sim_probe): UCLI dumps the signals of {scopes} (instance paths from tb_top, {depth} levels; 0: all below) to a VPD, vpd2vcd makes the VCD Q3TUI reads. Needs the simv compiled with -debug_access+all"}
+    "wave":  {"cmd": "sh -c \"{workdir}/simv +TC={tc} {plusargs} -ucli -do {script} && vpd2vcd {dump} {vcd}\"", "parse": "vcs",
+              "script": "{start}\ndump -file {dump} -type VPD\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n",
+              "description": "debug run of one test case (the dv triage's sim_probe): UCLI dumps the signals of {scopes} (instance paths from tb_top, {depth} levels; 0: all below) to a VPD (from {start} when the triage asks for a late window), vpd2vcd makes the VCD Q3TUI reads. Needs the simv compiled with -debug_access+all"}
   }
 }

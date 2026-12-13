@@ -8,7 +8,7 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 ```text
 <project>/
 ├── q3tui.yaml              ← optional project config (overrides ~/.q3tui/q3tui.yaml)                        yours
-├── .gitignore              ← written by `q3tui init`: build/ and .q3tui/
+├── .gitignore              ← written by `q3tui init`: build/, tools/ and .q3tui/
 ├── config/                 ← what you configure                                                             yours
 │   ├── tools.json              tools by role (docs/spec/flows.md): the one place every flow reads; `q3tui tools init` writes it
 │   ├── pdks.json               your standard-cell libraries (the ASIC flow's catalog; same id replaces a built-in)
@@ -41,6 +41,7 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 │   ├── syn/fpga/  syn/asic/    synth.tcl / synth.ys / lec.tcl, reports/*.rpt, netlist/ (.v, .ddc, .svf), sdc/ (the ASIC's own)
 │   ├── sim/                    lint / synthesis / simulation logs of the rtl step
 │   └── sanity/                 the CDC / RDC setup and waive scripts, the tool's raw reports
+├── tools/                  ← programs a flow installed for itself (dv prepare: tools/<name>/, its install.log)   installed, gitignored
 └── .q3tui/                 ← internal; never visible to LLM stages; safe to delete (loses history)
     ├── pipeline.json           ← step states, gates, input/output hashes, step_meta, answers, change requests
     ├── cache/                  ← stage checkpoints (cache/stages/<step>/), parsed design
