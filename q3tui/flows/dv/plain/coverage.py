@@ -62,7 +62,9 @@ class CovBin(BaseModel):
 
 class CovPoint(BaseModel):
     name: str = Field(description="SV identifier, cp_<what>")
-    what: str = Field(description="What is sampled, in the spec's terms (the field / signal / transaction attribute and its meaning)")
+    what: str = Field(description="What is sampled, in the spec's terms (the field / signal / transaction attribute and its meaning): how the value "
+                                  "is computed and the value it takes when the event leaves it undefined (no producer, no data) — the testbench "
+                                  "samples exactly this")
     width: int = Field(32, ge=1, le=64, description="Bits of the sampled value")
     signed: bool = False
     bins: list[CovBin] = Field(description="The bins: each value range worth seeing (the spec's legal values, boundaries, modes, corner cases)")
@@ -503,6 +505,22 @@ def holes_text(s: dict, g: CovGroup | None = None, limit: int = 40) -> str:
             shown = [f"{b} = {{{vals[i['name']][b]}}}" if b in vals.get(i["name"], {}) else b for b in i["holes"][:limit]]
             parts.append(f"{i['name']} ({i['hit']}/{i['bins']} hit): {', '.join(shown)}{more}")
     return "; ".join(parts)
+
+
+def definitions_text(s: dict, g: CovGroup | None) -> str:
+    """The definition (`what`) of each coverpoint behind one group's holes — a cross's are its points' —: what the testbench samples, for a
+    change request (a hole is judged against it: a bin the definitions rule out is unreachable, not a test to plan)."""
+    if g is None:
+        return ""
+    points = {p.name: p for p in g.points}
+    crosses = {x.name: x for x in g.crosses}
+    names: list[str] = []
+    for i in s["items"]:
+        if i["holes"]:
+            for n in (crosses[i["name"]].points if i["name"] in crosses else [i["name"]]):
+                if n in points and n not in names:
+                    names.append(n)
+    return "; ".join(f"{n}: {' '.join(points[n].what.split())}" for n in names)
 
 
 # -- the project's coverage now -------------------------------------------------------------------------------------------------------------------------

@@ -439,6 +439,12 @@ GUI and reports see it), measured from the simulation logs by code — no vendor
   to `testplan` scoped to it — `[testplan:<group>] Functional coverage of group …: holes — <point> (hit/bins): <bin> = {values}, …` — and `testplan` re-plans only
   that group (its batch, the request as what is missing); a group never sampled also goes to `[tb:top]` (its sample call is never reached). Rounds: at most
   `tb.coverage_rounds` (3), and only while the score goes up; then a warning names the holes and stops (`meta["coverage_rounds"]`).
+  The request gives the definition (`what`) of each point behind the holes (a cross's: its points', `coverage.definitions_text`): the testbench samples
+  exactly that, and a bin the definitions rule out is `coverage_unreachable`, not a test to plan. Each request is recorded per group
+  (`meta["coverage_handed"]`: its holes and the group's tests then); the next one names the tests planned since that pass while the same bins are
+  still holes — what they do is not what is sampled (rv32iv: a test for "x0 as both sources at distance 1–3" passed and hit nothing, the point's
+  definition gave a source without a producer no distance). The DV spec's model is asked for the same: each `what` says the value in every case
+  the event leaves undefined, and crosses ignore the combinations the points' own definitions rule out.
 - **Unreachable bins are yours to decide**: the planner returns a bin no test can reach through the ports with the spec's reason (`TbGroupPlan.coverage_unreachable`);
   code asks you (a testplan question, code `cov_unreachable`, kept until answered). "Leave them out of the coverage" writes them to
   `schemas/dv_coverage_excluded.json` (not an input of `tb`: no rebuild), the merge stops counting them and the report lists them; "Keep them" sends your answer

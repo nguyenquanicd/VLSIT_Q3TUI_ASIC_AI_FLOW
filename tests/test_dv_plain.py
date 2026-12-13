@@ -3038,6 +3038,7 @@ def test_functional_coverage_from_the_dv_spec_model_to_the_holes_handed_to_the_t
     assert "Score **66.67%**" in (tmp_path / "reports" / "dv_coverage.md").read_text()
     fb = eng.state.feedback.get("testplan") or []
     assert len(fb) == 1 and fb[0].startswith("[testplan:main]") and "mid = {[1:14]}" in fb[0] and "coverage_unreachable" in fb[0]
+    assert "samples each point as defined: cp_len: burst length" in fb[0] and "planned for these holes" not in fb[0]
     assert eng.state.step_meta["simulate"].get("loop")
 
     # the test plan re-plans only that group; the planner says `mid` cannot be reached: a question, and your answer leaves it out
@@ -3069,8 +3070,13 @@ def test_the_coverage_loop_stops_after_its_rounds_or_when_a_round_does_not_raise
     run_step(eng, "simulate")  # (the same score: the round raised nothing — it stops, with a warning, and hands nothing over)
     assert not eng.state.feedback.get("testplan") and not eng.state.step_meta["simulate"].get("loop")
     (tmp_path / "cov_TC-002.txt").write_text("TC_COVBIN <tc> main.cp_len max 1\n")
+    plan = artifacts.read(eng.project, "test_plan.json")  # (a test the last round's request brought, as if testplan had planned it)
+    plan["test_cases"].append({**plan["test_cases"][0], "tc_id": "TC-009", "group": "main"})
+    artifacts.write(eng.project, "test_plan.json", plan, check=False)
     run_step(eng, "simulate")  # (it went up: another round)
     assert len(eng.state.feedback.get("testplan") or []) == 1
+    fb = eng.state.feedback["testplan"][0]   # (`mid` was a hole of the last round's request too, and TC-009 did not hit it)
+    assert "TC-009 — planned for these holes in the last round — pass, yet cp_len mid still not hit" in fb and "TC-001" not in fb.split("Holes")[1]
     eng.state.feedback.pop("testplan")
     eng.state.step_meta["simulate"].pop("loop", None)
     eng.project.cfg.tb.coverage = False  # (switched off: nothing measured, nothing handed back)

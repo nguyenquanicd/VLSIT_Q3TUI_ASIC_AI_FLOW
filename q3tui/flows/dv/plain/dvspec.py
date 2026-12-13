@@ -192,12 +192,15 @@ For each group below, the covergroup that shows its stimulus space and its behav
   completed), in the spec's terms.
 - `points`: what is sampled at that event — the fields, modes, sizes, addresses, kinds and outcomes the group's requirements name (observable at
   the ports or in a transaction; never a DUT internal the spec does not define). `width` / `signed`: the value as sampled.
+  `what` is the testbench's definition of the value: say how it is computed, and which value it takes in every case the event leaves it
+  undefined (no producer, no data, no previous transaction) — the testbench samples exactly that, and a test plans against it.
 - `bins` per point: the spec's legal values and ranges split at their boundaries (minimum, maximum, just inside each), each mode / kind / code,
   the corner cases the requirements name; `array` only for a small set (one bin per value); a value the testbench never produces on purpose
   is `ignore`; `illegal` only for a stimulus value that must never be produced (an observed DUT value that must not occur is a check, not a bin);
   `default` for the rest when it helps (never counted). Values as the inside of an SV value set: `0`, `[2:4]`, `'h10`, `[200:$]`.
 - `crosses`: the group's combinations worth seeing together (its `combinations` and `random_constraints`: modes × settings, kind × size,
-  back-to-back kinds); `ignore` the combinations the spec makes impossible, with the reason in `notes`.
+  back-to-back kinds); `ignore` the combinations the spec makes impossible and the ones the points' own definitions rule out (one point's
+  value fixes the other's: a distance to the producer of a source that has no producer is always the no-producer value), the reason in `notes`.
 - Every bin must be reachable by a test through the DUT's ports: a bin no test can hit is a hole forever. Keep it to what the group's
   requirements need (a few points, crosses only where the combination matters).
 - `req_ids`: the requirements each group's coverage shows were exercised. Names: SV identifiers (cp_<what>, x_<a>_<b>); the group's `name` is

@@ -717,6 +717,7 @@ def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) ->
         if meta.pop("coverage_rounds", None):
             ctx.emit("log", message=f"functional coverage: {score}% — the goal is reached")
         meta.pop("coverage_stopped", None)
+        meta.pop("coverage_handed", None)
         return False
     hist = meta.setdefault("coverage_rounds", [])
     rounds = int(getattr(ctx.cfg.tb, "coverage_rounds", 3))
@@ -738,17 +739,33 @@ def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) ->
         return False
     hist.append(score)
     model = {g.name: g for g in fcov.model(ctx.project)}
+    in_group: dict[str, set[str]] = {}
+    for c in (artifacts.read(ctx.project, "test_plan.json") or {}).get("test_cases") or []:
+        in_group.setdefault(c.get("group") or "", set()).add(c.get("tc_id"))
+    handed = meta.setdefault("coverage_handed", {})  # group → {holes, tests}: the last round's request, to see what the tests it brought did
     for g in todo:
         m = model.get(g["group"])
+        holes = sorted(f"{i['name']} {b}" for i in g["items"] for b in i["holes"])
+        last = handed.get(g["group"]) or {}
+        new = sorted(in_group.get(g["group"], set()) - set(last.get("tests") or []))
+        still = sorted(set(last.get("holes") or []) & set(holes))
+        handed[g["group"]] = {"holes": holes, "tests": sorted(in_group.get(g["group"], set()))}
+        missed = (f" {', '.join(new)} — planned for these holes in the last round — pass, yet {', '.join(still[:12])}"
+                  f"{' …' if len(still) > 12 else ''} still not hit: what they do is not what is sampled. Judge each against the definitions: "
+                  "one they rule out is `coverage_unreachable`; otherwise change the test so the sampled values fall in the bin."
+                  if new and still else "")
+        defs = fcov.definitions_text(g, m)
         if not g["sampled"] and tb is not None and m is not None:
             engine.request_change(tb.name, scoped(tb.name, "top", f"Functional coverage: the group {g['group']} was never sampled in any passing test — "
                                                  f"cov_{g['group']}_h.sample(...) is never reached; it must run at: {' '.join(m.sample_at.split())} "
                                                  "(from a monitor, whatever test makes that event)."))
         engine.request_change(testplan.name, scoped(testplan.name, g["group"], (
             f"Functional coverage of group {g['group']}: {g['pct']}% (goal {goal}%), sampled at: {' '.join(m.sample_at.split()) if m else '?'}. "
-            f"Holes — bins no passing test hit: {fcov.holes_text(g, m)}. Plan test cases that hit them through the DUT's ports (new cases, or more "
-            "random cases / a wider random constraint in a test of the group); a bin no test can reach: list it in `coverage_unreachable` with "
-            "the spec's reason (never plan around the spec).")))
+            f"Holes — bins no passing test hit: {fcov.holes_text(g, m)}."
+            + (f" The testbench samples each point as defined: {defs}." if defs else "")
+            + " Plan test cases that hit them through the DUT's ports (new cases, or more random cases / a wider random constraint in a test of "
+            "the group); a bin no test can reach — the spec, or the points' own definitions, rule it out: list it in `coverage_unreachable` with "
+            "the reason (never plan around the spec)." + missed)))
     ctx.emit("log", message=f"functional coverage {score}% < {goal}%: the holes of {len(todo)} group(s) go to the test plan "
                             f"(round {len(hist)}/{rounds})" + (f"; {', '.join(sorted(waiting & set(cur['below'])))} wait for blocked test(s)"
                                                                if waiting & set(cur["below"]) else ""))
