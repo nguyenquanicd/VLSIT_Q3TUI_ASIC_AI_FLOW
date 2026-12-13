@@ -71,6 +71,18 @@ def describe_changes(old: dict, new: dict) -> list[str]:
     return out
 
 
+@dataclass(frozen=True)
+class _Handed:
+    """A design-lint problem reported in `child`'s file that a fix of `child` did not clear: given to a module that instantiates it."""
+    raw: str
+    child: str
+
+    def __str__(self) -> str:
+        return (f"{self.raw} — reported in {self.child}, which was fixed for it and still has it: the cause is not inside {self.child} but "
+                f"where this module uses or connects its signals (here, or in a module this one connects them to); fix it here, "
+                f"{self.child} stays as it is")
+
+
 @dataclass
 class _Run:
     ctx: StepContext
@@ -463,11 +475,21 @@ class RtlGenStep(VlsitStep):
         fl = lay.rtl / "filelist.f"
         fl.write_text("\n".join(project.rel(lay.rtl / f"{n}.sv") for n in order if (lay.rtl / f"{n}.sv").is_file()) + "\n")
         by_name = run.by_name()
+        parents: dict[str, list[str]] = {}
+        for pm in plan.modules:
+            for c in pm.instances:
+                parents.setdefault(c, []).append(pm.name)
+        last: dict[str, set[str]] = {}  # (the problems each module was given in the last round)
+        owner: dict[str, str] = {}  # (a problem handed up: the module it is now given to)
         for _ in range(max(1, ctx.cfg.pipeline.max_fix_iterations)):
             per = await anyio.to_thread.run_sync(lambda: self._full_lint(run))
             per = {m: p for m, p in per.items() if m in by_name}
             if not per:
                 break
+            per, last = self._hand_up(per, last, owner, parents), {}
+            for m, probs in per.items():
+                last[m] = {p.raw if isinstance(p, _Handed) else p for p in probs}
+            per = {m: [str(p) for p in probs] for m, probs in per.items()}
             ctx.emit("warning", message=f"lint of the whole design: problems in {', '.join(per)}; fixing …")
             async with anyio.create_task_group() as tg:
                 for m, probs in per.items():
@@ -483,7 +505,9 @@ class RtlGenStep(VlsitStep):
             per = await anyio.to_thread.run_sync(lambda: self._full_lint(run))
             for m, probs in per.items():
                 if m in by_name:
-                    leftover.setdefault(m, []).extend(probs)
+                    for p in probs:  # (reported against the module it was last handed to)
+                        at = owner.get(p, m)
+                        leftover.setdefault(at, []).append(str(_Handed(p, m)) if at != m else p)
 
         # synthesis
         report = await self._synthesize(run, order, leftover, limiter)
@@ -501,6 +525,22 @@ class RtlGenStep(VlsitStep):
         tags = report["req_ids_tagged"]
         ctx.emit("log", message=f"RTL: {len(order)} module(s), lint {report['lint']['status']}, synthesis {report['synthesis']}, "
                                 f"{tags} REQ tag(s)")
+
+    @staticmethod
+    def _hand_up(per: dict[str, list[str]], last: dict[str, set[str]], owner: dict[str, str],
+                 parents: dict[str, list[str]]) -> dict[str, list]:
+        """A design-lint problem goes to the module whose file it names; one that module was given last round and is still reported was not
+        its to fix (a net-level warning names the net's driver, its cause is where the net is used — rv32iv: SYNCASYNCNET on the reset
+        synchronizer's flop, caused by a synchronous reset in m_soc_top, five rounds on m_rst_sync): it goes to the module that instantiates it,
+        one level per round."""
+        out: dict[str, list] = {}
+        for m, probs in per.items():
+            for p in probs:
+                at = owner.get(p, m)
+                if p in last.get(at, set()) and parents.get(at):
+                    at = owner[p] = parents[at][0]
+                out.setdefault(at, []).append(_Handed(p, m) if at != m else p)
+        return out
 
     def _full_lint(self, run: _Run) -> dict[str, list[str]]:
         """Lint of the whole design at its top: diagnostics grouped by the module whose file they are in."""
