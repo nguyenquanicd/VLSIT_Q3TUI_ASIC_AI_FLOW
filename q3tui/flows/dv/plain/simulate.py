@@ -113,6 +113,52 @@ def _run_args(given: tuple[list[str], Path | None] | None) -> list[str]:
     return [*args, *more]
 
 
+LISTS = ("tb_tests.svh", "tb_run.svh")  # (gen.write_framework: the lists of the selected tests — a new test changes them, not what another test runs)
+
+
+def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) -> dict[str, str]:
+    """tc → a digest of what its run depends on: the RTL; the testbench but the tests (src/tb without tests/ and the generated test lists); the
+    sources of the programs (`sw_dir`) and the manifest but its tests; the simulator's compile and run commands — shared — and the test's own file,
+    its manifest entry, the files it lists and its plusargs (with the files they name). A test that passed with the same digest would run the same
+    again: `run` keeps its result (tb.rerun_passed: False)."""
+    import hashlib
+
+    from q3tui.flows.dv.plain import gen as tb_gen
+    from q3tui.flows.dv.plain.plan import file_name
+
+    def add(h, p: Path) -> None:
+        h.update(str(p).encode() + b"\0" + (p.read_bytes() if p.is_file() else b"<missing>") + b"\0")
+
+    shared = hashlib.sha256()
+    tests_dir = lay.tb / "tests"
+    tb = sorted(p for p in lay.tb.rglob("*") if p.is_file() and tests_dir not in p.parents and p.name not in LISTS) if lay.tb.is_dir() else []
+    sw = sorted(p for p in sw_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts) if sw_dir and sw_dir.is_dir() else []
+    for f in [*tb_gen.rtl_files(project.root, lay.rtl), *tb, *sw]:
+        add(shared, f)
+    man = artifacts.read(project, "sw_manifest.json") or {}
+    shared.update(json.dumps({k: v for k, v in man.items() if k != "tests"}, sort_keys=True, default=str).encode())
+    for r in ("compile", "run"):
+        if r in tools.roles:
+            shared.update(r.encode() + tools.roles[r].model_dump_json().encode())
+    base = shared.hexdigest()
+    prog = project.root / (man.get("prog_dir") or "build/tb/programs")
+    entries = {t["tc_id"]: t for t in man.get("tests") or [] if isinstance(t, dict) and t.get("tc_id")}
+    plus = test_plusargs(project)
+    out = {}
+    for c in cases:
+        tc = c["tc_id"]
+        h = hashlib.sha256(base.encode())
+        add(h, tests_dir / file_name(c))
+        e = entries.get(tc) or {}
+        h.update(json.dumps(e, sort_keys=True, default=str).encode())
+        args, more = plus.get(tc) or ([], None)
+        named = [Path(a.partition("=")[2]) for a in args if a.partition("=")[2].startswith("/")]
+        for f in [*(prog / x for x in [*(e.get("files") or []), *(e.get("external") or [])]), *named, *([more] if more else [])]:
+            add(h, f)
+        out[tc] = h.hexdigest()[:16]
+    return out
+
+
 def shared_failure(failed: list[tuple[str, str]], ran: int) -> str:
     """The failure message (numbers and case labels aside) that most of the tests run share, or "": a fault of what they all use (a monitor, a
     model, the environment), so the batches still to build would fail on it too — it is judged now, not after the last batch (rv32iv: a stale
@@ -371,6 +417,35 @@ async def _fresh_simv(ctx, tools, lay, cases: list[dict]) -> None:
                          "run step tb (its compile check fixes the testbench, or names the RTL problem)")
 
 
+KEPT = "kept: passed before, nothing its run depends on changed since"
+
+
+def _unchanged(path: Path, fps: dict[str, str]) -> set[str]:
+    """The tests whose last result is PASS with the digest they have now (`fingerprints`): their run would be the same."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return set()
+    out = set()
+    for t in data.get("tests") or []:
+        if not isinstance(t, dict) or t.get("tc_id") not in fps:
+            continue
+        st = t.get("status") if t.get("status") in FINAL else t.get("last")
+        if st == "PASS" and (t.get("passed") or {}).get("fp") == fps[t["tc_id"]]:
+            out.add(t["tc_id"])
+    return out
+
+
+def _kept_activity(path: Path, keep: set[str]) -> dict[str, dict]:
+    """The checks a kept test's last run recorded (dv_check_activity.json), for the record this run writes."""
+    try:
+        rows = json.loads(path.read_text()).get("tests") or []
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {r["tc_id"]: {k: v for k, v in r.items() if k not in ("tc_id", "status", "recorded")}
+            for r in rows if isinstance(r, dict) and r.get("tc_id") in keep and r.get("recorded")}
+
+
 STOP_WORTH_S = 300  # a test that fails again after its fix stops the others only when they would take longer than this (by the run before)
 UNKNOWN_EST_S = 60  # the time assumed for a test with no run before, when no other test has one either
 
@@ -389,7 +464,14 @@ async def run(step, ctx) -> None:
         raise StepFailed("schemas/selected_testplan.json has no selected test case (step tb)")
     tools = load_tools(ctx.cfg, project.root)
     work = lay.sim / "tb"
-    await _fresh_simv(ctx, tools, lay, cases)
+    prep = next((x for x in engine.pipeline_steps if x.kind == "dv_prepare"), None)
+    fps = fingerprints(project, lay, cases, tools, prep.sw_dir(engine) if prep is not None else None)
+    keep = _unchanged(lay.schemas / LIVE, fps) if not ctx.cfg.tb.rerun_passed and not ctx.regenerate else set()
+    if len(keep) < len(cases):  # (every test kept: nothing to run, no compile)
+        await _fresh_simv(ctx, tools, lay, cases)
+    if keep:
+        ctx.emit("log", message=f"simulate: {len(keep)} test(s) passed before and nothing their run depends on changed since (RTL, testbench, their "
+                                "test, programs): their results are kept, not run again (tb.rerun_passed runs every test)")
     ok_codes = list(tools.roles["run"].ok_returncodes)
     rows, failed, blocked, timed_out, not_run, seen = [], [], [], [], [], {}
     unbuilt = unbuilt_inputs(project)
@@ -421,6 +503,11 @@ async def run(step, ctx) -> None:
 
         tc = c["tc_id"]
         first = tc in before
+        if tc in keep:
+            prev = live.by_id[tc]
+            done[tc] = (None, "PASS", KEPT, [], None)
+            live.set(tc, status="PASS", note=KEPT, duration_s=prev.get("est_s"), kept=True)
+            return
         async with limiter:
             if halt.is_set() and not first:
                 done[tc] = (None, "NOT_RUN", f"not run: {why()}", [], None)
@@ -459,7 +546,7 @@ async def run(step, ctx) -> None:
                 status, note = "BLOCKED", f"missing input(s): {', '.join(missing[:6])}{' …' if len(missing) > 6 else ''}" + (f" (also: {note})" if note else "")
         done[tc] = (res, status, note, missing, None)
         live.set(tc, status=status, note=note, log=log, duration_s=round(res.duration_s, 1),
-                 **({"passed": {"rev": rev, "at": artifacts.now()}} if status == "PASS" and rev else {}))
+                 **({"passed": {"rev": rev, "at": artifacts.now(), "fp": fps.get(tc)}} if status == "PASS" else {}), kept=False)
         ctx.emit("log", message=f"simulation {tc} {c.get('name', '')}: {status}" + (f" ({note})" if note else "") + f" [{len(done)}/{len(cases)}]")
         if status == "FAIL" and before.get(tc) == "FAIL" and not halt.is_set():
             # stop the others only when it saves real time: the tests left, by their time in the run before, longer than STOP_WORTH_S
@@ -498,9 +585,12 @@ async def run(step, ctx) -> None:
             outer.cancel_scope.cancel()
     finally:
         live.close()
+    ran_acts = dict(acts)  # (a kept test's plan was checked when it ran: not handed to tb again)
+    acts.update(_kept_activity(lay.schemas / ACTIVITY, keep))
     write_activity(lay.schemas / ACTIVITY, cases, acts, {t: d[1] for t, d in done.items()})
-    cov_now = _record_coverage(ctx, cases, covs)
-    to_tb = _hand_unchecked(step, ctx, acts, {t: d[1] for t, d in done.items()})  # (passing tests that skipped part of their plan → tb)
+    cov_now = _record_coverage(ctx, cases, covs)  # (a kept test's coverage is its earlier run's: coverage.store keeps it)
+    to_tb = _hand_unchecked(step, ctx, ran_acts, {t: d[1] for t, d in done.items()})  # (passing tests that skipped part of their plan → tb)
+    earlier = ev.last_runs(project) if keep else {}
     stale = lay.schemas / "dv_evidence.json"  # (a run of this step replaces the record of the last one: kept until now, the TUI shows it meanwhile)
     if stale.is_file():
         stale.unlink()
@@ -511,6 +601,8 @@ async def run(step, ctx) -> None:
             raise ToolBroken(bad)
         if res is not None:  # (a run that was stopped, or never started, is no evidence)
             ev.record(project, "run", tc, res, note or f"{c.get('name', '')}", artifacts.now(), status=status)
+        elif tc in keep and tc in earlier:  # (its run when it passed: the evidence it still stands on)
+            ev.keep(project, earlier[tc], KEPT)
         rows.append((tc, c.get("name", ""), ", ".join(c.get("req_ids") or []), status, note))
         if status == "NOT_RUN":
             not_run.append(tc)

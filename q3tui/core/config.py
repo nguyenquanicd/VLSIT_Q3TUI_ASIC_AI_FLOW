@@ -239,6 +239,10 @@ class TBConfig(_Strict):
     auto_install: bool = True
     install_timeout_s: int = Field(3600, ge=60, le=6 * 3600)  # each step of a recipe (a toolchain built from source takes minutes)
     parallel: int = Field(4, ge=1, le=32)  # test-case agents at once
+    # simulate: a test that passed is not run again while nothing its run depends on changed since (the RTL, the testbench but the other tests,
+    # its own test file, its programs and plusargs, the simulator commands): its result, coverage and evidence are kept; True = every run runs
+    # every test (rv32iv: each batch of a streamed plan re-ran all 230 tests, ~45 min, for the few new ones)
+    rerun_passed: bool = False
     sim_parallel: int | None = Field(None, ge=1, le=256)  # simulations at once (`simulate`); None = 80 % of the CPU cores (`sim_jobs`)
     # strict planning (docs/spec/dv-flow.md "Strict planning"): every expected value and n/a quotes the spec (checked by code), numbers come
     # from a quote / the parameters / a formula code computes, small fresh verifier calls vote on each test, and what fails goes back to its

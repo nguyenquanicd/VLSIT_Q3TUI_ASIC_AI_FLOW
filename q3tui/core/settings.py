@@ -162,6 +162,8 @@ TABS: tuple[Tab, ...] = (
                 "or built into the project's tools/ folder (asked about only when that fails)."),
         Setting("tb.install_timeout_s", "Install step time limit", "int", "Prepare: seconds each step of a tool's install may take."),
         Setting("tb.coverage_rounds", "Coverage rounds", "int", "Rounds of holes handed back to the test plan before it stops (also when a round does not raise the score)."),
+        Setting("tb.rerun_passed", "Re-run passed tests", "bool", "Simulate: run every test each time, also the ones that passed and whose "
+                "RTL, testbench, test file and programs did not change since (off: their result is kept)."),
         Setting("tb.sim_parallel", "Simulations at once", "int", "How many test simulations run in parallel. "
                 "Empty = 80 % of the CPU cores.", nullable=True, none_label="80% of cores"),
     )),

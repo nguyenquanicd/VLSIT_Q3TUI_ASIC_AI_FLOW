@@ -763,7 +763,7 @@ def test_the_simulations_run_in_parallel_up_to_sim_parallel_and_the_results_keep
 def test_every_test_has_its_status_while_the_tests_run_and_the_last_evidence_stays_until_they_end(tmp_path, tools_dir, llm, monkeypatch):
     from q3tui.flows.dv.plain import simulate as sim
 
-    eng = make_engine(tmp_path, tools_dir, extra_cfg="tb: {sim_parallel: 1}\n")
+    eng = make_engine(tmp_path, tools_dir, extra_cfg="tb: {sim_parallel: 1, rerun_passed: true}\n")
     run_all(eng)
     run_step(eng, "simulate")
     live = json.loads((tmp_path / "schemas" / "dv_test_results.json").read_text())
@@ -1341,6 +1341,47 @@ def test_simulate_compiles_again_when_the_simv_is_older_than_the_rtl(tmp_path, t
     leaf.write_text(leaf.read_text() + "RTL_ERR\n")
     with pytest.raises(StepFailed, match="no longer compiles with the RTL"):
         run_step(eng, "simulate")
+
+
+def test_a_test_that_passed_is_not_run_again_while_nothing_its_run_depends_on_changed(tmp_path, tools_dir, llm):
+    """rv32iv: each batch of a streamed plan, and the fix loop after the last one, re-ran all ~230 tests (~45 min) when nothing they depend on
+    had changed. A passing test whose RTL, testbench, own test file and programs are as they were keeps its result, evidence and coverage."""
+    eng = make_engine(tmp_path, tools_dir)
+    run_all(eng)
+    run_step(eng, "simulate")
+    work, tests = tmp_path / "build/sim/tb", tmp_path / "src/tb/tests"
+
+    def again() -> set[str]:
+        for f in work.glob("run_TC-*.log"):
+            f.unlink()
+        run_step(eng, "simulate")
+        return {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log")}
+
+    assert again() == set()                                                  # nothing changed: no test runs
+    ev = {e["name"]: e for e in json.loads((tmp_path / "schemas" / "dv_evidence.json").read_text())["entries"]}
+    assert all(ev[t]["status"] == "PASS" and ev[t]["kept"] and ev[t]["log"].endswith(f"run_{t}.log") for t in ("TC-001", "TC-002"))
+    assert "| TC-002 | `b_reg` | REQ-002 | PASS | kept:" in (tmp_path / "reports" / "dv_test_results.md").read_text()
+    assert eng.evaluate(eng.by_name["simulate"]).status == "done"
+    t2 = next(tests.glob("tc_002_*.sv"))
+    t2.write_text(t2.read_text() + "// changed\n")
+    assert again() == {"TC-002"}                                             # its own test changed: only it runs
+    assert again() == set()
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    leaf.write_text(leaf.read_text() + "// changed by hand\n")
+    assert again() == {"TC-001", "TC-002"}                                   # the RTL changed: every test runs
+    eng.project.cfg.tb.rerun_passed = True
+    assert again() == {"TC-001", "TC-002"}                                   # tb.rerun_passed: every run runs every test
+
+
+def test_a_test_that_failed_runs_again_even_when_nothing_changed(tmp_path, tools_dir, llm):
+    eng = make_engine(tmp_path, tools_dir, run_mode="noprog")
+    run_all(eng)
+    run_step(eng, "simulate")                                               # TC-002 blocked, TC-001 passes
+    work = tmp_path / "build/sim/tb"
+    for f in work.glob("run_TC-*.log"):
+        f.unlink()
+    run_step(eng, "simulate")
+    assert {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log")} == {"TC-002"}
 
 
 # -- a failing test whose program is wrong goes to prepare ---------------------------------------------------------------------------------------------------------
@@ -2408,7 +2449,7 @@ def test_a_test_that_fails_again_after_its_fix_stops_the_others_only_when_that_s
     lost. The others are stopped only when, by their time in the run before, they would take longer than simulate.STOP_WORTH_S."""
     from q3tui.flows.dv.plain import simulate as sim
 
-    eng = make_engine(tmp_path, tools_dir, extra_cfg="tb: {sim_parallel: 1}\n", run_mode="failtc2")
+    eng = make_engine(tmp_path, tools_dir, extra_cfg="tb: {sim_parallel: 1, rerun_passed: true}\n", run_mode="failtc2")
     run_step(eng, "rtl")
     run_tb(eng)
 
@@ -3019,6 +3060,7 @@ def test_the_coverage_loop_stops_after_its_rounds_or_when_a_round_does_not_raise
     eng = dv_engine(tmp_path, tools_dir)
     run_step(eng, "dvspec")
     run_all(eng)
+    eng.project.cfg.tb.rerun_passed = True  # (the fake coverage comes from files the run reads, not from the test: every test runs)
     (tmp_path / "cov_TC-001.txt").write_text("TC_COVBIN <tc> main.cp_len one 4\n")
     run_step(eng, "simulate")
     assert len(eng.state.feedback.get("testplan") or []) == 1

@@ -107,6 +107,7 @@ tb:                               # the dv flow's tb step (docs/spec/dv-flow.md)
   coverage_rounds: 3              # rounds of holes handed back before it stops (also when a round does not raise the score)
   auto_install: true              # prepare: a tool the test programs' build needs and that is not found is installed into tools/<name>/
   install_timeout_s: 3600         # prepare: the time limit of each step of an install recipe
+  rerun_passed: false             # simulate: run every test each time (false: a passed test whose RTL, testbench, test and programs did not change keeps its result)
   parallel: 4                     # test-case agents at once
   rigor: normal                   # plain test plan: normal | strict (quotes, computed numbers, verifier votes, rounds; docs/spec/dv-flow.md "Strict planning")
   rigor_rounds: 12                # strict: the most check-and-fix rounds (they stop when a round fixes nothing)

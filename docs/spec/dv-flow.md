@@ -253,6 +253,14 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   `run` tool (`timeout_s` in config/tools.json) is **TIMEOUT**: not judged, not triaged, a warning to raise the limit; the other tests still run (a `run` tool
   that fails without a readable error still stops the step). The tests run in parallel, `tb.sim_parallel` at once (Settings → TB "Simulations at
   once"; empty = 80 % of the CPU cores); the results, the evidence and the report keep the plan's order.
+  **A test that passed is not run again while nothing its run depends on changed** (`tb.rerun_passed: false`, the default; Settings → TB "Re-run
+  passed tests"): `plain/simulate.fingerprints` digests, per test, the RTL, the testbench but the tests (src/tb without `tests/` and the generated
+  test lists `tb_tests.svh` / `tb_run.svh`), the programs' sources (src/sw) and prepare's manifest but its tests, the `compile` and `run` roles, then
+  the test's own file, its manifest entry, the files it lists and its plusargs (with the files they name). A test whose last result is PASS with the
+  digest it has now (`passed.fp` in `dv_test_results.json`) keeps its result (`kept`, note "kept: …"), its evidence (its earlier entry again, `kept`),
+  its checks (`dv_check_activity.json`; not handed to tb again) and its coverage; when every test is kept the simv is not compiled either. A test that
+  failed, was blocked or did not run always runs; `--regenerate` and `tb.rerun_passed: true` run every test (rv32iv: each batch of a streamed plan,
+  and the fix loop after the last one, re-ran all ~230 tests — ~45 minutes — for the few new ones).
   `schemas/dv_test_results.json` has every selected test while they run (PENDING, RUNNING, then its result; `last`: its result in the run before; `est_s`: its
   time then, the evidence's when there is no run before; `jobs`, `order`: the slots and the start order, for the time left), rewritten as each
   test starts and ends: the **Tests** tab is live. The evidence of the run before stays until the tests are over (the TUI shows it meanwhile). A run that is
