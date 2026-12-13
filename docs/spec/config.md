@@ -28,7 +28,7 @@ llm:
   api_base: null                  # claude_api / openai_api: the endpoint (null = the official API)
   model: claude-sonnet-5-5          # any model id the provider knows (gpt-5.3-codex, … for the OpenAI providers)
   fallback_model: null
-  effort: high                    # low | medium | high | xhigh | max | null (Haiku 4.5, other providers' models). Like Claude Code: thinking
+  effort: medium                  # (default medium) low | medium | high | xhigh | max | null (Haiku 4.5, other providers' models). Like Claude Code: thinking
                                   # is never cut short and the effort never lowered (runaway_thinking_tokens /
                                   # runaway_seconds are ignored); no turn or time limit either
   thinking_budget: 6000           # only when effort is null: cap extended thinking (0 = off, null = model default)
@@ -37,7 +37,7 @@ llm:
   tool_output_limit: 6000         # characters one tool call may return (head + tail kept): results are re-sent every turn
   stage_token_budget: 1000000     # warn when one stage reads more input tokens (cache included); null = never
   steps:                          # per-step model / effort (Settings → "Models per step"); unset = the values above,
-                                  # except spec: effort medium by default (`spec: {effort: default}` = the global one)
+                                  # (every step at the global effort, medium by default, unless set here)
     rtl:    {model: claude-sonnet-5-5, effort: high}
     parse:  {model: claude-haiku-4-5}               # effort: default | none | low … max ("none" for Haiku)
     # keys: spec parse config rtl assistant (any other flow's step ids are accepted too)
@@ -58,6 +58,7 @@ project:                          # folder names inside the project (docs/spec/p
   tb_dir: src/tb                  # the dv flow's testbench; denied to the RTL stages (independence)
   fpga_src_dir: src/fpga          # the FPGA flow's own sources: the memory initialization files fpga_port makes
   build_dir: build                # disposable tool output; gitignored by `q3tui init`
+  tools_dir: tools                # programs a flow installs for itself (dv prepare); gitignored, not in the history
   syn_dir: build/syn              #   build/syn/fpga, build/syn/asic
   sim_dir: build/sim              #   lint / synthesis / simulation logs
   state_dir: .q3tui
@@ -101,7 +102,20 @@ tb:                               # the dv flow's tb step (docs/spec/dv-flow.md)
   mutants: 20                     # signoff: requirement-matched bugs injected into a copy of the RTL (0 = no mutation testing)
   mutation_threshold: 0.85        # signoff: the share of the bugs a requirement's tests must catch
   mutation_hand_back: true        # signoff: a bug no test catches goes back to tb (or testplan) as a change request
+  coverage: true                  # functional coverage: the DV spec's covergroups per group, measured from every passing test (docs/spec/dv-flow.md)
+  coverage_goal: 100              # the functional coverage (%) the regression must reach; below it each group's holes go back to testplan
+  coverage_rounds: 3              # rounds of holes handed back before it stops (also when a round does not raise the score)
+  auto_install: true              # prepare: a tool the test programs' build needs and that is not found is installed into tools/<name>/
+  install_timeout_s: 3600         # prepare: the time limit of each step of an install recipe
   parallel: 4                     # test-case agents at once
+  rigor: normal                   # plain test plan: normal | strict (quotes, computed numbers, verifier votes, rounds; docs/spec/dv-flow.md "Strict planning")
+  rigor_rounds: 12                # strict: the most check-and-fix rounds (they stop when a round fixes nothing)
+  verify_votes: 3                 # strict: verifier calls per test (two that agree settle it; a majority flags a row)
+  rigor_piece: 24                 # strict: matrix cells / problems per planning call
+  stream: false                   # the plan in waves: each test shown when checked, you approve it, approved tests built + run meanwhile
+  first_wave: 3                   # stream: tests per group in the first wave
+  wave_tests: 6                   # stream: new tests per group in each later wave
+  batch_groups: 1                 # stream: tb writes the approved tests of this many groups, then they are compiled and simulated, then the next (0 = all)
 
 rtl:                              # the rtl flow's rtl step
   max_fix_attempts: 3             # extra rounds when Q3TUI's own checks (rules, lint, synthesis) still fail

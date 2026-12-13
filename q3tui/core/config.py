@@ -28,7 +28,7 @@ class StepModels(_Strict):
     """Per-step overrides (llm.steps.<step>); the spec flow's steps and rtl are listed, any other flow's steps are extra keys."""
 
     model_config = ConfigDict(extra="allow")
-    spec: StepLLM = Field(default_factory=lambda: StepLLM(effort="medium"))  # high: one 6-minute think, 400k+ tokens
+    spec: StepLLM = Field(default_factory=StepLLM)  # (medium, like the global default: at high one 6-minute think, 400k+ tokens)
     parse: StepLLM = Field(default_factory=StepLLM)
     config: StepLLM = Field(default_factory=StepLLM)
     rtl: StepLLM = Field(default_factory=StepLLM)
@@ -60,7 +60,8 @@ class LLMConfig(_Strict):
     api_base: str | None = None  # claude_api / openai_api: the endpoint (null = the official API); keys: ~/.q3tui/keys.env
     model: str = "claude-sonnet-5-5"
     fallback_model: str | None = None
-    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = "high"  # null for models without effort (Haiku 4.5)
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = "medium"  # null for models without effort (Haiku 4.5); medium by default
+    # (user decision: rv32iv's tb at high thought 3.25M of its 5.06M output tokens)
     # models without effort think without limit by default (a 2.5-minute review on Haiku):
     # cap their extended thinking at this many tokens; 0 = no thinking; null = model default
     thinking_budget: int | None = Field(6000, ge=0)
@@ -90,7 +91,7 @@ class LLMConfig(_Strict):
         if effort_set is not None:
             effort = None if effort_set == "none" else effort_set
         elif model != self.model:  # another model, effort not set for it: what that model supports
-            effort = (self.effort or "high") if levels else None
+            effort = (self.effort or "medium") if levels else None
         else:
             effort = self.effort
         effort = fit_effort(effort, levels)  # a level the model does not take: its highest one below
@@ -157,6 +158,7 @@ class ProjectConfig(_Strict):
     tb_dir: str = "src/tb"
     fpga_src_dir: str = "src/fpga"  # the FPGA flow's own sources: memory initialization files (fpga_port makes them)
     build_dir: str = "build"  # disposable tool output
+    tools_dir: str = "tools"  # programs a flow installs for itself (the dv flow's prepare: a compiler, an ISS); not versioned
     syn_dir: str = "build/syn"  # build/syn/{fpga,asic}
     sim_dir: str = "build/sim"
     state_dir: str = ".q3tui"
@@ -172,6 +174,10 @@ class PipelineConfig(_Strict):
     # unattended: approve every gate, answer every question with its default and accept proposals
     auto_answer: bool = False
     max_fix_iterations: int = Field(5, ge=1, le=20)
+    # a decision made in a later step for an earlier one (an answer that belongs in the spec): end_of_run = collected and applied once, when
+    # the run's own work is done (the earlier step and the steps behind it update once); at_once = the run goes back at once, for every one
+    # (rv32iv: 9 spec updates, each re-parsing and updating the tests behind it) — docs/spec/pipeline.md "Decisions for earlier steps"
+    decisions_upstream: Literal["end_of_run", "at_once"] = "end_of_run"
     escalate_after_repeats: int = Field(2, ge=1, le=10)
     # A flow name (built-in `vlsit`, or a file in <project>/flows/ or ~/.q3tui/flows/) or a path to a flow file
     # (docs/spec/flows.md).
@@ -223,8 +229,32 @@ class TBConfig(_Strict):
     mutants: int = Field(20, ge=0, le=500)  # signoff: requirement-matched bugs injected into a copy of the RTL (0 = no mutation testing)
     mutation_threshold: float = Field(0.85, ge=0.0, le=1.0)  # signoff: the score a requirement needs (caught / (compiled − equivalent))
     mutation_hand_back: bool = True  # signoff: a bug no test catches goes back to tb (or testplan) as a change request
+    # functional coverage (docs/spec/dv-flow.md "Functional coverage"): the DV spec's covergroups per group, measured from the logs of the passing
+    # tests; below the goal, each group's holes go back to testplan (bounded: coverage_rounds, and only while the score goes up)
+    coverage: bool = True
+    coverage_goal: float = Field(100.0, ge=0.0, le=100.0)
+    coverage_rounds: int = Field(3, ge=0, le=20)
+    # prepare: a tool the build needs that is not found is installed into the project's tools/ (the LLM's recipe — a prebuilt release or the source
+    # built with --prefix —, run by code; no root, no system package manager); a failed install is a question for you
+    auto_install: bool = True
+    install_timeout_s: int = Field(3600, ge=60, le=6 * 3600)  # each step of a recipe (a toolchain built from source takes minutes)
     parallel: int = Field(4, ge=1, le=32)  # test-case agents at once
     sim_parallel: int | None = Field(None, ge=1, le=256)  # simulations at once (`simulate`); None = 80 % of the CPU cores (`sim_jobs`)
+    # strict planning (docs/spec/dv-flow.md "Strict planning"): every expected value and n/a quotes the spec (checked by code), numbers come
+    # from a quote / the parameters / a formula code computes, small fresh verifier calls vote on each test, and what fails goes back to its
+    # group while a round still fixes something — for a weaker model: more rounds, the same plan. normal = the faster path
+    rigor: Literal["normal", "strict"] = "normal"
+    rigor_rounds: int = Field(12, ge=1, le=50)  # strict: the most check-and-fix rounds (they stop earlier when a round fixes nothing)
+    verify_votes: int = Field(3, ge=1, le=7)  # strict: verifier calls per test (two that agree settle it); a majority flags a row
+    # streaming (plain testbench): the plan grows in waves, each test is shown as soon as it is checked, you approve it, and the approved tests
+    # are built and simulated while the planning goes on (docs/spec/dv-flow.md "Streaming")
+    stream: bool = False
+    first_wave: int = Field(3, ge=1, le=50)  # stream: tests per group in the first wave (the group's main normal behaviour)
+    wave_tests: int = Field(6, ge=1, le=50)  # stream: new tests per group in each later wave (what is still missing)
+    # stream: the approved tests of at most this many plan groups are written per tb run, then compiled and simulated, then the next ones
+    # (the first results in minutes, not after the whole plan is written); 0 = all at once
+    batch_groups: int = Field(1, ge=0, le=100)
+    rigor_piece: int = Field(24, ge=3, le=200)  # strict: matrix cells (or problems) per planning call (one function is 3 cells)
 
     def sim_jobs(self) -> int:
         import os
