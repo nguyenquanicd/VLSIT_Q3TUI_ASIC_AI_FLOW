@@ -18,6 +18,7 @@ import re
 import threading
 from pathlib import Path
 
+from q3tui.flows.dv.plain import coverage as fcov
 from q3tui.flows.spec.lib import artifacts
 
 RESULT = re.compile(r"^TC_RESULT\s+(\S+)\s+(PASS|FAIL)\b", re.M)
@@ -67,6 +68,64 @@ def missing_inputs(text: str, root: Path, _seen: dict | None = None) -> list[str
             if not seen[name]:
                 out.setdefault(name, path)
     return list(out.values())
+
+
+def unbuilt_inputs(project) -> dict[str, list[str]]:
+    """The tests whose input files the prepare step has not made (schemas/sw_manifest.json: `not built` — its tools are missing — or files `missing`):
+    one of them that fails is blocked on those files, not a failure to triage. rv32iv: without a RISC-V toolchain the system tests stopped on "a required
+    plusarg is missing" (no file named in the log), went to the triage and came back as a question (SIM8)."""
+    man = artifacts.read(project, "sw_manifest.json") or {}
+    return {t["tc_id"]: list(t.get("missing") or t.get("files") or []) or ["(the prepare step's files)"]
+            for t in man.get("tests") or [] if isinstance(t, dict) and t.get("tc_id") and t.get("status") in ("not built", "missing")}
+
+
+def test_plusargs(project) -> dict[str, tuple[list[str], Path | None]]:
+    """tc → (the plusargs of its run, a file of more that the build wrote), from prepare's manifest: a value naming a file of prog_dir becomes its
+    absolute path (the run's folder is not prog_dir)."""
+    man = artifacts.read(project, "sw_manifest.json") or {}
+    prog = project.root / (man.get("prog_dir") or "build/tb/programs")
+    out: dict[str, tuple[list[str], Path | None]] = {}
+    for t in man.get("tests") or []:
+        if not isinstance(t, dict) or not t.get("tc_id"):
+            continue
+        args = []
+        for a in t.get("plusargs") or []:
+            a = str(a).strip()
+            if not a:
+                continue
+            a = a if a.startswith("+") else "+" + a
+            k, eq, v = a.partition("=")
+            args.append(f"{k}={prog / v}" if eq and v and not v.startswith("/") and (prog / v).is_file() else a)
+        f = prog / t["plusargs_file"] if t.get("plusargs_file") else None
+        if args or f:
+            out[t["tc_id"]] = (args, f)
+    return out
+
+
+def _run_args(given: tuple[list[str], Path | None] | None) -> list[str]:
+    """A test's plusargs as its run gets them: the manifest's, then the file's (read now: the build may have changed it)."""
+    import shlex
+
+    if not given:
+        return []
+    args, f = given
+    more = shlex.split(f.read_text(errors="replace")) if f and f.is_file() else []
+    return [*args, *more]
+
+
+def shared_failure(failed: list[tuple[str, str]], ran: int) -> str:
+    """The failure message (numbers and case labels aside) that most of the tests run share, or "": a fault of what they all use (a monitor, a
+    model, the environment), so the batches still to build would fail on it too — it is judged now, not after the last batch (rv32iv: a stale
+    monitor rule failed 184 of 203 tests, and two more batches were built and run before the triage saw it)."""
+    from collections import Counter
+
+    sig: Counter = Counter()
+    for _, note in failed:
+        sig.update({re.sub(r"\d+", "N", re.sub(r"^\[[^\]]*\]\s*", "", x.strip())) for x in (note or "").split(";") if x.strip()})
+    if not sig:
+        return ""
+    msg, n = sig.most_common(1)[0]
+    return msg if n >= 5 and 2 * n >= ran else ""
 
 
 def _found(root: Path, name: str) -> bool:
@@ -187,6 +246,27 @@ class _Live:
         os.replace(tmp, self.path)
 
 
+def not_run(project) -> int:
+    """The tests of the last finished run that did not run (NOT_RUN; PENDING / RUNNING of a run whose process is gone). 0 while a run goes on."""
+    import os
+
+    try:
+        data = json.loads((project.schemas_dir / LIVE).read_text())
+    except (OSError, ValueError):
+        return 0
+    gone = False
+    if not data.get("ended"):
+        try:
+            os.kill(int(data.get("pid")), 0)
+            return 0  # (a run is going on)
+        except PermissionError:
+            return 0
+        except (OSError, TypeError, ValueError):
+            gone = True
+    return sum(1 for t in data.get("tests") or [] if isinstance(t, dict)
+               and (t.get("status") == "NOT_RUN" or (gone and t.get("status") in ("PENDING", "RUNNING"))))
+
+
 def bad_before(path: Path, ids: set[str]) -> dict[str, str]:
     """The tests that did not pass (FAIL / BLOCKED) in the run before, from its status file: a test that run did not finish (stopped, killed)
     counts with its result before that. They run first."""
@@ -200,6 +280,42 @@ def bad_before(path: Path, ids: set[str]) -> dict[str, str]:
         if st in ("FAIL", "BLOCKED") and t.get("tc_id") in ids:
             out[t["tc_id"]] = st
     return out
+
+
+def _hand_unchecked(step, ctx, acts: dict[str, dict], status: dict[str, str]) -> bool:
+    """A passing test that did not do what its plan says goes back to tb, scoped to it: planned cases that never ran (no run reached their
+    `TC_CASE`) and planned failure modes whose check never ran. Code reads both from the log, no LLM; rv32iv: TC-001's case c5 was in a dead
+    branch and the reviewer only called it a `should`. Bounded per test by pipeline.escalate_after_repeats, then a warning."""
+    from q3tui.steps.common import scoped
+
+    engine, project = ctx.engine, ctx.project
+    tb = next((s.name for s in engine.pipeline_steps if s.kind == "dv_tb"), None)
+    if tb is None:
+        return False
+    rows = {c["tc_id"]: [r.get("id") for r in c.get("rows") or [] if r.get("id")]
+            for c in (artifacts.read(project, "test_plan.json") or {}).get("test_cases") or []}
+    hist: dict = engine.state.step_meta.setdefault(step.name, {}).setdefault("unchecked_history", {})
+    sent = False
+    for tc, a in acts.items():
+        if status.get(tc) != "PASS":
+            continue  # (a failing test goes to the triage)
+        ran = (a.get("cases") or {}).get("ran_ids")
+        unrun = [r for r in rows.get(tc, []) if ran is not None and r not in ran]
+        fms = a.get("fm_unchecked") or []
+        if not unrun and not fms:
+            hist.pop(tc, None)
+            continue
+        what = ([f"planned case(s) {', '.join(unrun)} never ran: no run reaches their `TC_CASE` (a case id only in a branch no run takes is not "
+                 "a run) — give each its own run with its stimulus and checks"] if unrun else []) + \
+               ([f"the check of planned failure mode(s) {'; '.join(fms)} never ran: put it where every run of that failure mode reaches it"] if fms else [])
+        if hist.get(tc, 0) >= project.cfg.pipeline.escalate_after_repeats:
+            ctx.emit("warning", message=f"simulate {tc}: passes, but " + "; ".join(what) + f" (sent back {hist[tc]} time(s): see the tb step)")
+            continue
+        hist[tc] = hist.get(tc, 0) + 1
+        engine.request_change(tb, scoped(tb, tc, f"From the simulation ({tc}, PASS): " + "; ".join(what)))
+        ctx.emit("log", message=f"simulate {tc}: passes without doing all its plan ({len(unrun)} case(s), {len(fms)} failure mode(s) unchecked) → tb")
+        sent = True
+    return sent
 
 
 def plan_cases(project) -> list[dict]:
@@ -255,6 +371,10 @@ async def _fresh_simv(ctx, tools, lay, cases: list[dict]) -> None:
                          "run step tb (its compile check fixes the testbench, or names the RTL problem)")
 
 
+STOP_WORTH_S = 300  # a test that fails again after its fix stops the others only when they would take longer than this (by the run before)
+UNKNOWN_EST_S = 60  # the time assumed for a test with no run before, when no other test has one either
+
+
 async def run(step, ctx) -> None:
     import anyio
 
@@ -272,8 +392,12 @@ async def run(step, ctx) -> None:
     await _fresh_simv(ctx, tools, lay, cases)
     ok_codes = list(tools.roles["run"].ok_returncodes)
     rows, failed, blocked, timed_out, not_run, seen = [], [], [], [], [], {}
+    unbuilt = unbuilt_inputs(project)
+    plusargs = test_plusargs(project)  # (prepare's: what each test's run gets)
+    in_cmd = "{plusargs}" in tools.roles["run"].cmd
     done: dict[str, tuple] = {}  # tc → (res, status, note, missing, broken)
     acts: dict[str, dict] = {}  # tc → the checks that ran (activity.parse), for the passing and failing runs
+    covs: dict[str, dict | None] = {}  # tc → its functional coverage (coverage.parse; None: it did not pass)
     limiter = anyio.CapacityLimiter(ctx.cfg.tb.sim_jobs())  # (tests at once: tb.sim_parallel, default 80 % of the cores)
     # the tests that failed in the run before (a fix was made for them) run first; one that fails again stops the others (killed, or not started):
     # the fix loop goes on with what failed, the tests that failed before still finish (their results go to the same triage)
@@ -288,7 +412,7 @@ async def run(step, ctx) -> None:
     halt, abort, again = threading.Event(), threading.Event(), []  # (halt: the tests that did not fail before stop; abort: all of them)
 
     def why() -> str:
-        return f"{again[0]} failed again after its fix (the fix loop goes on first)" if again else "the run was stopped"
+        return f"{again[-1]} failed again after its fix (the fix loop goes on first)" if halt.is_set() and again and not abort.is_set() else "the run was stopped"
     if before:
         ctx.emit("log", message=f"simulate: {', '.join(before)} did not pass in the run before: they run first")
 
@@ -303,8 +427,11 @@ async def run(step, ctx) -> None:
                 live.set(tc, status="NOT_RUN", note=done[tc][2])
                 return
             live.set(tc, status="RUNNING", t0=time.time())
-            res = await anyio.to_thread.run_sync(lambda: run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root},
-                                                                  log_name=f"run_{tc}.log", stop=abort if first else halt))
+            extra = _run_args(plusargs.get(tc))
+            res = await anyio.to_thread.run_sync(lambda: run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root,
+                                                                               "plusargs": extra},
+                                                                  log_name=f"run_{tc}.log", stop=abort if first else halt,
+                                                                  extra_args=[] if in_cmd else extra))
         missing: list[str] = []
         log = project.rel(Path(res.log_path)) if res.log_path else ""
         if res.stopped:
@@ -326,7 +453,8 @@ async def run(step, ctx) -> None:
             act = activity.parse(text, tc, lay.tb / "tests" / file_name(c), c.get("failure_modes"))
             if act is not None:
                 acts[tc] = act
-            missing = missing_inputs(text, project.root, seen) if status == "FAIL" else []
+            covs[tc] = (fcov.parse(text, tc) or {"sim": {}, "bins": {}}) if status == "PASS" else None  # (only a passing test's coverage counts)
+            missing = (missing_inputs(text, project.root, seen) or unbuilt.get(tc, [])) if status == "FAIL" else []
             if missing:
                 status, note = "BLOCKED", f"missing input(s): {', '.join(missing[:6])}{' …' if len(missing) > 6 else ''}" + (f" (also: {note})" if note else "")
         done[tc] = (res, status, note, missing, None)
@@ -334,6 +462,19 @@ async def run(step, ctx) -> None:
                  **({"passed": {"rev": rev, "at": artifacts.now()}} if status == "PASS" and rev else {}))
         ctx.emit("log", message=f"simulation {tc} {c.get('name', '')}: {status}" + (f" ({note})" if note else "") + f" [{len(done)}/{len(cases)}]")
         if status == "FAIL" and before.get(tc) == "FAIL" and not halt.is_set():
+            # stop the others only when it saves real time: the tests left, by their time in the run before, longer than STOP_WORTH_S
+            # (rv32iv: 136 of 149 tests left NOT_RUN to save ~2 minutes of 1-second simulations — their results lost, the next round reran
+            # them anyway); otherwise they finish and their failures go to the same triage
+            left = [t for t in live.by_id.values() if t["tc_id"] not in done and t["tc_id"] not in before]
+            known = sorted(t["est_s"] for t in left if t.get("est_s") is not None)
+            guess = known[len(known) // 2] if known else UNKNOWN_EST_S
+            remaining = sum(t["est_s"] if t.get("est_s") is not None else guess for t in left) / max(1, ctx.cfg.tb.sim_jobs())
+            if remaining <= STOP_WORTH_S:
+                if left and not again:
+                    ctx.emit("log", message=f"simulate: {tc} failed again after its fix; the other {len(left)} test(s) take ~{round(remaining)} s: "
+                                            "they finish, their results go to the same triage")
+                again.append(tc)
+                return
             again.append(tc)
             halt.set()
             rest = len(cases) - len(done) - sum(t not in done for t in before)
@@ -358,10 +499,8 @@ async def run(step, ctx) -> None:
     finally:
         live.close()
     write_activity(lay.schemas / ACTIVITY, cases, acts, {t: d[1] for t, d in done.items()})
-    vacuous = [(t, a["fm_unchecked"]) for t, a in acts.items() if a.get("fm_unchecked") and done[t][1] == "PASS"]
-    if vacuous:
-        ctx.emit("warning", message=f"simulate: {len(vacuous)} passing test(s) never ran the check of a planned failure mode (it was not checked): "
-                                    + "; ".join(f"{t}: {', '.join(f.split(' ')[0] for f in fs)}" for t, fs in vacuous[:6]) + f" (schemas/{ACTIVITY})")
+    cov_now = _record_coverage(ctx, cases, covs)
+    to_tb = _hand_unchecked(step, ctx, acts, {t: d[1] for t, d in done.items()})  # (passing tests that skipped part of their plan → tb)
     stale = lay.schemas / "dv_evidence.json"  # (a run of this step replaces the record of the last one: kept until now, the TUI shows it meanwhile)
     if stale.is_file():
         stale.unlink()
@@ -397,6 +536,22 @@ async def run(step, ctx) -> None:
         ctx.emit("warning", message=f"simulate: {len(timed_out)} test(s) ran past the time limit of the `run` tool and were stopped "
                                     f"({', '.join(timed_out)}): raise `timeout_s` of the role `run` in config/tools.json; they are not judged")
     to_prepare = _hand_blocked(step, ctx, blocked)
+    queued = next((int((engine.state.step_meta.get(s.name) or {}).get("queued") or 0) for s in engine.pipeline_steps if s.kind == "dv_tb"), 0)
+    shared = shared_failure(failed, sum(1 for r in rows if r[3] in ("PASS", "FAIL")))
+    judged = engine.state.step_meta.setdefault(step.name, {}).setdefault("shared_judged", [])
+    if shared in judged:  # (once per message: an RTL bug handed over fails the next batches the same way until its flow runs)
+        shared = ""
+    if failed and queued and shared:
+        judged.append(shared)
+        ctx.emit("log", message=f"simulate: most tests fail on the same message ({shared[:120]}): a fault of what they share — judged now, "
+                                f"before the next batch ({queued} test(s)) is built")
+    if failed and queued and not shared:  # (tb has batches to build: they are built and run first, the failures are judged once, after the last
+        # batch — not after each one: the same RTL bug judged again every batch costs a triage each time and becomes a "keeps failing" question)
+        ctx.emit("warning", message=f"simulate: {len(failed)} test(s) fail ({', '.join(t for t, _ in failed[:8])}{' …' if len(failed) > 8 else ''}): "
+                                    f"judged after the last batch — the next one ({queued} test(s)) is built and run first")
+        if to_prepare or to_tb:
+            engine.state.step_meta[step.name]["loop"] = True
+        return
     if failed:
         from q3tui.flows.dv import triage
 
@@ -406,16 +561,104 @@ async def run(step, ctx) -> None:
         failures = [{"id": t, "name": by_id[t].get("name", ""), "note": n, "log": project.rel(work / f"run_{t}.log"), "reqs": by_id[t].get("req_ids") or [],
                      "passed": live.by_id[t].get("passed")} for t, n in failed]
         await triage.handle_failures(step, ctx, failures, lay.rtl, "plain", original)  # whose fault: the testbench goes back to tb, the RTL to the rtl flow, the spec to you
-        if to_prepare:
+        if to_prepare or to_tb:
             engine.state.step_meta[step.name]["loop"] = True
         return
     from q3tui.flows.dv import triage
 
     triage.reset(engine, step)
     meta = engine.state.step_meta.setdefault(step.name, {})
-    if to_prepare:
-        meta["loop"] = True  # the engine updates prepare on the change requests, then runs simulate again
+    # (every test passes and every batch of tb is built: the coverage's holes — a batch still to come may fill them)
+    # (a blocked test waits for its input files — a tool you may never have: its group's holes wait with it, the other groups' go on; rv32iv:
+    # 16 firmware tests blocked on spike kept the other 17 groups from ever closing)
+    group_of = {c.get("tc_id"): c.get("group") or "" for c in (artifacts.read(project, "test_plan.json") or {}).get("test_cases") or []}
+    waiting = {group_of.get(t, "") for t, _ in blocked}
+    to_plan = _hand_holes(step, ctx, cov_now, waiting) if not (to_prepare or to_tb or queued) else False
+    if to_prepare or to_tb or to_plan:
+        meta["loop"] = True  # the engine updates prepare / tb / testplan on the change requests, then runs simulate again
     elif not blocked:
         meta.pop("prepare_history", None)
     ctx.emit("log", message=f"simulate: {len(rows) - len(blocked) - len(timed_out)} test case(s) PASS" + (f", {len(blocked)} blocked" if blocked else "")
              + (f", {len(timed_out)} timed out" if timed_out else ""))
+
+
+# -- functional coverage ----------------------------------------------------------------------------------------------------------------------------
+
+def _record_coverage(ctx, cases: list[dict], covs: dict[str, dict | None]) -> dict | None:
+    """Store this run's per-test coverage (with the earlier runs' of the tests that did not run now), count it (`coverage.current`), write
+    reports/dv_coverage.md; warn when the bin log and the simulator disagree, or a covergroup never printed (a testbench built before it)."""
+    project = ctx.project
+    if not fcov.model(project):
+        return None
+    fcov.store(project, cases, covs)
+    cur = fcov.current(project)
+    if cur is None:
+        return None
+    lay_reports = project.reports_dir
+    lay_reports.mkdir(parents=True, exist_ok=True)
+    (lay_reports / "dv_coverage.md").write_text(fcov.report_md(cur))
+    if cur["mismatches"]:
+        ctx.emit("warning", message=f"functional coverage: the bin log and the simulator disagree in {len(cur['mismatches'])} test(s) "
+                                    f"({cur['mismatches'][0]}) — the model's value sets may not be plain numbers; reports/dv_coverage.md")
+    passed = [d for d in covs.values() if d is not None]
+    if passed and not any(d["sim"] or d["bins"] for d in passed):
+        ctx.emit("warning", message="functional coverage: no passing test printed its coverage (TC_COV): the simv predates the coverage model, "
+                                    "or the covergroups are never sampled")
+    ctx.emit("log", message=f"functional coverage: {cur['score']}% (goal {cur['goal']}%)" + (
+        f"; below the goal: {', '.join(f'{g}' for g in cur['below'][:8])}" if cur["below"] else "") + " — reports/dv_coverage.md")
+    return cur
+
+
+def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) -> bool:
+    """Every test passes and the coverage is below its goal: each group's holes go to `testplan`, scoped to the group (`[testplan:<group>] …`: it
+    re-plans only that group); a group never sampled also goes to the testbench's environment (its sample call is never reached). Bounded:
+    `tb.coverage_rounds` rounds, and only while the score goes up. `waiting`: groups with a blocked test — theirs wait for it. True when something
+    was handed over."""
+    from q3tui.steps.common import scoped
+
+    engine = ctx.engine
+    if not cur or cur.get("score") is None:
+        return False
+    meta = engine.state.step_meta.setdefault(step.name, {})
+    goal, score = cur["goal"], cur["score"]
+    if score >= goal:
+        if meta.pop("coverage_rounds", None):
+            ctx.emit("log", message=f"functional coverage: {score}% — the goal is reached")
+        meta.pop("coverage_stopped", None)
+        return False
+    hist = meta.setdefault("coverage_rounds", [])
+    rounds = int(getattr(ctx.cfg.tb, "coverage_rounds", 3))
+    if len(hist) >= rounds or (hist and score <= hist[-1] + 0.01):
+        if meta.get("coverage_stopped") != score:
+            meta["coverage_stopped"] = score
+            why = f"after {len(hist)} round(s)" if len(hist) >= rounds else "the last round did not raise it"
+            ctx.emit("warning", message=f"functional coverage stays at {score}% (goal {goal}%; {why}): holes in {', '.join(cur['below'][:8])} — "
+                                        "reports/dv_coverage.md; a change request to testplan (`[testplan:<group>] …`) or leaving bins out "
+                                        "(testplan's questions) takes it on")
+        return False
+    testplan = next((s for s in engine.pipeline_steps if s.kind == "dv_testplan"), None)
+    tb = next((s for s in engine.pipeline_steps if s.kind == "dv_tb"), None)
+    todo = [g for g in cur["groups"] if g["group"] in cur["below"] and g["group"] not in waiting]
+    if testplan is None or not todo:
+        if waiting & set(cur["below"]):
+            ctx.emit("log", message=f"functional coverage {score}%: the holes of {', '.join(sorted(waiting & set(cur['below'])))} wait for its "
+                                    "blocked test(s)")
+        return False
+    hist.append(score)
+    model = {g.name: g for g in fcov.model(ctx.project)}
+    for g in todo:
+        m = model.get(g["group"])
+        if not g["sampled"] and tb is not None and m is not None:
+            engine.request_change(tb.name, scoped(tb.name, "top", f"Functional coverage: the group {g['group']} was never sampled in any passing test — "
+                                                 f"cov_{g['group']}_h.sample(...) is never reached; it must run at: {' '.join(m.sample_at.split())} "
+                                                 "(from a monitor, whatever test makes that event)."))
+        engine.request_change(testplan.name, scoped(testplan.name, g["group"], (
+            f"Functional coverage of group {g['group']}: {g['pct']}% (goal {goal}%), sampled at: {' '.join(m.sample_at.split()) if m else '?'}. "
+            f"Holes — bins no passing test hit: {fcov.holes_text(g, m)}. Plan test cases that hit them through the DUT's ports (new cases, or more "
+            "random cases / a wider random constraint in a test of the group); a bin no test can reach: list it in `coverage_unreachable` with "
+            "the spec's reason (never plan around the spec).")))
+    ctx.emit("log", message=f"functional coverage {score}% < {goal}%: the holes of {len(todo)} group(s) go to the test plan "
+                            f"(round {len(hist)}/{rounds})" + (f"; {', '.join(sorted(waiting & set(cur['below'])))} wait for blocked test(s)"
+                                                               if waiting & set(cur["below"]) else ""))
+    return True
+

@@ -65,6 +65,15 @@ def build(project, lay, mutation: dict | None) -> dict:
             merged[k] = r
     fa = list(merged.values())
 
+    from q3tui.flows.dv.plain import coverage as fcov
+
+    fc = fcov.current(project)  # (functional coverage: a requirement's is the lowest of the covergroups that trace to it)
+    fc_req: dict[str, float] = {}
+    for g in (fc or {}).get("groups") or []:
+        for r in g["req_ids"]:
+            fc_req[r] = min(fc_req.get(r, 100.0), g["pct"])
+    fc_below = set((fc or {}).get("below") or [])
+    fc_req_below = {r for g in (fc or {}).get("groups") or [] if g["group"] in fc_below for r in g["req_ids"]}
     mut_req = (mutation or {}).get("score", {}).get("per_req", {}) if mutation else {}
     threshold = ((mutation or {}).get("score") or {}).get("threshold")
     cov = []
@@ -80,12 +89,12 @@ def build(project, lay, mutation: dict | None) -> dict:
             state = "failing"
         elif len(passed) < len(tests):
             state = "not_run"
-        elif any(t["fm_unchecked"] for t in tests) or (m and m.get("status") == "below"):
+        elif any(t["fm_unchecked"] for t in tests) or (m and m.get("status") == "below") or r in fc_req_below:
             state = "partial"
         else:
             state = "verified"
         cov.append({"req_id": r, "tests_passed": len(passed), "tests_total": len(tests), "mutation_score": (m or {}).get("score"),
-                    "mutants": (m or {}).get("mutants", 0), "status": state})
+                    "mutants": (m or {}).get("mutants", 0), "functional_coverage": fc_req.get(r), "status": state})
 
     not_verified: list[str] = []
     for r, why in sorted(excluded.items()):
@@ -113,6 +122,17 @@ def build(project, lay, mutation: dict | None) -> dict:
     no_mut = [c["req_id"] for c in cov if c["status"] not in ("excluded", "uncovered") and not c["mutants"]]
     if mutation and mutation.get("status") == "done" and no_mut:
         not_verified.append(f"no mutant was made for {len(no_mut)} requirement(s): {', '.join(no_mut[:15])}{' …' if len(no_mut) > 15 else ''} (their strength is not measured)")
+    if fc:
+        for g in fc["groups"]:
+            if g["group"] in fc_below:
+                m = next((x for x in fcov.model(project) if x.name == g["group"]), None)
+                not_verified.append(f"functional coverage of {g['group']} ({', '.join(g['req_ids']) or 'no REQ'}): {g['pct']}% below the goal {fc['goal']}%"
+                                    + (" — never sampled" if not g["sampled"] else f" — holes: {fcov.holes_text(g, m, limit=12)}"))
+        not_verified += [f"functional coverage: the bin log and the simulator disagree — {x}" for x in fc.get("mismatches") or []][:5]
+    elif fcov.enabled(project):
+        not_verified.append("functional coverage: no coverage model (the DV spec makes it)")
+    else:
+        not_verified.append("functional coverage: switched off (tb.coverage)")
     not_verified += ["formal proof: not run by this flow", "code coverage: not measured by this flow"]
 
     by = lambda key, rows: {k: sum(r.get(key) == k for r in rows) for k in sorted({r.get(key) for r in rows if r.get(key)})}  # noqa: E731
@@ -122,6 +142,7 @@ def build(project, lay, mutation: dict | None) -> dict:
                         "open_failures_by_category": by("category", fa),
                         "tests_with_unchecked_failure_modes": sum(bool(t["fm_unchecked"]) for t in tc_rows if t["status"] == "PASS"),
                         "requirements_by_status": by("status", cov),
+                        "functional_coverage": ({k: fc.get(k) for k in ("score", "goal", "below", "excluded")} if fc else None),
                         "mutation": ({k: (mutation.get("score") or {}).get(k) for k in ("score", "mutants", "compiled", "caught", "survived", "equivalent",
                                                                                          "threshold", "above_threshold", "below_threshold", "na")}
                                      | {"status": mutation.get("status")}) if mutation else {"status": "not run"}},
@@ -156,6 +177,10 @@ def render(d: dict) -> str:
                                  f"{m.get('equivalent')} equivalent, {(m.get('mutants') or 0) - (m.get('compiled') or 0)} not compiled of {m.get('mutants')}; "
                                  f"requirements at the threshold {m.get('above_threshold')}, below {m.get('below_threshold')}, n/a {m.get('na')}")
                            if m.get("status") == "done" else _cell(m.get("status"))) + " |",
+           "| Functional coverage | " + (_cell(f"{s['functional_coverage']['score']}% (goal {s['functional_coverage']['goal']}%)"
+                                               + (f"; below: {', '.join(s['functional_coverage']['below'])}" if s['functional_coverage']['below'] else "")
+                                               + (f"; {len(s['functional_coverage']['excluded'])} bin(s) left out by you" if s['functional_coverage']['excluded'] else "")
+                                               + " — reports/dv_coverage.md") if s.get("functional_coverage") else "not measured") + " |",
            "", "## Tests", "", "| TC | Name | Group | Type | Functions | REQs | Status | Cases passed | Checks run | Unchecked FMs | Seeds | Cause |",
            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for t in d["tc_results"]:
@@ -174,9 +199,11 @@ def render(d: dict) -> str:
                        f"{_cell(r['action'][:200])} | {r['status']} | {_cell(review)} |")
     else:
         out.append("No failing test.")
-    out += ["", "## Coverage per requirement", "", "| REQ | Tests passed | Mutation score | Mutants | Status |", "|---|---|---|---|---|"]
-    out += [f"| {c['req_id']} | {c['tests_passed']}/{c['tests_total']} | {_cell(c['mutation_score'])} | {c['mutants']} | {c['status']} |" for c in d["coverage_summary"]]
+    out += ["", "## Coverage per requirement", "", "| REQ | Tests passed | Functional coverage | Mutation score | Mutants | Status |", "|---|---|---|---|---|---|"]
+    out += [f"| {c['req_id']} | {c['tests_passed']}/{c['tests_total']} | {_cell(None if c.get('functional_coverage') is None else str(c['functional_coverage']) + '%')} | "
+            f"{_cell(c['mutation_score'])} | {c['mutants']} | {c['status']} |" for c in d["coverage_summary"]]
     out += ["", "## Not verified", ""] + [f"- {x}" for x in d["not_verified"]]
-    out += ["", "verified: every test passed, every planned failure mode's check ran, mutation score at the threshold (or no mutant: listed above). "
+    out += ["", "verified: every test passed, every planned failure mode's check ran, its covergroups at the functional coverage goal, mutation score "
+            "at the threshold (or no mutant: listed above). "
             "AI reviews are advisory; the sign-off is yours (gate `signoff`).", ""]
     return "\n".join(out)

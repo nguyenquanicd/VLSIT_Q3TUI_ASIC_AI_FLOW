@@ -71,6 +71,22 @@ class SignoffStep(VlsitStep):
             return "the testbench is not built yet (step tb: schemas/selected_testplan.json)"
         if not (self.lay(engine).schemas / "dv_test_results.json").is_file():
             return "the tests have not run yet (step simulate)"
+        # (the sign-off is of the whole testbench: never of the groups built so far — a streamed plan's tests you have not approved, or
+        # approved tests tb left for its next batch)
+        from q3tui.flows.dv.plain import review
+
+        part = review.built_part(p)
+        if part:
+            tcs = (artifacts.read(p, "selected_testplan.json") or {}).get("test_cases") or []
+            queued = sum(c.get("compile_status") == "queued" and not c.get("selected") for c in tcs)
+            cases = (artifacts.read(p, "test_plan.json") or {}).get("test_cases") or []
+            entries = review.load(p)
+            waiting = review.open_count(cases, entries)
+            back = len(review.sent_back(cases, entries))  # (rv32iv: a test the test review sent back read "1 wait for your review", and there was none)
+            return (f"not every planned test is built yet ({part[0]}/{part[1]}): " + "; ".join(
+                [*([f"{waiting} wait for your review (testplan → Tests: a / A / ctrl+a)"] if waiting else []),
+                 *([f"{back} sent back to the planner: the next run reworks them (testplan), then they wait for your review"] if back else []),
+                 *([f"{queued} approved, not built yet (step tb)"] if queued else [])] or ["run tb"]))
         return None
 
     # -- run -------------------------------------------------------------------------------------------
@@ -83,6 +99,16 @@ class SignoffStep(VlsitStep):
             write_json(lay.schemas / MUTATION, {"status": "n/a", "note": "the UVM testbench: mutation and this report are not supported yet", "at": artifacts.now()})
             ctx.emit("log", message="signoff: the UVM testbench — mutation N/A (see reports/dv_test_results.md)")
             return
+        try:
+            await self._run_plain(ctx, lay)
+        finally:
+            from q3tui.flows.dv.plain import dvspec as dvspec_doc
+
+            dvspec_doc.refresh(ctx.engine)  # (the DV spec's mutation and "not verified" follow the sign-off)
+
+    async def _run_plain(self, ctx: StepContext, lay) -> None:
+        from q3tui.flows.dv.plain import report
+
         before = read_json(lay.schemas / MUTATION, default={}) or {}
         mutation = await self._mutation(ctx, lay, before)
         kept = mutation.pop("_unchanged", False)
