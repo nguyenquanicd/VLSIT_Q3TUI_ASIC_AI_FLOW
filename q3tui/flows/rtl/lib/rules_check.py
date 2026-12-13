@@ -54,17 +54,18 @@ class Profile:
     forbid_define: bool = False  # P12
     forbid_casez: bool = False
     vlsit_v3: bool = False  # the declaration / operator checks of the VLSIT rules v3 (P30, P31, P32, P36)
+    single_assign_rule: str | None = None  # id of the one-selection-per-signal rule (COM-13 / R12; lib/single_assign.py)
     max_len: int | None = None
 
 
 PROFILES = {
     "project": Profile("project", None, param_re=r"PR_[A-Z0-9_]+", lparam_re=r"LP_[A-Z0-9_]+", type_re=r".*_t", enum_re=r"[A-Z][A-Z0-9_]*",
-                       forbid_wire_reg=True, forbid_casez=True, max_len=40),
+                       forbid_wire_reg=True, forbid_casez=True, single_assign_rule="R12", max_len=40),
     "default": Profile("default", r"m_[a-z0-9_]+", in_re=r"i_\w+", out_re=r"o_\w+", clk_re=r"i_clk_\w+", rst_re=r"i_rst_n_\w+",
                        param_re=r"PARA_[A-Z0-9_]+", lparam_re=r"LPARA_[A-Z0-9_]+", type_re=r"[a-z0-9_]+_type_def",
                        enum_re=r"ENUM_[A-Z0-9_]+", inst_re=r"u_\w+", gen_re=r"gen_\w+", proc_ff_re=r"p_ff_\w+", proc_comb_re=r"p_com_\w+",
                        allow_package=False, forbid_wire_reg=True, forbid_signed=True, forbid_two_state=True, forbid_define=True,
-                       vlsit_v3=True, max_len=30),  # NAM-07 (v2): every RTL name, prefix/suffix included, at most 30 characters
+                       vlsit_v3=True, single_assign_rule="COM-13", max_len=30),  # NAM-07 (v2): every RTL name, prefix/suffix included, at most 30 characters
     "universal": Profile("universal", state_prefix=False, in_re=r"\w+", out_re=r"\w+", inout_re=r"\w+", clk_re=r"\w+", rst_re=r"\w+",
                          inst_re=r"\w+", gen_re=r"\w+", proc_ff_re=r"\w+", proc_comb_re=r"\w+"),
 }
@@ -302,6 +303,12 @@ def check_source(text: str, module: str, prof: Profile, is_package: bool = False
             rhs = m.group(1)
             if "?" not in rhs and re.search(r"&&|\|\||!(?!=)", rhs):
                 bad("P32", "logical operator `&&` / `||` / `!` in a value: use the bitwise `&` / `|` / `~` (COM-09, COM-10)", _line_of(code, m))
+    if prof.single_assign_rule:
+        from q3tui.flows.rtl.lib import single_assign
+        for sig, kind, _stmt, pos, first in single_assign.violations(code):
+            bad(prof.single_assign_rule, f"`{sig}` is assigned by two independent statements of one {kind} (first at line "
+                f"{code.count(chr(10), 0, first) + 1}): put every assignment of a signal in one if / else-if chain or one case, "
+                "highest priority first", code.count("\n", 0, pos) + 1)
     for ln in enum_ternaries(code):
         bad("ENM-CAST", "an enum member chosen by `? :` without a cast (Icarus rejects it: \"requires an explicit cast\"): "
                       "use if/else or case, or cast the whole expression `<type>'(...)`", ln)

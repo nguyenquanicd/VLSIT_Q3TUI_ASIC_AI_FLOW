@@ -104,6 +104,8 @@ protocol encodings are `LPARA_` localparams) and P30 to P36, P36 forbidding `` `
 each project's modules are checked again on their next run and patched where a rule now differs. The default profile of `rules_check.py` checks by
 code: P36 (`` `default_nettype ``), P31 (an ascending range `[0:N]` in a declaration), P30 (a one-bit range `[0:0]` / `[i:i]`) and P32 (`&&` / `||` /
 `!` in the value of a continuous `assign` without `? :`); the project profile (`rtl_rule.md`, which asks for `` `default_nettype none ``) does not.
+Both profiles check COM-13 / P37 (R12 in `rtl_rule.md`, `lib/single_assign.py`): a signal of one `always_ff` / `always_comb` is assigned by one
+top-level `if` / `else if` chain or one `case`, never by several independent statements (`if (a) x <= 0; if (b) x <= 1;`).
 The generator's instructions (`rtl/md/skill.md`) say the rest: no simulation branch in RTL (SCP-03: this flow defines no `VLSIT_SYNTHESIS`), no
 elaboration `$fatal` / `$error` checks (P14), and the combinational depth target of the spec (PPA-001a) when it has one.
 Portability checks by code that no rule file states (always on, the generator's instructions say them): **ENM-CAST** (named ENM-06 before; renamed

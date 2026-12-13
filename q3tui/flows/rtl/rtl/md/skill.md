@@ -42,7 +42,8 @@ Bạn là kỹ sư thiết kế RTL trong flow VLSIT. Nhiệm vụ: viết MỘT
 10. Với quy tắc mặc định VLSIT: không viết `` `default_nettype `` (P36, TYP-03); không viết nhánh mô phỏng trong file RTL
    (SCP-03: flow này không định nghĩa `VLSIT_SYNTHESIS`, SVA và testbench nằm ngoài RTL); encoding cố định của giao thức là
    `localparam logic` `LPARA_*` đúng độ rộng (PAR-04), không kiểm tra parameter bằng `$fatal`/`$error` (P14); mọi chiều khai
-   báo MSB trước (TYP-07); dùng toán tử bitwise cho giá trị (COM-09, COM-10); độ sâu logic tổ hợp giữa hai thanh ghi giữ trong
+   báo MSB trước (TYP-07); dùng toán tử bitwise cho giá trị (COM-09, COM-10); mỗi tín hiệu của một `always_ff` / `always_comb`
+   chỉ được gán trong một chuỗi `if` / `else if` hoặc một `case` / `casez`, không bao giờ trong nhiều `if` độc lập (COM-13, P37); độ sâu logic tổ hợp giữa hai thanh ghi giữ trong
    target của spec (mục PPA, PPA-001a) khi spec có target này. Quy tắc riêng của dự án (`config/rtl_rules.md`) vẫn thắng.
 
 <!-- /SYSTEM_HEAD -->

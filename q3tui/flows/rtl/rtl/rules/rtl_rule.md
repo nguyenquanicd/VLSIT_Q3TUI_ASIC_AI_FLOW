@@ -267,6 +267,7 @@ endmodule
 | R9 | Một file = một module. Tên file = tên module + `.sv` |
 | R10 | Width phải khớp tường minh. Dùng cast `PR_XLEN'(...)` thay vì để tool tự pad |
 | R11 | Mọi module có clock phải nhận đủ `i_clk_*` + `i_resetn_*`. Module thuần comb **không** được có port clock |
+| R12 | Trong một `always_ff` / `always_comb`, mọi phép gán của một signal nằm trong **một** cấu trúc chọn: một chuỗi `if` / `else if` / `else` hoặc một `case` (lồng bên trong nhánh thì được), ngoài nhánh reset và giá trị default đầu `always_comb`. **Cấm** gán cùng signal trong nhiều phát biểu độc lập (`if (a) x <= 0; if (b) x <= 1;`): độ ưu tiên bị ẩn trong thứ tự phát biểu. Viết rõ độ ưu tiên, cao nhất trước |
 
 ### 4.2 Reset policy
 

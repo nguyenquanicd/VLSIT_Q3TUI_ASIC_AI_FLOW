@@ -515,3 +515,35 @@ def test_rule_checker_vlsit_v3_declarations_and_operators():
     assert not any(r == "P32" and ln == 4 for r, ln in rules) and not any(ln == 5 for _, ln in rules)
     proj = [v.rule for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule.md"]))]
     assert not {"P30", "P31", "P32", "P36"} & set(proj)
+
+
+def test_rule_checker_one_selection_per_signal():
+    """COM-13 / P37 (R12 in the project profile): a signal assigned by two independent statements of one process."""
+    src = textwrap.dedent("""\
+        module m_x (input logic i_clk_core, input logic i_rst_n_core, input logic [1:0] i_a, output logic o_q, output logic o_c);
+          logic reg_q;
+          logic w_c;
+          always_ff @(posedge i_clk_core or negedge i_rst_n_core) begin : p_ff_q
+            if (!i_rst_n_core) begin
+              reg_q <= 1'b0;
+            end else begin
+              if (i_a[0])
+                reg_q <= 1'b0;
+              if (i_a[1]) begin
+                reg_q <= ~reg_q;
+              end
+            end
+          end
+          always_comb begin : p_com_c
+            w_c = 1'b0;
+            if (i_a[0]) w_c = 1'b1;
+            else        w_c = reg_q;
+          end
+          assign o_q = reg_q;
+          assign o_c = w_c;
+        endmodule
+        """)
+    found = [(v.rule, v.line) for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule_default.md"]))]
+    assert found.count(("COM-13", 10)) == 1 and not any(r == "COM-13" and ln != 10 for r, ln in found)
+    assert any(v.rule == "R12" for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule.md"])))
+    assert not any(v.rule in ("COM-13", "R12") for v in rules_check.check_source(src, "m_x", rules_check.profile_for([])))

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- RTL rules: COM-13 / P37 (R12 in the project rule file): a signal of one `always_ff` / `always_comb` is assigned by one `if` / `else if`
+  chain or one `case`, never by several independent statements; checked by code (`flows/rtl/lib/single_assign.py`) in both profiles.
 - RTL rules: `rtl_rule_default.md` updated to the VLSIT RTL Design Rule of the companion skills (v3: SCP-03, NAM-09/10, TYP-06/07, ENM-06,
   COM-07..12, PAR-04, P30..P36). The default profile of `rules_check.py` checks P30, P31, P32 and P36 by code; the enum-ternary check is renamed
   ENM-06 → ENM-CAST (ENM-06 is now a VLSIT rule). The generator template no longer writes `` `default_nettype ``. Existing projects re-check
