@@ -147,3 +147,140 @@ def test_without_the_wave_role_the_triage_has_no_debug_tools_and_works_as_before
         run_step(eng, "simulate")
     (stage,) = [c for c in llm.calls if c.name == "dv_triage"]
     assert not stage.sdk_tools and "Debug runs" not in stage.prompt
+
+
+def test_a_late_window_runs_to_from_ns_without_a_dump_and_an_old_script_says_how_to_get_it(tmp_path):
+    """rv32iv: a fault in round 97 of a long random test lay past 1 ms; a dump from 0 was too much and the failure stayed a question."""
+    import json
+    from types import SimpleNamespace
+    preset = json.loads((Path(debug.__file__).parents[2] / "eda" / "presets" / "synopsys.json").read_text())["roles"]["wave"]["script"]
+    seen = {}
+
+    def run_role(tools, role, work, variables, log_name=""):
+        seen.update(variables)
+        raise RuntimeError("no simulator here")
+
+    import q3tui.eda.tools as eda_tools
+    old = eda_tools.run_role
+    eda_tools.run_role = run_role
+    try:
+        for script, want in ((preset, None), ("dump -file {dump}\nrun {until}\n", "no {start} placeholder")):
+            seen.clear()
+            tools = SimpleNamespace(roles={"wave": SimpleNamespace(script=script, cmd="simv")})
+            p = debug.Probe(SimpleNamespace(rel=str), tools, tmp_path, lambda t: {"tc": t}, None)
+            out = p.run("TC-072", ["tb_top.u_dut"], 1, until_ns=1_200_000, from_ns=1_150_000)
+            if want:
+                assert want in out and not seen
+            else:
+                assert seen["start"] == "run 1150000ns" and seen["until"] == "50000ns"
+                assert (tmp_path / "debug" / "D1.script").read_text().startswith("run 1150000ns\ndump -file")
+        assert "must be after" in debug.Probe(SimpleNamespace(rel=str), SimpleNamespace(roles={"wave": SimpleNamespace(script=preset, cmd="")}),
+                                              tmp_path, lambda t: {}, None).run("TC-1", ["a"], 1, until_ns=10, from_ns=20)
+    finally:
+        eda_tools.run_role = old
+
+
+def test_the_evidence_re_ask_keeps_the_verdicts_it_does_not_give_again():
+    """rv32iv: asked for evidence about 3 of 5 verdicts, the triage answered with those 3 only; the 2 it had shown on a dump (a monitor rule failing
+    180 tests, an RTL bug) were dropped and nothing was handed over for them."""
+    import asyncio
+    import re
+    from types import SimpleNamespace
+    from q3tui.flows.dv import triage
+    from q3tui.flows.rtl.lib.models import Verdict
+    from q3tui.llm.runtime import Stage
+
+    first = [Verdict(id="mon_core rule", verdict="tb_bug", module="top", summary="s", request="r", evidence="D3: we is 0, wdata 1"),
+             Verdict(id="TC-005", verdict="tb_bug", summary="s", request="r", evidence="the log"),
+             Verdict(id="TC-107", verdict="tb_bug", summary="s", request="r", evidence="the log")]
+
+    class Ctx:
+        def emit(self, *a, **k):
+            pass
+
+        async def llm(self, stage):
+            return SimpleNamespace(output=SimpleNamespace(verdicts=[Verdict(id="TC-005", verdict="tb_bug", summary="s2", request="r2", evidence="D4: shown")]))
+
+    probe = SimpleNamespace(cites=lambda ev: bool(re.match(r"D\d", ev or "")), can_run=lambda t: True)
+    out = asyncio.run(triage._require_evidence(Ctx(), Stage(name="dv_triage", system_prompt="", prompt="", cwd=Path(".")), SimpleNamespace(session_id="s"), probe, first))
+    assert {v.id: v.verdict for v in out} == {"mon_core rule": "tb_bug", "TC-005": "tb_bug", "TC-107": "unsure"}
+
+
+def test_a_test_with_plusargs_is_debugged_with_them_and_one_no_debug_run_can_run_needs_no_dump(tmp_path):
+    """rv32iv: 15 firmware tests judged a testbench bug became questions — the `wave` role (written before tests had plusargs) could not pass them,
+    so no debug run could show anything, yet the triage was held to one."""
+    import json
+    from types import SimpleNamespace
+
+    from q3tui.core.config import ToolRole
+    from q3tui.flows.dv import triage
+    from q3tui.flows.rtl.lib.models import Verdict
+    from q3tui.llm.runtime import Stage
+
+    root = tmp_path
+    (root / "schemas").mkdir()
+    prog = root / "build/tb/programs"
+    prog.mkdir(parents=True)
+    (prog / "imem.hex").write_text("0\n")
+    (root / "schemas" / "sw_manifest.json").write_text(json.dumps({"prog_dir": "build/tb/programs", "tests": [
+        {"tc_id": "TC-049", "files": ["imem.hex"], "plusargs": ["+IMEM_HEX=imem.hex"]}]}))
+    project = SimpleNamespace(root=root, schemas_dir=root / "schemas")
+    old = ToolRole(cmd='sh -c "{workdir}/simv +TC={tc} -ucli -do {script}"')
+    import dataclasses
+
+    @dataclasses.dataclass
+    class TS:
+        roles: dict
+
+    import q3tui.eda.tools as eda_tools
+    orig = eda_tools.available
+    eda_tools.available = lambda t, r: True
+    try:
+        probe = debug.for_triage(project, TS({"wave": old}), tmp_path, "plain", {"TC-049"})
+    finally:
+        eda_tools.available = orig
+    assert "+TC={tc} {plusargs}" in probe.tools.roles["wave"].cmd and probe.can_run("TC-049")    # (the old role, given them: the file is not changed)
+    assert probe.run_vars("TC-049")["plusargs"] == [f"+IMEM_HEX={prog / 'imem.hex'}"]
+    custom = ToolRole(cmd="mysim -run {tc}")                                                    # (no +TC={tc} to put them after: it cannot)
+    eda_tools.available = lambda t, r: True
+    try:
+        probe = debug.for_triage(project, TS({"wave": custom}), tmp_path, "plain", {"TC-049"})
+    finally:
+        eda_tools.available = orig
+    assert not probe.can_run("TC-049") and "{plusargs}" in probe.run("TC-049", ["tb_top"])
+
+    class Ctx:
+        def emit(self, *a, **k):
+            pass
+
+        async def llm(self, stage):
+            raise AssertionError("not asked: no debug run can show it")
+
+    v = [Verdict(id="TC-049", verdict="tb_bug", module="top", summary="s", request="fix the latency", evidence="the log: mc_latency -1, own count 258132")]
+    out = asyncio.run(triage._require_evidence(Ctx(), Stage(name="dv_triage", system_prompt="", prompt="", cwd=Path(".")), SimpleNamespace(session_id="s"), probe, v))
+    assert out[0].verdict == "tb_bug" and out[0].request == "fix the latency"                  # (handed over, judged from the files and logs)
+
+
+
+def test_a_fix_your_answer_asked_for_is_handed_over_without_a_dump_and_a_made_up_one_is_not():
+    """rv32iv: SIM18 was answered "hand the fix to tb"; the next triage could not dump the window and asked the same as SIM19."""
+    import re
+    from types import SimpleNamespace
+
+    from q3tui.flows.dv import triage
+    from q3tui.flows.rtl.lib.models import Verdict
+    from q3tui.llm.runtime import Stage
+
+    class Ctx:
+        def emit(self, *a, **k):
+            pass
+
+        async def llm(self, stage):
+            return SimpleNamespace(output=None)
+
+    vs = [Verdict(id="TC-049", verdict="tb_bug", module="top", summary="s", request="race-free mc_latency", evidence="decided: SIM18 (the log: -1)"),
+          Verdict(id="TC-050", verdict="tb_bug", module="top", summary="s", request="r", evidence="decided: SIM99")]  # (not a question you answered)
+    probe = SimpleNamespace(cites=lambda ev: bool(re.match(r"D\d", ev or "")), can_run=lambda t: True)
+    out = asyncio.run(triage._require_evidence(Ctx(), Stage(name="dv_triage", system_prompt="", prompt="", cwd=Path(".")), SimpleNamespace(session_id="s"),
+                                               probe, vs, decided={"SIM18"}))
+    assert {v.id: v.verdict for v in out} == {"TC-049": "tb_bug", "TC-050": "unsure"} and out[0].request == "race-free mc_latency"

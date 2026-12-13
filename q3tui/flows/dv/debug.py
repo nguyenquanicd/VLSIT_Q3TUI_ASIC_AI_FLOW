@@ -3,7 +3,7 @@
 The triage reads the spec, the testbench and the RTL; reading alone cannot always tell which side is wrong (rv32iv_sm: an illegal flag "correct on paper" never
 reached the core, and the guessed module was handed a fix it could not find). With these tools it shows the fault on a run before it hands a fix over:
 
-- `sim_probe(test, scopes, depth, until_ns)`: the tool role `wave` (config/tools.json; the Synopsys preset: VCS UCLI dumps a VPD, `vpd2vcd` makes the VCD) runs the
+- `sim_probe(test, scopes, depth, until_ns, from_ns)`: the tool role `wave` (config/tools.json; the Synopsys preset: VCS UCLI dumps a VPD, `vpd2vcd` makes the VCD) runs the
   test with the dump; the answer is the test's result lines and the dump's id (D1, D2, …) with its signals.
 - `wave_list(dump, pattern)`, `wave_values(dump, signals, start_ns, end_ns)`, `wave_find(dump, signal, value, after_ns)`: read the VCD by code (`eda/vcd.py`).
 
@@ -33,6 +33,12 @@ def fill(template: str, variables: dict) -> str:
     return re.sub(r"\{(\w+)\}", one, template)
 
 
+def _ns(t: float) -> str:
+    """A time for the simulator's command line: plain decimal ns (rv32iv: `run 1.54835e+06ns` — Python's :g past 1 ms — was refused by VCS,
+    so no window past 1 ms could be dumped and 10 failing tests stayed a question)."""
+    return f"{t:.3f}".rstrip("0").rstrip(".") + "ns"
+
+
 class Probe:
     """The debug runs of one triage: `run` makes a dump, the readers answer from it."""
 
@@ -43,7 +49,14 @@ class Probe:
         self.dir = work / "debug"
         self.runs: dict[str, dict] = {}  # D1 → {test, scopes, vcd, log, ok, signals}
 
-    def run(self, test: str, scopes: list[str], depth: int = 1, until_ns: float | None = None) -> str:
+    def can_run(self, test: str) -> bool:
+        """False for a test whose run needs plusargs the `wave` role cannot pass (no {plusargs}): no debug run can show its failure."""
+        role = self.tools.roles[ROLE]
+        return not (self.run_vars(test).get("plusargs") and "{plusargs}" not in (role.script or "") + (getattr(role, "cmd", "") or ""))
+
+    def run(self, test: str, scopes: list[str], depth: int = 1, until_ns: float | None = None, from_ns: float | None = None) -> str:
+        """`from_ns`: the run goes there without a dump, then dumps up to `until_ns` (the script's `{start}` runs to it; `{until}` is then the
+        window's length). rv32iv: a fault in round 97 of a long random test lay past 1 ms; dumping from 0 was too much and it stayed a question."""
         from q3tui.eda import vcd
         from q3tui.eda.tools import run_role
 
@@ -54,13 +67,22 @@ class Probe:
         if not scopes:
             return "give the instances to dump (scopes), e.g. tb_top.u_dut.u_core: hierarchical instance paths from the testbench top"
         role = self.tools.roles[ROLE]
+        start = max(0.0, float(from_ns or 0))
+        if start and "{start}" not in (role.script or "") + (getattr(role, "cmd", "") or ""):
+            return ("this project's `wave` role cannot start the dump late (its script has no {start} placeholder): leave from_ns out, or update "
+                    "roles.wave of config/tools.json from the preset (q3tui/eda/presets/)")
+        if not self.can_run(test):
+            return (f"{test}'s run needs plusargs (the test programs' manifest) and this project's `wave` role does not pass them (no {{plusargs}} "
+                    "placeholder): add it after +TC={tc} in roles.wave of config/tools.json (the preset has it: q3tui/eda/presets/)")
+        if start and until_ns and float(until_ns) <= start:
+            return f"until_ns ({until_ns:g}) must be after from_ns ({start:g})"
         did = f"D{len(self.runs) + 1}"
         self.dir.mkdir(parents=True, exist_ok=True)
         for old in self.dir.glob(f"{did}.*"):
             old.unlink()
         files = {"script": self.dir / f"{did}.script", "dump": self.dir / f"{did}.dump", "vcd": self.dir / f"{did}.vcd"}
         variables = {**self.run_vars(test), **files, "scopes": scopes, "depth": max(0, int(depth)),
-                     "until": f"{until_ns:g}ns" if until_ns else ""}
+                     "start": f"run {_ns(start)}" if start else "", "until": _ns(float(until_ns) - start) if until_ns else ""}
         if role.script:
             files["script"].write_text(fill(role.script, variables))
         try:
@@ -80,7 +102,7 @@ class Probe:
         self.runs[did] = {"test": test, "scopes": scopes, "vcd": str(path), "log": self.project.rel(Path(res.log_path)) if res.log_path else "", "signals": len(h.vars)}
         names = [v.name for v in h.vars]
         shown = names[:150]
-        return (f"{did}: {test} ran with a dump of {', '.join(scopes)} (depth {depth}); {len(names)} signal(s), the run ends at {h.end_ns():g} ns."
+        return (f"{did}: {test} ran with a dump of {', '.join(scopes)} (depth {depth}); {len(names)} signal(s), the run ends at {_ns(h.end_ns())[:-2]} ns."
                 + (f"\nTool messages: {'; '.join(errors)}" if errors else "")
                 + f"\nResult lines:\n{result or '(none)'}\nSignals{' (first 150: wave_list finds the others)' if len(names) > 150 else ''}:\n" + "\n".join(shown)
                 + f"\nRead it with wave_values / wave_find (dump='{did}'); cite '{did}' in the evidence of your verdict.")
@@ -126,13 +148,15 @@ class Probe:
         from claude_agent_sdk import tool
 
         @tool("sim_probe", "Run one failing test again with a waveform dump of the instances you name (hierarchical instance paths from the testbench top, "
-                           "e.g. tb_top.u_dut.u_core.u_alu; `depth` 1: the signals of those instances, 0: everything below them; `until_ns`: stop the run there). "
+                           "e.g. tb_top.u_dut.u_core.u_alu; `depth` 1: the signals of those instances, 0: everything below them; `until_ns`: stop the run there; `from_ns`: run to there without a dump and dump only from there — for a failure late in a long test). "
                            "Returns the test's result lines, the dump's id (D1, D2, …) and its signal names.",
-              {"type": "object", "properties": {"test": {"type": "string"}, "scopes": _STR_LIST, "depth": {"type": "integer"}, "until_ns": {"type": "number"}},
+              {"type": "object", "properties": {"test": {"type": "string"}, "scopes": _STR_LIST, "depth": {"type": "integer"}, "until_ns": {"type": "number"},
+                              "from_ns": {"type": "number"}},
                "required": ["test", "scopes"]})
         async def probe_tool(args: dict) -> dict:
             return _text(await anyio.to_thread.run_sync(lambda: self.run(str(args.get("test", "")), list(args.get("scopes") or []),
-                                                                         int(args.get("depth", 1) or 0), args.get("until_ns"))))
+                                                                         int(args.get("depth", 1) or 0), args.get("until_ns"),
+                                                                         args.get("from_ns"))))
 
         @tool("wave_list", "The signals of a dump whose name matches `pattern` (a regular expression or a substring), with their widths.",
               {"type": "object", "properties": {"dump": {"type": "string"}, "pattern": {"type": "string"}}, "required": ["dump", "pattern"]})
@@ -157,6 +181,22 @@ class Probe:
         return [probe_tool, list_tool, values_tool, find_tool]
 
 
+def preset_hint(tools) -> str:
+    """How to add the `wave` role when a tools preset has one for the simulator the project's `run` role uses ("" otherwise)."""
+    from q3tui.eda.tools import PRESET_DIR, presets
+    import json
+
+    parse = getattr(tools.roles.get("run"), "parse", None)
+    for name in presets():
+        try:
+            role = (json.loads((PRESET_DIR / f"{name}.json").read_text()).get("roles") or {}).get(ROLE)
+        except Exception:  # noqa: BLE001 - a hint only
+            continue
+        if role and role.get("parse") == parse:
+            return f" — the {name} preset has one: copy `roles.{ROLE}` of q3tui/eda/presets/{name}.json into config/tools.json (with your modules)"
+    return ""
+
+
 def for_triage(project, tools, work: Path, kind: str, tests: set[str]) -> Probe | None:
     """The probe of a triage, or None when the `wave` role is not configured / not found (the triage then judges from the files and logs alone).
     Plain testbench only: a UVM test runs with a seed this triage does not have."""
@@ -164,4 +204,14 @@ def for_triage(project, tools, work: Path, kind: str, tests: set[str]) -> Probe 
 
     if kind != "plain" or ROLE not in tools.roles or not available(tools, ROLE):
         return None
-    return Probe(project, tools, work, lambda tc: {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root}, tests)
+    from q3tui.flows.dv.plain import simulate
+
+    plusargs = simulate.test_plusargs(project)  # (the test's run with what prepare says it gets: `{plusargs}` in the role's command)
+    role = tools.roles[ROLE]
+    if plusargs and "{plusargs}" not in (role.script or "") + role.cmd and "+TC={tc}" in role.cmd:
+        # (a role written before tests had plusargs: they go right after Q3TUI's own +TC={tc}, as in the preset; the project's file is not changed)
+        import dataclasses
+
+        tools = dataclasses.replace(tools, roles={**tools.roles, ROLE: role.model_copy(update={"cmd": role.cmd.replace("+TC={tc}", "+TC={tc} {plusargs}", 1)})})
+    return Probe(project, tools, work, lambda tc: {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root,
+                                                   "plusargs": simulate._run_args(plusargs.get(tc))}, tests)
