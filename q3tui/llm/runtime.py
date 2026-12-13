@@ -70,6 +70,15 @@ class Stage:
     notes_file: Path | None = None  # the role's NOTES.md: always writable, whatever the task's own tools
     submit_tool: bool = False  # the result comes through the role's `submit` tool, not the SDK's structured output
     text_json: bool = False  # the result as a JSON block in the reply (after the SDK's structured output failed)
+    # what of the files this stage only reads is in its context already: path -> [(first line, last line, where: "the prompt: §6.2" / "a Read")].
+    # A Read of lines it has (≥ READ_AGAIN of them) is refused, saying where they are; a Read let through is added (the dict is updated
+    # in place: a stage resuming this session passes the same dict). None = no check.
+    context_lines: dict[Path, list[tuple[int, int, str]]] | None = None
+    # soft limits (Q3TUI sets no turn limit — a stage cut short loses its work): after `read_budget` Read / Grep / Glob calls a lookup is
+    # refused ("write the files now"); after `edit_budget` Edits of one file an Edit is refused ("one Write of the whole file"). Writing is
+    # never refused for them. None = no limit.
+    read_budget: int | None = None
+    edit_budget: int | None = None
 
     @property
     def allowed_dirs(self) -> list[Path]:
@@ -142,7 +151,7 @@ def _short(value: Any, limit: int = 120) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-FILE_TOOLS = "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit"
+FILE_TOOLS = "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|mcp__q3tui__glob"
 
 
 def _within(path: Path, roots: list[Path]) -> bool:
@@ -188,7 +197,81 @@ def check_tool_paths(stage: Stage, tool_input: dict[str, Any], tool_name: str | 
     return None
 
 
+READ_AGAIN = 0.8  # the share of a Read's lines already in the context that makes it a read again
+
+
+def check_read_again(stage: Stage, tool_input: dict[str, Any]) -> str | None:
+    """A Read of lines this stage has in its context already (the prompt, an earlier Read): the reason to refuse it, or None (then recorded).
+    Only for files it does not write (its own files change between reads)."""
+    if stage.context_lines is None or not isinstance(tool_input.get("file_path"), str):
+        return None
+    p = Path(tool_input["file_path"]).expanduser()
+    p = (p if p.is_absolute() else stage.cwd / p).resolve()
+    if stage.write_files and p in [f.resolve() for f in stage.write_files]:
+        return None
+    if stage.write_dirs and _within(p, [d.resolve() for d in stage.write_dirs]) and p.name.endswith(".sv") and "tests" in p.parts:
+        return None  # (other tests: they may be rewritten by another writer meanwhile)
+    try:
+        n = len(p.read_text(errors="replace").splitlines())
+    except OSError:
+        return None
+    first = max(1, int(tool_input.get("offset") or 1))
+    last = min(n, first + int(tool_input.get("limit") or 2000) - 1)
+    if last < first:
+        return None
+    key = next((k for k in stage.context_lines if Path(k).resolve() == p), p)
+    have = stage.context_lines.setdefault(key, [])
+    seen = set()
+    where = []
+    for a, b, label in have:
+        hit = set(range(max(a, first), min(b, last) + 1))
+        if hit:
+            seen |= hit
+            where.append(f"lines {a}–{b} ({label})")
+    if len(seen) >= READ_AGAIN * (last - first + 1):
+        return (f"lines {first}–{last} of {tool_input['file_path']} are in your context already: " + "; ".join(where[:6])
+                + ". Use them from there; Read only lines you have not seen.")
+    have.append((first, last, "a Read"))
+    return None
+
+
+READ_TOOLS = {"Read", "Grep", "Glob", "mcp__q3tui__glob"}
+
+
+def check_budget(stage: Stage, name: str | None, tool_input: dict[str, Any], used: dict, count: bool) -> str | None:
+    """The soft limits of a stage (`read_budget`, `edit_budget`): the reason to refuse this call, or None; `count`: count it (a call let
+    through)."""
+    if name in READ_TOOLS and stage.read_budget is not None:
+        if used.get("reads", 0) >= stage.read_budget:
+            return (f"this task's {stage.read_budget} lookups are used: what you need is in the prompt and in what you read — write the "
+                    "files now (Write); a point the spec does not settle goes in `questions`, not in another search")
+        if count:
+            used["reads"] = used.get("reads", 0) + 1
+    if name == "Edit" and stage.edit_budget is not None and isinstance(tool_input.get("file_path"), str):
+        key = ("edit", str(Path(tool_input["file_path"]).name))
+        if used.get(key, 0) >= stage.edit_budget:
+            return (f"{stage.edit_budget} Edits of {Path(tool_input['file_path']).name} already: write the whole file again with ONE Write "
+                    "(every Edit is a turn that re-sends the whole conversation)")
+        if count:
+            used[key] = used.get(key, 0) + 1
+    return None
+
+
+def own_tool_result(path: str, session_id: str | None) -> bool:
+    """A file the SDK saved for a long tool result of THIS session (`~/.claude/projects/<project>/<session>/tool-results/…`): the stage already
+    read its content through an allowed tool (rv32iv: the generated tb_coverage.svh, too long for one Read, was saved there and its reader was
+    blocked). Another session's results are not: they may hold what this stage may not see."""
+    if not session_id:
+        return False
+    p = Path(path).expanduser().resolve()
+    root = (Path.home() / ".claude" / "projects").resolve()
+    parts = p.relative_to(root).parts if p.is_relative_to(root) else ()
+    return len(parts) >= 4 and parts[1] == session_id and parts[2] == "tool-results" and ".." not in parts
+
+
 def _path_guard(stage: Stage, emit: StepEmitter | None):
+    used: dict = {}
+
     async def hook(hook_input, tool_use_id, context):
         name = hook_input.get("tool_name")
         target = (hook_input.get("tool_input") or {}).get("file_path")
@@ -197,8 +280,17 @@ def _path_guard(stage: Stage, emit: StepEmitter | None):
             return {}
         if stage.task_tools is not None and name not in stage.task_tools and not str(name).startswith("mcp__"):
             reason = f"{name} is not available in this task (it has: {', '.join(stage.task_tools) or 'no file tools'})"
+        elif name == "Read" and isinstance(target, str) and own_tool_result(target, hook_input.get("session_id")):
+            return {}  # (a long result of this session's own tool call, saved by the SDK outside the project: what it already read)
         else:
             reason = check_tool_paths(stage, hook_input.get("tool_input") or {}, name)
+            ti = hook_input.get("tool_input") or {}
+            if reason is None:
+                reason = check_budget(stage, name, ti, used, count=False)
+            if reason is None and name == "Read":
+                reason = check_read_again(stage, ti)  # (a Read of what it has is refused, not counted)
+            if reason is None:
+                check_budget(stage, name, ti, used, count=True)
         if reason is None:
             return {}
         if emit is not None:
@@ -497,24 +589,64 @@ BUSY = re.compile(r"\b(429|529)\b|rate.?limit|concurren|overloaded|too many requ
 BUSY_WAITS = (20, 40, 80, 160, 300)  # seconds before each new attempt (a little jitter is added)
 
 
+# a subscription's usage limit with the time it resets (Claude Code: "You've hit your session limit · resets 4:10am (Asia/…)"): the stage
+# waits until then and runs again — an unattended run goes on after the reset instead of failing at night (at most LIMIT_WAIT_S)
+LIMIT = re.compile(r"hit your [a-z ]*limit\b.*?resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?", re.I | re.S)
+LIMIT_WAIT_S = 6 * 3600
+
+
+def limit_wait(text: str, now=None) -> float | None:
+    """Seconds until a usage limit named in `text` resets (+1 min), or None when `text` names none (or the reset is too far)."""
+    from datetime import datetime, timedelta
+
+    m = LIMIT.search(text or "")
+    if not m:
+        return None
+    hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    if ampm == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    now = now or datetime.now()
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at <= now:
+        at += timedelta(days=1)
+    wait = (at - now).total_seconds() + 60
+    return wait if wait <= LIMIT_WAIT_S else None
+
+
 async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> StageResult:
     import random
 
     spent = 0.0
-    for k, wait in enumerate((*BUSY_WAITS, None)):
+    k = 0
+    waits = (*BUSY_WAITS, None)
+    limit_waits = 0
+    while True:
+        wait = waits[min(k, len(waits) - 1)]
         try:
             result = await _run_stage(stage, cfg, emit, options)
             result.cost_usd += spent
             return result
         except StageError as exc:
+            reset = limit_wait(str(exc))
+            if reset is not None and limit_waits < 3:
+                limit_waits += 1
+                spent += exc.cost_usd
+                emit("warning", message=f"{stage.name}: the provider's usage limit ({str(exc).splitlines()[0][len(stage.name) + 2:][:120]}); "
+                                        f"waiting {reset / 60:.0f} min for the reset, then trying again")
+                await anyio.sleep(reset)
+                continue
             if wait is None or not BUSY.search(str(exc)):
                 exc.cost_usd += spent
                 raise
+            k += 1
             spent += exc.cost_usd
             emit("warning", message=f"{stage.name}: the provider is busy ({str(exc).splitlines()[0][len(stage.name) + 2:][:120]}); "
-                                    f"trying again in {wait} s ({k + 1}/{len(BUSY_WAITS)})")
+                                    f"trying again in {wait} s ({k}/{len(BUSY_WAITS)})")
             await anyio.sleep(wait + random.uniform(0, wait / 4))
-    raise AssertionError("unreachable")
 
 TEXT_JSON = """
 

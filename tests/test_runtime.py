@@ -79,6 +79,25 @@ def test_path_guard(tmp_path):
     assert "not accessible" in check_tool_paths(st, {"file_path": "tb/tb.sv"})
 
 
+def test_a_stage_may_read_its_own_long_tool_results_the_sdk_saved_but_not_another_sessions(tmp_path, monkeypatch):
+    """rv32iv: the generated tb_coverage.svh was too long for one Read; the SDK saved the result under ~/.claude/projects and the reader was blocked."""
+    import anyio
+
+    from q3tui.llm.runtime import _path_guard
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    st = Stage(name="t", system_prompt="", prompt="", cwd=tmp_path / "proj")
+    hook = _path_guard(st, None)
+    mine = str(tmp_path / "home/.claude/projects/p/S1/tool-results/toolu_1.txt")
+
+    def ask(path, sid):
+        return anyio.run(hook, {"tool_name": "Read", "tool_input": {"file_path": path}, "session_id": sid}, "t1", None)
+
+    assert ask(mine, "S1") == {}
+    assert "outside the project" in str(ask(mine, "S2"))  # (another session's results: it may hold what this stage may not see)
+    assert "outside the project" in str(ask(str(tmp_path / "home/.claude/projects/p/S1/other.txt"), "S1"))
+
+
 def test_progress_not_logged(tmp_path):
     bus = EventBus()
     bus.log_to(tmp_path / "e.jsonl")

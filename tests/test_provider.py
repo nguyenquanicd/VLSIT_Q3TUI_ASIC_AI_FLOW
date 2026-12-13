@@ -201,7 +201,7 @@ def test_provider_settings_keys_never_reach_q3tui_yaml(ops, home):
     msg = ops.apply_settings({"llm.provider": "openai_api", "llm.api_base": "http://vllm:8000/v1",
                               "keys.OPENAI_API_KEY": "sk-secret-1"}, save=True)
     assert cfg.llm.provider == "openai_api" and cfg.llm.api_base == "http://vllm:8000/v1"
-    assert cfg.llm.model == provider.MODEL_HINTS["openai_api"][0] and cfg.llm.effort == "high"  # the Claude model left behind
+    assert cfg.llm.model == provider.MODEL_HINTS["openai_api"][0] and cfg.llm.effort == "medium"  # the Claude model left behind
     assert keys.get("OPENAI_API_KEY") == "sk-secret-1" and "OPENAI_API_KEY" in msg
     saved = (ops.project.root / "q3tui.yaml").read_text()
     assert "sk-secret-1" not in saved and "keys" not in saved and "openai_api" in saved
