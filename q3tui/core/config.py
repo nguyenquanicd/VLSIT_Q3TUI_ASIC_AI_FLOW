@@ -230,10 +230,11 @@ class TBConfig(_Strict):
     mutation_threshold: float = Field(0.85, ge=0.0, le=1.0)  # signoff: the score a requirement needs (caught / (compiled − equivalent))
     mutation_hand_back: bool = True  # signoff: a bug no test catches goes back to tb (or testplan) as a change request
     # functional coverage (docs/spec/dv-flow.md "Functional coverage"): the DV spec's covergroups per group, measured from the logs of the passing
-    # tests; below the goal, each group's holes go back to testplan (bounded: coverage_rounds, and only while the score goes up)
+    # tests; below the goal, each group's holes go back to testplan until the goal is reached or coverage_rounds rounds are used
     coverage: bool = True
     coverage_goal: float = Field(100.0, ge=0.0, le=100.0)
     coverage_rounds: int = Field(3, ge=0, le=20)
+    coverage_stop_flat: bool = False  # also stop at a round that did not raise the score (False: on to the goal or the last round)
     # prepare: a tool the build needs that is not found is installed into the project's tools/ (the LLM's recipe — a prebuilt release or the source
     # built with --prefix —, run by code; no root, no system package manager); a failed install is a question for you
     auto_install: bool = True

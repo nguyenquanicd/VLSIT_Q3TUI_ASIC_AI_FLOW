@@ -1072,7 +1072,7 @@ def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
                         urgent=_handoff_urgent, summary=_handoff_summary, empty="nothing handed off — no change request waits"),
                 TabSpec("coverage", "Coverage", ("Point / cross", "Kind", "Hit", "Coverage", "Holes"), _covitem_rows, _covitem_detail,
                         "functional coverage: the DV spec's covergroups (src/tb/tb_coverage.svh), merged over every passing test's log · below the goal "
-                        "the holes go to the test plan (tb.coverage_rounds rounds, while the score goes up) · a bin the planner says no test can "
+                        "the holes go to the test plan (until tb.coverage_goal or tb.coverage_rounds rounds) · a bin the planner says no test can "
                         "reach is a testplan question · reports/dv_coverage.md",
                         urgent=_fcov_urgent, summary=_fcov_summary, groups=_covitem_groups, group_detail=_covgroup_detail,
                         empty="no coverage yet — the DV spec writes the model (tb.coverage), simulate measures it"))

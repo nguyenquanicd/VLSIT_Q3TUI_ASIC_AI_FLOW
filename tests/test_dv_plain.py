@@ -3059,7 +3059,29 @@ def test_functional_coverage_from_the_dv_spec_model_to_the_holes_handed_to_the_t
     assert cur["score"] == 100.0 and cur["excluded"] == ["main.cp_len mid"]
 
 
-def test_the_coverage_loop_stops_after_its_rounds_or_when_a_round_does_not_raise_the_score(tmp_path, tools_dir, llm):
+def test_the_coverage_rounds_go_on_until_the_goal_or_the_last_round_even_when_a_round_raises_nothing(tmp_path, tools_dir, llm):
+    from q3tui.flows.dv.plain import coverage
+
+    llm.vlsit_coverage = {"main": COV_MAIN}
+    eng = dv_engine(tmp_path, tools_dir)
+    run_step(eng, "dvspec")
+    run_all(eng)
+    eng.project.cfg.tb.rerun_passed = True
+    eng.project.cfg.tb.coverage_rounds = 2
+    (tmp_path / "cov_TC-001.txt").write_text("TC_COVBIN <tc> main.cp_len one 4\n")
+    for n in (1, 2):                    # (the same score twice: the second round is still handed over)
+        run_step(eng, "simulate")
+        assert len(eng.state.feedback.pop("testplan", None) or []) == 1, n
+        eng.state.step_meta["simulate"].pop("loop", None)
+    run_step(eng, "simulate")           # (the last round is used: it stops)
+    assert not eng.state.feedback.get("testplan") and eng.state.step_meta["simulate"]["coverage_stopped"] == 33.33
+    for t in ("TC-001", "TC-002"):     # (the goal reached: it stops, the record cleared)
+        (tmp_path / f"cov_{t}.txt").write_text("TC_COVBIN <tc> main.cp_len one 1\nTC_COVBIN <tc> main.cp_len mid 1\nTC_COVBIN <tc> main.cp_len max 1\n")
+    run_step(eng, "simulate")
+    assert coverage.current(eng.project)["score"] == 100.0 and "coverage_rounds" not in eng.state.step_meta["simulate"]
+
+
+def test_the_coverage_loop_stops_at_a_round_that_does_not_raise_the_score_with_coverage_stop_flat(tmp_path, tools_dir, llm):
     from q3tui.flows.dv.plain import coverage
 
     llm.vlsit_coverage = {"main": COV_MAIN}
@@ -3067,6 +3089,7 @@ def test_the_coverage_loop_stops_after_its_rounds_or_when_a_round_does_not_raise
     run_step(eng, "dvspec")
     run_all(eng)
     eng.project.cfg.tb.rerun_passed = True  # (the fake coverage comes from files the run reads, not from the test: every test runs)
+    eng.project.cfg.tb.coverage_stop_flat = True
     (tmp_path / "cov_TC-001.txt").write_text("TC_COVBIN <tc> main.cp_len one 4\n")
     run_step(eng, "simulate")
     assert len(eng.state.feedback.get("testplan") or []) == 1

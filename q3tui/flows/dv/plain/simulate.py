@@ -706,7 +706,7 @@ def _record_coverage(ctx, cases: list[dict], covs: dict[str, dict | None]) -> di
 def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) -> bool:
     """Every test passes and the coverage is below its goal: each group's holes go to `testplan`, scoped to the group (`[testplan:<group>] …`: it
     re-plans only that group); a group never sampled also goes to the testbench's environment (its sample call is never reached). Bounded:
-    `tb.coverage_rounds` rounds, and only while the score goes up. `waiting`: groups with a blocked test — theirs wait for it. True when something
+    until the goal is reached or `tb.coverage_rounds` rounds are used (`tb.coverage_stop_flat`: also at a round that raised nothing). `waiting`: groups with a blocked test — theirs wait for it. True when something
     was handed over."""
     from q3tui.steps.common import scoped
 
@@ -723,7 +723,8 @@ def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) ->
         return False
     hist = meta.setdefault("coverage_rounds", [])
     rounds = int(getattr(ctx.cfg.tb, "coverage_rounds", 3))
-    if len(hist) >= rounds or (hist and score <= hist[-1] + 0.01):
+    flat = bool(hist) and score <= hist[-1] + 0.01
+    if len(hist) >= rounds or (flat and ctx.cfg.tb.coverage_stop_flat):
         if meta.get("coverage_stopped") != score:
             meta["coverage_stopped"] = score
             why = f"after {len(hist)} round(s)" if len(hist) >= rounds else "the last round did not raise it"

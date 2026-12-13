@@ -104,7 +104,8 @@ tb:                               # the dv flow's tb step (docs/spec/dv-flow.md)
   mutation_hand_back: true        # signoff: a bug no test catches goes back to tb (or testplan) as a change request
   coverage: true                  # functional coverage: the DV spec's covergroups per group, measured from every passing test (docs/spec/dv-flow.md)
   coverage_goal: 100              # the functional coverage (%) the regression must reach; below it each group's holes go back to testplan
-  coverage_rounds: 3              # rounds of holes handed back before it stops (also when a round does not raise the score)
+  coverage_rounds: 3              # the most rounds of holes handed back: on until the goal is reached or these are used
+  coverage_stop_flat: false       # also stop at a round that did not raise the score
   auto_install: true              # prepare: a tool the test programs' build needs and that is not found is installed into tools/<name>/
   install_timeout_s: 3600         # prepare: the time limit of each step of an install recipe
   rerun_passed: false             # simulate: run every test each time (false: a passed test whose RTL, testbench, test and programs did not change keeps its result)

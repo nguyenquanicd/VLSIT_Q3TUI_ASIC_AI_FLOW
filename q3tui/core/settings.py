@@ -161,7 +161,10 @@ TABS: tuple[Tab, ...] = (
         Setting("tb.auto_install", "Install missing tools", "bool", "Prepare: a tool the test programs' build needs that is not found is downloaded "
                 "or built into the project's tools/ folder (asked about only when that fails)."),
         Setting("tb.install_timeout_s", "Install step time limit", "int", "Prepare: seconds each step of a tool's install may take."),
-        Setting("tb.coverage_rounds", "Coverage rounds", "int", "Rounds of holes handed back to the test plan before it stops (also when a round does not raise the score)."),
+        Setting("tb.coverage_rounds", "Coverage rounds", "int", "The most rounds of holes handed back to the test plan: it runs until the "
+                "coverage goal is reached or these rounds are used."),
+        Setting("tb.coverage_stop_flat", "Stop when coverage stalls", "bool", "Also stop the coverage rounds at a round that did not raise the "
+                "score (off: on to the goal or the last round)."),
         Setting("tb.rerun_passed", "Re-run passed tests", "bool", "Simulate: run every test each time, also the ones that passed and whose "
                 "RTL, testbench, test file and programs did not change since (off: their result is kept)."),
         Setting("tb.sim_parallel", "Simulations at once", "int", "How many test simulations run in parallel. "
