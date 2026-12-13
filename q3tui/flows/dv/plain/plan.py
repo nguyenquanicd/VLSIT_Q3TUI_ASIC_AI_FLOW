@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from q3tui.steps.common import Question
 
@@ -31,7 +32,11 @@ class TbRow(BaseModel):
         "runs: the new value takes effect as the spec says) | stress (back-to-back, maximum rate, long run) | interaction (with another group's "
         "activity at the same time)"))
     stimulus: str = Field("", description="One line: the input of this case")
-    expect: str = Field("", description="One line: what the DUT must show, as the spec says it (no number the spec does not give)")
+    expect: str = Field("", description=(
+        "One line: what the DUT must show, as the spec says it (no number the spec does not give). A value derived from the parameters or the "
+        "stimulus is written as a {formula} (e.g. {PARA_VLEN // 32}, {mask(0x7f + 0x01, 8)}): code computes it"))
+    spec_quote: str = Field("", description=(
+        "The spec sentence(s) this expected value rests on, copied exactly (a part may be skipped with …); a user's answer may be quoted too"))
 
 
 class TbRandom(BaseModel):
@@ -80,6 +85,32 @@ class TbReview(BaseModel):
     questions: list[Question] = Field(default_factory=list, description="Spec points the review found unclear (spec_gap / req_gap); usually none")
 
 
+class TcFinding(BaseModel):
+    """A finding of the test-case reviewer (tb): a fact, not a grade — code makes it a must when a bug passes (rv32iv: findings that said "cannot
+    catch FM9" were graded should and never fixed)."""
+    tc_id: str = Field(description="The test case the finding is about")
+    rule: str = Field("", description="The tc-quality rule it breaks (Q1 … Q10)")
+    bug_passes: bool = Field(description=(
+        "Is there a plausible DUT bug (a planned failure mode, or one you name in `bug`) with which this test case, as written, still PASSES? "
+        "True also for a planned case or failure mode no run reaches, and for a check that cannot fail"))
+    bug: str = Field("", description="When bug_passes: that bug in one sentence — what the DUT does wrong, and why this test still passes")
+    problem: str = Field(description="What is wrong, concretely: the check / line / value")
+    fix: str = Field("", description="How to fix it: the stimulus, the window, the check to add")
+    owner: Literal["test", "plan", "spec_open"] = Field("test", description=(
+        "Who fixes it: test = the test file (almost always); plan = the plan row itself is wrong or missing something (a needed input class, "
+        "an expected value or size the spec contradicts, a case that cannot catch its failure mode however written) — it goes back to the "
+        "test plan; spec_open = the test checks something the spec does not define — it becomes a question"))
+
+    @property
+    def severity(self) -> str:
+        return "must" if self.bug_passes else "should"
+
+
+class TcReview(BaseModel):
+    findings: list[TcFinding] = Field(default_factory=list, description="Test-quality findings (empty when the test cases are fine)")
+    questions: list[Question] = Field(default_factory=list, description="Spec points the review found unclear (spec_gap / req_gap); usually none")
+
+
 class QuestionSweep(BaseModel):
     questions: list[Question] = Field(default_factory=list, description=(
         "Every point the spec leaves open that changes a test's expected value, stimulus or observation, each with its default_assumption and 2-4 "
@@ -106,6 +137,7 @@ class TbNA(BaseModel):
     function: str = Field("", description='The function, control, setting, random domain or other group the cell is about ("" = the group as a whole)')
     kind: str = Field(description="The scenario kind (normal, boundary, error, reset, idle, live_change, stress, random, interaction)")
     reason: str = Field(description="Why no test needs it, from the spec (e.g. 'no illegal input: every 4-bit value is a defined command')")
+    spec_quote: str = Field("", description="The spec sentence that makes the cell unneeded, copied exactly (a part may be skipped with …)")
 
 
 class TbGroup(BaseModel):
@@ -119,6 +151,63 @@ class TbGroup(BaseModel):
         "each needs a test with a random part and its oracle"))
     shares: list[str] = Field(default_factory=list, description="Resources this group uses that others use too (a bus, an interrupt line, a buffer, a pipeline, a register file): a pair of groups sharing one needs a combined test")
     not_applicable: list[TbNA] = Field(default_factory=list, description="Matrix cells no test needs, each with its spec reason (usually few)")
+    # the group's strategy (the DV spec's test plan groups, docs/spec/dv-flow.md "DV spec"): how it is tested, for the test cases planned from it
+    level: str = Field("", description="Where the group is tested: unit (one block) | block (a cluster) | system (the whole DUT); with a short reason when not obvious")
+    checker: str = Field("", description=(
+        "How a PASS is decided for this group: values the spec gives (self-checking), a reference model / golden output, a scoreboard of what went "
+        "in against what came out, a protocol monitor, a counter / status read back — and what it reads (never a DUT internal the spec does not define)"))
+    method: str = Field("", description="directed | random | directed+random — and for random: what is randomised")
+    random_constraints: list[str] = Field(default_factory=list, description=(
+        "For each random domain: its legal space and constraints (ranges, distributions, illegal values left out or injected on purpose), one line each"))
+    combinations: list[str] = Field(default_factory=list, description=(
+        "Combinations worth testing inside the group or with others (modes × settings, two features at once, back-to-back of different kinds), one line each"))
+    priority: str = Field("", description="Exactly one word: high | medium | low (the reason goes in priority_reason)")
+    priority_reason: str = Field("", description="Why that priority: which defect a gap here would let through, one short line")
+    features: list[str] = Field(default_factory=list, description="Leave empty: code fills it from the requirements' spec features")
+
+    @model_validator(mode="after")
+    def _one_word_priority(self):
+        self.priority, self.priority_reason = split_priority(self.priority, self.priority_reason)
+        return self
+
+
+_PRIO = re.compile(r"^\s*(high|medium|low)\b\W*(.*)$", re.I | re.S)
+
+
+def split_priority(priority: str, reason: str = "") -> tuple[str, str]:
+    """`high: basic ISA bugs …` → (`high`, `basic ISA bugs …`) (rv32iv: 16 of 18 groups had the reason in the priority, the tables showed it)."""
+    m = _PRIO.match(priority or "")
+    if not m:
+        return (priority or "").strip(), (reason or "").strip()
+    return m.group(1).lower(), (reason or "").strip() or m.group(2).strip()
+
+
+# what the test cases are planned from (not_applicable is not in it: the group batches add cells to it)
+GROUP_CORE = ("name", "req_ids", "controls", "live_settings", "random_domains", "shares")
+GROUP_STRATEGY = ("level", "checker", "method", "random_constraints", "combinations", "priority", "priority_reason")
+
+
+def group_core(groups: list[dict]) -> list[dict]:
+    """The part of the groups the test cases depend on: a change there re-plans the group's tests (the strategy fields guide new ones)."""
+    return [{k: g.get(k) for k in GROUP_CORE} for g in groups]
+
+
+def group_changes(old: list[dict], new: list[dict]) -> list[str]:
+    """What changed in the groups the test cases are planned from, one line each (for the planner's update)."""
+    a, b = {g["name"]: g for g in group_core(old)}, {g["name"]: g for g in group_core(new)}
+    out = [f"new group {n}: requirements {', '.join(b[n]['req_ids'])}" for n in b if n not in a]
+    out += [f"group {n} was removed (its requirements moved: see the groups)" for n in a if n not in b]
+    for n in (n for n in b if n in a and a[n] != b[n]):
+        diff = [f"{k}: {b[n][k]} (was {a[n][k]})" for k in GROUP_CORE if k != "name" and a[n].get(k) != b[n].get(k)]
+        out.append(f"group {n} changed in the DV spec — " + "; ".join(diff))
+    return out
+
+
+def add_features(groups: list[dict], spec: dict) -> None:
+    """Each group's spec features, from its requirements' `feature_id` (code: the trace spec feature → requirement → group → test)."""
+    feat = {r["req_id"]: r.get("feature_id") or "" for r in spec.get("requirements", []) if r.get("req_id")}
+    for g in groups:
+        g["features"] = sorted({feat[r] for r in g.get("req_ids") or [] if feat.get(r)})
 
 
 class TbMatrix(BaseModel):
@@ -129,12 +218,20 @@ class TbMatrix(BaseModel):
     questions: list[Question] = Field(default_factory=list, description="Questions found (usually none)")
 
 
+class CovUnreachable(BaseModel):
+    bins: list[str] = Field(description="The coverage bins no test can reach, as the request named them (`<group>.<point or cross> <bin>`)")
+    reason: str = Field(description="Why no test can reach them through the DUT's ports, from the spec (quote it)")
+
+
 class TbGroupPlan(BaseModel):
     """The test cases of one group (the second stage: one batch per group)."""
     test_cases: list[TbCase] = Field(default_factory=list, description=(
         "The group's tests: new ones (tc_id \"\") and changed ones (their tc_id, the whole row). Unchanged tests are not repeated"))
     not_applicable: list[TbNA] = Field(default_factory=list, description="Matrix cells of this group no test needs, each with its spec reason")
     excluded: list[TbExcluded] = Field(default_factory=list, description="A requirement of the group no simulation can check (usually none)")
+    coverage_unreachable: list[CovUnreachable] = Field(default_factory=list, description=(
+        "Functional coverage holes you were asked to hit that no test can reach through the DUT's ports, with the spec's reason (the user decides "
+        "whether they leave the coverage; usually none)"))
     questions: list[Question] = Field(default_factory=list, description="Questions found (usually none)")
 
 
@@ -293,7 +390,7 @@ def normalize_groups(groups: list[TbGroup], known_reqs: set[str]) -> tuple[list[
         d.update({"name": name, "req_ids": reqs, "not_applicable": [n for n in d["not_applicable"] if n.get("reason", "").strip()]})
         if name in out:  # (the same group twice: merged)
             o = out[name]
-            for k in ("req_ids", "controls", "live_settings", "random_domains", "shares"):
+            for k in ("req_ids", "controls", "live_settings", "random_domains", "shares", "random_constraints", "combinations"):
                 o[k] = list(dict.fromkeys([*o[k], *d[k]]))
             o["not_applicable"] += d["not_applicable"]
         else:
@@ -510,9 +607,12 @@ def task_name(c: TbCase | dict) -> str:
 _ALWAYS_TRUE = re.compile(r"`TC_CHECK\s*\(\s*(?:1'b1|1'h1|1'd1|'1|1|\(1\))\s*,")
 
 
-def quality_problems(c: TbCase | dict, text: str) -> list[str]:
+def quality_problems(c: TbCase | dict, text: str, strict: bool = False) -> list[str]:
     """The checks code can make on a test case file (the tc-quality skill): a check that is always true, a planned failure mode without its
-    `// FM<k>:` tag (the check that catches it). The rest is the reviewer stage's judgment."""
+    `// FM<k>:` tag (the check that catches it). The rest is the reviewer stage's judgment. `strict` (a test just written): each tag also
+    says what the buggy DUT shows instead (`// FM<k>: <bug> → <seen> instead of <right>`), so the writer has shown its stimulus separates
+    them (rv32iv: ~35 musts were a stimulus with which the buggy and the right DUT gave the same value). Not for files written before the rule:
+    they would all be sent back."""
     fms = c.get("failure_modes") if isinstance(c, dict) else c.failure_modes  # (a plan made before failure modes existed has none)
     out = []
     if _ALWAYS_TRUE.search(text):
@@ -521,6 +621,12 @@ def quality_problems(c: TbCase | dict, text: str) -> list[str]:
     if missing:
         out.append("no `// FM<k>:` tag above the check that catches planned failure mode(s) "
                    + "; ".join(f"FM{k} ({fms[k - 1]})" for k in missing))
+    if strict:
+        bare = [k for k in range(1, len(fms or []) + 1) if k not in missing
+                and not re.search(rf"//\s*FM{k}\b[^\n]*(→|->|instead of|thay vì)", text, re.I)]
+        if bare:
+            out.append("`// FM<k>:` tag(s) without what the buggy DUT shows: write `// FM<k>: <bug> → <what the buggy DUT shows> instead of "
+                       "<the right value>` (if this stimulus gives both the same value, change the stimulus): " + ", ".join(f"FM{k}" for k in bare))
     rows = (c.get("rows") if isinstance(c, dict) else [r.model_dump() for r in c.rows]) or []
     absent = [r for r in rows if not re.search(rf'`TC_CASE\(\s*"{re.escape(r["id"])}"', text)]
     if absent:
