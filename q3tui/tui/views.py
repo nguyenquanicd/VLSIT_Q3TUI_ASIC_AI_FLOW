@@ -36,6 +36,18 @@ class ResultBanner(Static):
 
 
 def banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
+    """The step's banner; what it waits for outside this run (StepDef.notice: RTL fixes handed to the rtl flow) is added to it, whatever its state."""
+    text, kind = _banner_for(app, step)
+    try:
+        note = app.engine.by_name[step].notice(app.engine)
+    except Exception:
+        note = None
+    if note:
+        return text + f"  [b][magenta]↗ {note}[/magenta][/b] (Hand-offs tab)", ("warn" if kind in ("ok", "info") else kind)
+    return text, kind
+
+
+def _banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
     """(markup, css class) describing the state of a step's current result."""
     eng = app.engine
     v = eng.evaluate(eng.by_name[step])
@@ -78,6 +90,8 @@ def banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
         return (f"[b]{I('review')} {t('banner.not_reviewed')}[/b]{when} — {t('banner.review_or_change')}{q}{edited}", "warn")
     approved = f" {gate.approved_at.replace('T', ' ')}" if gate and gate.approved_at else ""
     label = f"{I('approved')} {t('banner.approved')}{approved}" if v.gate == "approved" else f"{I('done')} {t('banner.done')}"
+    if v.partial:  # (done, but only part of it: a streamed plan's tests not all approved / built)
+        return (f"[b]{label}[/b]{when} — [b]{v.partial}[/b] (testplan → Tests: ctrl+a approves the rest){q}{edited}", "warn")
     return (f"[b]{label}[/b]{when}{q}{edited}", "ok")
 
 

@@ -303,9 +303,16 @@ def _status_table(views: list[StepView]) -> Table:
         icon, color = STATUS_STYLE[v.status]
         review = {"open": "[yellow]⚑ open[/yellow]", "approved": "[green]approved[/green]", "none": ""}[v.gate]
         notes = v.detail
+        if v.partial:
+            color, label_part = "yellow", " (part)"
+            notes = (notes + " " if notes else "") + v.partial
+        else:
+            label_part = ""
+        if v.notice:
+            notes = (notes + " " if notes else "") + f"[magenta]↗ {v.notice}[/magenta]"
         if v.edited:
             notes = (notes + " " if notes else "") + f"hand-edited: {', '.join(v.edited)}"
-        label = "user-provided" if v.status == "user" else v.status.replace("_", " ")
+        label = ("user-provided" if v.status == "user" else v.status.replace("_", " ")) + label_part
         t.add_row(f"[{color}]{icon}[/{color}]", v.name, f"[{color}]{label}[/{color}]", review, str(v.open_questions or ""), notes)
     return t
 
@@ -334,8 +341,9 @@ def init(c: Ctx, with_template: bool, force: bool) -> None:
         console.print(f"[dim]spec sections come from {source} (`q3tui init --template` to customise per project)[/dim]")
     ignore = project.root / ".gitignore"
     if not ignore.exists():  # (the disposable folders: tool output and Q3TUI's internal state)
-        ignore.write_text(f"{project.cfg.project.build_dir}/\n{project.cfg.project.state_dir}/\n")
-        console.print(f"[green]✔[/green] wrote {project.rel(ignore)} ({project.cfg.project.build_dir}/ and {project.cfg.project.state_dir}/ are not for version control)")
+        ignore.write_text(f"{project.cfg.project.build_dir}/\n{project.cfg.project.tools_dir}/\n{project.cfg.project.state_dir}/\n")
+        console.print(f"[green]✔[/green] wrote {project.rel(ignore)} ({project.cfg.project.build_dir}/, {project.cfg.project.tools_dir}/ and "
+                      f"{project.cfg.project.state_dir}/ are not for version control)")
     console.print("next: edit the intent, then `q3tui run` (or `q3tui` for the TUI)")
 
 
@@ -513,6 +521,42 @@ def answer(c: Ctx, question_id: str | None, text: str | None) -> None:
         raise click.UsageError("give both QUESTION_ID and TEXT, or neither for interactive mode")
     else:
         _answer_interactive(engine)
+
+
+@main.command("approve-tests")
+@click.argument("ids", nargs=-1)
+@click.option("--group", default=None, help="Every test of this plan group that waits for your review.")
+@click.option("--all", "all_waiting", is_flag=True, help="Every test that waits for your review (new or changed; never one sent back or dropped).")
+@pass_ctx
+def approve_tests(c: Ctx, ids: tuple[str, ...], group: str | None, all_waiting: bool) -> None:
+    """dv, streamed test plan (tb.stream): approve tests — by id, a group, or --all; a run in progress builds them (testplan → Tests in the TUI)."""
+    from q3tui.core.ops import Ops
+
+    if not (ids or group or all_waiting):
+        raise click.UsageError("give test ids, --group <name> or --all")
+    console.print(Ops(c.engine()).approve_tests(list(ids) or None, group, all_waiting=all_waiting))
+
+
+@main.command("send-back-test")
+@click.argument("tc_id")
+@click.option("-m", "--message", "comment", required=True, help="What is wrong and what the test should do.")
+@pass_ctx
+def send_back_test(c: Ctx, tc_id: str, comment: str) -> None:
+    """dv, streamed test plan: send a test back to the planner with your comment; the next run reworks it (testplan → Tests: b in the TUI)."""
+    from q3tui.core.ops import Ops
+
+    console.print(Ops(c.engine()).send_back_test(tc_id, comment))
+
+
+@main.command("drop-test")
+@click.argument("tc_id")
+@click.option("-m", "--message", "comment", default="", help="Why (the planner is told not to plan it again the same way).")
+@pass_ctx
+def drop_test(c: Ctx, tc_id: str, comment: str) -> None:
+    """dv, streamed test plan: drop a test — it leaves the plan (testplan → Tests in the TUI)."""
+    from q3tui.core.ops import Ops
+
+    console.print(Ops(c.engine()).drop_test(tc_id, comment))
 
 
 @main.command()

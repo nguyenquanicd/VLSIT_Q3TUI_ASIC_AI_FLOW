@@ -90,6 +90,8 @@ class StepContext:
                 role = None
         try:
             if role:  # M10: the task goes to its role's persistent session
+                if role != "flow":
+                    roles.team(self.project).used_by(role, self.emit.step)  # (a reset of all its steps clears it: Engine.reset)
                 result = await roles.team(self.project).run(stage, role, self.cfg, self.emit)
             else:
                 result = await runtime.run_stage(stage, self.cfg, self.emit)
@@ -187,6 +189,21 @@ class StepDef:
     def open_questions(self, engine: "Engine") -> int:
         return 0
 
+    def more_to_do(self, engine: "Engine") -> str | None:
+        """A done step with work it left for its next run (tb's next batch of tests): it is out of date — the run runs it again — and this
+        says why. None: nothing left."""
+        return None
+
+    def notice(self, engine: "Engine") -> str | None:
+        """Something this step waits for outside the run (dv simulate: RTL fixes handed to the rtl flow, not run yet): a short note shown with
+        the step whatever its status. None: nothing."""
+        return None
+
+    def partial(self, engine: "Engine") -> str | None:
+        """A done step whose result covers only part of what it is for (a streamed plan: 9 of 151 tests built): a short note ("9/151
+        tests built"), shown in yellow instead of a plain green done. None: the result is whole."""
+        return None
+
     def pending_reviews(self, engine: "Engine") -> list[str]:
         """Ids of this step's own reviewable items (an SVA assertion, a flagged requirement, …) you have not yet
         confirmed or rejected — distinct from blocking questions (a gap only you can decide). Non-empty: `approve()`
@@ -205,6 +222,11 @@ class StepDef:
 
     def on_reset(self, engine: "Engine") -> None:
         """Called after a reset deleted this step's files (a step that moved your documents aside puts them back)."""
+
+    def reviewed_by_user(self, engine: "Engine") -> bool:
+        """True when you reviewed every item of this step's result while it ran (a streamed test plan: each test approved or dropped):
+        its gate is approved when it finishes, nothing is left to approve."""
+        return False
 
     def import_dir(self, engine: "Engine", kind: str) -> Path | None:
         """Where this step takes imported files of `kind` (rtl | tb | sva; core/importer.py), None: it takes none.
