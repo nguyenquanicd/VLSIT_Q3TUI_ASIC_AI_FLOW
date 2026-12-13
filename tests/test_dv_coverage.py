@@ -37,6 +37,19 @@ def test_the_bins_that_count_follow_ieee_ignore_array_and_cross_rules():
     assert c.point_bins(p) == ["lo"]
 
 
+def test_an_excluded_bin_named_without_its_group_still_leaves_the_count():
+    """rv32iv: the planner returned `cp_pready_wait two` (no group); "leave them out" stored it as is and the merge, which matches
+    `<group>.<item> <bin>`, kept counting it."""
+    rd = c.CovGroup(name="rd", sample_at="each read", points=[c.CovPoint(name="cp_lat", what="latency", width=2,
+                                                                          bins=[c.CovBin(name="a", values="0"), c.CovBin(name="b", values="1")])])
+    groups = [group(), rd]
+    assert c.qualify(["cp_len mid", "wr.cp_len max", "x_len_kind  one,k_0"], groups) == ["wr.cp_len mid", "wr.cp_len max", "wr.x_len_kind one,k_0"]
+    assert c.qualify(["cp_lat b"], groups, "wr") == ["rd.cp_lat b"]           # (the group that has the point wins over the one given)
+    assert c.qualify(["cp_nope x"], groups, "wr") == ["wr.cp_nope x"] and c.qualify(["cp_nope x"], groups) == ["cp_nope x"]
+    hits = {"t": {"sim": {}, "bins": {"wr.cp_len": {"one": 1, "max": 1}}}}
+    assert c.merge([group()], hits, 100.0, set(c.qualify(["cp_len mid"], groups)))["groups"][0]["items"][0]["holes"] == []
+
+
 def test_code_finds_what_would_not_compile_or_could_never_be_hit():
     assert c.problems([group()]) == []
     bad = c.CovGroup(name="bad", sample_at="x", points=[

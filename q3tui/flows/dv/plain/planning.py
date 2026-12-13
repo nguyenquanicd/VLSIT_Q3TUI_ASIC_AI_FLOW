@@ -452,7 +452,11 @@ class PlainPlan(SpecReview, VlsitStep):
                 excluded = [e for e in {e["req_id"]: e for e in [*excluded, *more]}.values() if e["req_id"] not in covered]
                 if isinstance(plan, TbGroupPlan):
                     tb_plan.add_not_applicable(groups, group or "", plan.not_applicable)
+                    from q3tui.flows.dv.plain import coverage as fcov
+
+                    cov_model = fcov.model(engine.project)
                     for u in plan.coverage_unreachable:
+                        u.bins = fcov.qualify(list(u.bins), cov_model, group)  # (`<group>.<item> <bin>`: what the merge matches)
                         if u.bins and not any(set(u.bins) == set(x.get("bins") or []) for _, x in cov_asks):
                             text = (f"Functional coverage of group {group}: the planner says no test can reach {', '.join(u.bins[:12])}"
                                     f"{' …' if len(u.bins) > 12 else ''} through the DUT's ports — {u.reason} Leave them out of the coverage?")

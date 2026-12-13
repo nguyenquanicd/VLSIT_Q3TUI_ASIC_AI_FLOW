@@ -525,11 +525,27 @@ def definitions_text(s: dict, g: CovGroup | None) -> str:
 
 # -- the project's coverage now -------------------------------------------------------------------------------------------------------------------------
 
+def qualify(bins: list[str], groups: list[CovGroup], group: str | None = None) -> list[str]:
+    """Bin names as `<group>.<item> <bin>` (what `score` matches): one without its group gets `group`, or else the one group of the model whose
+    point / cross it names (rv32iv: the planner wrote `cp_pready_wait two`, and "leave them out" left them counted)."""
+    out = []
+    for b in bins:
+        b = " ".join(b.split())
+        item, _, rest = b.partition(" ")
+        if "." not in item:
+            owners = [g.name for g in groups if item in {x.name for x in [*g.points, *g.crosses]}]
+            g = group if group and (group in owners or not owners) else (owners[0] if len(owners) == 1 else None)
+            b = f"{g}.{b}" if g else b
+        out.append(b)
+    return out
+
+
 def excluded(project) -> set[str]:
     """The bins you left out of the coverage (`<group>.<item> <bin>`)."""
     from q3tui.flows.spec.lib import artifacts
 
-    return {b for e in (artifacts.read(project, EXCLUDED) or {}).get("excluded") or [] for b in e.get("bins") or []}
+    groups = model(project)
+    return {b for e in (artifacts.read(project, EXCLUDED) or {}).get("excluded") or [] for b in qualify(e.get("bins") or [], groups)}
 
 
 def store(project, cases: list[dict], runs: dict[str, dict]) -> None:
