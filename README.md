@@ -222,7 +222,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Linux for every pull reques
 | [q3tui/eda/](q3tui/eda/), [q3tui/hdl/](q3tui/hdl/) | Tool adapters by role; file lists and `pyslang` parsing. / Adapter công cụ theo vai trò; filelist và phân tích bằng `pyslang`. |
 | [q3tui/tui/](q3tui/tui/) | Textual application. / Ứng dụng giao diện Textual. |
 | [tests/](tests/) | Test suite. / Bộ kiểm thử. |
-| [scripts/](scripts/) | Scripts run outside the flows (`quality_gate.py`). / Script chạy ngoài flow (`quality_gate.py`). |
+| [scripts/](scripts/) | Scripts run outside the flows (`quality_gate.py`, `kpi_report.py`, `ci_check_failures.py`). / Script chạy ngoài flow (`quality_gate.py`, `kpi_report.py`, `ci_check_failures.py`). |
 | [docs/](docs/) | User guide and design documents. / Hướng dẫn sử dụng và tài liệu thiết kế. |
 | [examples/](examples/) | Example projects. / Dự án mẫu. |
 | [CLAUDE.md](CLAUDE.md) | Code layout and conventions. / Cấu trúc mã và quy ước. |

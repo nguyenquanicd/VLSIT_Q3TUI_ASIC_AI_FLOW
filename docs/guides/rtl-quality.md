@@ -19,6 +19,14 @@ Compare runs on the same IPs before and after a change, with the numbers the too
   number of `rtl_bug` verdicts of the dv triage and the tests that pass on their first run (`reports/dv_test_results.md`).
 - **Cost and time:** `q3tui stats` (tokens and cost per step and stage, LLM time, step wall time; `.q3tui/stats.jsonl`).
 
+`scripts/kpi_report.py` puts these numbers of several projects in one table, and with `--baseline` shows the change of each against an
+earlier run (it reads only what the runs wrote):
+
+```sh
+uv run python scripts/kpi_report.py ipA ipB ipC --json kpi_before.json          # before a change
+uv run python scripts/kpi_report.py ipA ipB ipC --baseline kpi_before.json --out kpi.md   # after it
+```
+
 ## 1. Give the flow a complete spec
 
 Most RTL defects come from what the spec leaves open: the generator guesses, the testbench guesses differently, and the triage rounds

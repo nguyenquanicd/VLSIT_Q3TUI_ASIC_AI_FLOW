@@ -547,3 +547,27 @@ def test_rule_checker_one_selection_per_signal():
     assert found.count(("COM-13", 10)) == 1 and not any(r == "COM-13" and ln != 10 for r, ln in found)
     assert any(v.rule == "R12" for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule.md"])))
     assert not any(v.rule in ("COM-13", "R12") for v in rules_check.check_source(src, "m_x", rules_check.profile_for([])))
+
+
+def test_rule_checker_function_locals_are_not_module_signals():
+    """N-SIG (w_ / reg_) applies to module signals; a variable declared in a function is a local (AHB2AXI: `burst_len`
+    in f_axi_cache was reported). The two-state and length checks still apply to it."""
+    src = textwrap.dedent("""\
+        module m_x (input logic [2:0] i_burst, output logic [4:0] o_len);
+          logic [4:0] burst_len;
+          function automatic logic [4:0] f_len(input logic [2:0] burst);
+            logic [4:0] burst_len;
+            int         idx;
+            begin
+              burst_len = {2'b00, burst};
+              f_len = burst_len;
+            end
+          endfunction
+          assign burst_len = f_len(i_burst);
+          assign o_len = burst_len;
+        endmodule
+        """)
+    found = [(v.rule, v.line) for v in rules_check.check_source(src, "m_x", rules_check.profile_for(["rtl_rule_default.md"]))]
+    assert ("N-SIG", 2) in found  # the module signal
+    assert ("N-SIG", 4) not in found and ("N-SIG", 5) not in found  # the function's locals
+    assert ("P21", 5) in found  # `int` is still a two-state type

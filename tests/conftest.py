@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sync_fifo"
+EXAMPLE = Path(__file__).resolve().parent / "data" / "sync_fifo"  # (a small design of two FIFOs: input of the filelist / parse / adapter tests)
 
 
 @pytest.fixture

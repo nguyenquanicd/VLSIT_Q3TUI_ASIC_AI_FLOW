@@ -6,6 +6,7 @@ q3tui_artifacts/
 *Log/
 *.conf
 *.log
+!tests/data/**/*.log
 .q3tui/
 .nfs*
 

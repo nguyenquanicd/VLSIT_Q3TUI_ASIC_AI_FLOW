@@ -139,6 +139,8 @@ class Facts:
     nba_in_comb: list[int | None] = field(default_factory=list)
     ba_in_ff: list[int | None] = field(default_factory=list)
     flop_targets: set[str] = field(default_factory=set)
+    # (name, line) of the variables declared inside a function or task: locals, not module signals (no w_ / reg_ prefix)
+    sub_locals: set[tuple[str, int | None]] = field(default_factory=set)
     cases_without_default: list[int | None] = field(default_factory=list)
     ff_headers: list[tuple[str, int | None]] = field(default_factory=list)  # event control text
     parsed: bool = False
@@ -163,8 +165,22 @@ def extract(text: str) -> Facts:
         m = re.match(r"\s*([A-Za-z_]\w*)", expr)
         return m.group(1) if m else ""
 
+    subs: list[tuple[int, int]] = []  # source ranges of the function / task declarations (visited before their bodies)
+
+    def in_sub(n) -> bool:
+        try:
+            off = n.sourceRange.start.offset
+        except Exception:  # noqa: BLE001
+            return False
+        return any(a <= off < b for a, b in subs)
+
     def visit(n):
         k = str(n.kind).split(".")[-1]
+        if k in ("FunctionDeclaration", "TaskDeclaration"):
+            try:
+                subs.append((n.sourceRange.start.offset, n.sourceRange.end.offset))
+            except Exception:  # noqa: BLE001
+                pass
         if k in ("ModuleDeclaration", "PackageDeclaration") and not facts.kind:
             facts.kind = "module" if k == "ModuleDeclaration" else "package"
             facts.name = (n.header.name if k == "ModuleDeclaration" else n.header.name).valueText
@@ -181,6 +197,8 @@ def extract(text: str) -> Facts:
             for d in n.declarators:
                 if hasattr(d, "name"):
                     facts.signals.append((tw, d.name.valueText, line(n)))
+                    if in_sub(n):
+                        facts.sub_locals.add((d.name.valueText, line(n)))
         elif k == "TypedefDeclaration":
             facts.typedefs.append((n.name.valueText, line(n)))
         elif k == "EnumType":
@@ -396,7 +414,7 @@ def check_source(text: str, module: str, prof: Profile, is_package: bool = False
     for tw, name, ln in facts.signals:
         if prof.forbid_two_state and tw in ("bit", "byte", "shortint", "int", "longint"):
             bad("P21", f"two-state type `{tw}` for `{name}`: use logic", ln)
-        if prof.state_prefix and tw not in ("typedef",):
+        if prof.state_prefix and tw not in ("typedef",) and (name, ln) not in facts.sub_locals:
             want = "reg_" if name in facts.flop_targets else "w_"
             if not name.startswith(want):
                 # an enum / struct typed state signal also follows the prefix: only genvar-like helpers are exempt
