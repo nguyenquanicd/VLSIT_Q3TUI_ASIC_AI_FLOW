@@ -126,8 +126,9 @@ again; the same test at most `pipeline.escalate_after_repeats` times, then a war
 ## Verification rules (`flows/dv/rules/vlsit_verification_rule.md`)
 
 The simulation part of the VLSIT Verification Rule v3 (VER-26 to VER-35; the formal rules are not part of this flow), for both kinds of testbench:
-a test plan written for expert review (VER-31, in PLAN_SYSTEM), retests and rounds (VER-26 to VER-29, as the simulate step and the triage loop
-already run them), bug records (VER-32, in the triage verdict), honesty (VER-34, in WRITE_SYSTEM and TRIAGE). The code-coverage report reviewed by
+a test plan written for expert review (VER-31, in PLAN_SYSTEM), retests and rounds (VER-26 to VER-29: after a fix only the test that exposed the bug runs again, the plan goes on,
+and the full regression runs once the plan is done; the simulate step and the triage loop meet the sign-off part today, but every round
+still runs every selected test — the rule file's "In Q3TUI" line says what is missing), bug records (VER-32, in the triage verdict), honesty (VER-34, in WRITE_SYSTEM and TRIAGE). The code-coverage report reviewed by
 an engineer (VER-35) is not implemented: the `run` role has no coverage capability, so coverage is reported as not measured, never as met.
 
 ## A failing test is judged (`flows/dv/triage.py`)

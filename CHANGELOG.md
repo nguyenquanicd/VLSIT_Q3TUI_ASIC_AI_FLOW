@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- CI: `.github/workflows/tests.yml` runs the test suite on Linux for pull requests and pushes to main; it fails only on a failure
+  not listed in `tests/known_failures.txt` (`scripts/ci_check_failures.py`).
+- Verification rules: VER-26..29 written in full (retest only the failing test, go on with the plan, one full regression when the plan
+  is done, never a regression after each fix); the "In Q3TUI" line and docs/spec/dv-flow.md now say the simulate step still runs
+  every selected test in each round.
 - RTL quality without a flow change (docs/guides/rtl-quality.md): `scripts/quality_gate.py` (Q3TUI's rule checker, Verilator
   lint, Yosys + slang loops / drivers / cells; KPIs in reports/quality_gate.json and `/change rtl` lines to paste), the project
   quality-rule template `docs/templates/rtl_rules.md` (QLT-01..10, copied to `config/rtl_rules.md`) and the gate template

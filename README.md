@@ -209,6 +209,8 @@ uv run pytest
 
 The tests need no live LLM and no EDA tools; tests of real tools are skipped when the tool is absent. / Bộ test không cần LLM thật hay công cụ EDA; test dùng công cụ thật được bỏ qua khi máy không có công cụ đó.
 
+CI (`.github/workflows/tests.yml`) runs the suite on Linux for every pull request and push to `main`. Some tests failed before the CI existed; they are listed in `tests/known_failures.txt`, and the job fails only on a failure that is not listed (`scripts/ci_check_failures.py`). When a listed test passes again, remove its line. / CI chạy bộ test trên Linux cho mỗi pull request và mỗi lần push lên `main`. Các test đã fail từ trước khi có CI được liệt kê trong `tests/known_failures.txt`; job chỉ fail khi có test fail mới ngoài danh sách. Khi một test trong danh sách pass trở lại, xóa dòng của nó.
+
 ## Repository layout / Cấu trúc repository
 
 | Path / Đường dẫn | Contents / Nội dung |

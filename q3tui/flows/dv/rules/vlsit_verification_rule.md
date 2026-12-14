@@ -14,13 +14,21 @@
 
 ## 2. Bug fixes, retests and regression rounds
 
-- **VER-26** After a fix (RTL, test, testbench, program or data), only the test(s) that exposed the bug run again, same configuration, to show the
-  failure is gone. If the retest still fails, the bug stays open.
-- **VER-27** A pass from before a fix that touched a file the test uses is stale, not sign-off evidence.
-- **VER-28 / VER-29** Sign-off evidence comes from the last complete round of all selected tests, started after the last fix and passing
-  completely. Earlier per-test runs and retests are history.
-  *In Q3TUI:* the `simulate` step and the triage fix loop (`triage.py`, `plain/simulate.py`) run in rounds and read every status from the log;
-  a test sent back after its fix runs in the next round.
+- **VER-26** After a bug is fixed (in the RTL, the test, the testbench, the program or the data), rerun only the test(s) that exposed the bug,
+  with the same seed and configuration, to show that the failure is gone. Do not run the regression after a fix. Record the bug, the failing
+  run, the fix, the retest run and its result. If the retest still fails, the bug stays open.
+- **VER-27** After a retest passes, continue with the plan: write and run the next planned tests in plan order. Tests that passed before a fix
+  are not rerun at that point; their earlier PASS is `stale` when the fix touched a file they use. A stale PASS is not sign-off evidence.
+- **VER-28** Run the full regression, meaning every selected test of the plan, once, only after every selected test has been written and run
+  at least once and every known bug has a passing retest. The regression has a round number and its own runs.
+- **VER-29** When the regression finds a failure, analyze it (VER-32), fix it, retest only the failing test (VER-26), and let the other tests
+  of the round run to the end; finish any plan work left, then run the full regression again as the next round. Never start a full regression
+  after each fix. Sign-off evidence comes only from the last full regression round, which starts after the last fix and passes completely.
+  Earlier per-test runs and retests are history, not sign-off evidence.
+  *In Q3TUI:* partly. The `simulate` step and the triage fix loop (`triage.py`, `plain/simulate.py`) run in rounds and read every status from
+  the log, and the tests that failed before run first in the next round. But every round runs every selected test again, so after each fix
+  the whole selection runs (VER-26 to VER-28 are not met for the test selection), and a test that fails again after its fix stops the
+  other tests of the round (VER-29). Sign-off from the last complete round after the last fix is met: every round is complete.
 
 ## 3. Bug records
 
