@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Tests: the tool reports of `tests/data/` that were never committed are back (`tests/data/README.md`): nextpnr / Yosys logs
+  recorded from a small design, and Design Compiler, Formality, Vivado, Quartus and VC Static reports written by hand in the tools'
+  formats. All tests pass; `tests/known_failures.txt` is empty.
 - Rule checker: a variable declared in a function or task is a local, not a module signal: no `w_` / `reg_` prefix asked for it
   (N-SIG); the two-state and length checks still apply.
 - `scripts/kpi_report.py`: the KPI table of projects (tokens, cost, time, quality-gate findings, tests, triage) with the change against a

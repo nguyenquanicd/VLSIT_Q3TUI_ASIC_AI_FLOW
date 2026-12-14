@@ -1,0 +1,99 @@
+Note: hand-written in the format of DC report_qor (Q3TUI tests); not a recorded run.
+****************************************
+Report : qor
+Design : vlsi_axi_top
+Version: V-2023.12-SP3
+Date   : Tue Jun 10 14:05:31 2025
+****************************************
+
+
+
+  Timing Path Group '**async_default**'
+  -----------------------------------
+  Levels of Logic:               2.00
+  Critical Path Length:          0.71
+  Critical Path Slack:           2.42
+  Critical Path Clk Period:      3.33
+  Total Negative Slack:          0.00
+  No. of Violating Paths:        0.00
+  Worst Hold Violation:          0.00
+  Total Hold Violation:          0.00
+  No. of Hold Violations:        0.00
+  -----------------------------------
+
+
+  Timing Path Group 'i_clk'
+  -----------------------------------
+  Levels of Logic:              12.00
+  Critical Path Length:          3.59
+  Critical Path Slack:          -0.61
+  Critical Path Clk Period:      3.33
+  Total Negative Slack:       -325.55
+  No. of Violating Paths:     1040.00
+  Worst Hold Violation:          0.00
+  Total Hold Violation:          0.00
+  No. of Hold Violations:        0.00
+  -----------------------------------
+
+
+  Cell Count
+  -----------------------------------
+  Hierarchical Cell Count:          0
+  Hierarchical Port Count:          0
+  Leaf Cell Count:               7067
+  Buf/Inv Cell Count:             913
+  Buf Cell Count:                 102
+  Inv Cell Count:                 811
+  CT Buf/Inv Cell Count:            0
+  Combinational Cell Count:      5380
+  Sequential Cell Count:         1687
+  Macro Count:                      0
+  -----------------------------------
+
+
+  Area
+  -----------------------------------
+  Combinational Area:   101938.501121
+  Noncombinational Area:
+                        126687.191132
+  Buf/Inv Area:          12086.774372
+  Total Buffer Area:          1764.28
+  Total Inverter Area:       10322.50
+  Macro/Black Box Area:      0.000000
+  Net Area:                  0.000000
+  -----------------------------------
+  Cell Area:            228625.692253
+  Design Area:          228625.692253
+
+
+  Design Rules
+  -----------------------------------
+  Total Number of Nets:         12384
+  Nets With Violations:             0
+  Max Trans Violations:             0
+  Max Cap Violations:               0
+  -----------------------------------
+
+
+  Hostname: eda-host
+
+  Compile CPU Statistics
+  -----------------------------------------
+  Resource Sharing:                    6.14
+  Logic Optimization:                 41.87
+  Mapping Optimization:              187.32
+  -----------------------------------------
+  Overall Compile Time:              268.95
+  Overall Compile Wall Clock Time:   271.40
+
+  --------------------------------------------------------------------
+
+  Design  WNS: 0.61  TNS: 325.55  Number of Violating Paths: 1040
+
+
+  Design (Hold)  WNS: 0.00  TNS: 0.00  Number of Violating Paths: 0
+
+  --------------------------------------------------------------------
+
+
+1

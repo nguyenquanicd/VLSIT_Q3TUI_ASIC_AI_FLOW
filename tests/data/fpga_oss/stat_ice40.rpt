@@ -1,0 +1,19 @@
+Note: recorded with Yosys 0.71+243 (oss-cad-suite 20261213) from tests/data/fpga_oss/design.v (Q3TUI tests).
+
+3. Printing statistics.
+
+=== m_ice ===
+
+        +----------Local Count, excluding submodules.
+        | 
+       68 wires
+      130 wire bits
+       68 public wires
+      130 public wire bits
+        4 ports
+       35 port bits
+       95 cells
+       30   SB_CARRY
+       32   SB_DFFESR
+       33   SB_LUT4
+
