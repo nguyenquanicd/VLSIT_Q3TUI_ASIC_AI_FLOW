@@ -1,0 +1,13 @@
+{
+  "_comment": "Tool roles with open-source tools from oss-cad-suite (Verilator 5, Yosys with the slang plugin; docs/spec/flows.md). Put oss-cad-suite on PATH first (source <oss-cad-suite>/environment). The `syntax` role is pyslang, built in. No `synth` role: the rtl flow's synthesis script is Design Compiler Tcl (the fpga flow has its own Yosys role, fpga_yosys). No `wave` role: Verilator cannot add a waveform dump to a compiled testbench at run time, so the dv triage's sim_probe is not available with this set.",
+  "modules": [],
+  "timeout_s": 900,
+  "roles": {
+    "lint": {"cmd": "verilator --lint-only -Wall --timing --top-module {top} -f {filelist}", "parse": "verilator",
+             "description": "RTL lint with Verilator (-Wall); the flow requires 0 warnings"},
+    "sim":  {"cmd": "verilator --binary --timing --assert -Wno-fatal -Wno-lint -Wno-style --timescale 1ns/1ps -j 0 --top-module {top} -f {filelist} -Mdir {workdir}/obj_dir -o simv",
+             "parse": "verilator", "supports": ["sva"],
+             "description": "compile RTL + SVA + testbench into {workdir}/obj_dir/simv with Verilator (--binary --timing); Verilator supports a subset of concurrent SVA"},
+    "run":  {"cmd": "{workdir}/obj_dir/simv +TC={tc}", "parse": "verilator", "description": "run one test case"}
+  }
+}

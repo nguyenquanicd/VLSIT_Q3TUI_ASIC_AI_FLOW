@@ -161,7 +161,18 @@ def test_tools_init_writes_a_preset_and_check_says_what_is_missing(tmp_path):
     assert set(roles) >= {"lint", "synth", "sim", "run"} and roles["sim"]["supports"] == ["sva"]
     assert CliRunner().invoke(main, ["-C", str(tmp_path), "tools", "init"]).exit_code != 0  # never overwrites silently
     assert CliRunner().invoke(main, ["-C", str(tmp_path), "tools", "init", "--force"]).exit_code == 0
-    assert T.presets() == ["synopsys"]
+    assert T.presets() == ["oss", "synopsys"]
+
+
+def test_oss_preset_runs_the_plain_testbench_with_verilator():
+    """The `oss` preset (oss-cad-suite): Verilator lint / sim / run; the flows' other roles still come from presets/flows."""
+    data = T.preset_data("oss")
+    roles = data["roles"]
+    assert roles["lint"]["parse"] == roles["sim"]["parse"] == roles["run"]["parse"] == "verilator"
+    assert "--lint-only" in roles["lint"]["cmd"] and "--binary" in roles["sim"]["cmd"] and "--timing" in roles["sim"]["cmd"]
+    assert "-o simv" in roles["sim"]["cmd"] and roles["run"]["cmd"].startswith("{workdir}/obj_dir/simv") and "+TC={tc}" in roles["run"]["cmd"]
+    assert "synth" not in roles and "wave" not in roles  # (no DC script runner, no run-time dump in Verilator: not claimed)
+    assert data["modules"] == [] and {"fpga_yosys", "cdc", "sim_uvm"} <= set(roles)
 
 
 def test_with_no_tools_file_nothing_is_configured_and_init_writes_every_flow_role(tmp_path):

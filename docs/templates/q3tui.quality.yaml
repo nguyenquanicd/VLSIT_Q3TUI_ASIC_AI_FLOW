@@ -1,0 +1,8 @@
+# Review gates for RTL quality (docs/guides/rtl-quality.md, "Keep the reviews that find bugs"): merge into the project's q3tui.yaml.
+# Only settings, no flow change. Your time goes to the two reviews that decide the quality of the RTL and of its verification;
+# the other gates keep the flow file's modes.
+pipeline:
+  gate_modes:
+    parse: human      # the requirements (REQ-NNN) the RTL and the tests are built from: a wrong or missing REQ is a bug in both
+    testplan: human   # the test plan (VER-31): a test that does not target a defect finds none
+  # Do not set auto_approve / auto_answer (or run with --yes) for a quality run: they approve these gates too.

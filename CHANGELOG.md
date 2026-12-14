@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- RTL quality without a flow change (docs/guides/rtl-quality.md): `scripts/quality_gate.py` (Q3TUI's rule checker, Verilator
+  lint, Yosys + slang loops / drivers / cells; KPIs in reports/quality_gate.json and `/change rtl` lines to paste), the project
+  quality-rule template `docs/templates/rtl_rules.md` (QLT-01..10, copied to `config/rtl_rules.md`) and the gate template
+  `docs/templates/q3tui.quality.yaml` (parse and testplan reviewed by you).
+- Tools: preset `oss` (`q3tui tools init --preset oss`): Verilator 5 for `lint`, `sim` (`--binary --timing`) and `run`, from oss-cad-suite;
+  no `synth` or `wave` role.
 - RTL rules: COM-13 / P37 (R12 in the project rule file): a signal of one `always_ff` / `always_comb` is assigned by one `if` / `else if`
   chain or one `case`, never by several independent statements; checked by code (`flows/rtl/lib/single_assign.py`) in both profiles.
 - RTL rules: `rtl_rule_default.md` updated to the VLSIT RTL Design Rule of the companion skills (v3: SCP-03, NAM-09/10, TYP-06/07, ENM-06,

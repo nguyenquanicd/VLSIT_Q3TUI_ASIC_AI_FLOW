@@ -56,6 +56,7 @@ Chạy `q3tui` trong thư mục dự án để mở giao diện. Nhấn `r` đ�
 
 - **0.1.0 (Beta)** is the current version. Changes since then are listed under "Unreleased" in the changelog. / 0.1.0 (Beta) là phiên bản hiện tại. Thay đổi sau đó được ghi ở mục "Unreleased" trong changelog. [Changelog](CHANGELOG.md)
 - **User Guide / Hướng dẫn sử dụng** covers installation, flows, gates and review, RTL rules, settings, commands and keys, unattended runs, history and troubleshooting. / Hướng dẫn gồm cài đặt, các flow, cổng duyệt, luật RTL, cấu hình, lệnh và phím, chạy tự động, lịch sử và xử lý lỗi. [User Guide](docs/user_guide.md)
+- **RTL quality guide / Hướng dẫn chất lượng RTL** raises the quality of the generated RTL without changing a flow: a complete spec, project quality rules, reused verified RTL, the quality gate script and the two reviews that matter. / Nâng chất lượng RTL sinh ra mà không sửa flow: spec đầy đủ, rule chất lượng của project, dùng lại RTL đã kiểm chứng, script cổng chất lượng và hai bước duyệt quan trọng. [RTL quality guide](docs/guides/rtl-quality.md)
 - **Design reference / Tài liệu thiết kế** describes the architecture and each flow. / Mô tả kiến trúc và từng flow. [Design reference](docs/spec/README.md) · [Architecture](docs/spec/architecture.md) · [Flows as data](docs/spec/flows.md) · [Configuration](docs/spec/config.md)
 
 ## Platforms and providers / Nền tảng và provider
@@ -219,6 +220,7 @@ The tests need no live LLM and no EDA tools; tests of real tools are skipped whe
 | [q3tui/eda/](q3tui/eda/), [q3tui/hdl/](q3tui/hdl/) | Tool adapters by role; file lists and `pyslang` parsing. / Adapter công cụ theo vai trò; filelist và phân tích bằng `pyslang`. |
 | [q3tui/tui/](q3tui/tui/) | Textual application. / Ứng dụng giao diện Textual. |
 | [tests/](tests/) | Test suite. / Bộ kiểm thử. |
+| [scripts/](scripts/) | Scripts run outside the flows (`quality_gate.py`). / Script chạy ngoài flow (`quality_gate.py`). |
 | [docs/](docs/) | User guide and design documents. / Hướng dẫn sử dụng và tài liệu thiết kế. |
 | [examples/](examples/) | Example projects. / Dự án mẫu. |
 | [CLAUDE.md](CLAUDE.md) | Code layout and conventions. / Cấu trúc mã và quy ước. |

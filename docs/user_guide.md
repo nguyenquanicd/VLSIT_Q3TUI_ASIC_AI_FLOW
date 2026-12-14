@@ -296,6 +296,9 @@ decide whether it followed them.
   exception — `casex`, `defparam`, `inout` outside a pad wrapper, signed types/literals, two-state types,
   `` `define ``/`` `undef ``, and more. Anything not mechanically checkable (e.g. the abbreviation table,
   combinational-loop freedom) stays guidance the LLM follows from the rule text.
+- **Raise the quality without changing the flow:** [docs/guides/rtl-quality.md](guides/rtl-quality.md) — a complete spec, the
+  project's quality rules (`config/rtl_rules.md` from [docs/templates/rtl_rules.md](templates/rtl_rules.md)), reused verified RTL,
+  the quality gate `scripts/quality_gate.py` on the result, and the two human reviews that matter (parse, testplan).
 
 ## 6. Settings
 
