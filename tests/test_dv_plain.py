@@ -1358,6 +1358,8 @@ def test_a_test_that_passed_is_not_run_again_while_nothing_its_run_depends_on_ch
         return {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log")}
 
     assert again() == set()                                                  # nothing changed: no test runs
+    (tmp_path / "src/tb/run.sh").write_text("# rewritten by tb for a new test\n")   # (the script for you lists the tests: no test runs for it)
+    assert again() == set()
     ev = {e["name"]: e for e in json.loads((tmp_path / "schemas" / "dv_evidence.json").read_text())["entries"]}
     assert all(ev[t]["status"] == "PASS" and ev[t]["kept"] and ev[t]["log"].endswith(f"run_{t}.log") for t in ("TC-001", "TC-002"))
     assert "| TC-002 | `b_reg` | REQ-002 | PASS | kept:" in (tmp_path / "reports" / "dv_test_results.md").read_text()

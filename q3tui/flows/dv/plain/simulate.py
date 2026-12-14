@@ -114,7 +114,10 @@ def _run_args(given: tuple[list[str], Path | None] | None) -> list[str]:
 
 
 RUN_KEYS = ("files", "external", "plusargs", "plusargs_file")  # (the fields of a test's manifest entry its run depends on)
-LISTS = ("tb_tests.svh", "tb_run.svh")  # (gen.write_framework: the lists of the selected tests — a new test changes them, not what another test runs)
+# the files tb writes that list the selected tests — a new test changes them, not what another test runs: tb_tests.svh / tb_run.svh
+# (gen.write_framework) and run.sh (the shell script for you, one line per test; simulate runs through the tool roles — rv32iv: each batch
+# rewrote it and every test ran again)
+LISTS = ("tb_tests.svh", "tb_run.svh", "run.sh")
 
 
 def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) -> dict[str, str]:

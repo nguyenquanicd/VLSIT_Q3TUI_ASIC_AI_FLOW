@@ -255,7 +255,7 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   once"; empty = 80 % of the CPU cores); the results, the evidence and the report keep the plan's order.
   **A test that passed is not run again while nothing its run depends on changed** (`tb.rerun_passed: false`, the default; Settings → TB "Re-run
   passed tests"): `plain/simulate.fingerprints` digests, per test, the RTL, the testbench but the tests (src/tb without `tests/` and the generated
-  test lists `tb_tests.svh` / `tb_run.svh`), the programs' sources (src/sw) and the manifest's `prog_dir`, the `compile` and `run` roles, then
+  test lists `tb_tests.svh` / `tb_run.svh` / `run.sh`), the programs' sources (src/sw) and the manifest's `prog_dir`, the `compile` and `run` roles, then
   the test's own file, its manifest entry's `files` / `external` / `plusargs` / `plusargs_file` and the files they name (never prepare's summary,
   notes or statuses: they change with every update of prepare, and every test ran again). A test whose last result is PASS with the
   digest it has now (`passed.fp` in `dv_test_results.json`) keeps its result (`kept`, note "kept: …"), its evidence (its earlier entry again, `kept`),
