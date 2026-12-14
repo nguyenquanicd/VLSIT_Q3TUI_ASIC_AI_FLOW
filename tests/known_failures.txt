@@ -1,5 +1,10 @@
 # Tests that failed on Linux before the CI existed (scripts/ci_check_failures.py; recorded 2026-12-14 on main 4c9a15d).
 # The CI fails only on a failure not listed here. Remove a line when its test passes again.
+#
+# Root cause of every test below: the recorded tool reports the tests read were never committed (tests/data/asic, tests/data/fpga,
+# tests/data/fpga/quartus, tests/data/fpga_oss, tests/data/sanity: Design Compiler, Formality, Vivado, Quartus, nextpnr and VC Static
+# reports and logs). The flow tests fail with them: their fake tools copy those files. They pass again once the original files are
+# added (the *.log ones are no longer ignored under tests/data/).
 tests/test_asic.py::test_a_clock_change_makes_the_synthesis_stale
 tests/test_asic.py::test_a_fast_library_gets_a_tighter_probe
 tests/test_asic.py::test_a_fresh_synthesis_beats_an_estimate_and_a_stale_one_does_not
@@ -18,9 +23,6 @@ tests/test_asic.py::test_the_probe_starts_from_the_technologys_catalog_entry
 tests/test_asic.py::test_the_quick_estimate
 tests/test_asic.py::test_the_sdc_tab_and_the_log_tell_the_asic_fmax
 tests/test_asic.py::test_the_steps_run
-tests/test_eda.py::test_slang_syntax_adapter
-tests/test_eda.py::test_vcs_command
-tests/test_filelist.py::test_example_filelist
 tests/test_fpga.py::test_a_check_that_changes_the_rtl_after_the_targets_are_met_runs_synthesis_again
 tests/test_fpga.py::test_a_gate_in_mode_auto_hands_off_the_rtl_fixes_only
 tests/test_fpga.py::test_a_human_gate_offers_the_handoff_and_the_switch
@@ -50,5 +52,4 @@ tests/test_fpga_quartus.py::test_the_reports_recorded_from_quartus_pro
 tests/test_fpga_templates.py::test_ecp5_runs_through_the_same_steps
 tests/test_fpga_templates.py::test_nextpnr_reports
 tests/test_fpga_templates.py::test_the_template_and_the_part_are_inputs_of_the_synthesis
-tests/test_parse.py::test_example_design
 tests/test_sanity.py::test_the_real_reports_are_read

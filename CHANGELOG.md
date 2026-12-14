@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rule checker: a variable declared in a function or task is a local, not a module signal: no `w_` / `reg_` prefix asked for it
+  (N-SIG); the two-state and length checks still apply.
+- `scripts/kpi_report.py`: the KPI table of projects (tokens, cost, time, quality-gate findings, tests, triage) with the change against a
+  baseline.
+- Tests: the filelist / parse / adapter tests use a fixture in `tests/data/sync_fifo` (the `examples/sync_fifo` they read was never
+  committed); `tests/known_failures.txt` is down to 48, all waiting for the recorded tool reports of `tests/data/`, whose `*.log` files
+  are no longer ignored.
 - CI: `.github/workflows/tests.yml` runs the test suite on Linux for pull requests and pushes to main; it fails only on a failure
   not listed in `tests/known_failures.txt` (`scripts/ci_check_failures.py`).
 - Verification rules: VER-26..29 written in full (retest only the failing test, go on with the plan, one full regression when the plan
