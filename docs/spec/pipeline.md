@@ -195,7 +195,11 @@ step.
 ## Questions and approval
 
 Every step that can ask questions writes the conventional default into its output
-(marked *Assumption:*) and lists the question with that `default_assumption`.
+(marked *Assumption:*) and lists the question with that `default_assumption`. Where the
+spec leaves the point open, the default is what holds whatever the answer — a test avoids, or does
+not check, the unspecified part — never a requirement stricter than the spec (`steps.common.Question`;
+rv32iv: tb's default "a start request at the first edge after reset release must be honoured", where
+the spec leaves the release edges open, kept a test that failed on a correct DUT under `--auto-approve`).
 
 - **Answer**: `q3tui answer ID "..."` (TUI: Questions tab). The answer is an input
   of the step, so the step becomes out of date and is updated on the next run.

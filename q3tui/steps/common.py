@@ -96,7 +96,10 @@ class Question(BaseModel):
     blocking: bool = Field(description="True ONLY if no reasonable default exists — you cannot write a "
                                        "default_assumption a competent engineer would accept. A question with a sound "
                                        "default is NOT blocking: the default is used and the user can still change it")
-    default_assumption: str = Field(description="What was assumed in the meantime (empty if nothing)")
+    default_assumption: str = Field(description=(
+        "What was assumed in the meantime (empty if nothing). Where the spec leaves the point open, assume what holds whatever the answer — "
+        "a test avoids, or does not check, what the spec leaves unspecified; never a requirement stricter than the spec states (an unattended "
+        "run goes on with the default)"))
     kind: Literal["spec_gap", "req_gap", "arch_gap", "dv_gap", "design_choice"] = Field(
         "spec_gap",
         description="Where the answer belongs. " + "; ".join(f"{k}: {v}" for k, v in KIND_HELP.items())
