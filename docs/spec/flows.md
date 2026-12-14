@@ -170,6 +170,8 @@ switches on top. Change a mode: `q3tui gate STEP MODE`, TUI `/gate STEP MODE` (o
 fallback: a role it does not define is *not configured*, and a step that needs it waits (`missing_input`) saying so. `q3tui tools init` writes a
 starting file with the roles of every flow (`q3tui/eda/presets/`): a **suggested reference set**, not a requirement. Q3TUI ships no EDA tool: use the set as
 a reference and adapt it, or source your own tools, for your site.
+Presets: `synopsys` (default: VCS, Design Compiler) and `oss` (`q3tui tools init --preset oss`: Verilator 5 for `lint`, `sim` and `run`, from
+oss-cad-suite on PATH; no `synth` and no `wave` role, so the dv triage's `sim_probe` is not available with it).
 `q3tui tools check` and the Tools tab of the project flow list every role the flows need, found or not (`not configured` when the file lacks it).
 LLM stages that may run a tool get the in-process `mcp__q3tui__tools_available`, which names each role as available or not, and says
 "No tools are available" when none can run.
