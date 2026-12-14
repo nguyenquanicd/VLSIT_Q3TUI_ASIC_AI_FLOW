@@ -12,7 +12,7 @@ from q3tui.core.project import Project
 from q3tui.flows.fpga.lib import oss, templates
 from q3tui.pipeline.engine import Engine, EngineError
 
-DATA = Path(__file__).parent / "data" / "fpga_oss"
+DATA = Path(__file__).parent / "data" / "fpga_oss"  # (yosys and nextpnr runs recorded from design.v there)
 RTL = """module blk (input i_clk, input i_rst_n, input [3:0] i_a, input i_v, output reg [3:0] o_y, output o_r);
   always @(posedge i_clk or negedge i_rst_n) if (!i_rst_n) o_y <= 0; else if (i_v) o_y <= i_a;
   assign o_r = 1'b1;
@@ -98,10 +98,10 @@ def test_the_yosys_script_and_the_nextpnr_arguments(tmp_path):
 def test_nextpnr_reports():
     log = (DATA / "pnr_ecp5.log").read_text()
     u = oss.parse_utilization(log, (DATA / "stat_ecp5.rpt").read_text(), templates.get("ecp5"))
-    assert u["lut"] == {"used": 8290, "available": 83640, "pct": 9.91} and u["ff"]["used"] == 1705 and u["dsp"]["used"] == 4 and u["bram_tile"]["used"] == 0
-    assert oss.fmax_lines(log) == [("i_clk_core", 62.72, False, 300.0)]  # the last analysis (after routing) wins
+    assert u["lut"] == {"used": 95, "available": 83640, "pct": 0.11} and u["ff"]["used"] == 40 and u["dsp"]["used"] == 4 and u["bram_tile"]["used"] == 0
+    assert oss.fmax_lines(log) == [("i_clk_core", 52.77, False, 300.0)]  # the last analysis (after routing) wins
     t = oss.parse_timing(oss.timing_report(log))
-    assert t["fmax_mhz"] == 62.72 and t["met"] is False and t["wns_ns"] == pytest.approx(1000 / 300 - 1000 / 62.72, abs=1e-3)
+    assert t["fmax_mhz"] == 52.77 and t["met"] is False and t["wns_ns"] == pytest.approx(1000 / 300 - 1000 / 52.77, abs=1e-3)
     assert t["clocks"]["i_clk_core"]["target_mhz"] == 300.0
     paths = oss.critical_path_text(log)
     assert paths.startswith("Critical path report for clock 'i_clk_core'") and "Max frequency" not in paths
@@ -130,8 +130,8 @@ async def test_ecp5_runs_through_the_same_steps(proj):
     args = (proj.state_dir / "fpga" / "fpga_synth" / "args.txt").read_text()
     assert args.startswith("--85k --package CABGA381 --speed 6 --out-of-context") and "--freq 300" in args  # the spec's 300 MHz
     ppa = json.loads((proj.schemas_dir / "ppa_report.json").read_text())
-    assert ppa["template"] == "ecp5" and ppa["utilization"]["lut"]["used"] == 8290 and ppa["timing"]["fmax_mhz"] == 62.72
-    assert ppa["timing"]["wns_ns"] == pytest.approx(1000 / 300 - 1000 / 62.72, abs=1e-3) and ppa["verdict"]["timing"] == "fail" and ppa["verdict"]["overall"] == "fail"
+    assert ppa["template"] == "ecp5" and ppa["utilization"]["lut"]["used"] == 95 and ppa["timing"]["fmax_mhz"] == 52.77
+    assert ppa["timing"]["wns_ns"] == pytest.approx(1000 / 300 - 1000 / 52.77, abs=1e-3) and ppa["verdict"]["timing"] == "fail" and ppa["verdict"]["overall"] == "fail"
     assert ppa["verdict"]["hold"] == "n/a" and ppa["unconstrained"] == {} and ppa["critical_path"]["source"].startswith("u_vlsi_fifo_0")
 
 

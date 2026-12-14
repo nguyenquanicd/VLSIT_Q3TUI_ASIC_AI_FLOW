@@ -1,0 +1,336 @@
+Note: recorded with nextpnr-0.11.1-164 (oss-cad-suite 20261213) from tests/data/fpga_oss/design.v (Q3TUI tests); file paths shortened.
+
+
+Info: Logic utilisation before packing:
+Info:     Total LUT4s:        79/83640     0%
+Info:         logic LUTs:      5/83640     0%
+Info:         carry LUTs:     74/83640     0%
+Info:           RAM LUTs:      0/10455     0%
+Info:          RAMW LUTs:      0/20910     0%
+
+Info:      Total DFFs:        40/83640     0%
+
+Info: Packing IOs..
+Info: Packing constants..
+Info: Packing carries...
+Info: Packing LUTs...
+Info: Packing LUT5-7s...
+Info: Packing FFs...
+Info:     22 FFs paired with LUTs.
+Info: Generating derived timing constraints...
+Info: Promoting globals...
+Info: Checksum: 0xac853b21
+
+Info: Device utilisation:
+Info: 	          TRELLIS_IO:       0/    205     0%
+Info: 	                DCCA:       0/     56     0%
+Info: 	              DP16KD:       0/    208     0%
+Info: 	          MULT18X18D:       4/    156     2%
+Info: 	              ALU54B:       0/     78     0%
+Info: 	             EHXPLLL:       0/      4     0%
+Info: 	             EXTREFB:       0/      2     0%
+Info: 	           PCSCLKDIV:       0/      2     0%
+Info: 	             IOLOGIC:       0/    224     0%
+Info: 	            SIOLOGIC:       0/    141     0%
+Info: 	                 GSR:       0/      1     0%
+Info: 	               JTAGG:       0/      1     0%
+Info: 	                OSCG:       0/      1     0%
+Info: 	               SEDGA:       0/      1     0%
+Info: 	                 DTR:       0/      1     0%
+Info: 	             USRMCLK:       0/      1     0%
+Info: 	             CLKDIVF:       0/      4     0%
+Info: 	           ECLKSYNCB:       0/     10     0%
+Info: 	             DLLDELD:       0/      8     0%
+Info: 	              DDRDLL:       0/      4     0%
+Info: 	             DQSBUFM:       0/     14     0%
+Info: 	     TRELLIS_ECLKBUF:       0/      8     0%
+Info: 	        ECLKBRIDGECS:       0/      2     0%
+Info: 	                DCSC:       0/      2     0%
+Info: 	                 GND:       1/      1   100%
+Info: 	          TRELLIS_FF:      40/  83640     0%
+Info: 	                 VCC:       1/      1   100%
+Info: 	        TRELLIS_COMB:      95/  83640     0%
+Info: 	        TRELLIS_RAMW:       0/  10455     0%
+
+Info: Placed 2 cells based on constraints.
+Info: Creating initial analytic placement for 31 cells, random placement wirelen = 15187.
+Info:     at initial placer iter 0, wirelen = 67
+Info:     at initial placer iter 1, wirelen = 99
+Info:     at initial placer iter 2, wirelen = 66
+Info:     at initial placer iter 3, wirelen = 99
+Info: Running main analytical placer, max placement attempts per cell = 10000.
+Info:     at iteration #1, type ALL: wirelen solved = 66, spread = 1558, legal = 2134; time = 0.01s
+Info:     at iteration #2, type ALL: wirelen solved = 104, spread = 1101, legal = 2426; time = 0.00s
+Info:     at iteration #3, type ALL: wirelen solved = 80, spread = 1087, legal = 1753; time = 0.00s
+Info:     at iteration #4, type ALL: wirelen solved = 67, spread = 1131, legal = 2443; time = 0.00s
+Info:     at iteration #5, type ALL: wirelen solved = 80, spread = 929, legal = 2702; time = 0.00s
+Info:     at iteration #6, type ALL: wirelen solved = 86, spread = 1334, legal = 2127; time = 0.00s
+Info:     at iteration #7, type ALL: wirelen solved = 66, spread = 1056, legal = 1651; time = 0.00s
+Info:     at iteration #8, type ALL: wirelen solved = 68, spread = 1130, legal = 1975; time = 0.00s
+Info:     at iteration #9, type ALL: wirelen solved = 114, spread = 1150, legal = 2339; time = 0.00s
+Info:     at iteration #10, type ALL: wirelen solved = 66, spread = 1019, legal = 1921; time = 0.00s
+Info:     at iteration #11, type ALL: wirelen solved = 83, spread = 1209, legal = 2689; time = 0.00s
+Info:     at iteration #12, type ALL: wirelen solved = 95, spread = 1184, legal = 2698; time = 0.00s
+Info: HeAP Placer Time: 0.09s
+Info:   of which solving equations: 0.01s
+Info:   of which spreading cells: 0.01s
+Info:   of which strict legalisation: 0.00s
+
+Info: Running simulated annealing placer for refinement.
+Info:   at iteration #1: temp = 0.000000, timing cost = 186, wirelen = 1651
+Info:   at iteration #5: temp = 0.000000, timing cost = 111, wirelen = 623
+Info:   at iteration #10: temp = 0.000000, timing cost = 110, wirelen = 615
+Info:   at iteration #15: temp = 0.000000, timing cost = 110, wirelen = 602
+Info:   at iteration #19: temp = 0.000000, timing cost = 110, wirelen = 602 
+Info: SA placement time 0.04s
+
+Info: Max frequency for clock 'i_clk_core': 57.07 MHz (FAIL at 300.00 MHz)
+
+Info: Slack histogram:
+Info:  legend: times are in ps
+Info:          * represents 1 endpoint(s)
+Info:          + represents [1,1) endpoint(s)
+Info: [-14190, -13351) |**************** 
+Info: [-13351, -12512) |* 
+Info: [-12512, -11673) |* 
+Info: [-11673, -10834) | 
+Info: [-10834,  -9995) |****************** 
+Info: [ -9995,  -9156) | 
+Info: [ -9156,  -8317) | 
+Info: [ -8317,  -7478) | 
+Info: [ -7478,  -6639) | 
+Info: [ -6639,  -5800) | 
+Info: [ -5800,  -4961) | 
+Info: [ -4961,  -4122) | 
+Info: [ -4122,  -3283) | 
+Info: [ -3283,  -2444) | 
+Info: [ -2444,  -1605) | 
+Info: [ -1605,   -766) | 
+Info: [  -766,     73) | 
+Info: [    73,    912) | 
+Info: [   912,   1751) | 
+Info: [  1751,   2590) |**** 
+Info: Checksum: 0x28adc03d
+Info: Routing globals...
+
+Info: Routing..
+Info: Setting up routing queue.
+Info: Routing 376 arcs.
+Info:            |   (re-)routed arcs  |   delta    | remaining|       time spent     |
+Info:    IterCnt |  w/ripup   wo/ripup |  w/r  wo/r |      arcs| batch(sec) total(sec)|
+Info:        916 |      512        359 |  512   359 |         0|       0.87       0.87|
+Info: Routing complete.
+Info: Router1 time 0.87s
+Info: Checksum: 0x0f33acf8
+
+Info: Critical path report for clock 'i_clk_core' (posedge -> posedge):
+Info:       type curr  total name
+Info:   clk-to-q  0.52  0.52 Source u_vlsi_fifo_0.reg_wr_ptr_TRELLIS_FF_Q.Q
+Info:    routing  1.09  1.61 Net u_vlsi_fifo_0.reg_wr_ptr[0] (45,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.B
+Info:                          Defined in:
+Info:                               design.v:3.14-3.24
+Info:      logic  0.45  2.06 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.FCO
+Info:    routing  0.00  2.06 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_FCI_INT (43,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCI
+Info:      logic  0.00  2.06 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCO
+Info:    routing  0.00  2.06 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN (43,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.13 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.FCO
+Info:    routing  0.00  2.13 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_FCI_INT (43,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCI
+Info:      logic  0.00  2.13 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCO
+Info:    routing  0.00  2.13 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT_CIN (43,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.20 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB0.FCO
+Info:    routing  0.00  2.20 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_FCI_INT (43,8) -> (43,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCI
+Info:      logic  0.00  2.20 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN_CCU2C_COUT$CCU2_COMB1.FCO
+Info:    routing  0.00  2.20 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT_CIN (43,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.27 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT$CCU2_COMB0.FCO
+Info:    routing  0.00  2.27 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT$CCU2_FCI_INT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT$CCU2_COMB1.FCI
+Info:      logic  0.00  2.27 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN_CCU2C_COUT$CCU2_COMB1.FCO
+Info:    routing  0.00  2.27 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_CIN (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.34 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  2.34 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1$CCU2_FCI_INT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  2.34 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  2.34 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.41 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN$CCU2_COMB0.FCO
+Info:    routing  0.00  2.41 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN$CCU2_FCI_INT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN$CCU2_COMB1.FCI
+Info:      logic  0.00  2.41 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN$CCU2_COMB1.FCO
+Info:    routing  0.00  2.41 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:7.19-7.90
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  2.48 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN$CCU2_COMB0.FCO
+Info:    routing  0.00  2.48 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN$CCU2_FCI_INT (44,8) -> (44,8)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN$CCU2_COMB1.FCI
+Info:      logic  0.40  2.89 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN$CCU2_COMB1.F
+Info:    routing  1.25  4.14 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_A9_CCU2C_S1_COUT_CCU2C_CIN_COUT_CCU2C_CIN_S1 (44,8) -> (44,10)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27.A13
+Info:      logic  3.93  8.06 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27.P0
+Info:    routing  1.44  9.51 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1_B1_MULT18X18D_P17_A9_MULT18X18D_P27_P0 (44,10) -> (49,10)
+Info:                          Sink o_q_TRELLIS_FF_Q_17_DI_MULT18X18D_P17.A0
+Info:      logic  3.93  13.43 Source o_q_TRELLIS_FF_Q_17_DI_MULT18X18D_P17.P19
+Info:    routing  1.80  15.23 Net o_q_TRELLIS_FF_Q_17_DI_MULT18X18D_P17_P19 (49,10) -> (44,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_19_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB1.B
+Info:      logic  0.45  15.68 Source o_q_TRELLIS_FF_Q_19_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  15.68 Net o_q_TRELLIS_FF_Q_19_DI_CCU2C_S1_A1_CCU2C_S1_COUT (44,11) -> (44,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  15.75 Source o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  15.75 Net o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_FCI_INT (44,11) -> (44,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  15.75 Source o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  15.75 Net o_q_TRELLIS_FF_Q_20_DI_CCU2C_S0_A1_CCU2C_S1_COUT (44,11) -> (44,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  15.82 Source o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  15.82 Net o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_FCI_INT (44,11) -> (44,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  15.82 Source o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  15.82 Net o_q_TRELLIS_FF_Q_22_DI_CCU2C_S0_A1_CCU2C_S1_COUT (44,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  15.89 Source o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  15.89 Net o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_FCI_INT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  15.89 Source o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  15.89 Net o_q_TRELLIS_FF_Q_24_DI_CCU2C_S0_A1_CCU2C_S1_COUT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  15.96 Source o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  15.96 Net o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_FCI_INT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  15.96 Source o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  15.96 Net o_q_TRELLIS_FF_Q_26_DI_CCU2C_S0_A1_CCU2C_S1_COUT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  16.03 Source o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  16.03 Net o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_FCI_INT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.00  16.03 Source o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  16.03 Net o_q_TRELLIS_FF_Q_28_DI_CCU2C_S0_A1_CCU2C_S1_COUT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:150.7-154.6
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:232.32-232.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  16.10 Source o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  16.10 Net o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_FCI_INT (45,11) -> (45,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.40  16.51 Source o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1_CCU2C_S1$CCU2_COMB1.F
+Info:    routing  1.32  17.83 Net o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_A1 (45,11) -> (42,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1$CCU2_COMB1.A
+Info:      logic  0.45  18.28 Source o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1$CCU2_COMB1.FCO
+Info:    routing  0.00  18.28 Net o_q_TRELLIS_FF_Q_31_DI_CCU2C_S1_COUT (42,11) -> (43,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:175.32-175.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  18.35 Source o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0$CCU2_COMB0.FCO
+Info:    routing  0.00  18.35 Net o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0$CCU2_FCI_INT (43,11) -> (43,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0$CCU2_COMB1.FCI
+Info:      logic  0.00  18.35 Source o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0$CCU2_COMB1.FCO
+Info:    routing  0.00  18.35 Net o_q_TRELLIS_FF_Q_32_DI_CCU2C_S0_COUT (43,11) -> (43,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1$CCU2_COMB0.FCI
+Info:                          Defined in:
+Info:                               design.v:8.41-8.62
+Info:                               oss-cad-suite/share/yosys/mul2dsp.v:175.32-175.125
+Info:                               oss-cad-suite/share/yosys/lattice/arith_map_ccu2c.v:74.7-80.4
+Info:                               oss-cad-suite/share/yosys/lattice/ccu2c_sim.vh:9.9-9.13
+Info:      logic  0.07  18.42 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1$CCU2_COMB0.FCO
+Info:    routing  0.00  18.42 Net o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1$CCU2_FCI_INT (43,11) -> (43,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1$CCU2_COMB1.FCI
+Info:      logic  0.40  18.82 Source o_q_TRELLIS_FF_Q_34_DI_CCU2C_S1$CCU2_COMB1.F
+Info:    routing  0.13  18.95 Net o_q_TRELLIS_FF_Q_34_DI (43,11) -> (43,11)
+Info:                          Sink o_q_TRELLIS_FF_Q_34.DI
+Info:      setup  0.00  18.95 Source o_q_TRELLIS_FF_Q_34.DI
+Info: 11.92 ns logic, 7.03 ns routing
+
+Warning: Max frequency for clock 'i_clk_core': 52.77 MHz (FAIL at 300.00 MHz)
+
+Info: Slack histogram:
+Info:  legend: times are in ps
+Info:          * represents 1 endpoint(s)
+Info:          + represents [1,1) endpoint(s)
+Info: [-15618, -14736) |*************** 
+Info: [-14736, -13854) |* 
+Info: [-13854, -12972) |** 
+Info: [-12972, -12090) | 
+Info: [-12090, -11208) |* 
+Info: [-11208, -10326) |***************** 
+Info: [-10326,  -9444) | 
+Info: [ -9444,  -8562) | 
+Info: [ -8562,  -7680) | 
+Info: [ -7680,  -6798) | 
+Info: [ -6798,  -5916) | 
+Info: [ -5916,  -5034) | 
+Info: [ -5034,  -4152) | 
+Info: [ -4152,  -3270) | 
+Info: [ -3270,  -2388) | 
+Info: [ -2388,  -1506) | 
+Info: [ -1506,   -624) | 
+Info: [  -624,    258) | 
+Info: [   258,   1140) | 
+Info: [  1140,   2022) |**** 
+1 warning, 0 errors
+
+Info: Program finished normally.

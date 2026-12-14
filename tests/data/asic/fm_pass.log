@@ -1,0 +1,188 @@
+Note: hand-written in the format of a Formality fm_shell log (Q3TUI tests); not a recorded run.
+
+                                 Formality (R)
+
+                Version V-2023.12-SP3 for linux64 - Feb 26, 2024
+
+                    Copyright (c) 1988 - 2024 Synopsys, Inc.
+   This software and the associated documentation are proprietary to Synopsys,
+ Inc. This software may only be used in accordance with the terms and conditions
+ of a written license agreement with Synopsys, Inc. All other use, reproduction,
+            or distribution of this software is strictly prohibited.
+
+  ** Highlights of Formality V-2023.12-SP3 **
+   - New alternate verification strategies for resolving inconclusive verifications
+   - Performance improvements for SVF processing
+
+   * Please refer to the Formality Release Notes for details and additional enhancements
+
+Build: 8321956
+Hostname: eda-host (RHEL64)
+Current time: Tue Jun 10 14:05:31 2025
+
+Loading db file '/eda/synopsys/fm/V-2023.12-SP3/libraries/syn/gtech.db'
+fm_shell (setup)> source /work/asic/lec.tcl
+set_app_var sh_continue_on_error false
+false
+set_svf "/work/asic/vlsi_axi_top.svf"
+SVF set to '/work/asic/vlsi_axi_top.svf'.
+1
+read_db -container r [list "/opt/pdk/GF180/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0/build/synopsys/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.db"]
+Loading db file '/opt/pdk/GF180/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0/build/synopsys/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.db'
+Created container 'r'
+Current container set to 'r'
+1
+read_sverilog -container r -libname WORK { "/proj/src/rtl/vlsi_axfsm.sv" "/proj/src/rtl/vlsi_buf.sv" "/proj/src/rtl/vlsi_axi_top.sv" }
+No target library specified, default is WORK
+Initializing DesignWare ...
+Initialization Complete
+Loading verilog file '/proj/src/rtl/vlsi_axfsm.sv'
+Loading verilog file '/proj/src/rtl/vlsi_buf.sv'
+Loading verilog file '/proj/src/rtl/vlsi_axi_top.sv'
+Current container set to 'r'
+1
+set_top r:/WORK/vlsi_axi_top
+Setting top design to 'r:/WORK/vlsi_axi_top'
+Status:   Elaborating design vlsi_axi_top   ...
+Status:   Elaborating design vlsi_axfsm   ...
+Status:   Elaborating design vlsi_buf  DEPTH=16, WIDTH=32 ...
+Information: Created design named 'vlsi_buf_DEPTH16_WIDTH32'. (FE-LINK-7)
+Status:  Implementing inferred operators...
+
+Warning: Signal 'r_mem' in module 'vlsi_buf' has a full_case directive that is not consistent with simulation. (FMR_ELAB-116)
+Top design successfully set to 'r:/WORK/vlsi_axi_top'
+Reference design set to 'r:/WORK/vlsi_axi_top'
+
+************ Library Checking Summary ************
+Warning: 1 unlinked power cell(s) with unread pg pins.
+        Use 'report_libraries -defects all' for more details.
+**************************************************
+
+1
+read_db -container i [list "/opt/pdk/GF180/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0/build/synopsys/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.db"]
+Loading db file '/opt/pdk/GF180/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0/build/synopsys/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.db'
+Created container 'i'
+Current container set to 'i'
+1
+read_verilog -container i -netlist "/work/asic/netlist/vlsi_axi_top.v"
+No target library specified, default is WORK
+Loading verilog file '/work/asic/netlist/vlsi_axi_top.v'
+Current container set to 'i'
+1
+set_top i:/WORK/vlsi_axi_top
+Setting top design to 'i:/WORK/vlsi_axi_top'
+Status:   Elaborating design vlsi_axi_top   ...
+Status:  Implementing inferred operators...
+
+Top design successfully set to 'i:/WORK/vlsi_axi_top'
+Implementation design set to 'i:/WORK/vlsi_axi_top'
+
+************ Library Checking Summary ************
+Warning: 1 unlinked power cell(s) with unread pg pins.
+        Use 'report_libraries -defects all' for more details.
+**************************************************
+
+1
+match
+
+*********************************** SVF Processing ************************************
+SVF Guidance Summary
+     Operation       Accepted   Rejected   Unsupported   Unprocessed
+     ----------------------------------------------------------------
+     change_names         27          0             0             0
+     environment           4          0             0             0
+     inv_push              0          0             0             0
+     mark                  1          0             0             0
+     reg_constant          1          0             0             0
+     replace              14          0             0             0
+     ungroup               5          0             0             0
+     uniquify              2          0             0             0
+     ----------------------------------------------------------------
+     Total                54          0             0             0
+SVF files read:
+      /work/asic/vlsi_axi_top.svf
+***************************************************************************************
+
+Reference design is 'r:/WORK/vlsi_axi_top'
+Implementation design is 'i:/WORK/vlsi_axi_top'
+Status:  Checking designs...
+Status:  Building verification models...
+Status:  Matching...
+
+*********************************** Matching Results ***********************************
+ 1807 Compare points matched by name
+ 0 Compare points matched by signature analysis
+ 0 Compare points matched by topology
+ 312 Matched primary inputs, black-box outputs
+ 1(0) Unmatched reference(implementation) compare points
+ 0(0) Unmatched reference(implementation) primary inputs, black-box outputs
+ 3(0) Unmatched reference(implementation) unread points
+****************************************************************************************
+
+1
+set result [verify]
+Reference design is 'r:/WORK/vlsi_axi_top'
+Implementation design is 'i:/WORK/vlsi_axi_top'
+
+*********************************** Matching Results ***********************************
+ 1807 Compare points matched by name
+ 0 Compare points matched by signature analysis
+ 0 Compare points matched by topology
+ 312 Matched primary inputs, black-box outputs
+ 1(0) Unmatched reference(implementation) compare points
+ 0(0) Unmatched reference(implementation) primary inputs, black-box outputs
+ 3(0) Unmatched reference(implementation) unread points
+****************************************************************************************
+
+Status:  Verifying...
+
+***************************** Synopsys Auto Setup Summary ******************************
+
+!!! Synopsys Auto Setup Mode was enabled. !!!
+!!! Verification results are valid assuming the following setup constraints: !!!
+
+### RTL Interpretation Setup
+   set_app_var hdlin_ignore_parallel_case false
+   set_app_var hdlin_ignore_full_case false
+   set_app_var hdlin_error_on_mismatch_message false
+
+### Undriven Signal Handling Setup
+   set_app_var verification_set_undriven_signals synthesis
+
+### Test Logic Setup
+   set_app_var verification_verify_directly_undriven_output false
+   For details see report_dont_verify_points and report_constants
+
+For further details on Synopsys Auto Setup Mode: Type man synopsys_auto_setup
+****************************************************************************************
+
+
+********************************* Verification Results *********************************
+Verification SUCCEEDED
+   ATTENTION: synopsys_auto_setup mode was enabled.
+              See Synopsys Auto Setup Summary for details.
+   ATTENTION: RTL interpretation messages were produced during link
+              of reference design.
+              Verification results may disagree with a logic simulator.
+-----------------------------------------------------------------------
+ Reference design: r:/WORK/vlsi_axi_top
+ Implementation design: i:/WORK/vlsi_axi_top
+ 1807 Passing compare points
+----------------------------------------------------------------------------------------
+Matched Compare Points     BBPin    Loop   BBNet     Cut    Port     DFF     LAT   TOTAL
+----------------------------------------------------------------------------------------
+Passing (equivalent)           0       0       0       0     120    1687       0    1807
+Failing (not equivalent)       0       0       0       0       0       0       0       0
+****************************************************************************************
+1
+redirect "/work/asic/lec.rpt" { report_unmatched_points; report_failing_points }
+puts "Q3TUI_LEC_RESULT: [expr {$result ? "SUCCEEDED" : "FAILED"}]"
+Q3TUI_LEC_RESULT: SUCCEEDED
+exit
+
+Maximum memory usage for this session: 612.37 MB
+CPU usage for this session: 74 seconds ( 0.02 hours )
+Current time: Tue Jun 10 14:11:48 2025
+Elapsed time: 81 seconds ( 0.02 hours )
+
+Thank you for using Formality (R)!

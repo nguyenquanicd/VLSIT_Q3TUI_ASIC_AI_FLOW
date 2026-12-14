@@ -1,0 +1,23 @@
+Note: hand-written in the format of DC check_design (Q3TUI tests); not a recorded run.
+
+****************************************
+check_design summary:
+Version:     V-2023.12-SP3
+Date:        Tue Jun 10 14:05:31 2025
+****************************************
+
+                   Name                                            Total
+--------------------------------------------------------------------------------
+Inputs/Outputs                                                      3
+    Unconnected ports (LINT-28)                                     3
+
+Cells                                                               1
+    Connected to power or ground (LINT-32)                          1
+--------------------------------------------------------------------------------
+
+Warning: In design 'vlsi_axi_top', port 'i_awprot[2]' is not connected to any nets. (LINT-28)
+Warning: In design 'vlsi_axi_top', port 'i_awprot[1]' is not connected to any nets. (LINT-28)
+Warning: In design 'vlsi_axi_top', port 'i_arprot[2]' is not connected to any nets. (LINT-28)
+Warning: In design 'vlsi_axi_top', a pin on submodule 'U3307' is connected to logic 1 or logic 0. (LINT-32)
+   Pin 'A2' is connected to logic 0.
+1

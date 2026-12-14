@@ -1,0 +1,321 @@
+Note: hand-written in the format of DC report_timing (Q3TUI tests); not a recorded run.
+****************************************
+Report : timing
+        -path full
+        -delay max
+        -nworst 1
+        -max_paths 5
+Design : vlsi_axi_top
+Version: V-2023.12-SP3
+Date   : Tue Jun 10 14:05:31 2025
+****************************************
+
+Operating Conditions: tt_025C_5v00   Library: gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+Wire Load Model Mode: top
+
+  Startpoint: u_vlsi_axfsm_1_reg_axsize_reg_1_
+              (rising edge-triggered flip-flop clocked by i_clk)
+  Endpoint: u_vlsi_axfsm_1_reg_axaddr_reg_11_
+            (rising edge-triggered flip-flop clocked by i_clk)
+  Path Group: i_clk
+  Path Type: max
+
+  Des/Clust/Port     Wire Load Model       Library
+  ------------------------------------------------
+  vlsi_axi_top       None                  gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+
+  Point                                       Incr       Path
+  -----------------------------------------------------------
+  clock i_clk (rise edge)                     0.00       0.00
+  clock network delay (ideal)                 0.00       0.00
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       0.00 r
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/Q (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.62       0.62 r
+  U5112/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.18       0.80 f
+  U5113/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.27       1.07 r
+  U4980/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_2)
+                                              0.09       1.16 f
+  U4981/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)
+                                              0.31       1.47 r
+  U4990/ZN (gf180mcu_fd_sc_mcu7t5v0__nand3_1)
+                                              0.24       1.71 f
+  U5007/Z (gf180mcu_fd_sc_mcu7t5v0__xor2_1)
+                                              0.29       2.00 r
+  U5008/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)
+                                              0.21       2.21 f
+  U5021/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.26       2.47 r
+  U5022/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi22_1)
+                                              0.28       2.75 f
+  U5030/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_1)
+                                              0.14       2.89 r
+  U5064/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.33       3.22 f
+  U5065/Z (gf180mcu_fd_sc_mcu7t5v0__mux2_2)
+                                              0.37       3.59 r
+  u_vlsi_axfsm_1_reg_axaddr_reg_11_/D (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.59 r
+  data arrival time                                               3.59
+
+  clock i_clk (rise edge)                     3.33       3.33
+  clock network delay (ideal)                 0.00       3.33
+  clock uncertainty                          -0.10       3.23
+  u_vlsi_axfsm_1_reg_axaddr_reg_11_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.23 r
+  library setup time                         -0.25       2.98
+  data required time                                              2.98
+  -----------------------------------------------------------
+  data required time                                              2.98
+  data arrival time                                              -3.59
+  -----------------------------------------------------------
+  slack (VIOLATED)                                               -0.61
+
+
+  Startpoint: u_vlsi_axfsm_1_reg_axsize_reg_1_
+              (rising edge-triggered flip-flop clocked by i_clk)
+  Endpoint: u_vlsi_axfsm_1_reg_axaddr_reg_10_
+            (rising edge-triggered flip-flop clocked by i_clk)
+  Path Group: i_clk
+  Path Type: max
+
+  Des/Clust/Port     Wire Load Model       Library
+  ------------------------------------------------
+  vlsi_axi_top       None                  gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+
+  Point                                       Incr       Path
+  -----------------------------------------------------------
+  clock i_clk (rise edge)                     0.00       0.00
+  clock network delay (ideal)                 0.00       0.00
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       0.00 r
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/Q (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.62       0.62 r
+  U5112/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.18       0.80 f
+  U5113/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.27       1.07 r
+  U4980/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_2)
+                                              0.09       1.16 f
+  U4981/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)
+                                              0.31       1.47 r
+  U4990/ZN (gf180mcu_fd_sc_mcu7t5v0__nand3_1)
+                                              0.24       1.71 f
+  U5007/Z (gf180mcu_fd_sc_mcu7t5v0__xor2_1)
+                                              0.29       2.00 r
+  U5008/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)
+                                              0.21       2.21 f
+  U5021/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.26       2.47 r
+  U5022/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi22_1)
+                                              0.28       2.75 f
+  U5030/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_1)
+                                              0.14       2.89 r
+  U5061/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.33       3.22 f
+  U5062/Z (gf180mcu_fd_sc_mcu7t5v0__mux2_2)
+                                              0.36       3.58 r
+  u_vlsi_axfsm_1_reg_axaddr_reg_10_/D (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.58 r
+  data arrival time                                               3.58
+
+  clock i_clk (rise edge)                     3.33       3.33
+  clock network delay (ideal)                 0.00       3.33
+  clock uncertainty                          -0.10       3.23
+  u_vlsi_axfsm_1_reg_axaddr_reg_10_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.23 r
+  library setup time                         -0.25       2.98
+  data required time                                              2.98
+  -----------------------------------------------------------
+  data required time                                              2.98
+  data arrival time                                              -3.58
+  -----------------------------------------------------------
+  slack (VIOLATED)                                               -0.60
+
+
+  Startpoint: u_vlsi_axfsm_1_reg_axsize_reg_1_
+              (rising edge-triggered flip-flop clocked by i_clk)
+  Endpoint: u_vlsi_axfsm_1_reg_axaddr_reg_9_
+            (rising edge-triggered flip-flop clocked by i_clk)
+  Path Group: i_clk
+  Path Type: max
+
+  Des/Clust/Port     Wire Load Model       Library
+  ------------------------------------------------
+  vlsi_axi_top       None                  gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+
+  Point                                       Incr       Path
+  -----------------------------------------------------------
+  clock i_clk (rise edge)                     0.00       0.00
+  clock network delay (ideal)                 0.00       0.00
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       0.00 r
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/Q (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.62       0.62 r
+  U5112/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.18       0.80 f
+  U5113/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.27       1.07 r
+  U4980/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_2)
+                                              0.09       1.16 f
+  U4981/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)
+                                              0.31       1.47 r
+  U4990/ZN (gf180mcu_fd_sc_mcu7t5v0__nand3_1)
+                                              0.24       1.71 f
+  U5007/Z (gf180mcu_fd_sc_mcu7t5v0__xor2_1)
+                                              0.29       2.00 r
+  U5008/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)
+                                              0.21       2.21 f
+  U5021/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.26       2.47 r
+  U5022/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi22_1)
+                                              0.28       2.75 f
+  U5030/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_1)
+                                              0.14       2.89 r
+  U5058/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.33       3.22 f
+  U5059/Z (gf180mcu_fd_sc_mcu7t5v0__mux2_2)
+                                              0.36       3.58 r
+  u_vlsi_axfsm_1_reg_axaddr_reg_9_/D (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.58 r
+  data arrival time                                               3.58
+
+  clock i_clk (rise edge)                     3.33       3.33
+  clock network delay (ideal)                 0.00       3.33
+  clock uncertainty                          -0.10       3.23
+  u_vlsi_axfsm_1_reg_axaddr_reg_9_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.23 r
+  library setup time                         -0.25       2.98
+  data required time                                              2.98
+  -----------------------------------------------------------
+  data required time                                              2.98
+  data arrival time                                              -3.58
+  -----------------------------------------------------------
+  slack (VIOLATED)                                               -0.60
+
+
+  Startpoint: u_vlsi_axfsm_0_reg_axsize_reg_1_
+              (rising edge-triggered flip-flop clocked by i_clk)
+  Endpoint: u_vlsi_axfsm_0_reg_axaddr_reg_11_
+            (rising edge-triggered flip-flop clocked by i_clk)
+  Path Group: i_clk
+  Path Type: max
+
+  Des/Clust/Port     Wire Load Model       Library
+  ------------------------------------------------
+  vlsi_axi_top       None                  gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+
+  Point                                       Incr       Path
+  -----------------------------------------------------------
+  clock i_clk (rise edge)                     0.00       0.00
+  clock network delay (ideal)                 0.00       0.00
+  u_vlsi_axfsm_0_reg_axsize_reg_1_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       0.00 r
+  u_vlsi_axfsm_0_reg_axsize_reg_1_/Q (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.62       0.62 r
+  U6112/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.18       0.80 f
+  U6113/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.27       1.07 r
+  U5980/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_2)
+                                              0.09       1.16 f
+  U5981/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)
+                                              0.31       1.47 r
+  U5990/ZN (gf180mcu_fd_sc_mcu7t5v0__nand3_1)
+                                              0.24       1.71 f
+  U6007/Z (gf180mcu_fd_sc_mcu7t5v0__xor2_1)
+                                              0.29       2.00 r
+  U6008/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)
+                                              0.21       2.21 f
+  U6021/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.26       2.47 r
+  U6022/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi22_1)
+                                              0.28       2.75 f
+  U6030/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_1)
+                                              0.14       2.89 r
+  U6064/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.33       3.22 f
+  U6065/Z (gf180mcu_fd_sc_mcu7t5v0__mux2_2)
+                                              0.35       3.57 r
+  u_vlsi_axfsm_0_reg_axaddr_reg_11_/D (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.57 r
+  data arrival time                                               3.57
+
+  clock i_clk (rise edge)                     3.33       3.33
+  clock network delay (ideal)                 0.00       3.33
+  clock uncertainty                          -0.10       3.23
+  u_vlsi_axfsm_0_reg_axaddr_reg_11_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.23 r
+  library setup time                         -0.25       2.98
+  data required time                                              2.98
+  -----------------------------------------------------------
+  data required time                                              2.98
+  data arrival time                                              -3.57
+  -----------------------------------------------------------
+  slack (VIOLATED)                                               -0.59
+
+
+  Startpoint: u_vlsi_axfsm_1_reg_axsize_reg_1_
+              (rising edge-triggered flip-flop clocked by i_clk)
+  Endpoint: u_vlsi_axfsm_1_reg_axaddr_reg_8_
+            (rising edge-triggered flip-flop clocked by i_clk)
+  Path Group: i_clk
+  Path Type: max
+
+  Des/Clust/Port     Wire Load Model       Library
+  ------------------------------------------------
+  vlsi_axi_top       None                  gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00
+
+  Point                                       Incr       Path
+  -----------------------------------------------------------
+  clock i_clk (rise edge)                     0.00       0.00
+  clock network delay (ideal)                 0.00       0.00
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       0.00 r
+  u_vlsi_axfsm_1_reg_axsize_reg_1_/Q (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.62       0.62 r
+  U5112/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.18       0.80 f
+  U5113/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.27       1.07 r
+  U4980/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_2)
+                                              0.09       1.16 f
+  U4981/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)
+                                              0.31       1.47 r
+  U4990/ZN (gf180mcu_fd_sc_mcu7t5v0__nand3_1)
+                                              0.24       1.71 f
+  U5007/Z (gf180mcu_fd_sc_mcu7t5v0__xor2_1)
+                                              0.29       2.00 r
+  U5008/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)
+                                              0.21       2.21 f
+  U5021/ZN (gf180mcu_fd_sc_mcu7t5v0__nor2_1)
+                                              0.26       2.47 r
+  U5022/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi22_1)
+                                              0.28       2.75 f
+  U5030/ZN (gf180mcu_fd_sc_mcu7t5v0__inv_1)
+                                              0.14       2.89 r
+  U5055/ZN (gf180mcu_fd_sc_mcu7t5v0__nand2_1)
+                                              0.33       3.22 f
+  U5056/Z (gf180mcu_fd_sc_mcu7t5v0__mux2_2)
+                                              0.35       3.57 r
+  u_vlsi_axfsm_1_reg_axaddr_reg_8_/D (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.57 r
+  data arrival time                                               3.57
+
+  clock i_clk (rise edge)                     3.33       3.33
+  clock network delay (ideal)                 0.00       3.33
+  clock uncertainty                          -0.10       3.23
+  u_vlsi_axfsm_1_reg_axaddr_reg_8_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffrnq_1)
+                                              0.00       3.23 r
+  library setup time                         -0.25       2.98
+  data required time                                              2.98
+  -----------------------------------------------------------
+  data required time                                              2.98
+  data arrival time                                              -3.57
+  -----------------------------------------------------------
+  slack (VIOLATED)                                               -0.59
+
+
+1

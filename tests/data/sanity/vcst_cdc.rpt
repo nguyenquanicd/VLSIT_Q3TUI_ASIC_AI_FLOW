@@ -1,0 +1,291 @@
+Note: hand-written in the format of VC Static report_violations (Q3TUI tests); not a recorded run.
+
+----------------------------------------------------------------------------------------------------
+Report : report_violations -app CDC -verbose
+Version: V-2023.12-SP2
+Date   : Mon Dec 14 10:12:31 2026
+----------------------------------------------------------------------------------------------------
+
+Design : blk
+App    : CDC
+
+----------------------------------------------------------------------------------------------------
+                                     Management Summary
+----------------------------------------------------------------------------------------------------
+Stage            Family       Fatals    Errors  Warnings     Infos
+-----            ------       ------    ------  --------     -----
+Setup            SETUP             0         1         0         4
+Structural       CDC               0         0         0        21
+-----            ------       ------    ------  --------     -----
+Total                              0         1         0        25
+
+----------------------------------------------------------------------------------------------------
+                                     Tree Summary
+----------------------------------------------------------------------------------------------------
+Severity     Stage          Tag                                       Count
+--------     -----          ---                                       -----
+error        Setup          SETUP_PORT_PARTIALLY_CONSTRAINED              1
+info         Setup          SETUP_CLOCK_INFERRED                          2
+info         Setup          SETUP_RESET_INFERRED                          2
+info         Structural     CDC_SYNC_DFF                                 16
+info         Structural     CDC_SYNC_RESET                                5
+--------     -----          ---                                       -----
+Total                                                                    26
+
+----------------------------------------------------------------------------------------------------
+Error
+  SETUP_PORT_PARTIALLY_CONSTRAINED  (1 error/0 waived)
+----------------------------------------------------------------------------------------------------
+  Tag                : SETUP_PORT_PARTIALLY_CONSTRAINED
+  Description        : Port [PortName] is partially constrained
+  Violation          : CDC:1
+  PortName           : i_rst_n
+  ConstrainedAs      : reset (create_reset -sense low)
+  MissingConstraint  : clock domain (set_input_delay)
+  FileName           : rtl/blk.sv
+  LineNumber         : 12
+
+----------------------------------------------------------------------------------------------------
+Info
+  SETUP_CLOCK_INFERRED  (2 infos/0 waived)
+----------------------------------------------------------------------------------------------------
+  Tag          : SETUP_CLOCK_INFERRED
+  Description  : Clock [ClockName] inferred on [ClockObject]
+  Violation    : CDC:2
+  ClockName    : i_clk_a
+  ClockObject  : u_blk/i_clk_a
+  Source       : read_sdc (create_clock)
+
+  Tag          : SETUP_CLOCK_INFERRED
+  Description  : Clock [ClockName] inferred on [ClockObject]
+  Violation    : CDC:3
+  ClockName    : i_clk_b
+  ClockObject  : u_blk/i_clk_b
+  Source       : read_sdc (create_clock)
+
+----------------------------------------------------------------------------------------------------
+Info
+  SETUP_RESET_INFERRED  (2 infos/0 waived)
+----------------------------------------------------------------------------------------------------
+  Tag          : SETUP_RESET_INFERRED
+  Description  : Reset [ResetName] inferred, active [Sense]
+  Violation    : CDC:4
+  ResetName    : i_rst_n
+  Sense        : low
+  Type         : asynchronous
+
+  Tag          : SETUP_RESET_INFERRED
+  Description  : Reset [ResetName] inferred, active [Sense]
+  Violation    : CDC:5
+  ResetName    : i_rst_b_n
+  Sense        : low
+  Type         : asynchronous
+
+----------------------------------------------------------------------------------------------------
+Info
+  CDC_SYNC_DFF  (16 infos/0 waived)
+----------------------------------------------------------------------------------------------------
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:6
+  SrcObject    : u_blk/u_sync_ctrl0/i_d
+  DestObject   : u_blk/r_ctrl0_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl0/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:7
+  SrcObject    : u_blk/u_sync_ctrl1/i_d
+  DestObject   : u_blk/r_ctrl1_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl1/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:8
+  SrcObject    : u_blk/u_sync_ctrl2/i_d
+  DestObject   : u_blk/r_ctrl2_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl2/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:9
+  SrcObject    : u_blk/u_sync_ctrl3/i_d
+  DestObject   : u_blk/r_ctrl3_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl3/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:10
+  SrcObject    : u_blk/u_sync_ctrl4/i_d
+  DestObject   : u_blk/r_ctrl4_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl4/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:11
+  SrcObject    : u_blk/u_sync_ctrl5/i_d
+  DestObject   : u_blk/r_ctrl5_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl5/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:12
+  SrcObject    : u_blk/u_sync_ctrl6/i_d
+  DestObject   : u_blk/r_ctrl6_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl6/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:13
+  SrcObject    : u_blk/u_sync_ctrl7/i_d
+  DestObject   : u_blk/r_ctrl7_reg
+  SrcClock     : i_clk_a
+  DestClock    : i_clk_b
+  SyncObject   : u_blk/u_sync_ctrl7/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:14
+  SrcObject    : u_blk/u_sync_ack0/i_d
+  DestObject   : u_blk/r_ack0_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack0/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:15
+  SrcObject    : u_blk/u_sync_ack1/i_d
+  DestObject   : u_blk/r_ack1_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack1/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:16
+  SrcObject    : u_blk/u_sync_ack2/i_d
+  DestObject   : u_blk/r_ack2_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack2/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:17
+  SrcObject    : u_blk/u_sync_ack3/i_d
+  DestObject   : u_blk/r_ack3_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack3/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:18
+  SrcObject    : u_blk/u_sync_ack4/i_d
+  DestObject   : u_blk/r_ack4_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack4/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:19
+  SrcObject    : u_blk/u_sync_ack5/i_d
+  DestObject   : u_blk/r_ack5_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack5/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:20
+  SrcObject    : u_blk/u_sync_ack6/i_d
+  DestObject   : u_blk/r_ack6_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack6/r_meta_reg
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_DFF
+  Description  : Crossing synchronized by a double flop: [SrcObject] to [DestObject]
+  Violation    : CDC:21
+  SrcObject    : u_blk/u_sync_ack7/i_d
+  DestObject   : u_blk/r_ack7_reg
+  SrcClock     : i_clk_b
+  DestClock    : i_clk_a
+  SyncObject   : u_blk/u_sync_ack7/r_meta_reg
+  SyncDepth    : 2
+
+----------------------------------------------------------------------------------------------------
+Info
+  CDC_SYNC_RESET  (5 infos/0 waived)
+----------------------------------------------------------------------------------------------------
+  Tag          : CDC_SYNC_RESET
+  Description  : Reset [ResetName] de-assertion synchronized by [SyncObject]
+  Violation    : CDC:22
+  ResetName    : i_rst_n
+  SyncObject   : u_blk/u_rst_sync0/r_ff1_reg
+  DestClock    : i_clk_a
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_RESET
+  Description  : Reset [ResetName] de-assertion synchronized by [SyncObject]
+  Violation    : CDC:23
+  ResetName    : i_rst_n
+  SyncObject   : u_blk/u_rst_sync1/r_ff1_reg
+  DestClock    : i_clk_b
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_RESET
+  Description  : Reset [ResetName] de-assertion synchronized by [SyncObject]
+  Violation    : CDC:24
+  ResetName    : i_rst_n
+  SyncObject   : u_blk/u_rst_sync2/r_ff1_reg
+  DestClock    : i_clk_a
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_RESET
+  Description  : Reset [ResetName] de-assertion synchronized by [SyncObject]
+  Violation    : CDC:25
+  ResetName    : i_rst_b_n
+  SyncObject   : u_blk/u_rst_sync3/r_ff1_reg
+  DestClock    : i_clk_b
+  SyncDepth    : 2
+
+  Tag          : CDC_SYNC_RESET
+  Description  : Reset [ResetName] de-assertion synchronized by [SyncObject]
+  Violation    : CDC:26
+  ResetName    : i_rst_b_n
+  SyncObject   : u_blk/u_rst_sync4/r_ff1_reg
+  DestClock    : i_clk_a
+  SyncDepth    : 2
+
