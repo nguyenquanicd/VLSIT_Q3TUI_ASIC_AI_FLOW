@@ -18,7 +18,18 @@ read_sdc {sdc}
 {waive}{reports}
 quit
 """
+LINT = """# lint setup of `{top}`, written by Q3TUI (step lint, task env_setup) from the RTL: it is rewritten every run; put lines of your own in options.extra_tcl.
+cd {work}
+set_app_var enable_lint true
+configure_lint_setup -goal {goal}
+{blackbox}analyze -format sverilog -vcs "-f {filelist}"
+elaborate {top}
+{extra}check_lint
+{waive}{reports}
+quit
+"""
 REPORTS = {
+    "lint": "report_violations -app {{lint}} -verbose -file {work}/lint_violations.rpt",
     "cdc": "report_violations -app CDC -verbose -file {work}/cdc_violations.rpt",
     "rdc": "report_rdc -list -limit 0 -include_compressed -no_summary -hide_id -file {work}/rdc_violations.rpt",
 }
@@ -63,6 +74,12 @@ def blackbox_lines(modules) -> str:
     """`set_blackbox` for the modules of options.blackbox (a list, or names separated by spaces / commas); before analyze (the tool's order)."""
     names = [m for m in (re.split(r"[\s,]+", modules) if isinstance(modules, str) else [str(x) for x in modules or []]) if m.strip()]
     return f"set_blackbox -designs {{{' '.join(dict.fromkeys(n.strip() for n in names))}}}\n" if names else ""
+
+
+def lint_text(top: str, filelist: Path, work: Path, goal: str = "lint_rtl", extra: str = "", waive: Path | None = None, blackbox=None) -> str:
+    """The lint script (after `doc/vcst/examples/LINT/lint_rtl_goal`): no SDC; `goal`: the rule set (configure_lint_setup -goal)."""
+    return LINT.format(top=top, work=work, filelist=filelist, goal=goal or "lint_rtl", blackbox=blackbox_lines(blackbox),
+                       extra=(extra.rstrip() + "\n") if extra.strip() else "", waive=f"source {waive}\n" if waive else "", reports=REPORTS["lint"].format(work=work))
 
 
 def text(role: str, top: str, root: Path, filelist: Path, work: Path, sdc: Path, sdcj: dict, extra: str = "", waive: Path | None = None,

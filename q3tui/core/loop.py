@@ -1,6 +1,6 @@
 """The fix loop (`q3tui loop`): analysis flow → hand-off → owner flow → analysis again, bounded, with a regression check.
 
-The Sanity flow's waiver review proposes RTL / spec fixes; `sanity_handoff` sends them to the owner flow (rtl) as scoped change requests; the
+The Sanity flow's lanes (task add_waiver) propose RTL / spec fixes for what cannot be waived; `sanity_handoff` sends them to the owner flow (rtl) as scoped change requests; the
 owner flow updates the RTL; the analysis runs again. Each round is measured by the violations still open after the waivers. The loop stops when
 nothing is open, when a round does not improve on the best one (the RTL of the best round is kept in `.q3tui/loop/best_rtl/`: `restore_best`),
 when nothing can be handed off, when a flow ends in a failure, or when the spend limit is reached.
@@ -40,7 +40,7 @@ class LoopResult:
 
 
 def measure(project: Project) -> tuple[int, int]:
-    """(open after the waivers, found) over the lanes that have a check result (`schemas/<lane>_check.json`)."""
+    """(open after the waivers, found) over the lanes that have a result (`schemas/<lane>_check.json`: task run_sanity)."""
     open_n = total = 0
     for f in sorted(project.schemas_dir.glob("*_check.json")):
         data = read_json(f, {}) or {}
@@ -120,7 +120,9 @@ async def fix_loop(project: Project, bus, analysis_flow: str, owner: str | None 
             result.stopped = "nothing to hand off"
             result.rounds[-1].note += f" · {exc}"
             return result
-        owner_name = owner or next((str(s.options.get("handoff_flow") or "rtl") for s in eng.steps if hasattr(s, "pending_handoff")), "rtl")
+        # (the owner flow of a lane that handed something off: each lane has its own `handoff_flow`)
+        owner_name = owner or next((str(s.options.get("handoff_flow") or "rtl") for s in eng.steps if hasattr(s, "pending_handoff")
+                                    and any(i.get("handed_off") for i in s.items(eng))), "rtl")
         outcome = await engine(flows.load_flow(owner_name, project.root)).run(yes=True)
         if outcome not in ("complete", "gate"):
             result.stopped = f"owner flow '{owner_name}' ended '{outcome}'"

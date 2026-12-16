@@ -1,19 +1,16 @@
 ---
 name: sanity
-title: Sanity checks — SDC → setup → CDC / RDC analysis → waiver review → check, per lane
-version: 1
+title: Sanity checks — LINT, CDC, RDC lanes; env_setup → run_sanity → add_waiver → handoff → summary in each
+version: 2
 session: fresh
 tools:
+- vc_lint
 - cdc
 - rdc
 steps:
+- lint
 - sdc
-- setup
 - cdc
-- cdc_waivers
-- cdc_check
 - rdc
-- rdc_waivers
-- rdc_check
 ---
-Sanity checks on the RTL the VLSIT flow produced (`src/rtl/`, read only) with the SDC the FPGA and ASIC flows share (`constraints/sdc/`). The `setup` step (an LLM, reviewed at its gate) decides the analysis environment both lanes use: the resets, the black boxes (big memories), the quasi-static signals, the constants and the reset synchronizers (`schemas/sanity_setup.json`, `reports/sanity_setup.md`). Each lane (CDC, RDC) runs the Synopsys VC Static tool (`cdc` / `rdc`), keeps every violation as a table (No., Name, Severity, Description, Waived, Comment), lets a read-only LLM review decide each one (waive with the evidence, fix the RTL, ask the spec, change the SDC — a request to you —, or ask you), and checks the waivers by running the tool again (`cdc_check` / `rdc_check`). `sanity_handoff` sends the RTL / spec fixes to the flow that owns them, as the ASIC flow does. GCA is not in this flow yet (no tool here).
+Sanity checks on the RTL the VLSIT flow produced (`src/rtl/`, read only), as workflow → step → task (TASKS.md). The steps are the lanes: `lint`, `cdc`, `rdc` (Synopsys VC Static: `check_lint`, `check_cdc`, `check_rdc`); `sdc` is the SDC the FPGA and ASIC flows share (`constraints/sdc/`), which CDC and RDC read. Every lane uses the same five tasks (`tasks/`), and differs only in its environment and in how its tool runs: `env_setup` checks that the analysis environment is there and fits the design, else decides it again (CDC / RDC: an LLM decides the resets, the black boxes, the quasi-static signals, the constants and the reset synchronizers — `schemas/sanity_setup.json`, shared by both; code writes the script) ; `run_sanity` runs the tool (a tool error goes back to `env_setup`) and keeps every violation as data; `add_waiver` proposes a waiver for each one with its evidence, or what removes it (fix the RTL, ask the spec, change the SDC), or asks you — and your mark on a violation (waive / cannot be waived) wins; `handoff` sends what cannot be waived to the flow that owns it, as the ASIC flow does (`sanity_handoff`: you are asked first); `summary` writes the issues and the waivers for reading. When every violation of a lane is waived, its tool runs again with the waivers and nothing may be left. GCA is not in this flow yet (no tool here).

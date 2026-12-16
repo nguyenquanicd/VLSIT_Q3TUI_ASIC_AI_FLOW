@@ -1,27 +1,40 @@
-# The Sanity flow (`sanity`) — CDC and RDC analysis with a waiver review
+# The Sanity flow (`sanity`) — LINT, CDC and RDC, each lane as five shared tasks
 
 A built-in folder flow (`q3tui/flows/sanity/`, `pipeline.flow: sanity` or `q3tui --flow sanity`) that takes the RTL the rtl flow produced
-(`src/rtl/`, read only) and the SDC the FPGA and ASIC flows share (`constraints/sdc/`), runs static clock-domain and reset-domain crossing analysis with
-Synopsys VC Static, lists every violation in a table, and sorts each one into a waiver, an RTL fix, a spec question, an SDC request or a question
-for you. Built like the ASIC flow: code runs the tool and reads its report, one read-only LLM stage reviews, the hand-off goes to the flow that
-owns the RTL as change requests. The spec and rtl flows are untouched. GCA is not in this flow (no tool for it yet: it would be a third lane with its
-own role).
+(`src/rtl/`, read only) and the SDC the FPGA and ASIC flows share (`constraints/sdc/`), runs static lint, clock-domain and reset-domain crossing
+analysis with Synopsys VC Static, and settles every violation: a waiver with its evidence, or what removes it (an RTL fix, a spec decision, an SDC
+request), or a question for you. Built as **workflow → step → task**, like the ECO flow (`flows/sanity/TASKS.md`): the steps are the lanes, the
+tasks are the flow's (`flows/sanity/tasks/<task>/task.py`, `prompt.md` when the task has a prompt of its own), and a lane lists the tasks it
+uses (`Step.tasks`). The spec and rtl flows are untouched. GCA is not in this flow (no tool for it yet: it would be a fourth lane with its own role).
 
 ```
-sdc ─► setup [gate: human] ─► cdc ─► cdc_waivers [gate: human] ─► cdc_check          (the two lanes are independent)
-                          └─► rdc ─► rdc_waivers [gate: human] ─► rdc_check
+lint [gate: human] ─► sdc ─► cdc [gate: human] ─► rdc [gate: human]
+
+in each lane:   env_setup ─► run_sanity ─┬─ tool error ───────────────► env_setup (bounded: options.max_rounds)
+                                         ├─ violations ────────────────► add_waiver ─┬─ every violation waived ─► run_sanity (with the waivers)
+                                         └─ clean ─► summary                        └─ cannot be waived ───────► handoff (you are asked)
 ```
 
-| Step | Kind | Does | Writes |
+| Step | Kind | Tool role | Its environment |
 |---|---|---|---|
-| `sdc` | `sanity.sdc` | the SDC both flows share (below) | `constraints/sdc/*.tcl` (or nothing: yours) |
-| `setup` | `sanity.setup` | one read-only LLM stage decides the analysis environment both lanes use (below "The setup"); code checks the names and dry-runs the tool; the gate is your review | `schemas/sanity_setup.json`, `reports/sanity_setup.md` |
-| `cdc` / `rdc` | `sanity.cdc` / `sanity.rdc` | tool role `cdc` / `rdc` (`vc_static_shell -f`) runs the script Q3TUI writes; every fatal, error, warning is a violation | `build/sanity/<role>_setup.tcl`, `schemas/<role>_report.json`, the table `reports/<role>_report.md` / `.csv` |
-| `cdc_waivers` / `rdc_waivers` | `sanity.<role>_waivers` | one read-only LLM stage (`Read`, `Grep`, `Glob`; `tb/`, `sva/` denied) decides every violation; the gate is your review | `schemas/<role>_waivers.json`, the table again |
-| `cdc_check` / `rdc_check` | `sanity.<role>_check` | code only: the tool again with the waivers sourced; fails unless the open violations are exactly the ones not waived | `build/sanity/<role>_waive.tcl`, `schemas/<role>_check.json` |
+| `lint` | `sanity.lint` | `vc_lint` (`check_lint`, goal `options.goal`, default `lint_rtl`) | the script only: no SDC, no AI-decided setup |
+| `sdc` | `sanity.sdc` | — | the SDC both flows share (below): what `cdc` and `rdc` read |
+| `cdc` / `rdc` | `sanity.cdc` / `sanity.rdc` | `cdc` / `rdc` (`check_cdc` / `check_rdc`) | the shared SDC and the setup (`schemas/sanity_setup.json`, below "The setup"), shared by both |
+
+| Task | Does | Writes |
+|---|---|---|
+| `env_setup` | checks that the lane's environment is there and fits the design (the RTL, the SDC and the spec it was decided from: `key`), else decides it again: one read-only LLM stage (`tasks/env_setup/prompt.md`), checked by code and a dry run of the tool. Decided again only when it is missing, the design changed, you sent a change request to the lane, or `run_sanity` came back with the tool's errors. The script is code's template filled with it (the AI decides data, never Tcl) | `schemas/sanity_setup.json`, `reports/sanity_setup.md`, `build/sanity/<role>_setup.tcl` |
+| `run_sanity` | the tool on the script; every fatal, error, warning is a violation. The report of the same design and script is kept (no tool run). A tool error goes back to `env_setup` with the tool's messages; a missing tool fails the lane. With every violation waived: the tool again with the waivers sourced, and nothing may be left | `schemas/<role>_report.json`, `build/sanity/<role>_waive.tcl`, `schemas/<role>_check.json` |
+| `add_waiver` | one decision per violation: read-only LLM stages (`Read`, `Grep`, `Glob`; `tb/`, `sva/` denied; the lane's `md/skill.md` is the reviewer's prompt) propose it with the evidence; your mark (waive / cannot be waived) wins | `schemas/<role>_waivers.json` |
+| `handoff` | what cannot be waived, to the flow that owns it — only when you say so (the gate's offer, `sanity_handoff`) | change requests of the owner flow, `constraints/sdc/extra.tcl` |
+| `summary` | the result for reading: overview → by kind → every open issue, and the full table | `reports/<role>_summary.md`, `reports/<role>_report.md` / `.csv` |
+
+What each task did in the lane's last run (done / skipped / waiting / handed / failed) is `schemas/sanity_tasks.json` (the Tasks tab). A lane runs to
+its end every time (the engine's rule: a step does not pause): what waits for you leaves it at its gate, your answer or mark makes it stale, and
+the next run keeps what still fits — the environment, the report, the decisions — and goes on from there.
 
 Top module: `options.top` or `schemas/structured_spec.json` `metadata.top_module`; file list `src/rtl/filelist.f`. A missing tool, or a run that wrote
-no report, fails the step ("not run"); it never passes. No violation: the review makes no LLM call.
+no report, fails the lane ("not run"); it never passes. No violation: no LLM call for the waivers.
 
 ## The shared SDC
 
@@ -36,18 +49,18 @@ Every `constraints/sdc/*.tcl` is an input of the analysis, the review and the ch
 
 ## The violation table
 
-`reports/<role>_report.md` (and `.csv`), rewritten by every step of the lane: **No.** (V1…), **Name** (the tool's tag), **Severity**, **Description**,
-**Waived** (Yes / No), **Comment**. Right after the analysis nothing is waived and the Comment is empty; after the review the Comment says why a
-violation is waived (the rule and the cited evidence), or what happens to it (the RTL fix and whether it was handed off, the spec question, the SDC
+`reports/<role>_report.md` (and `.csv`), written by the lane's `summary` task (and by a hand-off): **No.** (V1…), **Name** (the tool's tag), **Severity**, **Description**,
+**Waived** (Yes / No), **Comment**. The Comment says why a
+violation is waived (the rule and the cited evidence, or `designer:` your reason), or what happens to it (the RTL fix and whether it was handed off, the spec question, the SDC
 request, the question for you and your answer).
 
-## The waiver review
+## The waivers (task `add_waiver`)
 
-Every violation gets exactly one decision:
+Every violation gets exactly one decision, the AI's proposal first:
 
 | Action | Meaning | Then |
 |---|---|---|
-| `waive` | safe, under a knowledge rule whose conditions were all verified and cited (`rule`: K3, U1, …) or by a design reason with its evidence | a `waive_cdc` / `waive_rdc` command in `build/sanity/<role>_waive.tcl`, applied by `<role>_check`. A waiver the report cannot express (no objects named) becomes an `ask`, never an assumption |
+| `waive` | safe, under a knowledge rule whose conditions were all verified and cited (`rule`: K3, U1, …) or by a design reason with its evidence | a `waive_cdc` / `waive_rdc` command in `build/sanity/<role>_waive.tcl`, sourced by `run_sanity` once every violation is waived. A waiver the report cannot express (no objects named) becomes an `ask`, never an assumption |
 | `fix_rtl` | the RTL is unprotected (the usual answer for a structural problem): one module, the smallest structural change, reusing the synchronizers the design already has; the review checks that it removes the violation and creates no new crossing | scoped change request `[rtl:<module>] …` for the owner flow's `rtl` step |
 | `spec` | only when the spec text is missing, ambiguous or contradicts what the design must do (not to restate what the RTL should already do); `change` is the exact new requirement text | change request for the owner flow's `spec` step, asking to change only the affected requirements |
 | `sdc` | a constraint is missing or wrong in the SDC (e.g. a `set_max_delay` on a data path, a clock group, a reset input delay) | the exact SDC command(s) in `sdc_request` and a question; `sanity_handoff` adds plain constraint commands to `constraints/sdc/extra.tcl` (see Hand-off); anything else stays yours |
@@ -75,30 +88,47 @@ what a waiver names (RDC: one word of the message; CDC: the `-from` or the `-to`
   whose `*` would cross a `/` is not written. `<role>_check` counts as before: the same violations must be waived, nothing more.
 - Checked on PWM with VC Static X-2025.06: 39 RDC waivers → 5, the same report after the check.
 
+### Your marks
+
+The Waivers tab (`w` / `n` / `u`), `q3tui act sanity_mark lane=cdc ids=V2 mark=waive reason='…'` or the assistant: a mark on a violation wins over the
+AI's proposal. It is kept in `reviews/<role>_marks.json` by the violation's stable id (a reset keeps it) and is an input of the lane: it runs again.
+
+| Mark | Meaning | Then |
+|---|---|---|
+| `waive` (the reason is required: it is the waiver's comment in the tool) | the designer waives it | a waiver as it is, rule `designer`, no LLM. One the tool's report cannot name by command becomes a question |
+| `no_waive` (the reason is optional) | it cannot be waived | the review is told so (settled) and proposes what removes it (`fix_rtl` / `spec` / `sdc`); a review that would still waive it becomes a question. The gate then offers the hand-off, and the request carries your reason |
+| `clear` | no mark | the AI's proposal stands again |
+
+A mark on a group's first violation marks its members. You judge the AI by its proposals: each waiver cites its evidence (file:line, signal) in the
+detail pane and in the table's Comment.
+
 ### Knowledge
 
 | File | Holds | Owner |
 |---|---|---|
-| `q3tui/flows/sanity/cdc_waivers/md/knowledge.md` | built-in CDC rules `K1`…`K5` (valid / data, quasi-static, Gray counter, convergence of error flags, compare-before / after): pattern, conditions, evidence, when to ask | the flow |
+| `q3tui/flows/sanity/cdc/md/knowledge.md` | built-in CDC rules `K1`…`K5` (valid / data, quasi-static, Gray counter, convergence of error flags, compare-before / after): pattern, conditions, evidence, when to ask | the flow |
+| `q3tui/flows/sanity/lint/md/knowledge.md` | built-in lint cases `L1`…`L5` (unused interface input, unconnected output, harmless width mismatch, generated code, a constant by parameter) | the flow |
 | `<project>/config/sanity/<role>_knowledge.md` | the project's cases `U1`…; they win over the built-in ones (there are no built-in RDC rules) | you |
 
 A rule applies only when **all** its conditions are verified in the RTL, the SDC and the spec and cited. Both files are inputs of the review.
 
 ## The TUI panels
 
-`flows/sanity/panels.py` gives each step kind its own tab before Files / Questions / Log (the default panel of a flow without one), over the JSON the steps write:
+`flows/sanity/panels.py` gives each lane three tabs before Files / Questions / Log, over the JSON the tasks write, from the overview to the detail:
 
-| Step | Tab | Shows |
-|---|---|---|
-| `cdc` / `rdc` | **Violations** | every violation (No., Name, Severity, Description, Waived, Review); the detail has the tool's fields and the review's reason |
-| `cdc_waivers` / `rdc_waivers` | **Review** | the decision per violation (waive / RTL fix / spec / SDC / ask you), its rule or module, what it asks, your answer, where it was handed off. `h` hands every RTL / spec fix (and plain SDC lines) to the owner flow, `H` the highlighted one: the same `sanity_handoff` action, then the TUI switches to the owner flow. The hint turns urgent while fixes are not handed off |
-| `cdc_check` / `rdc_check` | **Check** | the run with the waivers: found / waived / open against expected, the mismatches, the `*_waive.tcl` it sourced |
-| `sdc` | **SDC** | the FPGA flow's SDC editor (the same files) |
+| Tab | Shows |
+|---|---|
+| **Summary** | the lane at a glance: result, found, waived (by the AI / by you), cannot be waived (RTL / spec / SDC, handed off), waiting for you, open after the waivers; then one row per kind of violation (found / waived / open). The detail of a row: the summary report, or the violations of that kind |
+| **Waivers** | every violation with the AI's proposal, your mark and where it stands, what needs you first (waiting → to hand off → handed off → waived). The detail: the tool's fields, the proposal with its evidence, the fix or the question, your mark. `w` waive (asks your reason, the AI's as the start) · `n` cannot be waived · `u` clear · `h` hand every fix off, `H` the highlighted one (then the TUI switches to the owner flow). The hint turns urgent while something waits |
+| **Tasks** | the lane's tasks in order and what each did in the last run |
+
+`sdc` has the FPGA flow's SDC editor (the same files).
 
 ## Hand-off
 
-`sanity_handoff` (`q3tui act sanity_handoff [ids=V1,cdc:V2]`, the assistant, the gate's offer after you approve) sends every `fix_rtl` and `spec` decision
-to `options.handoff_flow` (default `rtl`, per review) as change requests, the way `asic_handoff` does; that flow updates the RTL and this flow's analysis
+`sanity_handoff` (task `handoff`: `q3tui act sanity_handoff [ids=V1,cdc:V2]`, the assistant, the gate's offer after you approve — nothing leaves
+without you) sends every `fix_rtl` and `spec` decision to `options.handoff_flow` (default `rtl`, per lane) as change requests — each with the
+violation as the tool reported it, where its report and the tool's log are, the fix with its evidence, and your reason when you marked it not waivable — the way `asic_handoff` does; that flow updates the RTL and this flow's analysis
 is stale and runs again. An `sdc` decision whose `sdc_request` is only allowed SDC constraint commands (`EXTRA_COMMANDS`, docs/spec/fpga-flow.md) is applied here: the
 lines are added to `sdc.json: extra_tcl` and rendered to `constraints/sdc/extra.tcl`, the decision is marked handed off to `sdc`, and the analysis runs again on the changed SDC. It needs `sdc.json`:
 with a hand-written SDC (no `sdc.json`) the request stays yours, and so does anything that is not a plain constraint command. Questions (`ask`) are never handed off. The hand-off is recorded in the decision and in the table, not as an edit of the step.
@@ -127,7 +157,7 @@ open and found counts and the cost of each round.
 
 ## Tools
 
-Roles `cdc` and `rdc` (`config/tools.json`; the template (`presets/flows/sanity.json`) runs `vc_static_shell` from PATH; a given install is the role's `cmd` (full path) and `env` (`VC_STATIC_HOME`): docs/user_guide.md#setting-up-the-eda-tools-for-your-site. Do not load a VCS module for these roles when its own `vc_static_shell` needs libraries your machine lacks, or overrides `VC_STATIC_HOME`), used only when the
+Roles `vc_lint`, `cdc` and `rdc` (`config/tools.json`; `vc_lint` and not `lint`: the rtl flow's `lint` role is another tool; the template (`presets/flows/sanity.json`) runs `vc_static_shell` from PATH; a given install is the role's `cmd` (full path) and `env` (`VC_STATIC_HOME`): docs/user_guide.md#setting-up-the-eda-tools-for-your-site. Do not load a VCS module for these roles when its own `vc_static_shell` needs libraries your machine lacks, or overrides `VC_STATIC_HOME`), used only when the
 project defines no such role. `build/sanity/<role>_setup.tcl` (after the examples of `doc/vcst/examples/CDC`, `RDC`):
 
 ```tcl
@@ -139,14 +169,21 @@ read_sdc constraints/sdc/sdc.tcl                         ;# the shared SDC
 create_reset -sense low i_rst_n              ;# (resets: above)
 configure_rdc_corrupt -report_rdc_on_cdc true   ;# rdc only
 check_cdc                                    ;# check_rdc
-source build/sanity/cdc_waive.tcl                  ;# only in the check step's run
+source build/sanity/cdc_waive.tcl                  ;# only in run_sanity's run with the waivers
 report_violations -app CDC -verbose -file <work>/cdc_violations.rpt    ;# rdc: report_rdc -list -limit 0 -include_compressed -no_summary -hide_id -file … (compressed items too: the tool folds similar ones)
 ```
 
 The violations are read from that report (`lib/vcstatic.py`, both report formats), not from the log; infos are counted and dropped. A CDC waiver is the tag plus
 the objects (`-from` / `-to`, or the convergence point): VC Static numbers violations per run, so a waiver by `-id` would hit the wrong ones. An RDC waiver is
-the tag plus the message. `<role>_check` counts and compares by that same signature: 111 violations with 110 waived end with 1 open, a different count, a
-waived violation still reported, an open one that disappeared, or a waiver that cannot be written fails the step (`schemas/<role>_check.json`).
+the tag plus the message. A lint waiver is the tag plus the file and the line (`waive_lint -filter {Module == … AND FileName == … AND LineNumber == …}`).
+
+The lint script (after `doc/vcst/examples/LINT/lint_rtl_goal`; checked on VC Static X-2025.06): `set_app_var enable_lint true`,
+`configure_lint_setup -goal <options.goal>`, analyze, elaborate, `options.extra_tcl`, `check_lint`, the waivers, `report_violations -app {lint} -verbose`.
+
+`schemas/<role>_check.json` is what is open after the waivers (`q3tui loop` and the ECO flow's verify read it). While something is not waived it is
+counted without a run (`verified: false`): those violations go to `handoff` or wait for you. Once every violation is waived the tool runs again
+with the waivers (`verified: true`) and the result is compared by that same signature: a different count, a waived violation still reported, or a
+waiver that cannot be written fails the lane. The same waivers on the same report are not run twice.
 
 ## A VC Static lock a crashed run left
 
@@ -162,11 +199,11 @@ their ports take part. For big memories (an array of flops with no reset, a RAM 
 machine and crashed it. It is part of the step's staleness (the analysis, the waiver review and the check run again), and it is an option the tool
 fix may set (`tool_fix_options`: an unattended run's `tool_fix` and the TUI's assistant are told, with the memory the tool needed before).
 
-## The setup (`setup`)
+## The setup (task `env_setup`, lanes `cdc` and `rdc`)
 
 The quality of the setup decides the quality of the analysis: a missing reset or quasi-static signal gives false violations, a wrong one hides a
 real bug, and a memory analysed flop by flop can take the tool past the machine (rv32iv_sm: RDC peaked at 48 GB on its 2 Mbit DMEM). One read-only
-LLM stage (`sanity_setup`, the step's `md/skill.md`; `tb/`, `sva/` denied) decides, each with its evidence (a spec section, file:line of the RTL), from
+LLM stage (`sanity_setup`, `tasks/env_setup/prompt.md`; `tb/`, `sva/` denied) decides, each with its evidence (a spec section, file:line of the RTL), from
 the facts code gives it — the top's ports (pyslang), the modules' unpacked arrays, the SDC's clocks and resets, the memory the tool needed in earlier
 runs (`tui/failures.memory_peaks`):
 
@@ -181,6 +218,9 @@ runs (`tui/failures.memory_peaks`):
 
 Code checks every name (the RTL's modules, the top's inputs), then elaborates once with the commands, no check (`setup_dry.tcl`, the `cdc` role):
 the tool's own errors (`TCL_COMMAND_INVALID … design object not found`) go back to the same session, two fix rounds; what stays wrong is left out,
-never passed to the analysis. The setup is an input of `cdc` and `rdc` (a change runs both again), the starting point of its next run (it changes
+never passed to the analysis. An error the dry run did not see — the real run failing — comes back from `run_sanity` with the tool's messages, bounded by
+`options.max_rounds` (default `pipeline.max_fix_iterations`); an environment the AI cannot change any further fails the lane with the tool's error.
+The setup is decided once for both lanes (RDC keeps what CDC decided while the RTL, the SDC and the spec are the same), is an input of `cdc` and `rdc`
+(a change — yours too: it is a file you may edit — runs both again), the starting point of its next run (it changes
 only what the RTL, spec or SDC changes since make wrong), and the waiver review is shown the lines it adds after the SDC. Reset ordering
 (`create_reset_scenario`) and CDC synchronizer cells (`set_sync_attribute`) are not in it yet.

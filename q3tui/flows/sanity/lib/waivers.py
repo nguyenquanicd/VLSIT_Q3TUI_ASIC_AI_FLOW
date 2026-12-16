@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 ACTIONS = ("waive", "fix_rtl", "spec", "sdc", "ask")
 OPEN_ASKING = ("sdc", "ask")  # the decisions that wait for you
+MARKS = ("waive", "no_waive")  # your own mark on a violation (the Waivers tab, `sanity_mark`): it wins over the review's decision
 
 
 class Decision(BaseModel):
@@ -64,6 +65,13 @@ def _comment(d: dict) -> str:
 def waive_command(v: dict, d: dict, role: str) -> str | None:
     """The `waive_cdc` / `waive_rdc` of one violation the review waived; None when the report does not say which objects it is about."""
     f = v.get("fields") or {}
+    if role == "lint":
+        # shortcut: a lint violation is named by its tag, file and line (waive_lint -filter, checked on VC Static X-2025.06): two violations of one
+        # tag on one line are waived together — the run with the waivers then reports the mismatch; name the object field too when that happens.
+        if not (f.get("FileName") and f.get("LineNumber")):
+            return None
+        cond = " AND ".join(f'{k} == "{f[k]}"' for k in ("Module", "FileName", "LineNumber") if f.get(k) and '"' not in str(f[k]))
+        return f"waive_lint -add W_{d['id']} -tag {v['tag']} -filter {{{cond}}} -comment {{{_comment(d)}}}"
     if role == "rdc":  # `report_rdc -list` says nothing else than the tag and the message
         msg = v.get("message", "").replace("{", "*").replace("}", "*")
         return f"waive_rdc -add W_{d['id']} -tag {v['tag']} -msg {{{_glob(msg)}}} -comment {{{_comment(d)}}}" if msg else None
@@ -84,7 +92,7 @@ def waive_command(v: dict, d: dict, role: str) -> str | None:
 def _pieces(v: dict, role: str) -> list[str] | None:
     """What a waiver names, in pieces (RDC: the message split at the spaces, the spaces kept; CDC: from, to); None: never grouped."""
     f = v.get("fields") or {}
-    if role == "rdc":
+    if role in ("rdc", "lint"):  # (lint: grouped for one decision; waived one by one — group_command)
         return re.split(r"(\s+)", v["message"]) if v.get("message") else None
     if v["tag"].startswith("CDC_COHERENCY") or not (f.get("SrcObject") and f.get("DestObject")):
         return None
@@ -168,7 +176,7 @@ def _matches(globs: list[str], v: dict, role: str) -> bool:
 def group_command(members: list[dict], d: dict, role: str, report: list[dict]) -> str | None:
     """The one `waive_*` of a waived group; None when its glob would also match a violation outside the group (it would waive more
     than the review decided) or no glob names it: the members are then waived one by one."""
-    globs = group_globs(members, role)
+    globs = group_globs(members, role) if role != "lint" else None  # (lint: no glob waiver; each member by its file and line)
     if not globs:
         return None
     ids = {v["id"] for v in members}
@@ -208,9 +216,17 @@ def knowledge(builtin: Path, config_dir: Path, role: str) -> str:
     return "\n\n".join(parts) or f"(no {role.upper()} knowledge: waive only what you can fully justify from the RTL, the SDC and the spec; ask otherwise)"
 
 
-def handoff_text(role: str, d: dict, v: dict) -> tuple[str, str]:
-    """(step of the owning flow, change-request text) for one `fix_rtl` / `spec` decision."""
+def handoff_text(role: str, d: dict, v: dict, log: str = "") -> tuple[str, str]:
+    """(step of the owning flow, change-request text) for one `fix_rtl` / `spec` decision: the violation as the tool reported it, where
+    its report and log are (`log`), the fix, the evidence and your own words when you marked it not waivable."""
     what = f"{role.upper()} {v['tag']}: {v['message'][:160]}"
+    f = v.get("fields") or {}
+    if f.get("FileName"):
+        what += f" ({f['FileName']}:{f.get('LineNumber', '?')})"
+    if log:
+        what += f" [{log}]"
+    if d.get("mark") == "no_waive" and d.get("mark_reason"):
+        what += f" The designer marked it not waivable: {d['mark_reason'][:300]}."
     if len(d.get("members") or []) > 1:  # (one request for the group: its other violations are the same kind)
         what += f" (and {len(d['members']) - 1} more of the same kind: {', '.join(d['members'][1:])[:200]})"
     if d["action"] == "fix_rtl":

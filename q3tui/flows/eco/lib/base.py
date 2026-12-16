@@ -9,7 +9,7 @@ import anyio
 from q3tui.core.project import read_json, sha256_json
 from q3tui.flows.asic.lib.base import AsicStep
 from q3tui.pipeline.base import StepFailed
-from q3tui.steps.common import Question, QuestionOption, assign_question_ids, load_answers, StepQuestions
+from q3tui.steps.common import Question, QuestionOption, assign_question_ids, load_answers, StepQuestions, StepTasks
 
 INPUTS_JSON = "eco_inputs.json"  # schemas/: the inputs as chosen (paths, hashes, top)
 EQ1_JSON = "eco_eq1.json"
@@ -32,10 +32,12 @@ def task_prompt(task_file: str) -> str:
     return (Path(task_file).parent / "prompt.md").read_text().strip()
 
 
-class EcoStep(StepQuestions, AsicStep):
+class EcoStep(StepTasks, StepQuestions, AsicStep):
     """Base of the ECO flow's steps (the library / tool / artifact helpers are the ASIC flow's).
     Files are copied with shutil.copyfile, not copy2: in a project shared by several users, copying the mode / mtime onto a file
     another user owns fails (EPERM) although its content can be written."""
+
+    tasks_json = TASKS_JSON  # (StepTasks.task: what each task of a step did in its last run)
 
     # -- where things are ------------------------------------------------------------------------------------------
     def eco_dir(self, engine) -> Path:
@@ -231,16 +233,6 @@ class EcoStep(StepQuestions, AsicStep):
         meta, n = self.rounds(ctx)
         ctx.engine.request_change(target, text)
         meta["loop"], meta["rounds"] = True, n + 1
-
-    # -- tasks: workflow → step → task ----------------------------------------------------------------------------
-    def task(self, ctx, name: str, note: str = "", status: str = "done") -> None:
-        """What task `name` of this step did in this run (done / skipped / waiting / handed / failed): a row of the step's Tasks tab, kept in
-        schemas/eco_tasks.json. The first record of a run clears what the step's tasks did in the run before."""
-        data = self.read(ctx.engine, TASKS_JSON, {}) or {}
-        mine = dict(data.get(self.name) or {}) if getattr(ctx, "_eco_tasks", False) else {}
-        ctx._eco_tasks = True
-        mine[name] = {"status": status, "note": " ".join(str(note).split())[:400]}
-        self.write(ctx.engine, TASKS_JSON, {**data, self.name: mine})
 
     # -- questions ------------------------------------------------------------------------------------------------
     def answers(self, engine) -> dict[str, str]:
