@@ -212,3 +212,5 @@ Settings (Settings dialog → step tabs): `rtl.keep_generated`, `csr.mode`, `csr
 
 There is no verification here (testbench per requirement, SVA, mutation testing, the RTM were removed with the VLSIT flow's verification steps); the
 smoke test only says the design does its basic job at all.
+
+Hierarchy optimization runs for an initial specification or an explicitly requested hierarchy redesign. Fixes, modifications and rework retain the existing hierarchy, including when a rule-file update refreshes module snapshots.

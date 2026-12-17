@@ -336,7 +336,7 @@ class SpecStep(StepDef):
             block, refs_tools = self._references_block(engine)
             intent = prompts.port_intent(intent, block)
         previous = self._questions(engine)
-        existing = spec_path.read_text() if spec_path.is_file() and not ctx.regenerate else None
+        existing = spec_path.read_text() if spec_path.is_file() else None
         tdesc = describe(template)
         ctx.emit("log", message=f"template: {engine.project.rel(template_path)} ({len(template.sections)} sections)")
 

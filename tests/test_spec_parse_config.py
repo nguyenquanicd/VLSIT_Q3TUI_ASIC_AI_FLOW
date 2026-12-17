@@ -94,6 +94,20 @@ def parsed(engine):
 # -- constraints -----------------------------------------------------------------------------------
 
 
+def test_parse_keeps_only_declared_modules_when_requirement_names_old_helper():
+    from q3tui.flows.spec.parse.step import ParsedSpec, assemble
+
+    parsed = ParsedSpec.model_validate({
+        "ip_name": "capture", "top_module": "top", "modules": [{"name": "top"}],
+        "requirements": [{"text": "Capture input data.", "category": "functional",
+                          "rtl_modules": ["removed_helper"]}],
+    })
+    data, warnings = assemble(parsed, None, {}, set())
+    assert [m["name"] for m in data["modules"]] == ["top"]
+    assert data["requirements"][0]["rtl_modules"] == ["top"]
+    assert any("removed_helper" in warning for warning in warnings)
+
+
 def test_constraint_expressions():
     v = {"PR_BOOT": "32'h8000_0000", "PR_IRQ": "1", "PR_CSR": "0", "PR_W": "16"}
     assert evaluate("PR_BOOT[1:0] == 2'b00", v) == (True, "holds")

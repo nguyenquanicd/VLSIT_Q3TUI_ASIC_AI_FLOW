@@ -273,6 +273,9 @@ def test_icarus_sorry_is_a_note_and_compile_errors_are_listed_once():
 def test_plan_from_spec_and_levels():
     plan = plan_from_spec(spec_json())
     assert plan.top == "top" and [[m.name for m in lv] for lv in levels(plan)] == [["leaf_a", "leaf_b"], ["top"]]
+    explicit = spec_json()
+    explicit["requirements"][0]["rtl_modules"] = ["leaf_a", "removed_helper"]
+    assert {m.name for m in plan_from_spec(explicit).modules} == {"top", "leaf_a", "leaf_b"}
     only_reqs = {"metadata": {"ip_name": "x"}, "requirements": [
         {"req_id": "REQ-001", "text": "t", "rtl_modules": ["x_top", "x_sub"]}, {"req_id": "REQ-002", "text": "t", "rtl_modules": ["x_sub"]}]}
     p2 = plan_from_spec(only_reqs)
@@ -451,6 +454,22 @@ def test_rtl_plans_modules_itself_when_the_spec_has_none(tmp_path, tools_dir, ll
     assert len(list((tmp_path / "src/rtl").glob("*.sv"))) == 3
     run_step(eng, "rtl")  # the plan is kept: no planning again
     assert llm.vlsit_plan_calls == 1
+
+
+def test_existing_rtl_preserves_fallback_plan_on_regeneration(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from q3tui.flows.rtl.rtl.gen import RtlGenStep
+
+    (tmp_path / "top.sv").touch()
+    step = SimpleNamespace(lay=lambda _: SimpleNamespace(rtl=tmp_path))
+    ctx = SimpleNamespace(engine=None, project=None, regenerate=True)
+    baseline = RtlPlan(top="top", modules=[PlanModule(name="top", instances=["helper"]),
+                                          PlanModule(name="helper")])
+    monkeypatch.setattr(artifacts, "read", lambda *args: {"inputs": "previous", "plan": baseline.model_dump()})
+    assert anyio.run(RtlGenStep._plan, step, ctx, {}, {"REQ-001": "Fix a bug"}, []) == baseline
+    monkeypatch.setattr(artifacts, "read", lambda *args: None)
+    with pytest.raises(StepFailed, match="explicit module hierarchy"):
+        anyio.run(RtlGenStep._plan, step, ctx, {}, {"REQ-001": "Fix a bug"}, [])
 
 
 def test_rtl_questions_are_kept_per_module(tmp_path, tools_dir, llm):

@@ -41,6 +41,7 @@ implementation, pipeline stages) unless the intent or a constraint requires it.
 pipeline stages, which module does what — copy it exactly into the `structure` section \
 (the hierarchy as a tree of module names). It is the user's decision: never drop it, \
 rename its modules or reorganise it.
+- For a new design, or a user-requested hierarchy redesign, analyze datapath, control, clock and reset domains, interfaces and reuse before drafting diagrams or module specs. The LLM must propose one initial hierarchy with the fewest modules that satisfy the design constraints. Keep non-shared logic estimated at fewer than 200 RTL code lines or fewer than 500 gates as a named function block inside its owning module, including the top when appropriate. Estimate from the design at spec time. Exclude blank and comment-only lines and use no line-counting, synthesis or gate measurement to make the decision. State why each separate module is needed. Retain required integration and technology boundaries. Put only actual modules in the hierarchy and map requirements to the owning modules. For bug fixes, modifications and rework of an existing design, preserve the existing hierarchy unless the user explicitly requests a hierarchy change.
 - Never leave a behaviour implicit. When the intent does not decide something, pick the \
 most conventional choice, write it into the spec marked "*Assumption:*", and add a \
 question with that default_assumption. Mark a question blocking only if no reasonable \
@@ -78,7 +79,7 @@ resolved in the text), only about decisions that change the \
 design's observable behaviour and have no conventional default; never re-ask something \
 the user already answered. Do not write a narrative review: put everything in the \
 structured output (an unchanged spec is `sections: []`). Keep a Design Structure section \
-(the module tree the intent prescribes) exactly as it is: it is the user's decision.
+(the module hierarchy) consistent with the proposed or user-approved architecture. Keep existing module boundaries unless the user explicitly requests a hierarchy change.
 """ + "\n" + DIAGRAM_RULES
 
 UPDATER = """\
@@ -90,7 +91,7 @@ answers/changes affect, keep everything else verbatim (the user may have edited 
 by hand), and keep terminology and style consistent. Every table or diagram you write or change keeps (or \
 gets) its caption line directly below it (`*Table <section>-<n>: ...*` / `*Figure <section>-<n>: ...*`), and \
 every diagram you write or change follows the diagram conventions below. Remove any "*Assumption:*" an \
-answer replaces. Do not start a new review of the whole document and do not raise new \
+answer replaces. Keep the existing module hierarchy for fixes, modifications and rework, including template updates, unless the user explicitly requests a hierarchy change. Do not start a new review of the whole document and do not raise new \
 questions; only report a conflict if an answer or change contradicts another part of the \
 spec in a way you cannot resolve.
 """ + "\n" + DIAGRAM_RULES

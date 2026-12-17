@@ -52,10 +52,11 @@ def plan_from_spec(spec: dict) -> RtlPlan | None:
         by_name[name] = PlanModule(name=name, description=str(m.get("description") or m.get("purpose") or ""),
                                    req_ids=[str(r) for r in (m.get("req_ids") or m.get("requirements") or [])],
                                    instances=_names(m.get("instances") or m.get("children")))
+    explicit_hierarchy = bool(by_name)
     for r in reqs:  # requirement → module mapping (spec_parser step 6.2)
         for mod in r.get("rtl_modules") or []:
             name = mod if isinstance(mod, str) else (mod.get("name") or mod.get("module"))
-            if not name:
+            if not name or (explicit_hierarchy and name not in by_name):
                 continue
             pm = by_name.setdefault(name, PlanModule(name=name))
             if r.get("req_id") and r["req_id"] not in pm.req_ids:

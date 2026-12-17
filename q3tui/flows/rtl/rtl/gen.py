@@ -181,11 +181,18 @@ class RtlGenStep(VlsitStep):
 
     async def _plan(self, ctx: StepContext, spec: dict, reqs: dict[str, str], spec_files: list[str]) -> RtlPlan:
         plan = plan_from_spec(spec)
-        if plan is not None:
+        if plan is not None and spec.get("modules"):
             return plan
         lay = self.lay(ctx.engine)
         key = sha256_json(reqs)
         saved = artifacts.read(ctx.project, "rtl_plan.json")
+        if any(lay.rtl.glob("*.sv")):
+            if saved:
+                return RtlPlan.model_validate(saved["plan"])
+            raise StepFailed("Existing RTL needs a saved plan or an explicit module hierarchy in the spec. "
+                             "Record the current hierarchy before generating updates.")
+        if plan is not None:
+            return plan
         if saved and saved.get("inputs") == key and not ctx.regenerate:
             return RtlPlan.model_validate(saved["plan"])
         ctx.emit("log", message="the spec names no RTL modules: planning them")

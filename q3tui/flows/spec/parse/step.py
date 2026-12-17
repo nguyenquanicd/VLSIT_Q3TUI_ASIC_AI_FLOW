@@ -148,6 +148,7 @@ def assemble(parsed: ParsedSpec, previous: dict | None, meta: dict, decided: set
     meta["max_req"] = counter
 
     names = [m.name for m in parsed.modules]
+    explicit_hierarchy = bool(names)
     modules = [{"name": m.name, "description": m.description, "instances": [i for i in dict.fromkeys(m.instances) if i != m.name]}
                for m in parsed.modules]
     top = parsed.top_module if parsed.top_module in names or not names else next(
@@ -159,11 +160,19 @@ def assemble(parsed: ParsedSpec, previous: dict | None, meta: dict, decided: set
         if not r["rtl_modules"]:
             r["rtl_modules"] = [top]
             warnings.append(f"{r['req_id']} has no RTL module in the spec: mapped to the top module {top}")
-        for m in r["rtl_modules"]:
-            if m not in names:
-                modules.append({"name": m, "description": "", "instances": []})
-                names.append(m)
-                warnings.append(f"{r['req_id']} maps to module '{m}' which the module list does not have: added")
+        if explicit_hierarchy:
+            valid = [m for m in r["rtl_modules"] if m in names]
+            if valid != r["rtl_modules"]:
+                unknown = sorted(set(r["rtl_modules"]) - set(valid))
+                r["rtl_modules"] = valid or [top]
+                warnings.append(f"{r['req_id']} names {', '.join(unknown)} outside the spec hierarchy: "
+                                f"assigned to {', '.join(r['rtl_modules'])}; confirm the owner")
+        else:
+            for m in r["rtl_modules"]:
+                if m not in names:
+                    modules.append({"name": m, "description": "", "instances": []})
+                    names.append(m)
+                    warnings.append(f"{r['req_id']} maps to module '{m}' which the module list does not have: added")
     for m in modules:
         m["req_ids"] = [r["req_id"] for r in reqs if m["name"] in r["rtl_modules"]]
     param_reqs: dict[str, list[str]] = {}

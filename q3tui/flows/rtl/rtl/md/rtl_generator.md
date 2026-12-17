@@ -322,3 +322,5 @@ Sau khi cả hai corner pass, trích số liệu từ log và ghi `schemas/synth
 | Lint warning `UNUSED` | Xem lại spec, nếu signal thực sự không dùng thì xoá, không dùng `-Wno-UNUSED` |
 | Synth: missing cell từ GF180 | Kiểm tra construct có synthesizable không (`initial`, `$`-tasks, v.v.) |
 | `src/rtl/<module>.sv` đã tồn tại | Hỏi "Ghi đè?" trước khi overwrite |
+
+Use the hierarchy in the approved specification. Preserve the existing module hierarchy for fixes, modifications and rework unless the user explicitly requests a hierarchy change. Start each named function group with a concise comment tied to its specification function block. Describe its purpose and, where relevant, update or hold conditions, reset, priority, data transformation or error handling.
