@@ -161,7 +161,7 @@ The scripts append output, so always use a new file.
 
 ```sh
 bun install --frozen-lockfile
-bun run routes:generate
+bun run tcn typegen
 extra=$(mktemp -d)
 echo '{"private":true}' > "$extra/package.json"
 (cd "$extra" && bun add --ignore-scripts highlight.js@11.11.1)
@@ -178,3 +178,8 @@ bun benchmarks/viewers/summary.ts "$out"
 The baseline file has 135 initial cases including limits, 12 stress trials
 and 4 integration runs. Set REPEATS=1 and pass a narrow regular expression
 to run.ts for a smoke test. Check for errors before interpreting medians.
+
+`integration.tsx` now opens a disposable Git project over a real project socket.
+It measures opening generated RTL, then observes an unrelated tool completion
+while the RTL stays open. Its integration timings include server work and are
+not comparable with the archived mock-client timings.

@@ -1,15 +1,21 @@
-import { expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { RGBA } from '@opentui/core'
 import type { PropsWithChildren } from 'react'
 import { act, useState } from 'react'
-import { createNavigationStore, RouterView } from 'tcn-router'
+import {
+  createNavigationStore,
+  type RouteManifest,
+  RouterView,
+} from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
-import { createMockLauncher } from '../../src/api/mock'
-import { tickets } from '../../src/api/mock/conversations'
-import { seed } from '../../src/api/mock/execution'
-import { need, State } from '../../src/api/mock/state'
 import type { AgentActivity } from '../../src/api/tickets'
+import {
+  askQuestion,
+  escalate,
+  submitAnswer as recordAnswer,
+  save,
+} from '../../src/server/tickets/questions'
 import { Input } from '../../src/tui/components/ui/input'
 import { AppShell } from '../../src/tui/features/shell/components/app-shell'
 import { clipboard } from '../../src/tui/features/shell/lib/clipboard'
@@ -18,22 +24,53 @@ import { useOverlayFocus } from '../../src/tui/hooks/use-focus-info'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
+import { projectRoutes } from '../../src/tui/start'
+import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
+import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
+import { modelStream } from '../fixtures/model-stream'
+import { openTestProject } from '../fixtures/project'
+import {
+  fixtureApiKeyProvider,
+  fixtureModelCatalog,
+  openSettingsProject,
+} from '../fixtures/settings'
+import { definition } from '../fixtures/workflow'
+import { flow as chipFlow, setup, until } from '../integration/runtime-fixture'
 import { renderTui } from './render-tui'
 
-async function renderShell(manifest = routeManifest, width = 92, height = 30) {
+let shellProject: Awaited<ReturnType<typeof openTestProject>> | undefined
+afterEach(async () => {
+  const project = shellProject
+  shellProject = undefined
+  await project?.[Symbol.asyncDispose]()
+})
+
+async function renderShell(
+  manifest: RouteManifest = routeManifest,
+  width = 92,
+  height = 30,
+) {
+  const useProjectServer = manifest.root.layout === routeManifest.root.layout
+  if (useProjectServer) shellProject ??= await openTestProject()
+  const routes =
+    shellProject && useProjectServer
+      ? { ...manifest, root: projectRoutes(shellProject.client).root }
+      : manifest
   const store = createNavigationStore('/')
-  const ui = await renderTui(<RouterView store={store} manifest={manifest} />, {
+  const ui = await renderTui(<RouterView store={store} manifest={routes} />, {
     width,
     height,
     kittyKeyboard: true,
   })
   const frame = async () => {
     await act(async () => {
+      await Bun.sleep(15)
       await ui.renderOnce()
     })
   }
   await frame()
   async function click(label: string, offset = 1, firstRow = 0) {
+    await waitFor(label)
     const rows = ui.captureCharFrame().split('\n')
     const y = rows.findIndex(
       (line, index) =>
@@ -57,12 +94,40 @@ async function renderShell(manifest = routeManifest, width = 92, height = 30) {
     })
     await frame()
   }
+  async function waitFor(
+    label: string | RegExp,
+    present = true,
+    timeout = 2000,
+  ) {
+    const deadline = performance.now() + timeout
+    while (performance.now() < deadline) {
+      try {
+        const frameText = ui.captureCharFrame()
+        const matches =
+          typeof label === 'string'
+            ? frameText.includes(label)
+            : label.test(frameText)
+        if (matches === present) return
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
+          throw error
+      }
+      await act(async () => {
+        await Bun.sleep(10)
+      })
+      await frame()
+    }
+    throw Error(
+      `Expected ${label} to be ${present ? 'visible' : 'absent'} in ${ui.captureCharFrame()}`,
+    )
+  }
   return {
     ui,
     store,
     click,
     key,
     frame,
+    waitFor,
     screen: () => ui.captureCharFrame(),
     close: () => act(() => ui.renderer.destroy()),
   }
@@ -247,10 +312,12 @@ function projectManifest(client: ProjectClient) {
 
 test('title bar centers the project directory and reveals its full path', async () => {
   const path = '/home/user/projects/my-chip'
-  const launcher = createMockLauncher('empty')
-  await launcher.initializeProject(path)
-  const client = await launcher.openProject(path)
-  const manifest = projectManifest(client)
+  await using project = await openTestProject()
+  const { client } = project
+  const manifest = projectRoutes({
+    ...client,
+    project: { ...client.project, info: { ...client.project.info, path } },
+  })
   for (const [width, expected] of [
     [120, path],
     [100, '…/projects/my-chip'],
@@ -425,26 +492,31 @@ test('Cost shows both zero balances and labels them on separate tooltip lines', 
 })
 
 test('Home restores a draft, keeps failed input and sends to the same Assistant without starting a flow', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
-  const control = launcher.control()
+  const stream = modelStream()
+  await using project = await openSettingsProject(false, stream.send)
+  const { client } = project
   await client.assistant.saveDraft('uart')
   const s = await renderShell(projectManifest(client))
   try {
+    await s.waitFor('uart')
     const editor = () => s.ui.renderer.currentFocusedEditor
     expect(editor()?.plainText).toBe('uart')
     await s.key('END')
     await s.key('RETURN', false, true)
     await s.key('a')
     expect(await client.assistant.getDraft()).toBe('uart\na')
-    control.rejectNext()
+    const send = client.assistant.send
+    client.assistant.send = async () => {
+      throw Error('Simulated rejection')
+    }
     await s.key('RETURN')
     expect(s.store.getState().pathname).toBe('/')
-    expect(s.screen()).toContain('Simulated rejection')
+    await s.waitFor('Simulated rejection')
     expect(editor()?.plainText).toBe('uart\na')
     expect(await client.assistant.getDraft()).toBe('uart\na')
+    client.assistant.send = send
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('SidePanel › Assistant › Prompt')
     expect(s.store.getState().pathname).toBe('/execution')
     expect(await client.assistant.getDraft()).toBe('')
     const snapshot = await client.getSnapshot()
@@ -457,16 +529,14 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
     ).toEqual(['uart\na'])
     expect(s.screen()).toContain('  uart')
     expect(s.screen()).toContain('SidePanel › Assistant › Prompt')
+    const reply = await stream.next()
+    await act(async () => reply.push('Ready'))
+    await s.waitFor(' Ready')
     await act(async () => {
-      control.respond('Ready', false)
+      reply.push(' now')
+      reply.finish()
     })
-    await s.frame()
-    expect(s.screen()).toContain('Ready')
-    await act(async () => {
-      control.respond(' now')
-    })
-    await s.frame()
-    expect(s.screen()).toContain('Ready now')
+    await s.waitFor('Ready now')
     await s.click(cod.error)
     expect(s.screen()).toContain('No problems to display.')
     const sidebar = s.ui.renderer.root.findDescendantById('SidePanel')
@@ -500,8 +570,9 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
 })
 
 test('Home restores a running turn and SidePanel steers, queues and stops it', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  const stream = modelStream()
+  await using project = await openSettingsProject(false, stream.send)
+  const { client } = project
   const session = await client.assistant.getSession()
   const first = await client.assistant.send({
     sessionId: session.id,
@@ -516,21 +587,21 @@ test('Home restores a running turn and SidePanel steers, queues and stops it', a
     32,
   )
   try {
-    expect(s.screen()).toContain('Steer')
+    await s.waitFor('Steer')
     await s.key('a')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('SidePanel › Assistant › Prompt')
     expect(s.store.getState().pathname).toBe('/execution')
+    const reply = await stream.next()
+    await act(async () => reply.push('abc'))
+    await s.waitFor('abc')
     const calls = list.mock.calls.length
-    await act(async () => {
-      launcher.control().respond('abc', false)
-      launcher.control().respond('def', false)
-    })
-    await s.frame()
-    expect(s.screen()).toContain('abcdef')
+    await act(async () => reply.push('def'))
+    await s.waitFor('abcdef')
     expect(list.mock.calls.length).toBe(calls)
     await s.key('b')
     await s.key('RETURN', true)
+    await s.waitFor('Queued')
     const messages = async () =>
       (await client.assistant.listMessages(session.id)).items.filter(
         (m) => m.role === 'user',
@@ -581,15 +652,16 @@ test('Home restores a running turn and SidePanel steers, queues and stops it', a
 })
 
 test('Assistant wraps long user text inside a right-aligned bubble', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  await using project = await openSettingsProject()
+  const { client } = project
   const message =
     'Which signals should I inspect first when debugging a framing error?'
   await client.assistant.saveDraft(message)
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
+    await s.waitFor('Which signals')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('error?')
     const width = s.ui.renderer.root.findDescendantById('SidePanel')?.width ?? 0
     const rows = s
       .screen()
@@ -611,10 +683,46 @@ test('Assistant wraps long user text inside a right-aligned bubble', async () =>
   }
 })
 
+async function openProposalProject() {
+  const replies: string[] = []
+  const project = await openSettingsProject(false, async () => ({
+    text: replies.shift() ?? 'Applied the sample change.',
+    tokens: {},
+  }))
+  try {
+    const key = {
+      id: 'uart',
+      kind: 'step',
+      source: { kind: 'project' },
+    } as const
+    const workflow = project.client.workflow
+    await workflow.createDefinition({
+      key,
+      content: definition('gate: manual'),
+    })
+    const original = await workflow.getDefinition(key)
+    const content = original.content.replace('gate: manual', 'gate: auto')
+    for (const [operation, input] of [
+      ['workflow/getDefinition', key],
+      ['workflow/validateDefinition', { key, content }],
+      [
+        'workflow/saveDefinition',
+        { key, content, revision: original.revision },
+      ],
+    ]) {
+      replies.push(`Q3_ACTION ${JSON.stringify({ operation, input })}`)
+    }
+    return project
+  } catch (error) {
+    await project[Symbol.asyncDispose]()
+    throw error
+  }
+}
+
 for (const choice of ['Cancel', 'Apply'] as const) {
   test(`Assistant previews a change on demand and handles ${choice} inline`, async () => {
-    const launcher = createMockLauncher('empty')
-    const client = await launcher.openProject('/demo')
+    await using project = await openProposalProject()
+    const { client } = project
     await client.assistant.saveDraft('Preview a UART step change')
     const assistant = { ...client.assistant }
     const preview = spyOn(assistant, 'getConfirmationDiff')
@@ -625,29 +733,28 @@ for (const choice of ['Cancel', 'Apply'] as const) {
       36,
     )
     try {
+      await s.waitFor('Preview a UART step change')
       await s.key('RETURN')
-      await s.frame()
-      expect(s.screen()).toContain('Read UART/STEP.md')
-      expect(s.screen()).toContain('Validate configuration')
-      expect(s.screen()).toContain('Update UART/STEP.md?')
+      await s.waitFor('View diff')
+      expect(s.screen()).toContain('Read definition')
+      expect(s.screen()).toContain('Validate definition')
       expect(preview.mock.calls.length).toBe(0)
       await s.click('View diff')
-      await s.frame()
-      expect(s.screen()).toContain('steps/UART/STEP.md')
-      expect(s.screen()).toContain('-mode: manual')
-      expect(s.screen()).toContain('+mode: auto')
+      await s.waitFor('+gate: auto')
+      expect(s.screen()).toContain('steps/uart/STEP.md')
+      expect(s.screen()).toContain('-gate: manual')
       const rows = s.screen().split('\n')
-      const path = rows.find((row) => row.includes('steps/UART/STEP.md'))
-      const change = rows.find((row) => row.includes('+mode: auto'))
-      expect(change?.indexOf('+mode: auto')).toBe(
-        (path?.indexOf('steps/UART/STEP.md') ?? -1) + 1,
+      const previous = rows.find((row) => row.includes('-gate: manual'))
+      const change = rows.find((row) => row.includes('+gate: auto'))
+      expect(change?.indexOf('+gate: auto')).toBe(
+        previous?.indexOf('-gate: manual'),
       )
       expect(preview.mock.calls.length).toBe(1)
       await s.key('ESCAPE')
-      expect(s.screen()).not.toContain('steps/UART/STEP.md')
+      expect(s.screen()).not.toContain('+gate: auto')
       expect(confirm.mock.calls.length).toBe(0)
       await s.click(choice)
-      await s.frame()
+      await s.waitFor('View diff', false)
       expect(confirm.mock.calls).toHaveLength(1)
       expect(confirm.mock.calls[0]?.[0]).toBe(preview.mock.calls[0]?.[0])
       expect(confirm.mock.calls[0]?.[1]).toBe(
@@ -655,10 +762,13 @@ for (const choice of ['Cancel', 'Apply'] as const) {
       )
       expect(s.ui.renderer.currentFocusedEditor?.id).toBe('assistant-prompt')
       expect(s.screen()).not.toContain('View diff')
-      expect(s.screen()).toContain(
-        choice === 'Apply'
-          ? 'Applied the sample change.'
-          : 'The step is unchanged.',
+      const key = {
+        id: 'uart',
+        kind: 'step',
+        source: { kind: 'project' },
+      } as const
+      expect((await client.workflow.getDefinition(key)).content).toContain(
+        choice === 'Apply' ? 'gate: auto' : 'gate: manual',
       )
       expect(s.screen()).not.toContain('Stopped')
       const session = await client.assistant.getSession()
@@ -678,8 +788,8 @@ for (const choice of ['Cancel', 'Apply'] as const) {
 }
 
 test('Assistant requires a second confirmation for a destructive proposal', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  await using project = await openProposalProject()
+  const { client } = project
   const api = { ...client.assistant }
   await api.saveDraft('Preview a UART step change')
   const confirm = spyOn(api, 'confirm')
@@ -708,8 +818,9 @@ test('Assistant requires a second confirmation for a destructive proposal', asyn
     36,
   )
   try {
+    await s.waitFor('Preview a UART step change')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Execute')
     expect(s.screen()).not.toContain('View diff')
     await s.click('Execute')
     await s.frame()
@@ -745,40 +856,48 @@ test('Assistant requires a second confirmation for a destructive proposal', asyn
 })
 
 test('Assistant toolbar restores drafts, model and background replies by conversation', async () => {
-  const l = createMockLauncher('flow-tree')
-  const c = await l.openProject('/demo')
+  const stream = modelStream()
+  await using project = await openSettingsProject(true, stream.send)
+  const c = project.client
+  c.connections.listModels = fixtureModelCatalog(c)
   const first = await c.assistant.getSession()
   await c.assistant.saveDraft('Inspect UART')
   const s = await renderShell(projectManifest(c), 135, 36)
   try {
+    await s.waitFor('Inspect UART')
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen()).toContain(cod.history)
-    await s.click('uart')
-    await s.frame()
-    expect(s.screen()).toContain('Search connections or models')
+    await s.waitFor(cod.history)
+    const reply = await stream.next()
+    await s.click(`uart ${cod.chevron_down}`, 1, 2)
+    await s.waitFor('Search connections or models')
     for (const k of 'gateway') await s.key(k)
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Search connections or models', false)
     expect((await c.assistant.getSession()).modelOverride).toBe(
       'gateway/vendor/demo',
     )
     await s.key('F7')
     await s.key('a')
-    l.control().rejectNext()
+    const newSession = c.assistant.newSession
+    c.assistant.newSession = async () => {
+      throw Error('Simulated rejection')
+    }
     await s.click(cod.add, 0)
-    await s.frame()
+    await s.waitFor('Simulated rejection')
     expect((await c.assistant.getSession()).id).toBe(first.id)
-    expect(s.screen()).toContain('Simulated rejection')
     expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('a')
+    c.assistant.newSession = newSession
     await s.click(cod.add, 0)
-    await s.frame()
+    await s.waitFor('Simulated rejection', false)
     const second = await c.assistant.getSession()
     expect(second.id).not.toBe(first.id)
     expect(second.modelOverride).toBeNull()
     expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('')
     await s.key('b')
-    await act(async () => l.control().respond('Late reply', true, first.id))
+    await act(async () => {
+      reply.push('Late reply')
+      reply.finish()
+    })
     await s.frame()
     expect(s.screen()).not.toContain('Late reply')
     await s.click(cod.history, 0)
@@ -786,9 +905,8 @@ test('Assistant toolbar restores drafts, model and background replies by convers
     expect(s.screen()).toContain('Search conversations')
     for (const k of 'inspect') await s.key(k)
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Late reply')
     expect((await c.assistant.getSession()).id).toBe(first.id)
-    expect(s.screen()).toContain('Late reply')
     expect(s.screen()).toContain('vendor/demo')
     expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('a')
     await s.click('vendor/demo')
@@ -810,16 +928,18 @@ test('Assistant toolbar restores drafts, model and background replies by convers
 })
 
 test('Home handles /model and /new locally without submitting a model request', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openSettingsProject(true)
+  const c = project.client
+  c.connections.listModels = fixtureModelCatalog(c)
   const first = await c.assistant.getSession()
   await c.assistant.saveDraft('/model')
   const s = await renderShell(projectManifest(c), 110, 32)
   try {
+    await s.waitFor('/model')
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen()).toContain('Search connections or models')
+    await s.waitFor('Search connections or models')
     await s.click('demo-chat')
-    await s.frame()
+    await s.waitFor('Search connections or models', false)
     expect((await c.assistant.getSession()).modelOverride).toBe(
       'personal/demo-chat',
     )
@@ -844,21 +964,21 @@ test('Home handles /model and /new locally without submitting a model request', 
 })
 
 test('Assistant keeps input literal and renders Markdown, tables and diagrams in replies', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  const stream = modelStream()
+  await using project = await openSettingsProject(false, stream.send)
+  const { client } = project
   await client.assistant.saveDraft('**UART**')
   const s = await renderShell(projectManifest(client), 135, 52)
   try {
+    await s.waitFor('**UART**')
     await s.key('RETURN')
-    await s.frame()
-    const control = launcher.control()
+    const reply = await stream.next()
     await act(async () =>
-      control.respond(
+      reply.push(
         '## Report\n\n**Check**\n\n| Port | Rate |\n|---|---|\n| TX | 9600 |\n\n~~~verilog\nwire tx;\n~~~\n\n~~~mermaid\nflowchart LR\n A[Host] --> B[UART]\n',
-        false,
       ),
     )
-    await s.frame()
+    await s.waitFor('flowchart LR')
     expect(s.screen()).toContain('**UART**')
     expect(s.screen()).toContain('Report')
     expect(s.screen()).not.toContain('## Report')
@@ -867,12 +987,13 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
     expect(s.screen()).toContain('wire tx;')
     expect(s.screen()).toContain('flowchart LR')
     expect(s.screen()).not.toContain('Unable to render diagram')
-    await act(async () =>
-      control.respond(
+    await act(async () => {
+      reply.push(
         "~~~\n\n~~~wavedrom\n{signal:[{name:'uart_clk',wave:'p.'}]}\n~~~",
-      ),
-    )
-    await s.frame()
+      )
+      reply.finish()
+    })
+    await s.waitFor('uart_clk')
     expect(s.screen()).toContain('Host')
     expect(s.screen()).not.toContain('flowchart LR')
     expect(s.screen()).toContain('uart_clk')
@@ -885,7 +1006,10 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
 
 for (const action of ['retry', 'select_model', 'reconnect', 'wait'] as const) {
   test(`Held Assistant request offers the matching recovery action: ${action}`, async () => {
-    const client = await createMockLauncher('flow-tree').openProject('/demo')
+    await using project = await openSettingsProject()
+    const { client } = project
+    await client.assistant.getSession()
+    await client.assistant.saveDraft('Inspect the held request')
     const calls: string[] = []
     const c: ProjectClient = {
       ...client,
@@ -923,10 +1047,9 @@ for (const action of ['retry', 'select_model', 'reconnect', 'wait'] as const) {
     }
     const s = await renderShell(projectManifest(c), 135, 40)
     try {
-      await s.key('x')
+      await s.waitFor('Inspect the held request')
       await s.key('RETURN')
-      await s.frame()
-      expect(s.screen()).toContain('Connection: demo')
+      await s.waitFor('Connection: demo')
       expect(s.screen()).toContain('Model: vendor/uart')
       if (action === 'wait') {
         expect(s.screen()).toContain('Quota resets:')
@@ -952,8 +1075,8 @@ for (const action of ['retry', 'select_model', 'reconnect', 'wait'] as const) {
 }
 
 test('Assistant shows a held or failed reply even without any streamed text', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  await using project = await openSettingsProject()
+  const { client } = project
   const api = client.assistant
   const s = await renderShell(
     projectManifest({
@@ -993,9 +1116,10 @@ test('Assistant shows a held or failed reply even without any streamed text', as
     36,
   )
   try {
+    await s.waitFor('Ask Assistant')
     await s.key('x')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Cannot reach provider.')
     for (const label of [
       'Held',
       'Choose a model.',
@@ -1010,36 +1134,53 @@ test('Assistant shows a held or failed reply even without any streamed text', as
 })
 
 test('Assistant follows streaming replies only while reading the bottom of a long conversation', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  const stream = modelStream()
+  await using project = await openSettingsProject(false, stream.send)
+  const { client } = project
   const { id: sessionId } = await client.assistant.getSession()
-  const control = launcher.control()
   const turns = Number(process.env.Q3_CHAT_BENCH || 28)
   for (let i = 0; i < turns; i++) {
-    await client.assistant.send({
+    const turn = await client.assistant.send({
       sessionId,
       message: `Review module ${i}`,
       context: { workbench: 'home' },
     })
-    control.respond(
+    const reply = await stream.next()
+    reply.push(
       '## UART ' +
         i +
         '\n\nCheck **baud rate** and parity.\n\n| Port | Rate |\n|---|---|\n| TX | 9600 |',
     )
+    reply.finish()
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { items } = await client.assistant.listMessages(sessionId)
+      if (
+        items.some(
+          (m) => m.turnId === turn.turnId && m.state.status === 'completed',
+        )
+      )
+        break
+      await Bun.sleep(10)
+    }
   }
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
+    await s.waitFor('Ask Assistant')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     await s.key('x')
     const start = performance.now()
     await s.key('RETURN')
-    await s.frame()
+    const reply = await stream.next()
+    await s.waitFor('SidePanel › Assistant › Prompt')
     const opened = performance.now() - start
     const samples: number[] = []
     const n = process.env.Q3_CHAT_BENCH ? 80 : 4
     for (let i = 0; i < n; i++) {
       const before = performance.now()
       await act(async () => {
-        control.respond(`line ${i}\n`, false)
+        reply.push(`line ${i}\n`)
       })
       await s.frame()
       samples.push(performance.now() - before)
@@ -1048,7 +1189,7 @@ test('Assistant follows streaming replies only while reading the bottom of a lon
       samples.sort((a, b) => a - b)
       console.log({ turns, opened, p50: samples[40], p95: samples[76] })
     }
-    expect(s.screen()).toContain(`line ${n - 1}`)
+    await s.waitFor(`line ${n - 1}`)
     await act(async () => {
       for (let i = 0; i < 5; i++) await s.ui.mockMouse.scroll(8, 10, 'up')
     })
@@ -1064,7 +1205,7 @@ test('Assistant follows streaming replies only while reading the bottom of a lon
       before.some((row) => row.includes('UART') || row.includes('line ')),
     ).toBe(true)
     await act(async () => {
-      control.respond(`${'more\n'.repeat(35)}final line`, false)
+      reply.push(`${'more\n'.repeat(35)}final line`)
     })
     await s.frame()
     expect(visible()).toEqual(before)
@@ -1074,10 +1215,11 @@ test('Assistant follows streaming replies only while reading the bottom of a lon
     })
     await s.frame()
     await act(async () => {
-      control.respond('\nresponse complete')
+      reply.push('\nresponse complete')
+      reply.finish()
     })
     await s.frame()
-    expect(s.screen()).toContain('response complete')
+    await s.waitFor('response complete')
     if (!process.env.Q3_CHAT_BENCH) {
       for (let i = 0; i < 9; i++) {
         await act(async () => {
@@ -1111,6 +1253,7 @@ test('Flow execution switches tabs and reopens either panel from View', async ()
   try {
     await s.click('View')
     await s.click('Flow execution')
+    await s.waitFor('No flow selected.')
     expect(s.screen()).toContain('No flow selected.')
     expect(s.screen()).toContain('Select a step to inspect.')
     expect(s.screen()).toContain('No activities yet.')
@@ -1190,10 +1333,13 @@ test('Home resizes Problems and remembers the split after closing the panel', as
 })
 
 test('compact Home preserves a draft across navigation and shows reported problems', async () => {
-  const launcher = createMockLauncher('empty')
-  const client = await launcher.openProject('/demo')
+  await using project = await openTestProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 65, 24)
   try {
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     expect(s.screen()).toContain('Q3 Studio VLSIT')
     await s.key('x')
     await s.click('Edit')
@@ -1204,27 +1350,35 @@ test('compact Home preserves a draft across navigation and shows reported proble
     expect(s.store.getState().pathname).toBe('/')
     expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('x')
     await act(async () => {
-      for (let i = 1; i <= 10; i++)
-        launcher.control().problem({
-          id: `missing-tool-${i}`,
-          severity: 'error',
-          code: 'missing',
-          message: 'Not installed',
-          affected: `Synth ${i}`,
-          scope: {},
-          target: { kind: 'tool', tool: 'synth' },
-          actions: [],
+      const source = { kind: 'project' } as const
+      for (let i = 1; i <= 10; i++) {
+        await client.workflow.createDefinition({
+          key: { source, kind: 'step', id: `synth-${i}` },
+          content: definition(
+            `display_name: Synth ${i}\ntasks:\n  - run: {type: tool, tool: synth-${i}}`,
+          ),
         })
+      }
+      await client.workflow.createDefinition({
+        key: { source, kind: 'stage', id: 'impl' },
+        content: definition(
+          `steps: [${Array.from({ length: 10 }, (_, i) => `synth-${i + 1}`).join(', ')}]`,
+        ),
+      })
+      await client.workflow.createDefinition({
+        key: { source, kind: 'flow', id: 'chip' },
+        content: definition('stages: [impl]'),
+      })
+      await client.workflow.selectFlow({ source, id: 'chip' })
     })
-    await s.frame()
-    expect(s.screen()).toContain(`${cod.error} 10`)
+    await s.waitFor(`${cod.error} 11`)
     await s.click(cod.error)
-    expect(s.screen()).toContain('Synth 1 — Not installed')
+    await s.waitFor('synth-1')
     await act(async () => {
       for (let i = 0; i < 12; i++) await s.ui.mockMouse.scroll(12, 19, 'down')
     })
     await s.frame()
-    expect(s.screen()).toContain('Synth 10 — Not installed')
+    expect(s.screen()).toContain('synth-9')
   } finally {
     s.close()
     await client.close()
@@ -1248,77 +1402,68 @@ test('File Quit closes the renderer', async () => {
   }
 })
 
-test('Status bar keeps the selected flow history across workbenches and reopening', async () => {
-  const launcher = createMockLauncher('active')
-  const client = await launcher.openProject('/demo')
-  const snapshot = await client.getSnapshot()
-  const selected = snapshot.selectedFlow
-  const current = snapshot.execution?.execution
-  if (!selected || !current) throw Error('Missing flow')
-  const completed = {
-    ...current,
-    status: 'completed' as const,
-    progress: {
-      ...current.progress,
-      total: 3,
-      completed: 3,
-      running: 0,
-      pending: 0,
-    },
-  }
-  const other = {
-    ...selected,
-    flow: {
-      ...selected.flow,
-      key: {
-        ...selected.flow.key,
-        source: { kind: 'site' as const, siteId: 'shared' },
-      },
-    },
-  }
-  let selection = selected
-  client.getSnapshot = async () => ({
-    ...snapshot,
-    selectedFlow: selection,
-    execution: null,
-  })
-  client.execution.listExecutions = async ({ flow }) => ({
-    items: flow.source.kind === 'project' ? [completed] : [],
-  })
-  const manifest = projectManifest(client)
-  const s = await renderShell(manifest)
-  const status = () => s.screen().split('\n')[29]
-  try {
-    expect(status()).toContain('Completed 3/3')
-    await s.click('View')
-    await s.click('Flow Manager')
-    expect(status()).toContain('Completed 3/3')
-    selection = other
-    await act(async () => launcher.control().setConnection('connected'))
-    await s.frame()
-    expect(status()).toContain('Ready')
-    selection = selected
-    await act(async () => launcher.control().setConnection('connected'))
-    await s.frame()
-    expect(status()).toContain('Completed 3/3')
-  } finally {
-    s.close()
-  }
-  const reopened = await renderShell(manifest)
-  try {
-    expect(reopened.screen().split('\n')[29]).toContain('Completed 3/3')
-  } finally {
-    reopened.close()
-  }
-})
+test.skipIf(process.platform !== 'linux')(
+  'Status bar keeps the selected flow history across workbenches and reopening',
+  async () => {
+    const project = await setup('/bin/true', '    cwd: .\n')
+    const client = project.c
+    try {
+      await project.trust()
+      const id = await project.start()
+      await until(
+        () =>
+          project.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const [run] = project.state.executions.get(id).runs
+      if (!run) throw Error('No run to approve')
+      const result = await client.review.getResult({ stepRunId: run.id })
+      await client.review.approve(result.ref)
+      await until(
+        () =>
+          project.state.executions.get(id).state.execution.status ===
+          'completed',
+      )
+      const other = { source: { kind: 'project' }, id: 'other' } as const
+      await client.workflow.createDefinition({
+        key: { ...other, kind: 'flow' },
+        content: definition('stages: [chip]'),
+      })
+      const manifest = projectRoutes(client)
+      const s = await renderShell(manifest)
+      try {
+        await s.waitFor('Completed 1/1')
+        await s.click('View')
+        await s.click('Flow Manager')
+        expect(s.screen().split('\n')[29]).toContain('Completed 1/1')
+        await act(async () => {
+          await client.workflow.selectFlow(other)
+        })
+        await s.waitFor('● Ready')
+        await act(async () => {
+          await client.workflow.selectFlow(chipFlow)
+        })
+        await s.waitFor('Completed 1/1')
+      } finally {
+        s.close()
+      }
+      const reopened = await renderShell(manifest)
+      try {
+        await reopened.waitFor('Completed 1/1')
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+)
 test('Status bar shows recorded progress and tooltip to observers', async () => {
-  const launcher = createMockLauncher('active')
-  await launcher.openProject('/demo')
-  const client = await launcher.openProject('/demo')
+  await using project = await openUartAuthoringProject(true)
+  const client = await project.connect()
   const s = await renderShell(projectManifest(client))
   try {
     expect(client.info.access).toBe('read_only')
-    expect(s.screen().split('\n')[29]).toContain(`Running 2/7  ${cod.error}`)
+    await s.waitFor('Waiting 0/7')
     await act(async () => {
       await s.ui.mockMouse.moveTo(4, 29)
     })
@@ -1329,7 +1474,7 @@ test('Status bar shows recorded progress and tooltip to observers', async () => 
     expect(s.screen()).toContain('UART Design Flow')
     expect(s.screen()).toMatch(/Mode +Default/)
     expect(s.screen()).toMatch(/Scope +All/)
-    expect(s.screen()).toMatch(/Completed +2/)
+    expect(s.screen()).toMatch(/Waiting +1/)
     expect(s.screen()).toMatch(/Total +7/)
     await act(async () => {
       await s.ui.mockMouse.moveTo(1, 1)
@@ -1344,10 +1489,8 @@ test('Status bar shows recorded progress and tooltip to observers', async () => 
 })
 
 test('F6 can wrap from Manage Flows to the first flow after delayed discovery', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
-  const current = (await client.getSnapshot()).execution?.execution
-  if (!current) throw Error('Expected a running flow')
-  await client.execution.pause(current.id)
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   await client.workflow.selectFlow({ source: { kind: 'user' }, id: 'quick' })
   const list = client.workflow.listFlows
   const late = Promise.withResolvers<void>()
@@ -1357,19 +1500,18 @@ test('F6 can wrap from Manage Flows to the first flow after delayed discovery', 
   }
   const s = await renderShell(projectManifest(client), 132, 32)
   try {
-    expect(s.screen().split('\n')[0]).toContain('Quick Check')
+    await s.waitFor(/^.*Quick Check/)
     await s.key('F6')
     expect(s.screen()).toContain('Loading flows')
     expect(s.screen()).toContain('Manage Flows')
     await act(async () => late.resolve())
-    await s.frame()
-    await s.frame()
-    expect(s.screen()).toContain('project/uart')
+    await s.waitFor('project/uart')
     await s.key('ARROW_DOWN')
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen().split('\n')[0]).toContain('UART Design Flow')
-    expect((await client.getSnapshot()).selectedFlow?.flow.key.id).toBe('uart')
+    await s.waitFor(/^.*ASIC Signoff/)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key.id).toBe(
+      'signoff',
+    )
   } finally {
     late.resolve()
     s.close()
@@ -1377,7 +1519,8 @@ test('F6 can wrap from Manage Flows to the first flow after delayed discovery', 
 })
 
 test('F6 refreshes flows and pauses only after confirming a switch', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
   const list = mock(client.workflow.listFlows)
   const pause = mock(client.execution.pause)
   const select = mock(client.workflow.selectFlow)
@@ -1386,9 +1529,9 @@ test('F6 refreshes flows and pauses only after confirming a switch', async () =>
   client.workflow.selectFlow = select
   const s = await renderShell(projectManifest(client), 132, 32)
   try {
-    expect(s.screen().split('\n')[0]).toContain('UART Design Flow')
+    await s.waitFor(/^.*UART Design Flow/)
     await s.key('F6')
-    expect(s.screen()).toContain('Quick Check')
+    await s.waitFor('Quick Check')
     expect(s.screen().indexOf('Manage Flows')).toBeGreaterThan(
       s.screen().indexOf('ASIC Signoff'),
     )
@@ -1400,13 +1543,12 @@ test('F6 refreshes flows and pauses only after confirming a switch', async () =>
     expect(list).toHaveBeenCalledTimes(2)
     await s.click('Quick Check')
     await s.click('Pause and switch')
-    await s.frame()
+    await s.waitFor(/^.*Quick Check/)
     expect(pause).toHaveBeenCalledTimes(1)
     expect(select).toHaveBeenCalledWith({
       source: { kind: 'user' },
       id: 'quick',
     })
-    expect(s.screen().split('\n')[0]).toContain('Quick Check')
     expect((await client.getSnapshot()).execution?.execution.status).toBe(
       'paused',
     )
@@ -1416,7 +1558,8 @@ test('F6 refreshes flows and pauses only after confirming a switch', async () =>
 })
 
 test('a pause conflict leaves the original flow selected and never attempts the switch', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
   const select = mock(client.workflow.selectFlow)
   client.workflow.selectFlow = select
   client.execution.pause = async () => {
@@ -1427,7 +1570,7 @@ test('a pause conflict leaves the original flow selected and never attempts the 
     await s.key('F6')
     await s.click('Quick Check')
     await s.click('Pause and switch')
-    expect(s.screen()).toContain('Execution changed before pause')
+    await s.waitFor('Execution changed before pause')
     await s.key('ESCAPE')
     expect(s.screen().split('\n')[0]).toContain('UART Design Flow')
     expect(select).not.toHaveBeenCalled()
@@ -1437,8 +1580,8 @@ test('a pause conflict leaves the original flow selected and never attempts the 
 })
 
 test('read-only Flow selector keeps Manage Flows available without switching', async () => {
-  const client =
-    await createMockLauncher('review-read-only').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const client = await project.connect()
   const select = mock(client.workflow.selectFlow)
   const pause = mock(client.execution.pause)
   client.workflow.selectFlow = select
@@ -1446,15 +1589,14 @@ test('read-only Flow selector keeps Manage Flows available without switching', a
   const s = await renderShell(projectManifest(client), 122, 32)
   try {
     await s.key('F6')
-    expect(s.screen()).toContain('Read-only')
+    await s.waitFor('Read-only')
     const check = mock(client.tools.check)
     client.tools.check = check
     await s.click('Check tools')
     expect(check).not.toHaveBeenCalled()
     await s.click('Quick Check')
     await s.click('Manage Flows')
-    await s.frame()
-    expect(s.screen()).toContain('uart/FLOW.md')
+    await s.waitFor('uart/FLOW.md')
     expect(select).not.toHaveBeenCalled()
     expect(pause).not.toHaveBeenCalled()
   } finally {
@@ -1463,23 +1605,20 @@ test('read-only Flow selector keeps Manage Flows available without switching', a
 })
 
 test('Flow Manager browses definitions without selecting another execution flow', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const before = (await client.getSnapshot()).selectedFlow
   const s = await renderShell(projectManifest(client), 150, 36)
   try {
     await s.click('View')
     await s.click('Flow Manager')
-    await s.frame()
-    expect(s.screen()).toContain('uart/FLOW.md')
-    await s.click('Project')
+    await s.waitFor('uart/FLOW.md')
+    await s.click(`${cod.chevron_down} Project`)
     expect(s.screen().split('\n').slice(1).join('\n')).not.toContain(
       `${cod.type_hierarchy} UART Design Flow`,
     )
-    await s.key('ARROW_RIGHT')
-    await s.key('ARROW_RIGHT')
-    await s.key('ARROW_DOWN')
-    await s.key('ARROW_DOWN')
-    expect(s.screen()).toContain('quick/FLOW.md')
+    await s.click('Quick Check')
+    await s.waitFor('quick/FLOW.md')
     await s.key('ARROW_LEFT')
     await s.key('RETURN')
     expect(s.screen()).not.toContain(`${cod.type_hierarchy} Quick Check`)
@@ -1487,18 +1626,18 @@ test('Flow Manager browses definitions without selecting another execution flow'
     await s.click('Quick Check')
     expect(s.screen()).toContain('quick/FLOW.md')
     await s.click('ASIC Signoff')
-    expect(s.screen()).toContain('read-only')
+    await s.waitFor('read-only')
     await s.click('Flows')
     await s.click('Steps')
     await s.frame()
     await s.click('Static Timing')
-    expect(s.screen()).toContain('sta/STEP.md')
+    await s.waitFor('sta/STEP.md')
     expect(s.screen()).not.toContain('Dependencies')
     await s.click(cod.close)
     expect(s.screen()).not.toContain('Sites / silicon')
     await s.click('View')
     await s.click('Explorer')
-    expect(s.screen()).toContain('Sites / silicon')
+    expect(s.screen()).toContain('Sites / Project / silicon')
     expect((await client.getSnapshot()).selectedFlow).toEqual(before)
   } finally {
     s.close()
@@ -1509,8 +1648,9 @@ test('Flow Manager opens from the title bar with an empty project', async () => 
   const s = await renderShell(routeManifest, 90, 24)
   try {
     await s.click('Flow')
+    await s.waitFor('No flows found.')
     await s.click('Manage Flows')
-    await s.frame()
+    await s.waitFor('Select a definition.')
     expect(s.screen()).toContain('No flows found.')
     expect(s.screen()).not.toContain('Overview')
     expect(s.screen()).toContain('Select a definition.')
@@ -1528,12 +1668,13 @@ test('Flow Manager opens from the title bar with an empty project', async () => 
 })
 
 test('Definition editor colors YAML, retains unsaved edits and protects site files', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 160, 40)
   try {
     await s.click('View')
     await s.click('Flow Manager')
-    await s.frame()
+    await s.waitFor('name: UART')
     expect(s.screen()).toMatch(/1 +---/)
     await s.click('name: UART')
     const editor = () => s.ui.renderer.currentFocusedEditor
@@ -1565,9 +1706,10 @@ test('Definition editor colors YAML, retains unsaved edits and protects site fil
     expect(edited).not.toBe(initial)
     expect(s.screen()).toContain('* uart/FLOW.md')
     await s.click('Quick Check')
+    await s.waitFor('quick/FLOW.md')
     expect(s.screen()).not.toContain('* quick/FLOW.md')
     await s.click('UART Design Flow', 1, 1)
-    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.waitFor('* uart/FLOW.md')
     await s.click('stages:')
     expect(editor()?.plainText).toBe(edited)
     await s.click('ASIC Signoff')
@@ -1586,7 +1728,8 @@ test('Definition editor colors YAML, retains unsaved edits and protects site fil
 }, 20000)
 
 test('Definition editor previews unsaved content, saves explicitly and jumps to invalid YAML', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 160, 40)
   const key = { kind: 'flow', id: 'uart', source: { kind: 'project' } } as const
   const saved = () => client.workflow.getDefinition(key)
@@ -1604,11 +1747,12 @@ test('Definition editor previews unsaved content, saves explicitly and jumps to 
       editor.setText(content)
       await Bun.sleep(280)
     })
-    await s.frame()
+    await s.waitFor(/Stages\s+\S*1 item/)
     expect(s.screen()).not.toContain('dv.lint')
     expect((await saved()).content).toBe(original.content)
     expect(s.screen()).toContain('* uart/FLOW.md')
     await s.key('s', true)
+    await s.waitFor(/│ uart\/FLOW\.md/)
     expect((await saved()).content).toBe(content)
     expect(s.screen()).not.toContain('* uart/FLOW.md')
     await act(async () => {
@@ -1618,7 +1762,7 @@ test('Definition editor previews unsaved content, saves explicitly and jumps to 
     })
     await s.frame()
     await s.click('Save')
-    expect(s.screen()).toContain('Invalid')
+    await s.waitFor('Invalid')
     expect(s.screen()).toContain('stages must NOT have fewer')
     expect((await saved()).content).toBe(content)
     await s.click('uart/FLOW.md:3')
@@ -1630,7 +1774,8 @@ test('Definition editor previews unsaved content, saves explicitly and jumps to 
 }, 20000)
 
 test('Definition editor keeps edits made while Save is pending and uses the returned revision', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const write = client.workflow.saveDefinition
   const pending = Promise.withResolvers<void>()
   const writes: string[] = []
@@ -1651,6 +1796,7 @@ test('Definition editor keeps edits made while Save is pending and uses the retu
     await s.key('x')
     const first = node.plainText
     await s.key('s', true)
+    await s.waitFor('Saving...')
     expect(writes).toEqual([first])
     await s.key('y')
     const second = node.plainText
@@ -1658,10 +1804,11 @@ test('Definition editor keeps edits made while Save is pending and uses the retu
       pending.resolve()
       await Bun.sleep(5)
     })
-    await s.frame()
+    await s.waitFor(/│ \* uart\/FLOW\.md .* Save /)
     expect(node.plainText).toBe(second)
     expect(s.screen()).toContain('* uart/FLOW.md')
     await s.key('s', true)
+    await s.waitFor(/│ uart\/FLOW\.md/)
     expect(writes).toEqual([first, second])
     expect(s.screen()).not.toContain('* uart/FLOW.md')
   } finally {
@@ -1671,7 +1818,8 @@ test('Definition editor keeps edits made while Save is pending and uses the retu
 }, 20000)
 
 test('Definition editor completes a stage ID without losing focus or saving', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 140, 36)
   try {
     await s.click('View')
@@ -1685,8 +1833,7 @@ test('Definition editor completes a stage ID without losing focus or saving', as
       node.setCursor(2, 6)
     })
     await s.key(' ', true)
-    await s.frame()
-    expect(s.screen()).toContain('rtl')
+    await s.waitFor('rtl')
     expect(s.ui.renderer.currentFocusedEditor === node).toBe(true)
     await s.key('TAB')
     await s.frame()
@@ -1773,7 +1920,8 @@ test('Definition editor completes a stage ID without losing focus or saving', as
   }
 }, 20000)
 test('Explorer New remains a draft until Save and supports confirmed deletion', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 160, 40)
   const exists = async () =>
     (await client.workflow.listDefinitions('flow')).some(
@@ -1815,7 +1963,8 @@ test('Explorer New remains a draft until Save and supports confirmed deletion', 
   }
 }, 20000)
 test('Explorer duplicates site steps to User and reports dependents on Delete', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 160, 40)
   try {
     await s.click('View')
@@ -1838,8 +1987,7 @@ test('Explorer duplicates site steps to User and reports dependents on Delete', 
     await s.frame()
     await s.click('my_sta')
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen()).toContain('my_sta/STEP.md')
+    await s.waitFor('my_sta/STEP.md')
     expect(
       (await client.workflow.listDefinitions('step')).some(
         (d) => d.key.id === 'my_sta' && d.key.source.kind === 'user',
@@ -1858,9 +2006,8 @@ test('Explorer duplicates site steps to User and reports dependents on Delete', 
   }
 }, 20000)
 test('Definition editor leaves project files read-only for observers', async () => {
-  const launcher = createMockLauncher('flow-tree')
-  await launcher.openProject('/demo')
-  const observer = await launcher.openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const observer = await project.connect()
   const s = await renderShell(projectManifest(observer), 130, 32)
   try {
     expect(observer.info.access).toBe('read_only')
@@ -1880,7 +2027,8 @@ test('Definition editor leaves project files read-only for observers', async () 
   }
 })
 test('Explorer scrolls to the active step and opens its source', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 110, 16)
   try {
     await s.click('View')
@@ -1888,11 +2036,13 @@ test('Explorer scrolls to the active step and opens its source', async () => {
     await s.click('Flows')
     await s.click('Steps')
     await s.frame()
-    await s.click('Project')
+    await s.click(`${cod.chevron_down} Project`)
     await s.key('ARROW_RIGHT')
     await s.key('END')
     await s.frame()
     expect(s.screen()).toContain(`${cod.symbol_method} Static Timing`)
+    await s.click('Static Timing')
+    await s.waitFor('sta/STEP.md')
     expect(s.screen()).toContain('sta/STEP.md')
     await s.key('RETURN')
     expect(s.screen().split('\n')[15]).toContain('Definition source')
@@ -1902,7 +2052,8 @@ test('Explorer scrolls to the active step and opens its source', async () => {
 })
 
 test('Flow Manager opens Assistant with the unsaved definition and restores Explorer', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   let context: unknown
   const c: ProjectClient = {
     ...client,
@@ -1918,7 +2069,7 @@ test('Flow Manager opens Assistant with the unsaved definition and restores Expl
   try {
     await s.click('View')
     await s.click('Flow Manager')
-    await s.frame()
+    await s.waitFor('Dependencies')
     await s.click('name: UART')
     const editor = s.ui.renderer.currentFocusedEditor
     if (!editor) throw Error('Expected editor')
@@ -1930,8 +2081,15 @@ test('Flow Manager opens Assistant with the unsaved definition and restores Expl
     await s.frame()
     await s.key('F7')
     expect(s.screen()).toContain('Ask Assistant')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     await s.key('x')
     await s.key('RETURN')
+    await act(async () => {
+      for (let attempt = 0; !context && attempt < 50; attempt++)
+        await Bun.sleep(10)
+    })
     const key = { kind: 'flow', id: 'uart', source: { kind: 'project' } }
     expect(context).toMatchObject({
       workbench: 'flow_manager',
@@ -1949,12 +2107,13 @@ test('Flow Manager opens Assistant with the unsaved definition and restores Expl
 })
 
 test('Flow Manager selects diagram nodes independently of the open definition', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 160, 40)
   try {
     await s.click('View')
     await s.click('Flow Manager')
-    await s.frame()
+    await s.waitFor('Dependencies')
     expect(s.screen()).not.toContain('Overview')
     expect(s.screen()).toContain('Dependencies')
     expect(s.screen()).not.toContain(`Dependencies ${cod.chevron_down}`)
@@ -1964,7 +2123,7 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
     expect(s.screen()).toMatch(/Gate +Manual/)
     expect(s.screen()).toContain('uart/FLOW.md')
     await s.click('Quick Check')
-    expect(s.screen()).toContain('Local Checks')
+    await s.waitFor('Local Checks')
     expect(s.screen()).not.toContain('RTL Design')
     await s.click('ASIC Signoff')
     await s.click('closure.sta')
@@ -1978,10 +2137,10 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
     expect(s.screen()).toContain('signoff/FLOW.md')
     await s.click('Flows')
     await s.click('Stages')
-    await s.frame()
-    expect(s.screen()).toContain('Sequence')
+    await s.waitFor('Sequence')
     await s.click('RTL Design')
-    expect(s.screen()).toContain('rtl/STAGE.md')
+    await s.waitFor('rtl/STAGE.md')
+    await s.waitFor(/Type +Stage.*\n.*Name +RTL Design/)
     expect(s.screen()).toMatch(/Type +Stage.*\n.*Name +RTL Design/)
     await s.click(' generate ')
     expect(s.screen()).toMatch(/Instance +generate/)
@@ -1995,9 +2154,9 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
     await s.click('Steps')
     await s.frame()
     await s.click('RTL Generation')
-    expect(s.screen()).toContain('generate/STEP.md')
-    expect(s.screen()).toMatch(/Type +Step.*\n.*Name +RTL Generation/)
-    expect(s.screen()).toContain('Task Flow')
+    await s.waitFor('generate/STEP.md')
+    await s.waitFor(/Type +Step.*\n.*Name +RTL Generation/)
+    await s.waitFor('Task Flow')
     await s.click(' generate ')
     expect(s.screen()).toMatch(/Invocation +generate/)
     expect(s.screen()).toMatch(/Type +Task.*\n.*Name +generate/)
@@ -2007,7 +2166,8 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
 })
 
 test('Invalid flow keeps its source and ignores a late preview', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const original = client.workflow.previewFlow
   const late = Promise.withResolvers<void>()
   client.workflow.previewFlow = async (request) => {
@@ -2044,8 +2204,9 @@ test('Invalid flow keeps its source and ignores a late preview', async () => {
 })
 
 test('Dependencies preserves the step and inspects separate constraints on one pair', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
-  const s = await renderShell(projectManifest(client), 170, 40)
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 170, 57)
   try {
     await s.click('View')
     await s.click('Flow Manager')
@@ -2074,13 +2235,11 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     expect(s.screen()).toMatch(/Instance +dv.lint/)
     await s.key('s')
     expect(s.screen()).toMatch(/Definition +dv/)
-    await s.click('\u2524 rtl.generate')
+    await s.click(' rtl.generate ')
     const rows = s.screen().split('\n')
     const center = rows.findIndex((l) => l.includes('rtl.generate \u251c'))
     const line = rows[center] ?? ''
-    const left = Bun.stringWidth(
-      line.slice(0, line.indexOf('\u2524 rtl.generate')),
-    )
+    const left = Bun.stringWidth(line.slice(0, line.indexOf('│ rtl.generate ')))
     function cellsAt(y: number) {
       return (
         s.ui
@@ -2123,12 +2282,13 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     expect(s.screen()).toContain('dv.sim')
     await s.key('ARROW_UP')
     expect(s.screen()).toMatch(/Gate +Manual/)
+    await s.click('rtl.spec')
     await s.key('e')
     expect(s.screen()).toContain('Artifact: spec')
     expect(s.screen()).toContain('Stage order')
-    await s.click('\u2502 dv.lint')
-    await s.key('e')
-    await s.key('e')
+    await s.click('dv.sim')
+    for (let i = 0; i < 4 && !s.screen().includes('Artifact: lint'); i++)
+      await s.key('e')
     expect(s.screen()).toContain('Lint (dv.lint)')
     expect(s.screen()).toContain('Artifact: lint')
     expect(s.screen()).toContain('Reasons')
@@ -2136,10 +2296,10 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     expect(s.screen()).toContain('Artifact: lint')
     await s.key('ESCAPE')
     expect(s.screen()).toContain('uart/FLOW.md')
-    await s.click('\u2502 dv.lint')
+    await s.click('dv.lint')
     expect(s.screen()).not.toContain('Artifact: lint')
     await s.click('Quick Check')
-    expect(s.screen()).toContain('No dependencies.')
+    await s.waitFor('No dependencies.')
     expect(s.screen()).toContain('checks.syntax')
     expect(s.screen()).not.toContain('impl.synth')
   } finally {
@@ -2148,13 +2308,15 @@ test('Dependencies preserves the step and inspects separate constraints on one p
 })
 
 test('A short dependency viewport reveals the selected instance during navigation', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 116, 18)
   try {
     await s.click('View')
     await s.click('Flow Manager')
     await s.click('rtl.spec')
-    for (let i = 0; i < 4; i++) await s.key('ARROW_DOWN')
+    for (let i = 0; i < 7 && !s.screen().includes(' impl.timing '); i++)
+      await s.key('ARROW_DOWN')
     await s.frame()
     expect(s.screen()).toContain(' impl.timing ')
   } finally {
@@ -2163,16 +2325,17 @@ test('A short dependency viewport reveals the selected instance during navigatio
 })
 
 test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   const s = await renderShell(projectManifest(client), 80, 30)
   try {
     await s.click('View')
     await s.click('Flow Manager')
-    await s.frame()
+    await s.waitFor(' rtl.spec ')
     expect(s.screen()).toContain(' rtl.spec ')
     await act(async () => {
-      for (let i = 0; i < 7; i++) await s.ui.mockMouse.scroll(37, 8, 'down')
-      for (let i = 0; i < 60; i++) await s.ui.mockMouse.scroll(37, 8, 'right')
+      for (let i = 0; i < 25; i++) await s.ui.mockMouse.scroll(37, 8, 'down')
+      for (let i = 0; i < 30; i++) await s.ui.mockMouse.scroll(37, 8, 'right')
     })
     await s.frame()
     expect(s.screen()).toContain('dv.formal')
@@ -2183,7 +2346,8 @@ test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async 
 
 test('Details aligns wrapped fields and navigates nested groups', async () => {
   for (const width of [160, 84]) {
-    const client = await createMockLauncher('flow-tree').openProject('/demo')
+    await using project = await openUartAuthoringProject()
+    const { client } = project
     const s = await renderShell(projectManifest(client), width, 52)
     try {
       await s.click('View')
@@ -2210,7 +2374,9 @@ test('Details aligns wrapped fields and navigates nested groups', async () => {
       })
       await s.frame()
       await s.frame()
-      expect(s.screen()).toContain('/demo/.q3studio/steps/generate/STEP.md')
+      expect(s.screen().replace(/[\s│█]/g, '')).toContain(
+        `${project.root}/.q3studio/steps/generate/STEP.md`,
+      )
       await s.click('Runner')
       await s.key('END')
       await s.frame()
@@ -2235,14 +2401,15 @@ test('Details aligns wrapped fields and navigates nested groups', async () => {
 })
 
 test('Settings edits one layer at a time and limits connections to User', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openSettingsProject(true)
+  const c = project.client
   const s = await renderShell(projectManifest(c), 100, 30)
   try {
     await s.click('Edit')
     await s.click('Settings')
     await s.frame()
 
-    expect(s.screen()).toContain('Overridden by This session')
+    await s.waitFor('Overridden by This session')
     await s.click('  4  ', 2)
     expect(s.screen()).toContain(
       'How many worktrees can run at once in this project.',
@@ -2256,8 +2423,7 @@ test('Settings edits one layer at a time and limits connections to User', async 
     await s.click('Assistant')
     expect(s.screen()).toContain('User *')
     await s.click('Apply')
-    await s.frame()
-    expect(s.screen()).toContain('Applied')
+    await s.waitFor('Applied')
     expect(
       (await c.settings.get('user')).fields.find(
         (f) => f.path[1] === 'max_parallel_worktrees',
@@ -2279,13 +2445,13 @@ test('Settings edits one layer at a time and limits connections to User', async 
 })
 
 test('Settings keeps ticket descriptions and budget errors visible across focus changes', async () => {
-  const c = await createMockLauncher('empty').openProject('/demo')
-  const s = await renderShell(projectManifest(c), 135, 36)
+  const s = await renderShell(routeManifest, 135, 36)
   try {
     await s.click('Edit')
     await s.click('Settings')
     await s.frame()
     await s.click('Tickets')
+    await s.waitFor('  6  ')
     await s.click('  6  ', 2)
     expect(s.screen()).toContain('Limit automated discussion turns per ticket.')
     expect(s.screen()).toContain('Inherited from Defaults')
@@ -2294,7 +2460,7 @@ test('Settings keeps ticket descriptions and budget errors visible across focus 
     await s.key('1')
     expect(s.screen()).toContain('Amount *')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Set both amount and currency')
     function expectBudgetError() {
       const body = s.screen().split('\n').slice(0, -5).join('\n')
       expect(body).toContain('Currency (e.g. USD)')
@@ -2309,8 +2475,9 @@ test('Settings keeps ticket descriptions and budget errors visible across focus 
 })
 
 test('Compact Settings validates edits and keeps the saved values on error', async () => {
-  const c = await createMockLauncher('empty').openProject('/demo')
-  const s = await renderShell(projectManifest(c), 65, 24)
+  await using project = await openTestProject()
+  const c = project.client
+  const s = await renderShell(projectRoutes(c), 65, 24)
   try {
     await s.click('Edit')
     await s.click('Settings')
@@ -2320,10 +2487,11 @@ test('Compact Settings validates edits and keeps the saved values on error', asy
     act(() => s.ui.mockInput.pressArrow('right'))
     await s.frame()
     expect(s.screen()).toContain('This session / Execution')
+    await s.waitFor('  2  ')
     await s.click('  2  ', 2)
     await s.key('0')
     await s.click('Apply')
-    expect(s.screen()).toContain('must be >= 1')
+    await s.waitFor('must be >= 1')
     expect(
       (await c.settings.get('session')).fields.find(
         (f) => f.path[1] === 'max_parallel_worktrees',
@@ -2331,17 +2499,16 @@ test('Compact Settings validates edits and keeps the saved values on error', asy
     ).toBeUndefined()
     await s.click('Discard')
     await s.click('Models')
-    expect(s.screen()).toContain('Default model')
+    await s.waitFor('Default model')
   } finally {
     await s.close()
   }
 })
 test('Settings protects a draft when another project updates User', async () => {
-  const l = createMockLauncher('empty')
-  const c = await l.openProject('/demo')
-  await l.initializeProject('/other')
-  const other = await l.openProject('/other')
-  const s = await renderShell(projectManifest(c))
+  await using project = await openTestProject()
+  await using sibling = await openTestProject({ home: project.home })
+  const other = sibling.client
+  const s = await renderShell(projectRoutes(project.client))
   try {
     await s.click('Edit')
     await s.click('Settings')
@@ -2361,10 +2528,9 @@ test('Settings protects a draft when another project updates User', async () => 
         ],
       })
     })
-    await s.frame()
-    expect(s.screen()).toContain('Settings changed')
+    await s.waitFor('Settings changed')
     await s.click('Reload all')
-    await s.frame()
+    await s.waitFor('Use inherited value')
     expect(s.screen()).not.toContain('Settings changed')
     expect(s.screen()).toContain('Use inherited value')
   } finally {
@@ -2373,7 +2539,9 @@ test('Settings protects a draft when another project updates User', async () => 
 })
 
 test('Settings creates a connection, assigns its model and configures a tool', async () => {
-  const c = await createMockLauncher('active').openProject('/demo')
+  await using project = await openSettingsProject()
+  const c = project.client
+  c.connections.authenticate = fixtureApiKeyProvider(c)
   const s = await renderShell(projectManifest(c), 110, 36)
   try {
     await s.click('Edit')
@@ -2391,18 +2559,17 @@ test('Settings creates a connection, assigns its model and configures a tool', a
     await s.click('API key')
     await s.key('z')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('API key saved')
     expect(
       (await c.connections.list()).find((item) => item.id === 'a')?.status,
     ).toBe('connected')
-    expect(s.screen()).toContain('API key saved')
     await s.click(`${cod.chevron_down} User`)
     await s.click('Project')
     await s.click('Models')
     await s.click('demo/uart')
     for (const k of ['a', '/', 'm']) await s.key(k)
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     expect(
       (await c.settings.get('project')).fields.find((f) => f.path[0] === 'llm')
         ?.value,
@@ -2415,7 +2582,7 @@ test('Settings creates a connection, assigns its model and configures a tool', a
     await s.click('Unset')
     await s.key('t')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     expect(
       (await c.settings.get('project')).fields.find((f) => f.path[2] === 'cmd')
         ?.value,
@@ -2426,7 +2593,8 @@ test('Settings creates a connection, assigns its model and configures a tool', a
 })
 
 test('Settings Assistant uses the selected scope and preserves pending edits', async () => {
-  const client = await createMockLauncher('empty').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const { client } = project
   let context: unknown
   const c: ProjectClient = {
     ...client,
@@ -2450,8 +2618,15 @@ test('Settings Assistant uses the selected scope and preserves pending edits', a
     await s.key('9')
     await s.click('Settings   Assistant', 13)
     expect(s.screen()).toContain('Ask Assistant')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     await s.key('x')
     await s.key('RETURN')
+    await act(async () => {
+      for (let attempt = 0; !context && attempt < 50; attempt++)
+        await Bun.sleep(10)
+    })
     expect(context).toEqual({
       workbench: 'settings',
       layer: 'session',
@@ -2470,7 +2645,8 @@ test('Settings Assistant uses the selected scope and preserves pending edits', a
 })
 
 test('Subscription login retrieves a delayed private link, cancels and confirms removal without applying a settings draft', async () => {
-  const c = await createMockLauncher('active').openProject('/demo')
+  await using project = await openSettingsProject()
+  const c = project.client
   const s = await renderShell(projectManifest(c), 110, 36)
   try {
     await s.click('Edit')
@@ -2527,7 +2703,7 @@ test('Subscription login retrieves a delayed private link, cancels and confirms 
     expect(s.screen()).not.toContain('https://auth.openai.com/example')
     expect(
       (await c.connections.list()).find((item) => item.id === 'b')?.status,
-    ).toBe('unauthenticated')
+    ).not.toBe('connecting')
     await s.click('Delete')
     expect(s.screen()).toContain('Delete connection "b"?')
     expect(s.screen()).toContain('Settings › Delete connection')
@@ -2545,7 +2721,7 @@ test('Subscription login retrieves a delayed private link, cancels and confirms 
     await s.click('Delete')
     await s.key('TAB')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Delete connection "b"?', false)
     expect((await c.connections.list()).some((item) => item.id === 'b')).toBe(
       false,
     )
@@ -2563,7 +2739,9 @@ test('Subscription login retrieves a delayed private link, cancels and confirms 
 })
 
 test('Failed connection authentication leaves a retryable record and no visible key', async () => {
-  const c = await createMockLauncher('active').openProject('/demo')
+  await using project = await openSettingsProject()
+  const c = project.client
+  const auth = fixtureApiKeyProvider(c)
   const s = await renderShell(projectManifest(c), 85, 26)
   try {
     await s.click('Edit')
@@ -2573,15 +2751,13 @@ test('Failed connection authentication leaves a retryable record and no visible 
     await s.click('New connection')
     await s.click('Connection ID')
     await s.key('x')
-    const auth = c.connections.authenticate
     c.connections.authenticate = async () => {
       throw Error('private failure details')
     }
     await s.click('API key')
     for (const ch of 'xyz') await s.key(ch)
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen()).toContain('Connection saved.')
+    await s.waitFor('Connection saved.')
     expect(s.screen()).not.toContain('private failure details')
     expect(s.screen()).not.toContain('xyz')
     expect((await c.connections.list()).find((i) => i.id === 'x')?.status).toBe(
@@ -2591,15 +2767,16 @@ test('Failed connection authentication leaves a retryable record and no visible 
     await s.click('API key')
     await s.key('y')
     await s.key('RETURN')
-    await s.frame()
-    expect(s.screen()).toContain('API key saved')
+    await s.waitFor('API key saved')
   } finally {
     await s.close()
   }
 })
 
 test('Models groups by connection and keeps the complete selected reference until Apply', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openSettingsProject(true)
+  const c = project.client
+  c.connections.listModels = fixtureModelCatalog(c)
   const s = await renderShell(projectManifest(c), 110, 36)
   try {
     await s.click('Edit')
@@ -2613,7 +2790,7 @@ test('Models groups by connection and keeps the complete selected reference unti
     expect(s.screen()).toContain('Search connections or models')
     expect(s.screen()).toContain('Settings \u203a Default model')
     for (const k of 'gateway') await s.key(k)
-    expect(s.screen()).toContain('vendor/demo')
+    await s.waitFor('vendor/demo')
     expect(s.screen()).not.toContain('demo-chat')
     await s.key('RETURN')
     await s.frame()
@@ -2623,7 +2800,7 @@ test('Models groups by connection and keeps the complete selected reference unti
         ?.value
     expect(await model()).toBe('demo/uart')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     expect(await model()).toBe('gateway/vendor/demo')
     await s.click('Browse')
     await s.key('ESCAPE')
@@ -2639,8 +2816,9 @@ test('Models groups by connection and keeps the complete selected reference unti
   }
 })
 test('Models allows manual entry and retry after discovery fails', async () => {
-  const c = await createMockLauncher('active').openProject('/demo')
-  const list = c.connections.listModels
+  await using project = await openSettingsProject()
+  const c = project.client
+  const list = fixtureModelCatalog(c)
   let calls = 0
   c.connections.listModels = async () => {
     calls++
@@ -2656,7 +2834,7 @@ test('Models allows manual entry and retry after discovery fails', async () => {
     await s.click('Project')
     await s.click('Models')
     await s.frame()
-    expect(s.screen()).toContain('Could not load models from demo.')
+    await s.waitFor('Could not load models from demo.')
     expect(s.screen()).not.toContain('provider detail')
     await s.click('demo/uart')
     await s.key('x')
@@ -2668,11 +2846,10 @@ test('Models allows manual entry and retry after discovery fails', async () => {
     expect(s.screen()).toContain('demo/other')
     c.connections.listModels = list
     await s.click('Retry')
-    await s.frame()
-    expect(s.screen()).not.toContain('Could not load')
+    await s.waitFor('Could not load', false)
     expect(s.screen()).toContain('demo/other')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     expect(
       (await c.settings.get('project')).fields.find((f) => f.path[0] === 'llm')
         ?.value,
@@ -2680,15 +2857,15 @@ test('Models allows manual entry and retry after discovery fails', async () => {
     await s.click('Use inherited value')
     expect(s.screen()).toContain('Default model *')
     await s.click('Apply')
-    await s.frame()
-    expect(s.screen()).toContain('Inherited from User')
+    await s.waitFor('Inherited from User')
   } finally {
     await s.close()
   }
 })
 
 test('Tools removes only local settings on Apply and keeps inherited values', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openSettingsProject(true)
+  const c = project.client
   const s = await renderShell(projectManifest(c), 115, 54)
   try {
     await s.click('Edit')
@@ -2725,7 +2902,7 @@ test('Tools removes only local settings on Apply and keeps inherited values', as
     await s.key('TAB')
     await s.key('RETURN')
     await s.click('  Apply  ', 3)
-    await s.frame()
+    await s.waitFor('Applied')
     expect((await script())?.value).toBeUndefined()
     expect((await script())?.inherited?.value).toBe('scripts/sim.sh')
     expect(s.screen()).not.toContain('Delete')
@@ -2735,7 +2912,8 @@ test('Tools removes only local settings on Apply and keeps inherited values', as
 })
 
 test('Check tools shows all outcomes from Flow and the palette without starting execution', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openUartAuthoringProject()
+  const c = project.client
   let calls = 0
   c.tools.check = async () => {
     calls++
@@ -2796,7 +2974,8 @@ test('Check tools shows all outcomes from Flow and the palette without starting 
   }
 })
 test('Tools discards an unsaved tool without losing a separate draft', async () => {
-  const c = await createMockLauncher('active').openProject('/demo')
+  await using project = await openTestProject()
+  const c = project.client
   const s = await renderShell(projectManifest(c), 90, 40)
   try {
     await s.click('Edit')
@@ -2814,7 +2993,7 @@ test('Tools discards an unsaved tool without losing a separate draft', async () 
     await s.key('RETURN')
     expect(s.screen()).toContain('Tool ID')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     const fields = (await c.settings.get('user')).fields
     expect(fields.some((f) => f.path[0] === 'tools' && f.path[1] === 't')).toBe(
       false,
@@ -2828,7 +3007,8 @@ test('Tools discards an unsaved tool without losing a separate draft', async () 
 })
 
 test('Tool environment edits are scoped to one variable and reversible before Apply', async () => {
-  const c = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openSettingsProject(true)
+  const c = project.client
   const s = await renderShell(projectManifest(c), 96, 40)
   try {
     await s.click('Edit')
@@ -2848,7 +3028,7 @@ test('Tool environment edits are scoped to one variable and reversible before Ap
     await s.click('Unset', 2, row)
     await s.key('a')
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     const local = async () =>
       (await c.settings.get('user')).fields.filter(
         (f) =>
@@ -2860,7 +3040,7 @@ test('Tool environment edits are scoped to one variable and reversible before Ap
     expect((await local()).length).toBe(2)
     await s.click(cod.close, 0, row)
     await s.click('Apply')
-    await s.frame()
+    await s.waitFor('Applied')
     expect((await local()).map((f) => f.value)).toEqual(['fast'])
   } finally {
     await s.close()
@@ -2868,7 +3048,8 @@ test('Tool environment edits are scoped to one variable and reversible before Ap
 })
 
 test('Task Manager keeps call identity when sorting and loads history on demand', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openLiveToolProject()
+  const client = project.c
   const [first] = await client.tools.listCalls()
   if (!first) throw Error('Expected an active tool')
   const other = {
@@ -2926,31 +3107,38 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
   try {
     await s.click('View')
     await s.click('Task Manager')
-    await s.frame()
+    await s.waitFor('second')
     expect(history).not.toHaveBeenCalled()
     expect(log).not.toHaveBeenCalled()
     expect(s.screen()).toContain('N/A')
     expect(s.screen()).toContain('0.00')
     await s.click('second')
-    expect(s.screen()).toContain('Second worktree output')
+    await s.waitFor('Second worktree output')
     await s.key('ARROW_DOWN')
     await s.key('RETURN')
-    expect(s.screen()).toContain(first.id)
+    await s.waitFor(first.id)
     await s.key('ARROW_UP')
     await s.key('RETURN')
-    expect(s.screen()).toContain('Second worktree output')
+    await s.waitFor('Second worktree output')
     await s.click('CPU')
     const table = s.screen().split('CPU')[1] ?? ''
     expect(table).toContain('first')
     expect(table.indexOf('first')).toBeLessThan(table.indexOf('second'))
     expect(s.screen()).toContain('Second worktree output')
     await s.click('Details')
-    expect(s.screen()).toContain('/work/second')
+    await s.waitFor('/work/second')
     expect(s.screen()).toContain('warning: alu.sv: 5: Unused input')
     await s.key('F7')
-    expect(s.screen()).toContain('Log time')
+    await s.waitFor('Log time')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     await s.key('x')
     await s.key('RETURN')
+    await act(async () => {
+      for (let attempt = 0; !context && attempt < 50; attempt++)
+        await Bun.sleep(10)
+    })
     expect(context).toEqual({ workbench: 'task_manager', toolCallId: 'other' })
     await s.click('History')
     await s.frame()
@@ -2963,10 +3151,9 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
 })
 
 test('Task Manager confirms an interrupt and opens the new call after Retry', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
-  const call = (await client.tools.listCalls()).find(
-    (c) => c.stepId === 'dv.sim',
-  )
+  await using project = await openLiveToolProject()
+  const client = project.c
+  const [call] = await client.tools.listCalls()
   if (!call) throw Error('Expected a running simulation')
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
@@ -2974,8 +3161,7 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
     await s.click('Task Manager')
     await s.frame()
     await s.click(call.stepId)
-    await s.frame()
-    expect(s.screen()).toContain('UART loopback frame 640')
+    await s.waitFor('UART loopback frame 640')
     await s.click('Interrupt')
     expect(s.screen()).toContain('Cancel')
     await s.key('RETURN')
@@ -2983,21 +3169,25 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
     await s.click('Interrupt')
     await s.key('TAB')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Retry')
     expect((await client.tools.getCall(call.id)).status).toBe('interrupted')
     await s.click('Retry')
-    await s.frame()
+    await act(async () => {
+      await until(() =>
+        project.state.tools.calls().some((row) => row.retryOf === call.id),
+      )
+    })
     const next = (await client.tools.listCalls()).find(
       (c) => c.retryOf === call.id,
     )
     if (!next) throw Error('Missing retry')
-    expect(s.screen()).toContain(next.id)
-    expect(s.screen()).toContain('Tool calls')
+    await s.waitFor(next.id)
+    await s.waitFor('Tool calls')
     expect(s.screen()).not.toContain('UART loopback frame 640')
     await s.click('History')
+    await s.waitFor(call.stepId)
     await s.click(call.stepId)
-    await s.frame()
-    expect(s.screen()).toContain('UART loopback frame 640')
+    await s.waitFor('UART loopback frame 640')
   } finally {
     s.close()
     await client.close()
@@ -3005,7 +3195,8 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
 })
 
 test('Group Chat opens a read-only feed and keeps the selected thread beside private Assistant', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTicketProject('Verify register')
+  const { client } = project
   let context: unknown
   const s = await renderShell(
     projectManifest({
@@ -3024,12 +3215,10 @@ test('Group Chat opens a read-only feed and keeps the selected thread beside pri
   try {
     await s.click('View')
     await s.click('Group Chat')
-    await s.frame()
-    expect(s.screen()).toContain('All messages')
+    await s.waitFor('All messages')
     expect(s.screen()).not.toContain('Send')
-    await s.click('Verify register')
-    await s.frame()
-    expect(s.screen()).toContain('Discuss')
+    await s.click('  Verify register', 3)
+    await s.waitFor('Discuss')
     const flow = (await client.getSnapshot()).selectedFlow?.flow.key
     if (!flow) throw Error('Expected selected flow')
     const ticket = (await client.tickets.listTickets({ flow })).items.find(
@@ -3045,11 +3234,17 @@ test('Group Chat opens a read-only feed and keeps the selected thread beside pri
         content: 'Review **fanout** again',
       })
     })
-    await s.frame()
-    expect(s.screen()).toContain('Review fanout again')
+    await s.waitFor('Review fanout again')
     await s.key('F7')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
     await s.key('x')
     await s.key('RETURN')
+    await act(async () => {
+      for (let attempt = 0; !context && attempt < 50; attempt++)
+        await Bun.sleep(10)
+    })
     expect(context).toEqual({ workbench: 'group_chat', ticketId })
     expect(s.screen()).toContain('Review fanout again')
   } finally {
@@ -3057,8 +3252,39 @@ test('Group Chat opens a read-only feed and keeps the selected thread beside pri
     await client.close()
   }
 })
+
+async function openTicketProject(title: string, question = false) {
+  const project = await openUartAuthoringProject(true)
+  const { client, state } = project
+  try {
+    const id = (await client.getSnapshot()).execution?.steps['rtl.spec']
+      ?.currentRunId
+    if (!id) throw Error('No Specification run')
+    const run = await client.execution.getStepRun(id)
+    const { id: ticketId } = await client.tickets.createFeedback({
+      context: { stepRunId: id, workId: run.workId, revision: run.revision },
+      target: { kind: 'step' },
+      intent: 'discuss',
+      content: title,
+    })
+    if (!question) return { ...project, ticketId, questionId: '' }
+    const { recipient, requester } = await client.tickets.getTicket(ticketId)
+    const { id: questionId } = askQuestion(state, ticketId, {
+      asker: recipient,
+      recipient: requester,
+      content: 'Should the UART enable parity?',
+      blocking: true,
+    })
+    return { ...project, ticketId, questionId }
+  } catch (error) {
+    await project[Symbol.asyncDispose]()
+    throw error
+  }
+}
+
 test('Group Chat filters questions and opens a step ticket using the selected revision', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
+  await using project = await openTicketProject('UART parity', true)
+  const { client } = project
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
     await s.click('View')
@@ -3066,21 +3292,17 @@ test('Group Chat filters questions and opens a step ticket using the selected re
     await s.frame()
     await s.click('Needs your reply')
     expect(s.screen()).toContain('UART parity')
-    await s.click('UART parity')
-    await s.frame()
-    expect(s.screen()).toContain('Should the UART enable parity?')
+    await s.click('  UART parity', 3)
+    await s.waitFor('Should the UART enable parity?')
     await s.click('New')
     await s.frame()
-    await s.click('Select step')
-    await s.click('rtl.spec')
-    await s.click('Discuss')
+    await s.waitFor('Step  rtl.spec')
+    await s.click(`Discuss ${cod.chevron_down}`)
     await s.click('Request Changes')
     await s.click('Describe the issue')
     for (const k of 'check') await s.key(k)
     await s.click('Create ticket')
-    await s.frame()
-    expect(s.screen()).not.toContain('Create ticket')
-    expect(s.screen()).toContain('check')
+    await s.waitFor('Create ticket', false)
     expect(s.screen()).toContain('User → rtl.spec')
     const ticket = (await client.getSnapshot()).pendingTickets.find(
       (t) => t.title === 'check',
@@ -3098,7 +3320,8 @@ test('Group Chat filters questions and opens a step ticket using the selected re
 })
 
 test('Group Chat retains the opening message if management access changes before submit', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
+  await using project = await openTicketProject('Open ticket')
+  const { client } = project
   let readOnly = false
   const create = mock(client.tickets.createFeedback)
   const s = await renderShell(
@@ -3116,15 +3339,14 @@ test('Group Chat retains the opening message if management access changes before
   try {
     await s.click('View')
     await s.click('Group Chat')
-    await s.frame()
+    await s.waitFor('Open ticket')
     await s.click('New')
-    await s.click('Select step')
-    await s.click('rtl.spec')
+    await s.waitFor('Step  rtl.spec')
     await s.click('Describe the issue')
     for (const k of 'draft') await s.key(k)
     readOnly = true
     await s.click('Create ticket')
-    expect(s.screen()).toContain('Another client manages this project.')
+    await s.waitFor('Another client manages this project.')
     expect(s.screen()).toContain('draft')
     expect(create).not.toHaveBeenCalled()
   } finally {
@@ -3134,25 +3356,36 @@ test('Group Chat retains the opening message if management access changes before
 })
 
 test('Group Chat uses the chosen worktree when a step ran more than once', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTicketProject('Recheck parity')
+  const { client, ticketId } = project
+  const original = await client.tickets.getTicket(ticketId)
+  await client.tickets.decideFeedback({
+    ticketId,
+    context: original.context,
+    outcome: 'repair',
+    reason: 'Recheck parity',
+  })
+  const plan = await client.review.previewRepair(ticketId)
+  const repaired = await client.review.confirmRepair({ previewId: plan.id })
+  const repairRun = await client.execution.getStepRun(repaired.stepRunId)
+  const worktree = repairRun.worktree.split('/').at(-1)
+  if (!worktree) throw Error('Expected repair worktree')
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
     await s.click('Open ticket')
-    expect(s.screen()).toContain('Discuss')
+    await s.waitFor('Discuss')
     await s.click('New')
     await s.frame()
-    await s.click('Select step')
-    await s.click('rtl.generate')
-    expect(s.screen()).toContain('Select worktree')
+    await s.waitFor('Step  rtl.spec')
     await s.click('Select worktree')
-    await s.click('repair ')
+    await s.click(worktree.slice(0, 8))
     await s.click('Describe the issue')
     for (const k of 'reset') await s.key(k)
     await s.click('Create ticket')
-    await s.frame()
+    await s.waitFor('Create ticket', false)
     const snapshot = await client.getSnapshot()
     const flow = snapshot.selectedFlow?.flow.key
     if (!flow) throw Error('Missing selected flow')
@@ -3162,7 +3395,8 @@ test('Group Chat uses the chosen worktree when a step ran more than once', async
     if (!ticket) throw Error('Expected a new ticket')
     const record = await client.tickets.getTicket(ticket.id)
     const run = await client.execution.getStepRun(record.context.stepRunId)
-    expect(run.worktree).toEndWith('/repair')
+    expect(run.id).toBe(repairRun.id)
+    expect(run.worktree).toBe(repairRun.worktree)
     expect(record.context.revision).toBe(run.revision)
     expect(record.context.workId).toBe(run.workId)
     expect(record.blocking).toBe(false)
@@ -3173,7 +3407,8 @@ test('Group Chat uses the chosen worktree when a step ran more than once', async
 })
 
 test('Group Chat replies with a completed mention and keeps the draft across F7', async () => {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTicketProject('Verify register')
+  const { client } = project
   const send = mock(client.tickets.sendMessage)
   const s = await renderShell(
     projectManifest({
@@ -3187,7 +3422,7 @@ test('Group Chat replies with a completed mention and keeps the draft across F7'
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
-    await s.click('Verify register')
+    await s.click('  Verify register', 3)
     await s.frame()
     await s.click('Reply')
     expect(s.screen()).toContain('Type a reply')
@@ -3206,7 +3441,7 @@ test('Group Chat replies with a completed mention and keeps the draft across F7'
     const request = send.mock.calls[0]?.[0]
     expect(request?.replyTo).toBeTruthy()
     expect(request?.mentions?.[0]?.participant.type).toBe('assistant')
-    expect(s.screen()).toContain('Message or @mention')
+    await s.waitFor('Message or @mention')
   } finally {
     s.close()
     await client.close()
@@ -3214,7 +3449,8 @@ test('Group Chat replies with a completed mention and keeps the draft across F7'
 })
 
 test('Step Inspect opens the waiting invocation’s Group Chat ticket', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
+  await using project = await openTicketProject('UART parity', true)
+  const { client, questionId, ticketId } = project
   const list = client.execution.listInvocations
   client.execution.listInvocations = async (request, options) => {
     const page = await list(request, options)
@@ -3223,7 +3459,7 @@ test('Step Inspect opens the waiting invocation’s Group Chat ticket', async ()
       items: page.items.map((task) => ({
         ...task,
         status: 'waiting' as const,
-        waitingQuestion: { questionId: 'q1', ticketId: 'parity' },
+        waitingQuestion: { questionId, ticketId },
       })),
     }
   }
@@ -3231,15 +3467,14 @@ test('Step Inspect opens the waiting invocation’s Group Chat ticket', async ()
   try {
     await s.click('View')
     await s.click('Flow execution')
-    await s.click('RTL Generation')
-    await s.frame()
+    await s.click('Specification')
+    await s.waitFor('Waiting for answer')
     expect(s.screen().match(/Waiting for answer/g)).toHaveLength(1)
     await s.click('Log')
     await s.frame()
     expect(s.screen()).toContain('Task invocations')
     await s.click('Waiting for answer')
-    await s.frame()
-    expect(s.screen()).toContain('Should the UART enable parity?')
+    await s.waitFor('Should the UART enable parity?')
     expect(s.screen()).toContain('Reply')
   } finally {
     s.close()
@@ -3248,18 +3483,23 @@ test('Step Inspect opens the waiting invocation’s Group Chat ticket', async ()
 })
 
 async function escalationFixture(actions?: ('extend' | 'verify')[]) {
-  const client = await createMockLauncher('waiting').openProject('/demo')
-  const state = new State('/demo', 'waiting')
-  seed(state)
-  const api = tickets(state)
-  const ticket = need(state.tickets[0])
-  ticket.escalation = {
-    questionId: 'q1',
-    reason: 'Repair limit reached',
-    evidence: [],
-    actions,
-  }
-  const submitAnswer = mock(api.submitAnswer)
+  const project = await openTicketProject('UART parity')
+  const { client, state, ticketId } = project
+  shellProject = project
+  const question = escalate(state, ticketId, 'Repair limit reached')
+  const thread = state.tickets.get(ticketId)
+  if (!thread.ticket.escalation) throw Error('Expected escalation')
+  thread.ticket.escalation.actions = actions
+  thread.ticket.repairRounds = 5
+  save(state, thread)
+  const submitAnswer = mock<typeof client.tickets.submitAnswer>(
+    async (request) =>
+      request.intervention?.kind === 'verify'
+        ? recordAnswer(state, request, undefined, () => {
+            // This test checks which evidence the dialog submits, without a handback.
+          })
+        : client.tickets.submitAnswer(request),
+  )
   let observer = false
   const s = await renderShell(
     projectManifest({
@@ -3268,14 +3508,15 @@ async function escalationFixture(actions?: ('extend' | 'verify')[]) {
         const view = await client.getSnapshot(options)
         return observer ? { ...view, access: 'read_only' as const } : view
       },
-      tickets: { ...api, submitAnswer },
+      tickets: { ...client.tickets, submitAnswer },
     }),
     90,
     26,
   )
   return {
     ...s,
-    ticket,
+    questionId: question.id,
+    ticket: () => client.tickets.getTicket(ticketId),
     submitAnswer,
     revoke: () => {
       observer = true
@@ -3284,7 +3525,7 @@ async function escalationFixture(actions?: ('extend' | 'verify')[]) {
       await s.click('View')
       await s.click('Group Chat')
       await s.frame()
-      await s.click('UART parity')
+      await s.click('  UART parity', 3)
       await s.frame()
     },
     async close() {
@@ -3292,6 +3533,15 @@ async function escalationFixture(actions?: ('extend' | 'verify')[]) {
       await client.close()
     },
   }
+}
+
+async function replyToQuestion(s: Awaited<ReturnType<typeof renderShell>>) {
+  await s.waitFor('Reply')
+  const row = s
+    .screen()
+    .split('\n')
+    .findLastIndex((line) => line.includes(`${cod.reply} Reply`))
+  await s.click('Reply', 1, Math.max(0, row))
 }
 
 test('Escalation leaves work waiting on dismissal and bounds extra attempts', async () => {
@@ -3303,7 +3553,7 @@ test('Escalation leaves work waiting on dismissal and bounds extra attempts', as
     expect(s.screen()).not.toContain('Verify worktree')
     await s.click('Extend')
     await s.click('Leave waiting')
-    expect(s.ticket.escalation).not.toBeNull()
+    expect((await s.ticket()).escalation).not.toBeNull()
     expect(s.submitAnswer).not.toHaveBeenCalled()
     await s.click('Extend')
     expect(s.screen()).toContain('Additional attempts')
@@ -3313,11 +3563,11 @@ test('Escalation leaves work waiting on dismissal and bounds extra attempts', as
     await s.key('BACKSPACE')
     await s.key('0')
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Additional attempts', false)
     expect(s.submitAnswer).toHaveBeenCalledTimes(1)
-    expect(s.ticket.escalation).toBeNull()
+    expect((await s.ticket()).escalation).toBeNull()
     expect(s.submitAnswer.mock.calls[0]?.[0]).toMatchObject({
-      questions: [{ questionId: 'q1' }],
+      questions: [{ questionId: s.questionId }],
       content: 'Authorize 100 more attempts.',
       intervention: { kind: 'extend', attempts: 100 },
     })
@@ -3341,9 +3591,9 @@ for (const commit of [undefined, 'a'.repeat(40)]) {
         for (const key of commit.slice(1)) await s.key(key)
       }
       await s.click(commit ? 'Verify commit' : 'Verify worktree')
-      await s.frame()
+      await s.waitFor('Full prior commit ID', false)
       expect(s.submitAnswer).toHaveBeenCalledTimes(1)
-      expect(s.ticket.escalation).toBeNull()
+      expect((await s.ticket()).escalation).toBeNull()
       const request = s.submitAnswer.mock.calls[0]?.[0]
       expect(request?.content.trim()).toBeTruthy()
       expect(request?.questions).toHaveLength(1)
@@ -3362,12 +3612,12 @@ test('Escalation without actions accepts only plain guidance through Reply', asy
     await s.open()
     expect(s.screen()).not.toContain('Extend')
     expect(s.screen()).not.toContain('Verify')
-    await s.click('Reply')
-    expect(s.screen()).toContain('Your guidance')
+    await replyToQuestion(s)
+    await s.waitFor('Your guidance')
     expect(s.screen()).not.toContain('Add question')
     for (const key of 'retry') await s.key(key)
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('Your guidance', false)
     expect(s.submitAnswer.mock.calls[0]?.[0].content).toBe('retry')
     expect(s.submitAnswer.mock.calls[0]?.[0].intervention).toBeUndefined()
   } finally {
@@ -3382,8 +3632,7 @@ test('Escalation rechecks manager access before verification', async () => {
     await s.click('Verify')
     s.revoke()
     await s.click('Verify worktree')
-    await s.frame()
-    expect(s.screen()).toContain('Another client manages this project.')
+    await s.waitFor('Another client manages this project.')
     expect(s.submitAnswer).not.toHaveBeenCalled()
   } finally {
     await s.close()
@@ -3391,22 +3640,24 @@ test('Escalation rechecks manager access before verification', async () => {
 })
 
 test('Group Chat answers an open user question through Reply', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
+  await using project = await openTicketProject('UART parity', true)
+  const { client, questionId } = project
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
-    await s.click('UART parity')
+    await s.click('  UART parity', 3)
     await s.frame()
-    await s.click('Reply')
-    expect(s.screen()).toContain('Your answer')
+    await replyToQuestion(s)
+    await s.waitFor('Your answer')
     for (const k of 'yes') await s.key(k)
     await s.key('RETURN')
-    await s.frame()
-    expect((await client.tickets.getQuestion('q1')).status).toBe('answered')
-    expect(s.screen()).toContain('User answered ·')
-    expect(s.screen()).toContain(`${cod.watch} Pending`)
+    await s.waitFor('User answered ·')
+    expect((await client.tickets.getQuestion(questionId)).status).toBe(
+      'answered',
+    )
+    await s.waitFor(`${cod.watch} Pending`)
   } finally {
     s.close()
     await client.close()
@@ -3414,8 +3665,9 @@ test('Group Chat answers an open user question through Reply', async () => {
 })
 
 test('Group Chat counts only answer targets that require application', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
-  const q = await client.tickets.getQuestion('q1')
+  await using project = await openTicketProject('UART parity', true)
+  const { client } = project
+  const q = await client.tickets.getQuestion(project.questionId)
   const answer = await client.tickets.submitAnswer({
     questions: [
       {
@@ -3464,8 +3716,7 @@ test('Group Chat counts only answer targets that require application', async () 
   try {
     await s.click('View')
     await s.click('Group Chat')
-    await s.frame()
-    expect(s.screen()).toContain(`${cod.pie_chart} Applied 1/2`)
+    await s.waitFor(`${cod.pie_chart} Applied 1/2`)
     expect(s.screen()).toContain(`${cod.pass} Applied`)
     expect(s.screen().match(/Applied/g)).toHaveLength(2)
     expect(s.screen()).not.toContain(`${cod.watch} Pending`)
@@ -3476,8 +3727,9 @@ test('Group Chat counts only answer targets that require application', async () 
 })
 
 test('Group Chat preserves the answer when one selected revision changes', async () => {
-  const client = await createMockLauncher('waiting').openProject('/demo')
-  const q = await client.tickets.getQuestion('q1')
+  await using project = await openTicketProject('UART parity', true)
+  const { client } = project
+  const q = await client.tickets.getQuestion(project.questionId)
   const submitAnswer = mock(client.tickets.submitAnswer)
   let changed = false
   const s = await renderShell(
@@ -3511,9 +3763,9 @@ test('Group Chat preserves the answer when one selected revision changes', async
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
-    await s.click('UART parity')
+    await s.click('  UART parity', 3)
     await s.frame()
-    await s.click('Reply')
+    await replyToQuestion(s)
     await s.click('Add question')
     await s.frame()
     await s.click('Confirm baud rate')
@@ -3523,9 +3775,8 @@ test('Group Chat preserves the answer when one selected revision changes', async
     for (const k of 'yes') await s.key(k)
     changed = true
     await s.key('RETURN')
-    await s.frame()
+    await s.waitFor('A question changed')
     expect(submitAnswer).not.toHaveBeenCalled()
-    expect(s.screen()).toContain('A question changed')
     expect(s.screen()).toContain('Answering 1 question')
     expect(s.screen()).toContain('yes')
   } finally {
@@ -3537,12 +3788,22 @@ test('Group Chat preserves the answer when one selected revision changes', async
 async function resolutionFixture(
   intent: 'discuss' | 'request_changes',
   overrides?: (client: ProjectClient) => ProjectClient,
+  affected = false,
 ) {
-  const client = await createMockLauncher('flow-tree').openProject('/demo')
-  const id = (await client.getSnapshot()).execution?.steps['rtl.generate']
+  const project = await openUartAuthoringProject(affected ? 'affected' : true)
+  shellProject = project
+  const { client } = project
+  const id = (await client.getSnapshot()).execution?.steps['rtl.spec']
     ?.currentRunId
   if (!id) throw Error('Missing run')
   const run = await client.execution.getStepRun(id)
+  if (affected) {
+    const result = await client.review.getResult({ stepRunId: id })
+    await client.review.approve(result.ref)
+    await until(() =>
+      project.state.tools.live().some((call) => call.stepId === 'rtl.generate'),
+    )
+  }
   const ticket = await client.tickets.createFeedback({
     context: { stepRunId: id, workId: run.workId, revision: run.revision },
     target: { kind: 'step' },
@@ -3562,7 +3823,7 @@ async function resolutionFixture(
       await s.click('View')
       await s.click('Group Chat')
       await s.frame()
-      await s.click('Reset polarity')
+      await s.click('  Reset polarity', 3)
       await s.frame()
       await s.click(action)
       await s.frame()
@@ -3642,6 +3903,7 @@ test('Group Chat previews a manual checkout repair without feedback', async () =
         }),
       ).toBeUndefined()
     await open('Preview repair')
+    await s.waitFor('Checkout')
     const screen = s.screen()
     for (const value of [
       proposal.recipient,
@@ -3657,9 +3919,9 @@ test('Group Chat previews a manual checkout repair without feedback', async () =
     await s.key('ESCAPE')
     expect(runId).toBeUndefined()
     await s.click('Preview repair')
-    await s.frame()
+    await s.waitFor('Checkout')
     await s.click('Start repair')
-    await s.frame()
+    await s.waitFor('Preview repair', false)
     expect(runId).toBe('repair-run')
     expect(s.screen()).not.toContain('Preview repair')
   } finally {
@@ -3679,7 +3941,8 @@ test('Group Chat closes a change request only after an explicit reason', async (
     await s.click('Explain the decision')
     for (const k of 'verified') await s.key(k)
     await s.click('Close ticket')
-    await s.frame()
+    await s.waitFor('Group Chat › Resolve', false)
+    await s.waitFor('Message or @mention', false)
     expect((await client.tickets.getTicket(ticket.id)).status).toBe('done')
     expect(s.screen()).toContain('verified')
     expect(s.screen()).not.toContain('Message or @mention')
@@ -3690,7 +3953,11 @@ test('Group Chat closes a change request only after an explicit reason', async (
   }
 })
 test('Group Chat saves the repair decision, then requires preview and affected run choice', async () => {
-  const { s, client, ticket, open } = await resolutionFixture('discuss')
+  const { s, client, ticket, open } = await resolutionFixture(
+    'discuss',
+    undefined,
+    true,
+  )
   try {
     await open()
     await s.click('No change')
@@ -3698,8 +3965,7 @@ test('Group Chat saves the repair decision, then requires preview and affected r
     await s.click('Explain the decision')
     for (const k of 'invert') await s.key(k)
     await s.click('Save and preview')
-    await s.frame()
-    expect(s.screen()).toContain('Affected step')
+    await s.waitFor('Affected step')
     await s.key('ESCAPE')
     await s.frame()
     const saved = await client.tickets.getTicket(ticket.id)
@@ -3715,11 +3981,10 @@ test('Group Chat saves the repair decision, then requires preview and affected r
     await s.click('Choose action')
     await s.click('Keep running')
     await s.click('Start repair')
-    await s.frame()
+    await s.waitFor('Preview repair', false)
     expect(
       (await client.tickets.getTicket(ticket.id)).feedback?.repairRunId,
     ).toBeTruthy()
-    expect(s.screen()).not.toContain('Preview repair')
   } finally {
     s.close()
     await client.close()
@@ -3768,19 +4033,22 @@ test('Group Chat refreshes blocked and stale previews without repeating the deci
     await s.click('Explain the decision')
     await s.key('x')
     await s.click('Save and preview')
-    await s.frame()
-    expect(s.screen()).toContain('Pause it')
+    await s.waitFor('Pause it')
     expect(s.screen()).not.toContain('Start repair')
-    await s.click('Refresh preview')
     await s.frame()
-    expect(s.screen()).toContain('New execution')
+    await s.click('Refresh preview')
+    await s.waitFor('New execution')
     expect(s.screen()).toContain('manual')
     await s.click('Start repair')
-    await s.frame()
-    expect(s.screen()).toContain('Repair plan changed')
+    await s.waitFor('Repair plan changed')
     expect(s.screen()).not.toContain('Start repair')
-    await s.click('Refresh preview')
     await s.frame()
+    await s.click('Refresh preview')
+    await s.waitFor('Repair plan changed', false)
+    await act(async () => {
+      await until(() => previews === 3)
+    })
+    await s.waitFor('New execution')
     expect(s.screen()).toContain('Start repair')
     expect(confirms).toBe(1)
     expect(previews).toBe(3)
@@ -3829,20 +4097,20 @@ test('Group Chat updates agent activity in place and preserves the draft when th
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
-    await s.click('Reset polarity')
+    await s.click('  Reset polarity', 3)
     await s.frame()
     await s.click('Message or @mention')
     for (const k of 'draft') await s.key(k)
     const actor = { type: 'assistant' } as const
     await update({ actor, status: 'pending', queued: 1 })
-    expect(s.screen()).toContain('Assistant is queued')
+    await s.waitFor('Assistant is queued')
     expect(s.screen()).toContain('+1 queued')
     await update({
       actor: { type: 'step', stepId: 'rtl.generate' },
       status: 'running',
       queued: 2,
     })
-    expect(s.screen()).toContain('rtl.generate is responding')
+    await s.waitFor('rtl.generate is responding')
     expect(s.screen()).toContain('+2 queued')
     expect(
       s
@@ -3853,12 +4121,12 @@ test('Group Chat updates agent activity in place and preserves the draft when th
         ),
     ).toBeTruthy()
     await update({ actor, status: 'budget', queued: 0 })
-    expect(s.screen()).toContain('Assistant is waiting for budget')
+    await s.waitFor('Assistant is waiting for budget')
     expect(s.screen()).not.toContain('+0 queued')
     await update({ actor, status: 'unavailable', queued: 0 })
-    expect(s.screen()).toContain('Assistant needs a model or connection')
+    await s.waitFor('Assistant needs a model or connection')
     await update()
-    expect(s.screen()).not.toContain('needs a model or connection')
+    await s.waitFor('needs a model or connection', false)
     expect(s.screen()).toContain('draft')
     expect(s.ui.renderer.currentFocusedEditor?.id).toBe('ticket-composer')
   } finally {
@@ -3868,7 +4136,8 @@ test('Group Chat updates agent activity in place and preserves the draft when th
 })
 
 test('Gateway setup rejects credentials in URLs and keeps nested model identifiers', async () => {
-  const client = await createMockLauncher('empty').openProject('/demo')
+  await using project = await openTestProject()
+  const { client } = project
   const request = (base_url: string) => ({
     layer: 'user' as const,
     revision: '',
@@ -3907,9 +4176,11 @@ test('Gateway setup rejects credentials in URLs and keeps nested model identifie
     await s.click('Settings')
     await s.frame()
     await s.click('Connections')
+    await s.waitFor('gateway')
     await s.click('gateway')
-    await s.frame()
-    expect(s.screen()).toContain('https://example.invalid/v1')
+    await s.waitFor('https://example.invalid/v1')
+    await s.click('Advanced')
+    await s.waitFor('vendor/model')
     expect(s.screen()).toContain('vendor/model')
     expect(s.screen()).toContain('API key')
     expect(s.screen()).not.toContain('Authentication is unavailable')

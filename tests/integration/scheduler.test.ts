@@ -215,6 +215,7 @@ linux(
       await api.resume(id)
       await api.pause(id)
       expect((await api.listStepRuns({ executionId: id })).items.length).toBe(3)
+      const oldPreview = await preview()
       const user = await client.settings.get('session')
       const change = {
         layer: 'session' as const,
@@ -237,8 +238,15 @@ linux(
       await client.settings.apply(change)
       expect((await api.getState(id)).execution.status).toBe('stale')
       await expect(api.resume(id)).rejects.toMatchObject({ code: 'CONFLICT' })
+      await expect(api.execute(oldPreview)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      const stale = await api.getState(id)
       const second = (await api.execute(await preview())).executionId
-      expect((await api.getState(id)).execution.status).toBe('superseded')
+      expect(await api.getState(id)).toMatchObject({
+        execution: { status: 'superseded' },
+        steps: stale.steps,
+      })
       await api.pause(second)
       appendFileSync(step.path, '\nNew task directions.\n')
       await expect(api.resume(second)).rejects.toMatchObject({
@@ -255,7 +263,12 @@ linux(
       await expect(
         client.project.endSession({ sessionId }),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
-      await client.project.endSession({ sessionId, pauseExecutionId: third })
+      const [ending, competingResume] = await Promise.allSettled([
+        client.project.endSession({ sessionId, pauseExecutionId: third }),
+        api.resume(third),
+      ])
+      expect(ending.status).toBe('fulfilled')
+      expect(competingResume.status).toBe('rejected')
       expect(state.executions.get(third).state.execution.status).toBe('paused')
     } finally {
       await Promise.allSettled([client.close(), observer.close()])

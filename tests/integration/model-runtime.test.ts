@@ -494,9 +494,18 @@ linux(
     })
     try {
       await t.settled()
-      expect(t.history()[0]?.heldRequest?.quotaResetAt).toBe(
-        new Date(due).toISOString(),
-      )
+      const held = t.history()[0]?.heldRequest
+      if (!held) throw Error('Missing quota hold')
+      expect(held.quotaResetAt).toBe(new Date(due).toISOString())
+      await expect(
+        t.c.connections.retryRequest(held.requestId),
+      ).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      expect((await t.c.getSnapshot()).problems).toEqual({
+        errors: 0,
+        warnings: 0,
+      })
       expect(t.current().state.execution.progress.running).toBe(0)
       await t.c.execution.pause(t.id)
       await Bun.sleep(Math.max(0, due - Date.now() + 30))

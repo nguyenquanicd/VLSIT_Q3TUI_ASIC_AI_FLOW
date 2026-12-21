@@ -2,7 +2,7 @@
 
 [Phase 01](../planning/phase-01-api.md) tracks delivery. The [application contract](../../spec/application.md)
 defines behavior. The [communication design](client-server.md) covers transport.
-These conventions apply to the mock and real clients.
+These conventions apply to the client and project server.
 
 ## Operations
 
@@ -502,11 +502,9 @@ without embedded credentials, query or fragment. A credential environment variab
 names a server-side value. Never return that value to the client. Subscription
 connections use provider sign-in.
 
-The mock shares User settings and connections across projects in one launcher.
-Project overrides survive End Session. Session overrides expire on exit.
-The empty fixture has no model or connections. The flow-tree fixture includes
-three layers of parallelism, an inherited budget currency, a cleared tool setup
-and three connection states. Each execution captures its budget at launch.
+User settings and connections are shared by projects using the same
+`Q3STUDIO_HOME`. Project overrides survive End Session. Session overrides expire
+on exit. Each execution captures its budget at launch.
 
 ## Usage, cost and budgets
 

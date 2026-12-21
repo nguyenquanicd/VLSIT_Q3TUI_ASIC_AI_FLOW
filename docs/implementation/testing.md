@@ -10,39 +10,26 @@ Use `bun:test` for automated checks and OpenTUI test utilities for component beh
 Copy writable fixtures from `tests/fixtures/` into temporary directories. Keep test
 credentials and project state isolated from the developer's environment.
 
-## Mock client
+## Client test fixtures
 
-Create a fresh [mock launcher](../../src/api/mock/index.ts) for each scenario.
-Pass only the public launcher or project client to screens. Paths are virtual.
-Opening a second client on the same project gives it read-only access.
+The application, `bun run dev`, and TUI integration tests use the project
+server. Tests create temporary projects and connect over a local socket.
+Use the same client contract as the application. A second client on the same
+project receives read-only access.
 
 ```ts
-const launcher = createMockLauncher('active')
-const client = await launcher.openProject('/demo')
+await using project = await openTestProject()
+const { client } = project
 const snapshot = await client.getSnapshot()
 ```
 
-| Scenario | Initial state |
-| --- | --- |
-| `empty` | No definitions or executions. An empty Assistant conversation exists. |
-| `active` | UART RTL is complete. Lint and simulation are running in parallel. |
-| `read-only` | The active project already has a manager. |
-| `waiting` | A parity question blocks review of the generated RTL. |
-| `failed` | A lint diagnostic links to the failed call's log. |
-| `stale` | Changed execution settings prevent Resume. |
-| `disconnected` | Snapshot reads fail until the test restores the connection. |
-
-Use `launcher.reset(scenario)` to discard in-memory state and reopen the project.
-Only tests and the development entry point drive `launcher.control()`. Use
-`startStep`, `finishRun`, `respond` and `appendLog` to advance work explicitly.
-Use `delayEvents` and `flushEvents` for delivery races, `rejectNext` for a failed
-command and `setConnection` for disconnects. Inject a problem with `problem` or
-open a budget ticket with `holdBudget`.
-
-The fixture uses a fixed UART graph, sample file contents and basic validation.
-Editing Markdown does not compile a new graph. Manual file edits are absent.
-Connections simulate status only. Use synthetic inputs. These scenarios supply
-screen data without running a scheduler, a provider or a transport.
+Use [`openTestProject`](../../tests/fixtures/project.ts) for temporary server
+sessions and the [UART fixtures](../../tests/fixtures/flows/uart/) for Git
+worktrees, tools and artifact data. Inject individual client events, delayed
+responses or errors for UI timing and failure cases. Supply controlled model
+replies at the provider boundary so tests do not require external credentials.
+The [viewer integration benchmark](../../benchmarks/viewers/integration.tsx)
+also uses a disposable Git project and a real server.
 
 ## Evidence by stage
 
@@ -80,8 +67,8 @@ architecture and regression risk, and independently repeats relevant checks.
 Include typecheck, lint, tests and build as applicable. Report failures and skipped
 checks separately. Keep secrets out of records.
 
-Start with Linux and WSL 2. Record the environment used for each result. Mocked TUI
-checks alone cannot verify backend integration or live provider behavior.
+Start with Linux and WSL 2. Record the environment used for each result. Headless
+TUI checks with controlled model replies do not verify live provider behavior.
 
 Follow the [release contract](../../spec/conformance.md). Map every independently
 verifiable requirement to cases, fixtures and candidate results. Release acceptance
@@ -91,9 +78,10 @@ requires every applicable case to pass. No arbitrary line coverage percentage ap
 
 Use the [acceptance inventory](conformance.md) to identify the assertions and
 manual checks for each change. Run the [chip flow](../../tests/fixtures/flows/chip/README.md)
-through the source server and the compiled executable. Build with `bun run build`,
-then run `bun scripts/check-server.ts dist/q3studio` and `bash scripts/check-release.sh`.
-The latter exercises two pseudo-terminals. Record live provider results separately.
+through the source server and the compiled executable. Run
+`bun run test tests/integration/fixture-flow.test.ts` for the source server and
+`bun run check:release` for the packaged checks, including the two
+pseudo-terminals. Record live provider results separately.
 
 Run the [workspace benchmark](../../benchmarks/workspace/README.md) on an idle
 machine. A disconnected client invalidates the run. Check that a quiet SSE

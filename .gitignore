@@ -1,5 +1,6 @@
 node_modules/
 dist/
+/.q3studio-dev/
 .tcn/transaction.lock
 coverage/
 .env

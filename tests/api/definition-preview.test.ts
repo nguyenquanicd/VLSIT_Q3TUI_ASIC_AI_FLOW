@@ -1,15 +1,25 @@
-import { expect, test } from 'bun:test'
+import { test as bunTest, expect } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { dependentsOf } from '../../src/api/definition-preview'
-import { createMockLauncher } from '../../src/api/mock'
+import { openTestProject } from '../fixtures/project'
+import { definition, seedAuthoringFlow } from '../fixtures/workflow'
 
 const source = { kind: 'project' } as const
 const flow = { kind: 'flow', id: 'uart', source } as const
 const stage = { kind: 'stage', id: 'rtl', source } as const
 const step = { kind: 'step', id: 'generate', source } as const
+const test = bunTest.skipIf(process.platform !== 'linux')
 
 test('Preview only overlays referenced definitions and never writes them', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const originalFlow = await workflow.getDefinition(flow)
+  await workflow.saveDefinition({
+    key: flow,
+    revision: originalFlow.revision,
+    content: definition('stages: [rtl]'),
+  })
   const original = await workflow.getDefinition(stage)
   const drafts = [
     {
@@ -40,8 +50,9 @@ test('Preview only overlays referenced definitions and never writes them', async
   ).toBeNull()
 })
 test('Step preview follows declared task transitions and rejects malformed edits', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   const content =
     '---\nschema_version: 1\nversion: 1.0.0\ndescription: Example\ndisplay_name: Generate\ntasks:\n  - design: { type: llm, output_format: markdown }\n  - check: { type: tool, tool: lint }\nrun: [design, check]\n---'
   const result = await workflow.previewStep({
@@ -68,8 +79,9 @@ test('Step preview follows declared task transitions and rejects malformed edits
 })
 
 test('Flow preview updates aliases, dropped steps and explicit prerequisites', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   const content =
     '---\nschema_version: 1\nversion: 1.0.0\ndescription: Example\nstages:\n  - rtl: { as: design }\n  - dv:\n      drop: [formal]\n      overrides:\n        sim: { run_after: [lint] }\n---'
   const view = await workflow.previewFlow({
@@ -90,8 +102,9 @@ test('Flow preview updates aliases, dropped steps and explicit prerequisites', a
 })
 
 test('Delete checks the resolved definition, not substrings or a shadowed user copy', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   const user = { ...step, source: { kind: 'user' } } as const
   await workflow.duplicateDefinition({ source: step, destination: user })
   expect(await workflow.getDefinitionDependents(user)).toEqual([])
@@ -109,8 +122,13 @@ test('Delete checks the resolved definition, not substrings or a shadowed user c
 })
 
 test('Templates and fixtures satisfy their schemas and invalid schema edits block preview and save', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  for (const key of [step, stage, flow])
+    await workflow.createDefinition({
+      key,
+      content: await workflow.getDefinitionTemplate(key.kind),
+    })
   expect(
     (
       await workflow.validateDefinition({
@@ -150,8 +168,9 @@ test('Templates and fixtures satisfy their schemas and invalid schema edits bloc
 })
 
 test('Flow preview evaluates stage conditions before drop and overrides', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   const draft = (await workflow.getDefinition(stage)).content.replace(
     /^steps:.*$/m,
     'params:\n  mode: {type: string, default: plain}\nsteps:\n  - spec\n  - generate:\n      when: \u0027not (mode == "plain") and mode in ["full", "debug"]\u0027',
@@ -185,13 +204,10 @@ test('Flow preview evaluates stage conditions before drop and overrides', async 
   ).toContain('Missing parameter unset')
 })
 
-function definition(body: string) {
-  return `---\nschema_version: 1\nversion: 1.0.0\ndescription: Example\n${body}\n---`
-}
-
 test('Flow validation rejects empty graphs, cycles and ambiguous short references', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   for (const [body, error] of [
     ['stages: [{rtl: {drop: [spec, generate]}}]', 'active step'],
     ['stages: [{rtl: {overrides: {spec: {run_after: [generate]}}}}]', 'cycle'],
@@ -208,8 +224,28 @@ test('Flow validation rejects empty graphs, cycles and ambiguous short reference
 })
 
 test('Execution resolves saved definitions with the same identities and constraints as preview', async () => {
-  const { workflow, execution } =
-    await createMockLauncher('empty').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow, execution } = project.client
+  const git = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: project.root,
+      env: {
+        PATH: process.env.PATH,
+        HOME: project.home,
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    })
+  git('init', '-qb', 'main')
+  git(
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.invalid',
+    'commit',
+    '--allow-empty',
+    '-qm',
+    'Seed project',
+  )
   const producer = { ...step, id: 'producer' }
   const consumer = { ...step, id: 'consumer' }
   const second = { ...stage, id: 'second' }
@@ -274,7 +310,8 @@ test('Execution resolves saved definitions with the same identities and constrai
 })
 
 test('flow preview checks concrete active write claims against normalized selectors and exclusions', async () => {
-  const { workflow } = await createMockLauncher('empty').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
   const preview = (
     a: string,
     b: string,
@@ -328,7 +365,8 @@ test('flow preview checks concrete active write claims against normalized select
 })
 
 test('ordered modifiers of one artifact share its claim and supplied readers are not writers', async () => {
-  const { workflow } = await createMockLauncher('empty').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
   const view = await workflow.previewFlow({
     flow,
     drafts: [
@@ -359,7 +397,8 @@ test('ordered modifiers of one artifact share its claim and supplied readers are
 })
 
 test('a writable supplied artifact claims files at its modifier', async () => {
-  const { workflow } = await createMockLauncher('empty').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
   const view = await workflow.previewFlow({
     flow,
     drafts: [
@@ -393,8 +432,9 @@ test('a writable supplied artifact claims files at its modifier', async () => {
 })
 
 test('a site resolves its recorded alias even after the conflicting entry disappears', async () => {
-  const { workflow } =
-    await createMockLauncher('flow-tree').openProject('/demo')
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
   const site = { kind: 'site', siteId: 'user:tools' } as const
   const owner = {
     ...(await workflow.getDefinition(stage)),

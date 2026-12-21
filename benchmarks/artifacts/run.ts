@@ -1,9 +1,9 @@
-// Run from the repository root with bun scripts/benchmark-artifacts.ts [MiB] [pages] [rounds].
+// Run from the repository root with bun benchmarks/artifacts/run.ts [MiB] [pages] [rounds].
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { FileContentRequest } from '../src/api/artifacts'
-import { capture, readPage } from '../src/server/artifacts/evidence'
+import type { FileContentRequest } from '../../src/api/artifacts'
+import { capture, readPage } from '../../src/server/artifacts/evidence'
 
 const mib = Number(process.argv[2] ?? 32)
 const pages = Number(process.argv[3] ?? 12)

@@ -2,14 +2,14 @@ import { test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  checkChipFixture,
-  prepareChipFixture,
-} from '../../scripts/check-server'
 import { connectProject } from '../../src/api/transport/project-client'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import {
+  checkChipFixture,
+  prepareChipFixture,
+} from '../fixtures/flows/chip/harness'
 
 test.skipIf(process.platform !== 'linux')(
   'chip completes through real tools, manual review and Git publication',

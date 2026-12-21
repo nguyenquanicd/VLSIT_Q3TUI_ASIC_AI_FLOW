@@ -33,6 +33,7 @@ function plan(input: Omit<ExecuteRequest, 'flow'> = {}, usable: string[] = []) {
   return planExecution(flow, { ...input, flow: flow.key }, new Set(usable))
 }
 test('full plan preserves resolved gates and limits parallel work', () => {
+  const definitions = structuredClone(flow)
   const p = plan()
   expect(p.steps.map((s) => [s.gate, s.approval, s.questions])).toEqual([
     ['manual', false, false],
@@ -42,6 +43,21 @@ test('full plan preserves resolved gates and limits parallel work', () => {
     ['manual', false, false],
   ])
   expect(readySteps(flow, p, new Map(), 3)).toEqual(['prep.rtl'])
+  for (const mode of ['manual', 'auto', 'unattended'] as const) {
+    const preview = plan({
+      scope: { type: 'to', to: 'check.cover' },
+      mode,
+      force: true,
+    })
+    expect(preview.steps.length).toBeGreaterThan(0)
+    for (const step of preview.steps)
+      expect(step).toMatchObject({
+        gate: mode,
+        approval: mode !== 'manual',
+        questions: mode === 'unattended',
+      })
+  }
+  expect(flow).toEqual(definitions)
   const done = new Map([['prep.rtl', 'completed' as const]])
   expect(readySteps(flow, p, done, 1)).toEqual(['check.dv'])
   expect(readySteps(flow, p, done, 2)).toEqual(['check.dv', 'check.lint'])

@@ -62,9 +62,9 @@ after five minutes. The SDK handles OAuth state and credential storage.
 
 OpenCode loads its optional Claude Agent SDK peer for the Claude Agent provider.
 Keep the runtime dependency pinned to the version declared by @opencode/core.
-Build the Linux server with `bun run build:server` without externalizing that
-peer. Q3 Studio calls OpenCode only. A successful build verifies dependency
-resolution, not sign-in or inference.
+Build the standalone application with `bun run build`, which bundles its
+Linux server without externalizing that peer. Q3 Studio calls OpenCode only.
+A successful build verifies dependency resolution, not sign-in or inference.
 
 Claude Agent uses the external Claude Code login. Install Claude Code on
 the server PATH. The interactive helper runs claude auth login with the

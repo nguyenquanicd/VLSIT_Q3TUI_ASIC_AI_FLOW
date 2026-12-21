@@ -121,7 +121,10 @@ export function useStepInspect(
         if (!ref) continue
         const revision = await client.artifacts.getRevision({
           ...ref,
-          context: { kind: 'worktree', workId: current.workId },
+          // Approved evidence is available after the original worktree is removed.
+          context: result.approval
+            ? { kind: 'target' }
+            : { kind: 'worktree', workId: current.workId },
         })
         if (!active) return
         if (revision.files.length)

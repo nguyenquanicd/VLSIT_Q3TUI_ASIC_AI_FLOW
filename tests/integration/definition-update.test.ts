@@ -9,7 +9,7 @@ import { signature } from '../../src/server/engine/definition-update'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
-import { flow, until } from './runtime-fixture'
+import { flow, setup, until } from './runtime-fixture'
 
 function step(prompt: string, output = 'report') {
   return `---
@@ -36,6 +36,59 @@ ${prompt}
 <!-- /draft -->
 `
 }
+
+test.skipIf(process.platform !== 'linux')(
+  'edits to a same-named flow copy do not invalidate the paused original',
+  async () => {
+    const project = await setup('/bin/sleep 60')
+    try {
+      const { workflow, execution } = project.c
+      await project.trust()
+      const id = await project.start()
+      await until(() => project.state.tools.calls().length > 0)
+      await execution.pause(id)
+      const destination = {
+        ...flow,
+        kind: 'flow',
+        source: { kind: 'user' },
+      } as const
+      const copy = await workflow.duplicateDefinition({
+        source: { ...flow, kind: 'flow' },
+        destination,
+      })
+      await workflow.selectFlow({
+        id: destination.id,
+        source: destination.source,
+      })
+      await workflow.saveDefinition({
+        key: destination,
+        revision: copy.revision,
+        content: copy.content.replace(
+          'description:',
+          'display_name: Copy\ndescription:',
+        ),
+      })
+      expect((await execution.getState(id)).execution.status).toBe('paused')
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+
+      const key = { ...flow, kind: 'step' } as const
+      const original = await workflow.getDefinition(key)
+      await workflow.saveDefinition({
+        key,
+        revision: original.revision,
+        content: original.content.replace('tool: lint', 'tool: changed'),
+      })
+      expect((await execution.getState(id)).execution.status).toBe('stale')
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+      await workflow.selectFlow(flow)
+      expect(
+        (await execution.getDefinitionUpdate(flow))?.affectedSteps,
+      ).toContain('chip.chip')
+    } finally {
+      await project.close()
+    }
+  },
+)
 
 test('definition comparisons bind captured prompts and resources to the supplying definition key', async () => {
   const root = await mkdtemp(join(tmpdir(), 'q3-update-key-'))

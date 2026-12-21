@@ -228,10 +228,10 @@ Resume each open log independently. Exclude bulk histories and log bodies from s
 
 ### API-13 · Mock client and review
 
-**Accepted.** See the [in-memory launcher](../../src/api/mock/index.ts),
-[scenario inventory](../implementation/testing.md#mock-client),
-[client tests](../../src/api/mock/mock.test.ts) and
-[phase exit regression tests](../../src/api/mock/phase-exit.test.ts).
+**Accepted.** See the [original in-memory launcher](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/index.ts),
+[original scenario inventory](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/docs/implementation/testing.md#mock-client),
+[original mock client tests](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/mock.test.ts) and
+[phase exit regression tests on the original branch revision](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/phase-exit.test.ts).
 
 Implement the complete client interface with repeatable scenarios and a way to reset
 fixture state. Provide empty, active, read-only, waiting, failed, stale and disconnected

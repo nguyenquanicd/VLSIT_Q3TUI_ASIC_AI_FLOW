@@ -821,6 +821,171 @@ test.skipIf(process.platform !== 'linux')(
 )
 
 test.skipIf(process.platform !== 'linux')(
+  'blocking item feedback preserves the run and gates approval until a no-change decision',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'printf "%s\\n" "# Checks" "<!-- section: reset -->" "## Reset" "Keep reset." "<!-- section: clock -->" "## Clock" "Check clock." "<!-- section: io -->" "## IO" "Check pins." > report.md'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Produce a reviewable report.
+gate: manual
+outputs:
+  report:
+    paths: [report.md]
+    view: {kind: sections, review: true}
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+      write: [report]
+---
+`,
+    )
+    try {
+      const { c, observer, state } = t
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Missing report run')
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const result = await c.review.getResult({ stepRunId: run.id })
+      const page = await c.review.getReviewItems({
+        result: result.ref,
+        limit: 1,
+      })
+      const [item] = page.items
+      const [output] = result.outputs
+      if (!item || !output) throw Error('Missing report review evidence')
+      expect(page.nextCursor).toBeDefined()
+      const artifact = {
+        flow: output.flow,
+        artifactId: output.artifactId,
+        revision: output.revision,
+        stepRunId: run.id,
+      }
+      const headings = await c.artifacts.getOutputView({
+        ...artifact,
+        limit: 1,
+      })
+      if (headings.kind !== 'sections') throw Error('Missing report headings')
+      expect(headings.sections.items).toMatchObject([
+        { title: 'Checks', level: 1, content: '' },
+      ])
+      const next = await c.artifacts.getOutputView({
+        ...artifact,
+        limit: 1,
+        cursor: headings.sections.nextCursor,
+      })
+      if (next.kind !== 'sections') throw Error('Missing report sections')
+      expect(next.sections.items[0]).toMatchObject({
+        id: item.itemId,
+        revision: item.itemRevision,
+        title: 'Reset',
+      })
+
+      const request = {
+        context,
+        target: {
+          kind: 'output',
+          artifactId: item.artifactId,
+          artifactRevision: output.revision,
+          path: item.path,
+          item: { itemId: item.itemId, itemRevision: item.itemRevision },
+        },
+        intent: 'request_changes',
+        content: 'Check reset.',
+      } as const
+      const selection = { kind: 'lines', first: 2, last: 2 } as const
+      const discussion = await c.tickets.createFeedback({
+        ...request,
+        target: {
+          kind: 'output',
+          artifactId: item.artifactId,
+          artifactRevision: output.revision,
+          path: item.path,
+        },
+        selection,
+        intent: 'discuss',
+      })
+      expect(discussion.blocking).toBe(false)
+      expect(discussion.feedback?.selection).toEqual(selection)
+      await expect(
+        observer.tickets.createFeedback(request),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      await expect(
+        observer.review.confirmAll(result.ref),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      await expect(
+        c.review.confirmAll({ ...result.ref, revision: 'stale' }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      const ticket = await c.tickets.createFeedback(request)
+      expect(ticket.blocking).toBe(true)
+      expect(
+        (await c.review.getReviewItems({ result: result.ref })).items[0]
+          ?.tickets,
+      ).toEqual([ticket.id])
+      await c.review.confirmItem({
+        result: result.ref,
+        artifactId: item.artifactId,
+        itemId: item.itemId,
+        itemRevision: item.itemRevision,
+      })
+      expect(
+        (
+          await c.review.getReviewItems({
+            result: result.ref,
+            pendingOnly: true,
+          })
+        ).items,
+      ).toHaveLength(2)
+      const all = await c.review.confirmAll(result.ref)
+      expect(all.review.byArtifact).toEqual([
+        { artifactId: 'report', total: 3, remaining: 0 },
+      ])
+      expect(all.approval).toBeNull()
+      await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      const decision = {
+        ticketId: ticket.id,
+        context,
+        outcome: 'no_change',
+        reason: 'The report matches the specification.',
+      } as const
+      expect((await c.tickets.decideFeedback(decision)).status).toBe('done')
+      expect((await c.tickets.getResolution(ticket.id))?.summary).toBe(
+        decision.reason,
+      )
+      expect(
+        (await c.tickets.listMessages({ ticketId: ticket.id })).items.map(
+          (message) => message.content,
+        ),
+      ).toEqual([request.content, decision.reason])
+      expect(current().state.steps[run.stepId]?.currentRunId).toBe(run.id)
+      expect((await c.review.approve(result.ref)).actor).toBe('user')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+test.skipIf(process.platform !== 'linux')(
   'only the manager can decide feedback, dismiss and reopen a repair preview, then confirm over IPC',
   async () => {
     const t = await setup('/bin/true')
@@ -891,6 +1056,9 @@ test.skipIf(process.platform !== 'linux')(
       expect(repair.stepRunId).not.toBe(run.id)
       await until(
         () => state.executions.run(repair.stepRunId).status === 'waiting',
+      )
+      expect((await c.execution.getStepRun(repair.stepRunId)).workId).toBe(
+        run.workId,
       )
       expect((await observer.review.getResult(ref)).repairStarted).toBe(true)
       expect((await observer.tickets.getTicket(id)).repairRounds).toBe(1)

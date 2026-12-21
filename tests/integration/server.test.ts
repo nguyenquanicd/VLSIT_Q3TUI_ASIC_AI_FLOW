@@ -2,11 +2,13 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { ClientEvent } from '../../src/api/sync'
 import { connectProject } from '../../src/api/transport/project-client'
 import { launcher, projectEndpoint } from '../../src/cli/launcher'
 import { serveProject } from '../../src/server/ipc/server'
 import { serverMain } from '../../src/server/main'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { openTestProject } from '../fixtures/project'
 
 let home: string
 let previous: string | undefined
@@ -28,6 +30,63 @@ async function waitFor(check: () => boolean) {
   }
   throw Error('Project event did not arrive.')
 }
+
+linux(
+  'an offline observer cannot reconnect to the replacement session',
+  async () => {
+    await using project = await openTestProject()
+    const observerSocket = join(project.root, 'observer.sock')
+    const forward = () =>
+      Bun.serve({
+        unix: observerSocket,
+        fetch: (request) => fetch(request, { unix: project.socket }),
+      })
+    let proxy: ReturnType<typeof forward> | undefined = forward()
+    let observer: Awaited<ReturnType<typeof connectProject>> | undefined
+    try {
+      const connected = await connectProject(observerSocket)
+      observer = connected
+      const oldSession = connected.project.session.id
+      const terminal: string[] = []
+      connected.subscribe((event) => {
+        if (event.type === 'session.ended') terminal.push(event.sessionId)
+      })
+      await proxy.stop(true)
+      proxy = undefined
+      await waitFor(() => connected.connectionState === 'reconnecting')
+
+      await project.client.project.endSession({ sessionId: oldSession })
+      const replacement = await project.connect()
+      const nextEvents: ClientEvent[] = []
+      replacement.subscribe((event) => nextEvents.push(event))
+      expect(replacement.project.session.id).not.toBe(oldSession)
+      expect(replacement.info.access).toBe('manager')
+      expect((await replacement.getSnapshot()).revision).toBe(0)
+
+      proxy = forward()
+      await waitFor(() => connected.connectionState === 'disconnected')
+      expect(terminal).toEqual([oldSession])
+      await expect(connected.getSnapshot()).rejects.toMatchObject({
+        code: 'UNAVAILABLE',
+      })
+      expect(
+        nextEvents.filter((event) => event.type !== 'connection.changed'),
+      ).toEqual([])
+      await replacement.assistant.newSession()
+      await waitFor(() =>
+        nextEvents.some((event) => event.type === 'project.changed'),
+      )
+      expect(nextEvents.some((event) => event.type === 'session.ended')).toBe(
+        false,
+      )
+      expect(terminal).toEqual([oldSession])
+    } finally {
+      await observer?.close()
+      await proxy?.stop(true)
+    }
+  },
+)
+
 linux(
   'concurrent opens share one daemon and end the same session once',
   async () => {
@@ -252,6 +311,9 @@ linux(
         next.project.endSession({ sessionId, pauseExecutionId: 'missing' }),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
       const events: string[] = []
+      next.subscribe((event) => {
+        if (event.type === 'session.ended') throw Error('Broken listener')
+      })
       for (const c of [observer, next])
         c.subscribe((e) => {
           if (e.type === 'session.ended') events.push(e.sessionId)

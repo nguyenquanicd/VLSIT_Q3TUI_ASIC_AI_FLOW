@@ -1,9 +1,9 @@
 # Chip flow
 
-Run `bun test tests/integration/fixture-flow.test.ts` on Linux. After building
-the standalone CLI, run `bun scripts/check-server.ts dist/q3studio` for the
-same assertions through the compiled server. The separate PTY check in
-`bash scripts/check-release.sh` verifies that reinitialization preserves the
+Run `bun run test tests/integration/fixture-flow.test.ts` on Linux for the
+source integration check. `bun run check:release` builds the standalone
+application and runs the same assertions through its compiled server. It also
+verifies in separate pseudo-terminals that reinitialization preserves the
 definitions and that two clients can open the project.
 
 The harness copies the definitions into a disposable Git project and commits

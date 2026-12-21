@@ -186,9 +186,10 @@ See the [lint example](../../tests/fixtures/sdk/steps/lint/addons.ts). Run
 ### Resolution and execution
 
 Put `addons.ts` next to the resolved `STEP.md`. The server supplies
-`@q3studio/sdk` at runtime. Both builds emit `dist/sdk/index.d.ts`. Include
-that file in the editor's TypeScript project or copy it beside the addon for
-editor support. No package installation is required in the project.
+`@q3studio/sdk` at runtime. For editor support, map `@q3studio/sdk` to the
+[SDK source](../../src/sdk/index.ts) with TypeScript `compilerOptions.paths`
+in the addon's editor project. Use the SDK source from the Q3 Studio version
+running the addon. No package installation is required in the project.
 
 Discovery snapshots static relative imports inside the definition library.
 Changing any imported helper changes the revision. Check tools can load a

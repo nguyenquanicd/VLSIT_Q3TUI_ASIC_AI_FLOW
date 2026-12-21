@@ -146,7 +146,7 @@ invalidates them on workflow, settings and connection events. It filters
 the current context locally while the prefix changes. Large YAML fragments
 use the highlighting worker once it is running. Completion discards stale
 responses when the cursor moves, the popup closes or the editor loses focus.
-The editor and mock validation use the same Flow, Stage and Step JSON schemas.
+The editor and server validation use the same Flow, Stage and Step JSON schemas.
 The editor resolves references and suggestions locally. Preview and Save
 validate the complete frontmatter before resolving workflow references.
 

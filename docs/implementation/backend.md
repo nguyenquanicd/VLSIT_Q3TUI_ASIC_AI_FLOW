@@ -2,7 +2,8 @@
 
 Target Linux and WSL 2 first. Use the [client contract](../../src/api/client.ts)
 and [reviewed scenarios](../planning/phase-01-api.md) as the acceptance boundary.
-Keep the mock for deterministic interface tests. Do not import it into the server.
+Run deterministic interface tests against the project server with isolated
+[client test fixtures](testing.md#client-test-fixtures).
 Each row has an independent review before dependent work is accepted.
 
 | Unit | Implementation and dependencies | Evidence required for acceptance |
@@ -84,8 +85,8 @@ An isolated child process runs the credential store and bundled model catalog
 on demand. Both idle hosts and the idle process retire after 60 seconds.
 The socket probe verifies local key storage and model references. A stored key
 does not establish live access. Reconnect checks storage after a restart. The remaining snapshot
-areas represent a fresh project until their services are integrated. The TUI
-continues using its explicitly selected fixtures.
+areas initially represented a fresh project until their services were
+integrated. At that stage the TUI used explicitly selected fixtures.
 
 ## Review record
 
@@ -291,7 +292,7 @@ under Bash on Linux or WSL 2. The merge flow tests use Git, the Unix client
 and temporary projects. The competing writer is injected into the resolved
 execution to exercise both sides without depending on tool timing.
 
-Run `bun scripts/benchmark-artifacts.ts 32 12 3` on Linux for a 32 MiB
+Run `bun benchmarks/artifacts/run.ts 32 12 3` on Linux for a 32 MiB
 artifact, 12 sequential 64 KiB reads after the first page, and three rounds.
 The benchmark measures local evidence access and excludes IPC, parsing
 and rendering. Linux read counters include the counter read itself.
@@ -385,9 +386,9 @@ scheduler restores timers only after explicit Resume following a pause or restar
 - Run `bun test tests/integration` on Linux. The model-runtime tests use injected
   responses over the project socket with real Git and SQLite. The isolated
   opencode-model test uses the installed SDK with synthetic provider responses.
-- Run `bun run build:server` followed by `bun scripts/check-server.ts` on Linux.
-  The startup check forks the compiled model worker with an empty credential
-  database outside the repository and expects an authentication hold.
+- Run `bun run check:release` on Linux. The startup check forks the model
+  worker from `dist/q3studio` with an empty credential database outside the
+  repository and expects an authentication hold.
 - Live OpenAI, Anthropic and ChatGPT requests still require account verification.
   The gateway test uses the installed SDK with a local synthetic transport. It
   checks nested model IDs and reported charges. Claude Agent requires Claude
@@ -458,8 +459,9 @@ gateway with the exact nested model ID and returned streamed text. Separate runs
 used a synthetic SDK key and an environment credential. Neither run used an
 external provider or demonstrated live subscription access.
 
-Run `bun run build`, `bash scripts/check-release.sh` and
-`bun scripts/check-server.ts dist/q3studio` on glibc Linux or WSL 2.
+Run `bun run check:release` on glibc Linux or WSL 2. To isolate a check after
+building, run `bash scripts/check-release.sh` or `bun scripts/check-server.ts`.
+Both check `dist/q3studio`.
 The shell check uses util-linux script and a temporary project outside the
 checkout. It verifies help, missing-project guidance, initialization, nested
 discovery, two concurrent TUI instances, the read-only notice and Ctrl+C.

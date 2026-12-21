@@ -12,7 +12,8 @@ import { editorDrafts } from '@tui/features/workflow/utils/editor-drafts'
 import { editorIndentation } from '@tui/features/workflow/utils/editor-indent'
 import { FocusInfoProvider } from '@tui/hooks/use-focus-info'
 import { ThemeProvider } from '@tui/lib/ui/theme/provider'
-import { createMockLauncher } from '../../src/api/mock'
+import { openTestProject } from '../../tests/fixtures/project'
+import { seedAuthoringFlow } from '../../tests/fixtures/workflow'
 import { renderTui } from '../../tests/runtime/render-tui'
 
 function report(name: string, times: number[]) {
@@ -34,8 +35,10 @@ async function measure(name: string, run: (i: number) => unknown, count = 100) {
   report(name, times)
 }
 
-const client = await createMockLauncher('flow-tree').openProject('/demo')
+await using project = await openTestProject()
+const { client } = project
 const { workflow } = client
+await seedAuthoringFlow(workflow)
 const stage = { kind: 'stage', source: { kind: 'project' }, id: 'rtl' } as const
 const original = await workflow.getDefinition(stage)
 const noop = () => {}
@@ -218,6 +221,16 @@ async function integrated(content: string) {
       await act(async () => {
         await ui.renderOnce()
       })
+      const deadline = Date.now() + 5000
+      while (
+        !ui.captureCharFrame().includes('step_9:') &&
+        Date.now() < deadline
+      ) {
+        await act(async () => {
+          await Bun.sleep(5)
+          await ui.renderOnce()
+        })
+      }
       if (i >= 20) times.push(performance.now() - start)
       assert.equal(node.logicalCursor.col, 8)
       assert(ui.captureCharFrame().includes('step_9:'))
@@ -253,7 +266,7 @@ for (const size of [50, 500, 2500]) {
   const steps = await read()
   assert.equal(steps.length, size)
   assert.equal(steps[1]?.id, 'step_1')
-  await measure('mock stage preview', read, 40)
+  await measure('server stage preview', read, 40)
   const flow =
     'stages:\n  - rtl:\n      as: design\n      overrides:\n        # cursor\n        step_1: { gate: manual }\n      drop: [step_0]'
   const yaml = [

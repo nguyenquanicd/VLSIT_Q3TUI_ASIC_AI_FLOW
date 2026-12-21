@@ -45,7 +45,9 @@ afterEach(() => {
 })
 
 test('layers resolve across files, SQLite reopen and explicit session replacement', async () => {
-  expect(field(await api.get('user'))?.effective).toEqual({
+  const defaults = await api.get('user')
+  expect(field(defaults, ['llm', 'model'])?.effective).toBeUndefined()
+  expect(field(defaults)?.effective).toEqual({
     source: 'defaults',
     value: 5,
   })
@@ -170,7 +172,8 @@ test('invalid batches provide typed diagnostics without changing files or SQLite
     layer: 'project',
     revision: before.revision,
     edits: [
-      { op: 'set', path, value: 7 },
+      { op: 'set', path: ['tickets', 'max_repair_rounds'], value: 7 },
+      { op: 'set', path, value: 0 },
       { op: 'set', path: ['execution', 'max_parallel_worktrees'], value: 0 },
       { op: 'set', path: ['execution', 'llm_budget', 'amount'], value: 2 },
       { op: 'set', path: ['tools', 'sim', 'cmd'], value: "sim 'oops" },
@@ -181,6 +184,7 @@ test('invalid batches provide typed diagnostics without changing files or SQLite
   expect(result.diagnostics.map((d) => d.path.join('.')).sort()).toEqual([
     'execution.llm_budget.currency',
     'execution.max_parallel_worktrees',
+    'execution.max_step_loops',
     'llm.model',
     'tools.sim.cmd',
   ])
@@ -423,6 +427,22 @@ test('only user connections persist and unknown connection properties are filter
       },
     ],
   }
+  const invalid = {
+    provider: 'chatgpt' as const,
+    base_url: 'https://example.invalid',
+  }
+  await expect(
+    api.apply({
+      ...request,
+      edits: [
+        {
+          op: 'set',
+          path: ['llm', 'connections', 'team.dev'],
+          value: invalid,
+        },
+      ],
+    }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   const result = await api.apply(request)
   expect(result.settings).toMatchObject({
     connections: {

@@ -1,10 +1,10 @@
 # Q3 Studio v2.0.0 roadmap
 
-**Current position:** [Phase 01 is accepted](phase-01-review.md). Continue
-[Phase 03 backend delivery](../implementation/backend.md) before further Phase 02
-screen development. Keep the existing screens and fixtures for contract checks.
-The [product specification](../../SPEC.md)
-defines release scope. The phases below define delivery order.
+**Current position:** [Phase 01 is accepted](phase-01-review.md). The TUI and
+the Shell and Execution suites use the real project server. Continue
+[backend delivery](../implementation/backend.md) and verify the real workbench
+journeys against the [product specification](../../SPEC.md).
+The table records the original delivery order.
 
 | Phase | Lead and collaborators | Deliverable | Exit criteria |
 | --- | --- | --- | --- |
@@ -32,8 +32,8 @@ The order below groups user journeys for review. It does not define new feature 
 | M09 · Settings | Inspect configuration sources, apply overrides and manage model connections. |
 | M10 · Cross-screen review | Verify focus, keyboard navigation, resizing, live updates and context preservation across workbenches. |
 
-Include Cost, Problems and Assistant where each journey needs them. Review screens
-with representative fixtures before moving on. Mock results establish UI behavior only.
+Include Cost, Problems and Assistant where each journey needs them. Review
+screens against a real project server with representative fixture data.
 
 ## Planning and acceptance
 

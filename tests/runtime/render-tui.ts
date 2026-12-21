@@ -5,8 +5,37 @@ export async function renderTui(...args: Parameters<typeof testRender>) {
   await act(async () => {
     ui = await testRender(...args)
   })
-  await act(async () => {
+  let frame: string | undefined
+  function captureCharFrame() {
+    try {
+      frame = ui.captureCharFrame()
+      return frame
+    } catch (error) {
+      if (
+        frame === undefined ||
+        !(error instanceof Error) ||
+        !error.message.includes('OutputBusy')
+      )
+        throw error
+      return frame
+    }
+  }
+  async function renderOnce() {
     await ui.renderOnce()
-  })
-  return ui
+    if (ui.renderer.isDestroyed) return
+    // A native paint can briefly hold the output lease after renderOnce.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        frame = ui.captureCharFrame()
+        return
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
+          throw error
+        await Bun.sleep(1)
+      }
+    }
+    frame = ui.captureCharFrame()
+  }
+  await act(renderOnce)
+  return { ...ui, renderOnce, captureCharFrame }
 }

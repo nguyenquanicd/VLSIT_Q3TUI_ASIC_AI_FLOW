@@ -260,6 +260,20 @@ linux(
       reused: false,
     }
     state.executions.save(record)
+    const stale = await api.previewRepair(ticketId)
+    const changed = state.executions.get(executionId)
+    const downstream = changed.runs.find((entry) => entry.id === 'consumer')
+    const current = changed.state.steps[reporter]
+    if (!downstream || !current) throw Error('Missing downstream run')
+    downstream.status = 'completed'
+    current.status = 'completed'
+    state.executions.save(changed)
+    await expect(
+      api.confirmRepair({ previewId: stale.id, affectedRuns: 'stop' }),
+    ).rejects.toEqual(conflict)
+    downstream.status = 'running'
+    current.status = 'running'
+    state.executions.save(changed)
     const preview = await api.previewRepair(ticketId)
     expect(preview.repair).toEqual({ kind: 'active', executionId })
     expect(preview.affectedRuns).toEqual([

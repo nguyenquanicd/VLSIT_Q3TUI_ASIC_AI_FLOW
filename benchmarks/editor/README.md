@@ -176,8 +176,10 @@ discovery, definition loading, the rest of Flow Manager and terminal painting.
 
 ## Data-aware completion and indentation prototype
 
-Run `bun benchmarks/editor/context.tsx`. Windows, Bun 1.4.4, 110 x 26
-headless OpenTUI. The table reports the median of three fresh processes'
+Run `bun benchmarks/editor/context.tsx` on Linux or WSL 2 for the current
+benchmark, which uses a disposable project and the real server for stage
+previews. The historical measurements below used the mock client on Windows,
+Bun 1.4.4 and 110 x 26 headless OpenTUI. The table reports the median of three fresh processes'
 p95 timings in milliseconds. Each case discards 20 warmups and measures 100
 samples (40 for mock preview and parsing). Cases run in increasing size order.
 

@@ -15,9 +15,16 @@ offline log recovery and tool completion during reconnect. All passed.
 The interaction map below is the handoff inventory. The fixture limitations
 still apply and real integration remains a separate review.
 
-The [regression suite](../../src/api/mock/phase-exit.test.ts) covers S1–S4,
+The [original mock regression suite](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/phase-exit.test.ts) covered S1–S4,
 F1, E1, E2 and both predecessor states for E3. All nine tests failed on the
 original candidate and passed after correction. The public API is unchanged.
+
+The current checks for these behaviors run against the
+[socket server](../../tests/integration/server.test.ts),
+[scheduler](../../tests/integration/scheduler.test.ts),
+[definition updates](../../tests/integration/definition-update.test.ts),
+[execution planning](../../tests/integration/plan.test.ts) and
+[saved execution history](../../tests/integration/phase-exit.test.ts).
 
 - Session closure excludes concurrent writes. Disconnected clients retain the
   terminal event until reconnect. Old buffered updates are discarded and an
@@ -37,7 +44,7 @@ record its behavior before correction.
 
 ### Reproduction and acceptance
 
-Start each case with a fresh active [launcher](../../src/api/mock/index.ts).
+Start each case with a fresh active [launcher from the reviewed revision](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/index.ts).
 Open two clients on /demo. Use the first as manager and the second as observer.
 For End Session pass the snapshot session ID and current execution ID as
 `pauseExecutionId`. An independent reviewer reproduced the session cases.
@@ -62,7 +69,7 @@ regression tests for these cases and repeat the review after corrections.
 
 ## Interaction map
 
-The [examples](../../tests/api/) exercise types. The [mock tests](../../src/api/mock/mock.test.ts)
+The [examples](../../tests/api/) exercise types. The [original mock tests](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/mock.test.ts)
 and review probes exercise behavior. A mapped operation alone is not a passing test.
 
 | Surface | Public operations and examples | Evidence |

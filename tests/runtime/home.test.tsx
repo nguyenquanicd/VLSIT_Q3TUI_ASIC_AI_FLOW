@@ -1,18 +1,23 @@
-﻿import { expect, test } from 'bun:test'
+﻿import { test as bunTest, expect } from 'bun:test'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
-import { routeManifest } from '../../.tcn-router/routes.generated'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
+import { projectRoutes } from '../../src/tui/start'
+import { openTestProject } from '../fixtures/project'
 import { renderTui } from './render-tui'
 
+const test = bunTest.skipIf(process.platform !== 'linux')
+
 test('root layout reserves a bar and a blank row above and below the page', async () => {
+  await using project = await openTestProject()
+  const routes = projectRoutes(project.client)
   const setup = await renderTui(
     <RouterView
       store={createNavigationStore('/')}
       manifest={{
-        ...routeManifest,
-        routes: routeManifest.routes.map((route) => ({
+        ...routes,
+        routes: routes.routes.map((route) => ({
           ...route,
           page: () => (
             <box flexGrow={1} justifyContent="space-between">
@@ -49,15 +54,14 @@ test('root layout reserves a bar and a blank row above and below the page', asyn
 })
 
 test('Home keeps a blank row inside each edge of the prompt focus ring', async () => {
+  await using project = await openTestProject()
+  const routes = projectRoutes(project.client)
   for (const [width, lines] of [
     [80, 4],
     [60, 2],
   ] as const) {
     const ui = await renderTui(
-      <RouterView
-        manifest={routeManifest}
-        store={createNavigationStore('/')}
-      />,
+      <RouterView manifest={routes} store={createNavigationStore('/')} />,
       { width, height: 24, kittyKeyboard: true },
     )
     try {
@@ -81,9 +85,10 @@ test('Home keeps a blank row inside each edge of the prompt focus ring', async (
 })
 
 test('Home shows the title bar and opens the mode selector over the page', async () => {
+  await using project = await openTestProject()
   const store = createNavigationStore('/')
   const setup = await renderTui(
-    <RouterView manifest={routeManifest} store={store} />,
+    <RouterView manifest={projectRoutes(project.client)} store={store} />,
     {
       width: 80,
       height: 24,
