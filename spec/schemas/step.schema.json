@@ -1,0 +1,711 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Q3 Studio STEP.md frontmatter",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "version",
+    "description"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "display_name": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "description": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "params": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "stage.schema.json#/$defs/parameter"
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/inputOptions"
+            },
+            "minProperties": 1,
+            "maxProperties": 1
+          }
+        ]
+      }
+    },
+    "outputs": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/output"
+      },
+      "description": "Output definitions keyed by literal artifact IDs or complete artifact parameter references."
+    },
+    "modifies": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/modifierOptions"
+            },
+            "minProperties": 1,
+            "maxProperties": 1
+          }
+        ]
+      }
+    },
+    "runner": {
+      "enum": [
+        "builtin",
+        "extension"
+      ],
+      "default": "builtin"
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "propertyNames": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "additionalProperties": {
+          "$ref": "#/$defs/task"
+        },
+        "minProperties": 1,
+        "maxProperties": 1
+      }
+    },
+    "run": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/invocationOptions"
+            },
+            "minProperties": 1,
+            "maxProperties": 1
+          }
+        ]
+      },
+      "minItems": 1
+    },
+    "assets": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "skills": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "units": {
+      "$ref": "#/$defs/units"
+    },
+    "pass": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
+    "gate": {
+      "enum": [
+        "manual",
+        "auto",
+        "unattended"
+      ],
+      "default": "auto"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[^/]+/[\\s\\S]+",
+      "description": "A configured provider or gateway ID followed by a slash and the model ID."
+    }
+  },
+  "dependentSchemas": {
+    "run": {
+      "required": [
+        "tasks"
+      ],
+      "properties": {
+        "tasks": {
+          "minItems": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "runner"
+        ],
+        "properties": {
+          "runner": {
+            "const": "extension"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "run"
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "uniqueItems": true
+    },
+    "pathList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "inputOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "boolean",
+          "default": true
+        },
+        "invalidate_on_change": {
+          "type": "boolean",
+          "default": true
+        },
+        "when": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "$ref": "#/$defs/pathList",
+          "minItems": 1,
+          "description": "Each entry is a literal path or glob, or a complete output path parameter reference."
+        },
+        "excludes": {
+          "$ref": "#/$defs/pathList",
+          "default": []
+        },
+        "schema": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "mode": {
+          "enum": [
+            "create",
+            "seed"
+          ],
+          "default": "create"
+        },
+        "when": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "view": {
+          "$ref": "#/$defs/view"
+        }
+      }
+    },
+    "view": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "document"
+            },
+            "title": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "files"
+            },
+            "title": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "sections"
+            },
+            "title": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "review": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "rows",
+            "id",
+            "columns"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "table"
+            },
+            "title": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "review": {
+              "type": "boolean"
+            },
+            "rows": {
+              "$ref": "#/$defs/selector"
+            },
+            "id": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "columns": {
+              "$ref": "#/$defs/idList"
+            }
+          }
+        }
+      ]
+    },
+    "modifierOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "toolArgumentMap": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "if": {
+          "type": "object",
+          "required": [
+            "artifact"
+          ]
+        },
+        "then": {
+          "additionalProperties": false,
+          "properties": {
+            "artifact": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        }
+      }
+    },
+    "task": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "tool"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "tool"
+            },
+            "tool": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "read": {
+              "$ref": "#/$defs/idList"
+            },
+            "with": {
+              "$ref": "#/$defs/toolArgumentMap"
+            },
+            "write": {
+              "$ref": "#/$defs/idList"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "output_format"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "llm"
+            },
+            "read": {
+              "$ref": "#/$defs/idList"
+            },
+            "with": {
+              "type": "object"
+            },
+            "write": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/nonEmptyString"
+                  },
+                  {
+                    "type": "object",
+                    "propertyNames": {
+                      "$ref": "#/$defs/nonEmptyString"
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "required": [
+                        "from"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "from": {
+                          "const": "response"
+                        }
+                      }
+                    },
+                    "minProperties": 1,
+                    "maxProperties": 1
+                  }
+                ]
+              }
+            },
+            "output_format": {
+              "enum": [
+                "text",
+                "markdown",
+                "json"
+              ]
+            },
+            "output_schema": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "assets": {
+              "$ref": "#/$defs/idList"
+            },
+            "skills": {
+              "$ref": "#/$defs/idList"
+            }
+          },
+          "if": {
+            "required": [
+              "output_format"
+            ],
+            "properties": {
+              "output_format": {
+                "const": "json"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "output_schema"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "output_schema"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "invocationOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "as": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "with": {
+          "type": "object",
+          "description": "Overrides named arguments. Validate tool arguments against toolArgumentMap after resolving the selected task."
+        },
+        "when": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "next": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            {
+              "$ref": "#/$defs/idList",
+              "minItems": 1
+            }
+          ]
+        }
+      }
+    },
+    "units": {
+      "type": "object",
+      "required": [
+        "name",
+        "from",
+        "select"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "from": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "select": {
+          "$ref": "#/$defs/selector"
+        }
+      }
+    },
+    "check": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "artifact"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "exists"
+            },
+            "when": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "on_fail": {
+              "enum": [
+                "fail",
+                "warn"
+              ],
+              "default": "fail"
+            },
+            "artifact": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "artifact",
+            "select",
+            "operator",
+            "value"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "json"
+            },
+            "when": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "on_fail": {
+              "enum": [
+                "fail",
+                "warn"
+              ],
+              "default": "fail"
+            },
+            "select": {
+              "$ref": "#/$defs/selector"
+            },
+            "measure": {
+              "enum": [
+                "value",
+                "length"
+              ],
+              "default": "value"
+            },
+            "operator": {
+              "enum": [
+                "eq",
+                "ne",
+                "lt",
+                "le",
+                "gt",
+                "ge"
+              ]
+            },
+            "value": true,
+            "artifact": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "call",
+            "select",
+            "operator",
+            "value"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "tool"
+            },
+            "when": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "on_fail": {
+              "enum": [
+                "fail",
+                "warn"
+              ],
+              "default": "fail"
+            },
+            "select": {
+              "$ref": "#/$defs/selector"
+            },
+            "measure": {
+              "enum": [
+                "value",
+                "length"
+              ],
+              "default": "value"
+            },
+            "operator": {
+              "enum": [
+                "eq",
+                "ne",
+                "lt",
+                "le",
+                "gt",
+                "ge"
+              ]
+            },
+            "value": true,
+            "call": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "check"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "extension"
+            },
+            "when": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "on_fail": {
+              "enum": [
+                "fail",
+                "warn"
+              ],
+              "default": "fail"
+            },
+            "check": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        }
+      ]
+    },
+    "selector": {
+      "type": "string",
+      "pattern": "^\\$(?:\\.[^.\\[\\]\\r\\n]+|\\[(?:[0-9]+|\\*)\\])*(?![\\s\\S])",
+      "description": "A root JSON value followed by property, array-index, or array-wildcard selections."
+    }
+  }
+}

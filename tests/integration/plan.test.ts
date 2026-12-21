@@ -1,0 +1,144 @@
+import { expect, test } from 'bun:test'
+import type { ExecuteRequest } from '../../src/api/execution'
+import { planExecution, readySteps } from '../../src/server/engine/plan'
+
+const flow: Parameters<typeof planExecution>[0] = {
+  key: { source: { kind: 'project' }, id: 'chip' },
+  stages: [
+    { steps: [{ id: 'prep.rtl', gate: 'manual' }] },
+    {
+      steps: [
+        { id: 'check.dv', gate: 'auto' },
+        { id: 'check.lint', gate: 'unattended' },
+        { id: 'check.cover', gate: 'manual' },
+        { id: 'check.done', gate: 'manual' },
+      ],
+    },
+  ],
+  dependencies: [
+    { from: 'prep.rtl', to: 'check.dv', reason: 'stage_order' },
+    { from: 'prep.rtl', to: 'check.lint', reason: 'stage_order' },
+    {
+      from: 'check.dv',
+      to: 'check.cover',
+      reason: 'artifact',
+      artifactId: 'report',
+    },
+    { from: 'check.dv', to: 'check.cover', reason: 'run_after' },
+    { from: 'check.cover', to: 'check.done', reason: 'run_after' },
+    { from: 'check.lint', to: 'check.done', reason: 'run_after' },
+  ],
+}
+function plan(input: Omit<ExecuteRequest, 'flow'> = {}, usable: string[] = []) {
+  return planExecution(flow, { ...input, flow: flow.key }, new Set(usable))
+}
+test('full plan preserves resolved gates and limits parallel work', () => {
+  const p = plan()
+  expect(p.steps.map((s) => [s.gate, s.approval, s.questions])).toEqual([
+    ['manual', false, false],
+    ['auto', true, false],
+    ['unattended', true, true],
+    ['manual', false, false],
+    ['manual', false, false],
+  ])
+  expect(readySteps(flow, p, new Map(), 3)).toEqual(['prep.rtl'])
+  const done = new Map([['prep.rtl', 'completed' as const]])
+  expect(readySteps(flow, p, done, 1)).toEqual(['check.dv'])
+  expect(readySteps(flow, p, done, 2)).toEqual(['check.dv', 'check.lint'])
+  for (const status of [
+    'waiting',
+    'blocked',
+    'failed',
+    'paused',
+    'running',
+  ] as const)
+    expect(
+      readySteps(
+        flow,
+        p,
+        new Map([
+          ['prep.rtl', 'completed'],
+          ['check.dv', status],
+        ]),
+        3,
+      ),
+    ).toEqual(['check.lint'])
+  p.blockers.push({ severity: 'error', code: 'GIT', message: 'Missing commit' })
+  expect(readySteps(flow, p, done, 2)).toEqual([])
+})
+test('to and from-to follow dependencies and exclude unrelated siblings', () => {
+  const to = 'check.cover'
+  expect(
+    plan({ scope: { type: 'to', to } }).steps.map((s) => s.stepId),
+  ).toEqual(['prep.rtl', 'check.dv', to])
+  const scope: ExecuteRequest['scope'] = {
+    type: 'from-to' as const,
+    from: 'check.dv',
+    to,
+  }
+  const p = plan({ scope, mode: 'unattended', force: true }, [
+    'prep.rtl',
+    'check.dv',
+    to,
+  ])
+  expect(p.steps.map((s) => [s.stepId, s.action, s.gate])).toEqual([
+    ['prep.rtl', 'reuse', 'manual'],
+    ['check.dv', 'run', 'unattended'],
+    [to, 'run', 'unattended'],
+  ])
+  expect(readySteps(flow, p, new Map(), 2)).toEqual(['check.dv'])
+  expect(readySteps(flow, p, new Map([['check.dv', 'completed']]), 2)).toEqual([
+    to,
+  ])
+})
+test('from adds only necessary upstream work and never extends delegation', () => {
+  const scope: ExecuteRequest['scope'] = {
+    type: 'from' as const,
+    from: 'check.cover',
+  }
+  const p = plan({ scope, mode: 'auto' }, ['check.dv', 'check.lint'])
+  expect(p.steps.map((s) => [s.stepId, s.gate])).toEqual([
+    ['check.dv', 'manual'],
+    ['check.lint', 'manual'],
+    ['check.cover', 'auto'],
+    ['check.done', 'auto'],
+  ])
+  expect(
+    plan({ scope, mode: 'unattended' })
+      .steps.slice(0, 3)
+      .every((s) => !s.approval && !s.questions && s.reason),
+  ).toBe(true)
+  expect(plan({ scope }, ['check.cover', 'check.done']).steps).toHaveLength(2)
+})
+test('rejects unknown, ambiguous and unreachable endpoints', () => {
+  for (const to of ['bad.missing', 'check.lint'] as const)
+    expect(() =>
+      plan({ scope: { type: 'from-to', from: 'check.dv', to } }),
+    ).toThrow()
+  expect(() =>
+    planExecution(
+      { ...flow, stages: [...flow.stages, ...flow.stages] },
+      { flow: flow.key },
+    ),
+  ).toThrow('Ambiguous')
+})
+
+test('updates rerun disjoint steps and reuse only required prerequisites', () => {
+  const preview = planExecution(
+    flow,
+    { flow: flow.key },
+    new Set(['prep.rtl', 'check.dv', 'check.lint', 'check.cover']),
+    {
+      flow: flow.key,
+      revision: 'changed',
+      affectedSteps: ['check.lint', 'check.cover'],
+    },
+  )
+  expect(preview.steps.map((s) => [s.stepId, s.action])).toEqual([
+    ['prep.rtl', 'reuse'],
+    ['check.dv', 'reuse'],
+    ['check.lint', 'run'],
+    ['check.cover', 'run'],
+  ])
+  expect(readySteps(flow, preview, new Map(), 1)).toEqual(['check.lint'])
+})

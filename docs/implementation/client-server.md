@@ -1,0 +1,65 @@
+# Client and server communication
+
+Use HTTP over a project-local Unix domain socket for Linux and WSL 2. Keep socket
+discovery and connection details inside the transport layer. A future transport
+can implement the same client interface without changing feature code.
+
+## Client boundary
+
+Use shared TypeScript types and validate incoming data at runtime. For each
+[shared operation](../../spec/application.md#shared-operations), describe the target,
+input, success result, rejected result and observable updates before building its UI.
+Use the same interface for fixtures and the real client. A fixture should be able
+to produce delayed updates, rejections and disconnects independently of the screen.
+
+For the execution tree, `listStepRuns({ executionId, stepId?, cursor? })`
+returns runs newest first. Omitting `stepId` includes all steps. Use the first
+run per worktree path and step for worktree grouping. Each `StepRun.freshness`
+describes that run in its own worktree. Flow grouping uses the current step
+state. Refresh on changes to execution, workflow or artifacts. Keep these
+queries available to read-only clients.
+
+| Channel | Use |
+| --- | --- |
+| HTTP GET | Snapshot, lists, detail views, history and bounded log reads. |
+| HTTP POST | Commands such as Execute, Pause, Save, Approve and End Session. |
+| One SSE stream per client | Project changes, model output and notices that more log data is available. |
+
+Associate each command with its connected client. Check access on the server even
+when the UI disables an action. Apply target, permission and revision checks through
+the same operation for the TUI and Assistant. On rejection return the target and reason,
+plus current state or a reference when the target has changed.
+
+An accepted Execute returns an execution ID. Later tool failures appear in execution
+state and logs. If a command response is lost, refresh the target before retrying
+any operation that could duplicate work.
+
+## Opening and reconnecting
+
+Subscribe and buffer updates while fetching the [snapshot](../../spec/application.md#project-snapshot).
+Apply changes newer than the snapshot in order. Use a shared position across the snapshot
+and updates, or refetch affected summaries if ordering cannot be established. A change
+during startup must appear even if no later event arrives.
+
+Restore access mode and current summaries from the server on reconnect. Fetch details
+only as needed. Maintain an independent read position for each open tool log as described
+in [tool runtime](tool-runtime.md). Never use a project event position as a log offset.
+
+The transport establishes the stream before starting a snapshot request. Use one
+increasing numeric revision per event within the session. A snapshot covers
+summary changes through its revision. Buffer while reading, then immediately
+process newer changes in order. If a summary changed during the read, schedule
+another read even if no further event arrives. Serialize refreshes and combine
+pending areas. Ignore obsolete responses from an earlier connection.
+
+On stream loss report reconnecting. After restoring the stream report connected
+and repeat initial synchronization. Refresh client identity and access before
+enabling writes. If the session ended, deliver session.ended once for the original
+session and disconnect. Never attach to a replacement session automatically.
+
+Snapshot revisions cover summaries only. After reconnect, reload open details,
+including Problems and messages, even if no new event arrived. Replace message
+text by session and message ID, then merge buffered deltas by offset. Skip text
+already present. On a gap reload that message's page. Read each open log after
+its last live cursor until caught up, including notices received during the read.
+Never discard a session end or a detail update based only on a summary revision.

@@ -1,0 +1,2212 @@
+import { expect, test } from 'bun:test'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { recoverIntegration } from '../../src/server/artifacts/service'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import type { ModelSend } from '../../src/server/runtime/models/types'
+import { reportToolTicket } from '../../src/server/runtime/tools/runner'
+import { askQuestion } from '../../src/server/tickets/questions'
+import { flow, setup, until } from './runtime-fixture'
+
+const linux = test.skipIf(process.platform !== 'linux')
+linux(
+  'Check tools follows inherited commands without launching a task',
+  async () => {
+    const t = await setup('/missing/q3-lint')
+    try {
+      const { settings, tools } = t.c
+      const marker = join(t.root, 'task-started')
+      await settings.apply({
+        layer: 'user',
+        revision: (await settings.get('user')).revision,
+        edits: [
+          {
+            op: 'set',
+            path: ['tools', 'lint', 'cmd'],
+            value: `/bin/touch ${marker}`,
+          },
+        ],
+      })
+      await t.trust()
+      const [blocked] = await tools.check()
+      expect(blocked).toMatchObject({ tool: 'lint', status: 'blocked' })
+      expect(blocked?.stepIds).toEqual(['chip.chip'])
+      await settings.apply({
+        layer: 'project',
+        revision: (await settings.get('project')).revision,
+        edits: [{ op: 'remove', path: ['tools', 'lint', 'cmd'] }],
+      })
+      if ((await tools.check())[0]?.status === 'untrusted') await t.trust()
+      expect(await tools.check()).toEqual([
+        { tool: 'lint', status: 'ready', stepIds: ['chip.chip'] },
+      ])
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+)
+linux(
+  'denial rechecks trusted setup content without running it or revoking stale trust',
+  async () => {
+    const t = await setup('/bin/true', '    setup_script: env.sh\n')
+    try {
+      const original = 'touch setup-ran\n'
+      writeFileSync(t.script, original)
+      await t.trust()
+      const [item] = await t.c.tools.check()
+      if (item?.status !== 'untrusted' || item.source !== t.script)
+        throw Error('Expected the setup script.')
+      const { source, revision } = item
+      await t.c.workspace.trustExternalSource(source, revision)
+      const deny = () => t.c.workspace.denyExternalSource(source, revision)
+      writeFileSync(t.script, 'touch changed-ran\n')
+      const [changed] = await t.c.tools.check()
+      if (changed?.status !== 'untrusted' || changed.source !== source)
+        throw Error('Expected the revised setup script.')
+      const target = { kind: 'source', id: source, revision }
+      expect(changed.revision).not.toBe(revision)
+      await expect(deny()).rejects.toMatchObject({
+        code: 'CONFLICT',
+        details: { target, currentRevision: changed.revision },
+      })
+      expect(t.state.tools.trusted(source, revision)).toBe(true)
+      rmSync(t.script)
+      await expect(deny()).rejects.toMatchObject({
+        code: 'CONFLICT',
+        details: { target },
+      })
+      writeFileSync(t.script, original)
+      await deny()
+      expect(t.state.tools.trusted(source, revision)).toBe(false)
+      expect((await t.c.tools.check())[0]).toMatchObject(item)
+      for (const marker of ['setup-ran', 'changed-ran'])
+        expect(existsSync(join(t.root, '.q3studio', marker))).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'denial rejects a previously trusted command after its binding changes',
+  async () => {
+    const t = await setup('/bin/echo original')
+    try {
+      const [item] = await t.c.tools.check()
+      if (item?.status !== 'untrusted') throw Error('Expected command trust.')
+      const { source, revision } = item
+      await t.trust()
+      const config = join(t.root, '.q3studio', 'config.yaml')
+      writeFileSync(config, 'tools:\n  lint:\n    cmd: /bin/echo changed\n')
+      await expect(
+        t.c.workspace.denyExternalSource(source, revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(t.state.tools.trusted(source, revision)).toBe(true)
+      writeFileSync(config, 'tools:\n  lint:\n    cmd: /bin/echo original\n')
+      await t.c.workspace.denyExternalSource(source, revision)
+      expect(t.state.tools.trusted(source, revision)).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'trusted setup, effective environment and accepted nonzero exit over a socket',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'echo $MODE; echo $REPORT >&2; exit 7'",
+      '    ok_returncodes: [7]\n    setup_script: env.sh\n    env:\n      MODE: batch\n',
+    )
+    try {
+      const { c, state, script } = t
+      writeFileSync(script, 'export MODE=interactive REPORT=old')
+      await t.trust()
+      const [prior] = await c.tools.check()
+      if (prior?.status !== 'untrusted')
+        throw Error('Setup must require trust.')
+      writeFileSync(script, 'export MODE=interactive REPORT=current')
+      await expect(
+        c.workspace.trustExternalSource(prior.source, prior.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await t.trust()
+      expect((await c.tools.check())[0]?.status).toBe('ready')
+      expect(state.tools.calls()).toHaveLength(0)
+      const id = await t.start()
+      await until(
+        () => state.executions.get(id).state.execution.status !== 'running',
+      )
+      const [call] = state.tools.calls()
+      expect(call?.status).toBe('completed')
+      if (!call) throw Error('No call.')
+      expect((await c.tools.getCall(call.id)).exitCode).toBe(7)
+      expect((await c.tools.readLog(call.id)).text).toBe('batch\ncurrent\n')
+      expect((await c.tools.listHistory()).items[0]?.id).toBe(call.id)
+      expect((await c.execution.getState(id)).execution.status).toBe('waiting')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+linux(
+  'interrupt is sticky across pause, retry links a new call, and a paused call restarts on resume',
+  async () => {
+    const t = await setup("/bin/sh -c 'echo begin; sleep 60'", '    cwd: .\n')
+    try {
+      const { c, observer, state } = t
+      await t.trust()
+      const events: string[] = []
+      observer.subscribe((event) => {
+        if (event.type === 'tools.log_available') events.push(event.toolCallId)
+      })
+      const id = await t.start()
+      await until(() => events.length > 0)
+      await until(() => typeof state.tools.live()[0]?.ramBytes === 'number')
+      const call = (await c.tools.listCalls())[0]
+      if (!call) throw Error('Missing live call.')
+      expect((await observer.getSnapshot()).tools[0]?.id).toBe(call.id)
+      expect(call.ramBytes).toBeGreaterThan(0)
+      expect((await observer.tools.readLog(call.id)).text).toBe('begin\n')
+      await expect(observer.tools.interrupt(call.id)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      expect((await c.tools.interrupt(call.id)).status).toBe('interrupted')
+      await c.execution.pause(id)
+      await expect(c.tools.retry(call.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await c.execution.resume(id)
+      expect((await c.tools.listCalls()).map((row) => row.id)).toEqual([
+        call.id,
+      ])
+      expect(state.tools.live()).toHaveLength(0)
+      const retry = await c.tools.retry(call.id)
+      expect(retry.retryOf).toBe(call.id)
+      expect(retry.taskInvocationId).toBe(call.taskInvocationId)
+      expect(retry.worktree).toBe(call.worktree)
+      await until(() => events.includes(retry.id))
+      expect((await c.tools.listCalls()).map((row) => row.id)).toEqual([
+        retry.id,
+      ])
+      const history = await observer.tools.listHistory({ limit: 1 })
+      expect(history.items[0]).toMatchObject({
+        id: call.id,
+        status: 'interrupted',
+      })
+      expect((await observer.tools.getCall(retry.id)).retryOf).toBe(call.id)
+      expect((await observer.tools.readLog(call.id)).text).toBe('begin\n')
+      expect((await observer.tools.readLog(retry.id)).text).toBe('begin\n')
+      await c.execution.pause(id)
+      await c.execution.resume(id)
+      await until(() => state.tools.calls().length === 3)
+      const third = state.tools.calls()[0]
+      expect(third?.retryOf).toBe(retry.id)
+      const run = state.executions.get(id).runs[0]
+      if (!run || !third) throw Error('Missing run.')
+      const rows = await c.execution.listInvocations({ stepRunId: run.id })
+      expect(rows.items[0]?.toolCallIds).toEqual([call.id, retry.id, third.id])
+      await c.close()
+      expect((await observer.tools.listCalls())[0]?.id).toBe(third.id)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+linux(
+  'failed exit keeps log and managed working directory',
+  async () => {
+    const t = await setup("/bin/sh -c 'touch marker; echo failed; exit 4'")
+    try {
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status !== 'running',
+      )
+      const [call] = t.state.tools.calls()
+      if (!call) throw Error('Missing failed call.')
+      expect(call.status).toBe('failed')
+      expect(call.exitCode).toBe(4)
+      expect(t.state.executions.get(id).state.execution.status).toBe('failed')
+      expect(
+        existsSync(
+          join(
+            t.root,
+            '.q3studio',
+            'state',
+            'executions',
+            id,
+            'tools',
+            call.id,
+            'work',
+            'marker',
+          ),
+        ),
+      ).toBe(true)
+      expect((await t.c.tools.readLog(call.id)).text).toContain('failed')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'granting command trust resumes the same blocked run without manual retry',
+  async () => {
+    const t = await setup('/bin/echo hello')
+    try {
+      const view = await t.c.getSnapshot()
+      expect(view.selectedFlow?.validation.valid).toBe(true)
+      expect(
+        view.selectedFlow?.validation.diagnostics.some(
+          (d) => d.code === 'TOOL_UNTRUSTED',
+        ),
+      ).toBe(true)
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'blocked',
+      )
+      expect(t.state.tools.calls()).toHaveLength(0)
+      const run = t.state.executions.get(id).runs[0]
+      if (!run) throw Error('Missing blocked run')
+      await t.trust()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      expect(t.state.executions.get(id).runs.map((r) => r.id)).toEqual([run.id])
+      expect(t.state.tools.calls()).toHaveLength(1)
+      expect(t.state.tools.calls()[0]?.status).toBe('completed')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'granting trust releases only the matching blocked step and respects pause',
+  async () => {
+    const t = await setup(
+      '/bin/true',
+      '  other:\n    cmd: /bin/true\nexecution:\n  max_parallel_worktrees: 2\n',
+      undefined,
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Independent\ntasks:\n  - verify:\n      type: tool\n      tool: other\n---\n',
+    )
+    try {
+      const { c, state } = t
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      await until(() => current().state.execution.progress.blocked === 2)
+      const checks = await c.tools.check()
+      const lint = checks.find((check) => check.tool === 'lint')
+      const other = checks.find((check) => check.tool === 'other')
+      if (lint?.status !== 'untrusted' || other?.status !== 'untrusted')
+        throw Error('Expected two trust blockers.')
+      const before = current().activities.filter(
+        (a) => a.stepId === other.stepIds[0],
+      )
+      await c.workspace.trustExternalSource(lint.source, lint.revision)
+      await until(() => current().state.execution.progress.waiting === 1)
+      expect(current().state.execution.progress.blocked).toBe(1)
+      expect(
+        current().activities.filter((a) => a.stepId === other.stepIds[0]),
+      ).toEqual(before)
+      expect(state.tools.calls().map((call) => call.tool)).toEqual(['lint'])
+      await c.execution.pause(id)
+      await c.workspace.trustExternalSource(other.source, other.revision)
+      expect(current().state.execution.status).toBe('paused')
+      expect(state.tools.calls()).toHaveLength(1)
+      await c.execution.resume(id)
+      await until(() => current().state.execution.progress.waiting === 2)
+      expect(
+        state.tools
+          .calls()
+          .map((call) => call.tool)
+          .sort(),
+      ).toEqual(['lint', 'other'])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'resume skips a completed invocation and retries only the interrupted command',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'if test -e marker; then echo second; sleep 60; else touch marker; echo first; fi'",
+      '    cwd: .\n',
+    )
+    try {
+      const step = await t.c.workflow.getDefinition({
+        kind: 'step',
+        id: 'chip',
+        source: flow.source,
+      })
+      await t.c.workflow.saveDefinition({
+        key: { kind: 'step', id: 'chip', source: flow.source },
+        revision: step.revision,
+        content: step.content.replace(
+          '      tool: lint\n',
+          '      tool: lint\n  - followup:\n      type: tool\n      tool: lint\n',
+        ),
+      })
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () =>
+          t.state.tools.calls().length === 2 &&
+          !!t.state.tools.live()[0]?.lastLogAt,
+      )
+      await t.c.execution.pause(id)
+      const [second, first] = t.state.tools.calls()
+      if (!first || !second) throw Error('Missing tool history.')
+      expect(first.status).toBe('completed')
+      expect(second.status).toBe('interrupted')
+      expect(second.actions).toEqual([])
+      expect((await t.c.tools.readLog(first.id)).text).toBe('first\n')
+      await t.c.execution.resume(id)
+      await until(
+        () =>
+          t.state.tools.calls().length === 3 &&
+          !!t.state.tools.live()[0]?.lastLogAt,
+      )
+      const [replacement] = t.state.tools.live()
+      if (!replacement) throw Error('Missing replacement.')
+      expect(replacement.retryOf).toBe(second.id)
+      expect(replacement.worktree).toBe(second.worktree)
+      expect((await t.c.tools.readLog(replacement.id)).text).toBe('second\n')
+      const inv = t.state.tools.invocation(first.taskInvocationId)
+      expect(inv.toolCallIds).toEqual([first.id])
+      expect(
+        t.state.tools.invocation(second.taskInvocationId).toolCallIds,
+      ).toEqual([second.id, replacement.id])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a worktree executable needs trust for its actual contents before dispatch',
+  async () => {
+    const t = await setup('./verify')
+    try {
+      writeFileSync(join(t.root, 'verify'), '#!/bin/sh\necho initial\n', {
+        mode: 0o755,
+      })
+      t.git('add', 'verify')
+      t.git('commit', '-qm', 'script')
+      await t.trust()
+      expect((await t.c.tools.check())[0]?.status).toBe('pending_worktree')
+      const id = await t.start()
+      const blocked = () =>
+        t.state.executions.get(id).state.execution.status === 'blocked'
+      await until(blocked)
+      const run = t.state.executions.get(id).runs[0]
+      if (!run) throw Error('Missing worktree')
+      const [prior] = await t.c.tools.check()
+      if (prior?.status !== 'untrusted') throw Error('Expected executable.')
+      await t.c.execution.pause(id)
+      await t.trust()
+      writeFileSync(join(run.worktree, 'verify'), '#!/bin/sh\necho changed\n')
+      await expect(
+        t.c.workspace.denyExternalSource(prior.source, prior.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(t.state.tools.trusted(prior.source, prior.revision)).toBe(true)
+      await t.c.execution.resume(id)
+      await until(blocked)
+      expect(t.state.tools.calls()).toHaveLength(0)
+      await t.trust()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const call = t.state.tools.calls()[0]
+      if (!call) throw Error('Expected a trusted call.')
+      expect((await t.c.tools.readLog(call.id)).text).toBe('changed\n')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'unresolved termination cannot be retried',
+  async () => {
+    const t = await setup('/bin/echo hello')
+    try {
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const [call] = t.state.tools.calls()
+      if (!call) throw Error('Expected a call.')
+      rmSync(
+        join(
+          t.root,
+          '.q3studio',
+          'state',
+          'executions',
+          id,
+          'tools',
+          call.id,
+          'stopped.json',
+        ),
+      )
+      t.state.tools.putCall({
+        ...call,
+        endedAt: null,
+        status: 'unresolved',
+        actions: [],
+        waitReason: 'Termination unconfirmed.',
+      })
+      await expect(t.c.tools.retry(call.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      expect((await t.c.tools.listCalls())[0]?.status).toBe('unresolved')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+const reviewedStep = `---
+schema_version: 1
+version: "1.0.0"
+description: Review generated documentation
+gate: manual
+outputs:
+  report:
+    paths: [report.md]
+    view: {kind: sections, review: true}
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+      write: [report]
+pass:
+  - kind: exists
+    artifact: report
+---
+`
+const report =
+  '<!-- section: a -->\n# First\nOne\n<!-- section: b -->\n# Second\nTwo\n'
+async function reviewFixture(
+  command = `/bin/sh -c 'printf "%s" "${report}" > report.md'`,
+) {
+  const t = await setup(command, '    cwd: .\n', reviewedStep)
+  try {
+    await t.trust()
+    const id = await t.start()
+    await until(
+      () => t.state.executions.get(id).state.execution.status !== 'running',
+    )
+    const record = t.state.executions.get(id)
+    const run = record.runs[0]
+    if (!run || run.status === 'blocked')
+      throw Error(JSON.stringify(record.state))
+    const result = await t.c.review.getResult({ stepRunId: run.id })
+    const output = result.outputs[0]
+    if (!output) throw Error(JSON.stringify(record.state))
+    return { ...t, id, run, result, output }
+  } catch (error) {
+    await t.close()
+    throw error
+  }
+}
+
+linux(
+  'review across pages is separate from gate approval, Git publication and reuse',
+  async () => {
+    const t = await reviewFixture()
+    try {
+      const { c, observer, id, result, output, run } = t
+      const { ref } = result
+      expect(run.status).toBe('waiting')
+      expect(result.review.remaining).toBe(2)
+      expect((await c.review.getChecks(ref))[0]?.status).toBe('passed')
+      const p = await observer.review.getReviewItems({ result: ref, limit: 1 })
+      expect(p.nextCursor).toBeDefined()
+      const item = p.items[0]
+      if (!item) throw Error('Missing item')
+      await expect(observer.review.confirmAll(ref)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await c.review.confirmItem(item)
+      expect(
+        (await c.review.getReviewItems({ result: ref, pendingOnly: true }))
+          .items,
+      ).toHaveLength(1)
+      const ready = await c.review.confirmAll(ref)
+      expect(ready.canApprove).toBe(true)
+      expect(ready.approval).toBeNull()
+      expect(existsSync(join(t.root, 'report.md'))).toBe(false)
+      const view = await c.artifacts.getOutputView({
+        ...output,
+        stepRunId: run.id,
+        path: 'report.md',
+        limit: 1,
+      })
+      expect(view.kind).toBe('sections')
+      const approval = await c.review.approve(ref)
+      expect(approval.actor).toBe('user')
+      expect((await c.execution.getState(id)).execution.status).toBe(
+        'completed',
+      )
+      expect(t.git('show', 'HEAD:report.md').toString()).toBe(report)
+      expect(
+        (
+          await c.artifacts.getRevision({
+            ...output,
+            context: { kind: 'target' },
+          })
+        ).usable,
+      ).toBe(true)
+      expect((await c.execution.preview({ flow })).steps[0]?.action).toBe(
+        'reuse',
+      )
+      expect(
+        (await c.execution.preview({ flow, force: true })).steps[0]?.action,
+      ).toBe('run')
+      writeFileSync(join(t.root, 'report.md'), 'edited')
+      expect((await c.execution.preview({ flow })).steps[0]?.action).toBe('run')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'changed worktree rejects stale confirmation and preserves original evidence',
+  async () => {
+    const t = await reviewFixture()
+    try {
+      const { c, run, result, output } = t
+      writeFileSync(join(run.worktree, 'report.md'), 'different')
+      await expect(c.review.confirmAll(result.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(
+        (await c.artifacts.getFileContent({ ...output, path: 'report.md' }))
+          .content,
+      ).toBe(report)
+      await expect(
+        c.artifacts.getFileContent({ ...output, path: 'other.md' }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'failed attempts remain inspectable and cannot release downstream work',
+  async () => {
+    const t = await reviewFixture(
+      "/bin/sh -c 'echo partial > report.md; exit 1'",
+    )
+    try {
+      const { c, run, output, result } = t
+      expect(run.status).toBe('failed')
+      const data = await c.artifacts.getRevision({
+        ...output,
+        context: { kind: 'worktree', workId: run.workId },
+      })
+      expect(data.origin).toBe('failed_attempt')
+      expect(data.usable).toBe(false)
+      expect(
+        (await c.artifacts.getFileContent({ ...output, path: 'report.md' }))
+          .content,
+      ).toBe('partial\n')
+      await expect(c.review.approve(result.ref)).rejects.toBeDefined()
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a dependent step reads the approved commit, then becomes stale after its input changes',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'if test -f report.md; then cat report.md; else echo checked > report.md; fi'",
+      '    cwd: .\n',
+      reviewedStep.replace('    view: {kind: sections, review: true}', ''),
+      true,
+    )
+    try {
+      const { state, c } = t
+      await t.trust()
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const first = current().runs[0]
+      if (!first) throw Error('Missing producer')
+      expect(current().runs).toHaveLength(1)
+      const result = await c.review.getResult({ stepRunId: first.id })
+      expect(result.review.total).toBe(0)
+      expect(result.approval).toBeNull()
+      await c.review.approve(result.ref)
+      await until(() => current().state.execution.status !== 'running')
+      const second = current().runs[0]
+      if (second?.status !== 'waiting')
+        throw Error(JSON.stringify(current().state))
+      expect(second.id).not.toBe(first.id)
+      expect(second.revision).toBe(t.git('rev-parse', 'HEAD').toString().trim())
+      const ref = (await c.review.getResult({ stepRunId: second.id })).ref
+      // A draft can mask a changed committed input in the target checkout.
+      writeFileSync(join(t.root, 'report.md'), 'other revision')
+      t.git('commit', '-qam', 'test: change the upstream input')
+      writeFileSync(join(t.root, 'report.md'), 'checked\n')
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect((await c.review.getResult(ref)).approval).toBeNull()
+      t.git('commit', '-qam', 'test: restore original input bytes')
+      const restored = t.git('rev-parse', 'HEAD').toString().trim()
+      await c.review.approve(ref)
+      expect(t.git('rev-parse', 'HEAD').toString().trim()).toBe(restored)
+      expect(
+        (await c.execution.preview({ flow })).steps.map((s) => s.action),
+      ).toEqual(['reuse', 'reuse'])
+      const repeat = await t.start()
+      expect(state.executions.get(repeat).state.execution.status).toBe(
+        'completed',
+      )
+      expect(
+        state.executions.get(repeat).state.steps[second.stepId]?.currentRunId,
+      ).toBe(second.id)
+      writeFileSync(join(t.root, 'report.md'), 'changed')
+      expect(
+        (await c.execution.preview({ flow })).steps.map((s) => s.action),
+      ).toEqual(['run', 'run'])
+      expect(
+        (await c.execution.getState(repeat)).steps[second.stepId]?.freshness,
+      ).toBe('stale')
+      expect(
+        (await c.getSnapshot()).execution?.steps[second.stepId]?.freshness,
+      ).toBe('stale')
+      writeFileSync(join(t.root, 'report.md'), 'checked\n')
+      expect(
+        (await c.execution.getState(repeat)).steps[second.stepId]?.freshness,
+      ).toBe('fresh')
+      const consumer = await c.workflow.getDefinition({
+        ...flow,
+        kind: 'step',
+        id: 'verify',
+      })
+      await c.workflow.saveDefinition({
+        key: { ...flow, kind: 'step', id: 'verify' },
+        revision: consumer.revision,
+        content: `${consumer.content}Changed instructions.\n`,
+      })
+      expect(
+        (await c.execution.preview({ flow })).steps.map((s) => s.action),
+      ).toEqual(['reuse', 'run'])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'an extra target file matching the output glob prevents partial approval',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'echo generated > one.md'",
+      '    cwd: .\n',
+      reviewedStep
+        .replace('    view: {kind: sections, review: true}', '')
+        .replace('[report.md]', "['*.md']"),
+    )
+    try {
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status !== 'running',
+      )
+      const run = t.state.executions.get(id).runs[0]
+      if (!run) throw Error('Missing run')
+      const result = await t.c.review.getResult({ stepRunId: run.id })
+      writeFileSync(join(t.root, 'extra.md'), 'unreviewed')
+      await expect(t.c.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(existsSync(join(t.root, 'one.md'))).toBe(false)
+      expect((await t.c.review.getResult(result.ref)).approval).toBeNull()
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const phase of ['before', 'after'] as const) {
+  linux(
+    `restart reconciles SIGKILL ${phase} Git publication without duplicate approval`,
+    async () => {
+      const t = await reviewFixture()
+      try {
+        const { ref } = t.result
+        await t.c.review.confirmAll(ref)
+        const module = (file: string) =>
+          JSON.stringify(
+            new URL(`../../src/server/${file}.ts`, import.meta.url).href,
+          )
+        const body = `
+        import {ProjectState} from ${module('persistence/project-state')}
+        import {acceptChanges} from ${module('workspace/acceptance')}
+        const state=ProjectState.open(process.cwd())
+        const record=state.executions.latest()
+        const run=record.runs[0]
+        const data=state.results.get(run.id)
+        const files=new Map(data.evidence.flatMap(e=>Object.entries(e.hashes)))
+        await acceptChanges(process.cwd(),run,record,files,()=>{},(base,next)=>{
+          state.integration.begin({base,next,ref:data.result.ref,executionId:run.executionId,branch:record.target.branch})
+          if('${phase}'==='before')process.kill(process.pid,'SIGKILL')
+        })
+        process.kill(process.pid,'SIGKILL')
+      `
+        const child = Bun.spawn([process.execPath, '-e', body], {
+          cwd: t.root,
+          stdin: 'ignore',
+          stdout: 'ignore',
+          stderr: 'inherit',
+        })
+        await child.exited
+        expect(child.signalCode).toBe('SIGKILL')
+        const reopened = ProjectState.open(t.root)
+        try {
+          const pending = reopened.integration.pending()
+          if (!pending) throw Error('Missing intent.')
+          expect(pending.ref).toEqual(ref)
+          expect(recoverIntegration(t.root, reopened)).toBe(true)
+          expect(reopened.integration.pending()).toBeNull()
+          expect(recoverIntegration(t.root, reopened)).toBe(true)
+          const published = phase === 'after'
+          expect(t.git('rev-parse', 'HEAD').toString().trim()).toBe(
+            published ? pending.next : pending.base,
+          )
+          expect(!!reopened.results.get(ref.stepRunId).result.approval).toBe(
+            published,
+          )
+          expect(reopened.executions.get(t.id).state.execution.status).toBe(
+            published ? 'completed' : 'waiting',
+          )
+          expect(t.git('rev-list', '--count', 'HEAD').toString().trim()).toBe(
+            published ? '2' : '1',
+          )
+        } finally {
+          reopened.close()
+        }
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+linux(
+  'approval deletes only the previously tracked files removed by the tool',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'rm obsolete.md; echo merged > main.md'",
+      '    cwd: .\n',
+      reviewedStep
+        .replace('    view: {kind: sections, review: true}', '')
+        .replace('[report.md]', "['*.md']"),
+    )
+    try {
+      for (const path of ['main.md', 'obsolete.md', 'untouched.md', 'other.sv'])
+        writeFileSync(join(t.root, path), 'original')
+      t.git('add', 'main.md', 'obsolete.md', 'untouched.md', 'other.sv')
+      t.git('commit', '-qm', 'test: seed tracked outputs')
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status !== 'running',
+      )
+      const run = t.state.executions.get(id).runs[0]
+      if (!run) throw Error('Missing step')
+      expect(t.state.results.get(run.id).deleted).toEqual(['obsolete.md'])
+      expect(existsSync(join(t.root, 'obsolete.md'))).toBe(true)
+      await t.c.review.approve(
+        (await t.c.review.getResult({ stepRunId: run.id })).ref,
+      )
+      expect(existsSync(join(t.root, 'obsolete.md'))).toBe(false)
+      expect(t.git('diff', '--name-status', 'HEAD~', 'HEAD').toString()).toBe(
+        'M\tmain.md\nD\tobsolete.md\n',
+      )
+      expect(t.git('show', 'HEAD:untouched.md').toString()).toBe('original')
+      expect(t.state.integration.pending()).toBeNull()
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+linux(
+  'a manual commit invalidates changed sections, keeps history and still requires approval',
+  async () => {
+    const t = await reviewFixture()
+    try {
+      const { run, c, result, observer } = t
+      await c.review.confirmAll(result.ref)
+      const path = join(run.worktree, 'report.md')
+      writeFileSync(path, report.replace('Two', 'Changed'))
+      const [edit] = (await c.artifacts.listManualEdits()).items
+      if (!edit) throw Error('Missing manual edit.')
+      expect(edit.source).toEqual({ kind: 'worktree', workId: run.workId })
+      const request = {
+        id: edit.id,
+        revision: edit.revision,
+        action: 'commit' as const,
+        paths: ['report.md'] as [string],
+      }
+      await expect(
+        observer.artifacts.confirmManualEdit(request),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      writeFileSync(path, report.replace('Two', 'Changed twice'))
+      await expect(
+        c.artifacts.confirmManualEdit(request),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      const [current] = (await c.artifacts.listManualEdits()).items
+      if (!current) throw Error('Missing updated edit')
+      const [ref] = await c.artifacts.confirmManualEdit({
+        ...request,
+        revision: current.revision,
+      })
+      if (!ref) throw Error('Missing manual revision')
+      expect(
+        (await c.artifacts.getRevision({ ...ref, context: edit.source }))
+          .origin,
+      ).toBe('manual')
+      expect((await c.artifacts.listManualEdits()).items).toHaveLength(0)
+      const revised = await c.review.getResult({ stepRunId: run.id })
+      expect(revised.ref.revision).not.toBe(result.ref.revision)
+      expect(revised.review.remaining).toBe(1)
+      expect((await c.review.getResult(result.ref)).review.remaining).toBe(0)
+      await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await c.review.confirmAll(revised.ref)
+      await c.review.approve(revised.ref)
+      expect(t.git('show', 'HEAD:report.md').toString()).toContain(
+        'Changed twice',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const action of ['import', 'move'] as const)
+  linux(
+    `${action} captures a target draft durably and creates a reviewable manual result`,
+    async () => {
+      const t = await setup('/bin/true', '', reviewedStep)
+      try {
+        const { c, root, git, state } = t
+        writeFileSync(join(root, 'report.md'), report)
+        writeFileSync(join(root, 'unrelated.txt'), 'staged')
+        git('add', 'unrelated.txt')
+        const [edit] = (await c.artifacts.listManualEdits()).items
+        if (!edit) throw Error('No edit.')
+        expect(edit.source.kind).toBe('target')
+        expect(
+          await c.artifacts.confirmManualEdit({
+            id: edit.id,
+            revision: edit.revision,
+            action: 'use_committed',
+          }),
+        ).toEqual([])
+        const [ref] = await c.artifacts.confirmManualEdit({
+          id: edit.id,
+          revision: edit.revision,
+          action,
+          paths: ['report.md'],
+        })
+        if (!ref) throw Error('No manual result.')
+        expect(existsSync(join(root, 'report.md'))).toBe(action === 'import')
+        expect(git('show', ':unrelated.txt').toString()).toBe('staged')
+        const record = state.executions.latest()
+        const run = record?.runs[0]
+        if (!run) throw Error('Manual run not recorded')
+        expect(record?.state.execution.status).toBe('waiting')
+        const result = await c.review.getResult({ stepRunId: run.id })
+        expect(result.review.remaining).toBe(2)
+        expect(
+          (await c.artifacts.getFileContent({ ...ref, path: 'report.md' }))
+            .content,
+        ).toBe(report)
+        expect((await c.getSnapshot()).pendingApprovals).toHaveLength(1)
+        if (action === 'move') {
+          await c.review.confirmAll(result.ref)
+          await c.review.approve(result.ref)
+          expect(git('show', 'HEAD:report.md').toString()).toBe(report)
+          expect(git('show', ':unrelated.txt').toString()).toBe('staged')
+        }
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+linux(
+  'a conflicting gate leaves an independent merge and unrelated staging intact',
+  async () => {
+    const step = (id: string) =>
+      reviewedStep
+        .replace('    view: {kind: sections, review: true}', '')
+        .replaceAll('report', id)
+        .replace(
+          '      write:',
+          `      with: {out: {artifact: ${id}}}\n      write:`,
+        )
+    const t = await setup(
+      '/bin/sh -c \'echo approved > "$1"\' shell {out}',
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      step('alpha'),
+      step('beta'),
+    )
+    try {
+      await t.trust()
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const record = current()
+      if (
+        record.runs.length !== 2 ||
+        record.state.execution.progress.waiting !== 2
+      )
+        throw Error(JSON.stringify(record.state))
+      const results = await Promise.all(
+        record.runs.map((r) => t.c.review.getResult({ stepRunId: r.id })),
+      )
+      const alpha = results.find((r) => r.outputs[0]?.artifactId === 'alpha')
+      const beta = results.find((r) => r.outputs[0]?.artifactId === 'beta')
+      if (!alpha || !beta) throw Error('Missing independent outputs')
+      writeFileSync(join(t.root, 'alpha.md'), 'draft')
+      writeFileSync(join(t.root, 'other'), 'unrelated')
+      t.git('add', 'other')
+      await expect(t.c.review.approve(alpha.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(current().state.steps[alpha.stepId]?.reason).toContain('alpha.md')
+      await t.c.review.approve(beta.ref)
+      expect(current().state.execution.status).toBe('waiting')
+      expect(t.git('show', 'HEAD:beta.md').toString()).toBe('approved\n')
+      expect(await Bun.file(join(t.root, 'alpha.md')).text()).toBe('draft')
+      rmSync(join(t.root, 'alpha.md'))
+      await t.c.review.approve(alpha.ref)
+      expect(current().state.execution.status).toBe('completed')
+      expect(t.git('show', 'HEAD:alpha.md').toString()).toBe('approved\n')
+      expect(t.git('diff', '--cached', '--name-only').toString()).toBe(
+        'other\n',
+      )
+      expect(t.git('rev-list', '--count', 'HEAD').toString().trim()).toBe('3')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+function feedback(t: Awaited<ReturnType<typeof reviewFixture>>) {
+  return {
+    context: {
+      stepRunId: t.run.id,
+      revision: t.run.revision,
+      workId: t.run.workId,
+    },
+    target: {
+      kind: 'output',
+      artifactId: t.output.artifactId,
+      artifactRevision: t.output.revision,
+      path: 'report.md',
+    },
+    intent: 'request_changes',
+    content: 'Please explain reset.',
+  } as const
+}
+linux(
+  'feedback over IPC holds only the gate and no-change preserves the recorded output',
+  async () => {
+    const t = await reviewFixture()
+    try {
+      const { c, observer, result, run } = t
+      const request = feedback(t)
+      const item = (await c.review.getReviewItems({ result: result.ref }))
+        .items[0]
+      if (!item) throw Error('Missing section')
+      await expect(
+        observer.tickets.createFeedback(request),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      const ticket = await c.tickets.createFeedback({
+        ...request,
+        target: {
+          ...request.target,
+          item: { itemId: item.itemId, itemRevision: item.itemRevision },
+        },
+      })
+      expect(ticket.blocking).toBe(true)
+      expect((await observer.tickets.listTickets({ flow })).items[0]?.id).toBe(
+        ticket.id,
+      )
+      expect(
+        (await c.getSnapshot()).pendingTickets.map((row) => row.id),
+      ).toContain(ticket.id)
+      const first = (
+        await observer.tickets.listMessages({ ticketId: ticket.id })
+      ).items[0]
+      if (!first) throw Error('Missing discussion')
+      await c.tickets.sendMessage({
+        ticketId: ticket.id,
+        content: 'Check this interpretation.',
+        replyTo: first.id,
+        mentions: [
+          {
+            participant: { type: 'step', stepId: run.stepId },
+            workId: run.workId,
+          },
+        ],
+      })
+      expect(
+        (await c.review.getReviewItems({ result: result.ref })).items[0]
+          ?.tickets,
+      ).toEqual([ticket.id])
+      await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await c.review.confirmAll(result.ref)
+      await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      const answer = await c.tickets.decideFeedback({
+        context: request.context,
+        ticketId: ticket.id,
+        outcome: 'no_change',
+        reason: 'Matches the requirement.',
+      })
+      expect(answer.status).toBe('done')
+      expect((await c.tickets.getResolution(ticket.id))?.summary).toBe(
+        'Matches the requirement.',
+      )
+      expect((await c.tickets.listMessages({ flow })).items).toHaveLength(3)
+      expect(t.state.executions.get(t.id).runs).toHaveLength(1)
+      expect((await c.review.getResult(result.ref)).canApprove).toBe(true)
+      await c.review.approve(result.ref)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const change of ['Revised', 'Unrelated', ''])
+  linux(
+    `answer application after authorized repair (report edit: ${change || 'none'})`,
+    async () => {
+      const prompts: string[] = []
+      const send: ModelSend = async ({ prompt }) => {
+        prompts.push(prompt)
+        return {
+          text: JSON.stringify({
+            content: 'The second section should include Revised.',
+            application: {
+              kind: 'change',
+              artifactId: 'report',
+              path: 'report.md',
+              expectedText: 'Revised',
+            },
+          }),
+          tokens: { input: 1, output: 1 },
+        }
+      }
+      const t = await setup(
+        `/bin/sh -c 'if test -f report.md; then ${change ? `echo ${change} >> report.md` : 'true'}; else printf "%s" "${report}" > report.md; fi'`,
+        '    cwd: .\n',
+        reviewedStep.replace(
+          'gate: manual',
+          'gate: manual\nmodel: team/vendor/model',
+        ),
+        false,
+        '',
+        send,
+      )
+      try {
+        const { c, state } = t
+        const home = join(t.root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+        )
+        await t.trust()
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        await until(() => current().state.execution.status === 'waiting')
+        const [run] = current().runs
+        if (!run) throw Error('Missing report step')
+        const result = await c.review.getResult({ stepRunId: run.id })
+        const [output] = result.outputs
+        if (!output) throw Error('Missing report output')
+        expect(output.artifactId).toBe('report')
+        await c.review.confirmAll(result.ref)
+        const request = feedback({ ...t, id, run, result, output })
+        const ticket = await c.tickets.createFeedback({
+          ...request,
+          intent: 'discuss',
+          blocking: true,
+        })
+        const question = askQuestion(state, ticket.id, {
+          asker: { type: 'step', stepId: run.stepId },
+          recipient: { type: 'user' },
+          content: 'What should the second section include?',
+          blocking: false,
+        })
+        const content = 'Add Revised to the second section.'
+        const answer = await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: question.id,
+              workId: run.workId,
+              revision: run.revision,
+            },
+          ],
+          content,
+        })
+        const thread = () => state.tickets.get(ticket.id)
+        await until(() => {
+          const saved = thread()
+          return (
+            'applications' in saved &&
+            Array.isArray(saved.applications) &&
+            saved.applications.length === 1
+          )
+        })
+        expect(
+          prompts.map((prompt) => JSON.parse(prompt).discussion.application),
+        ).toMatchObject([
+          { answerId: answer.id, questionId: question.id, content },
+        ])
+        const application = async () =>
+          (await c.tickets.getQuestion(question.id)).answer?.targets[0]
+            ?.application
+        expect(await application()).toBe('pending')
+        expect(thread().ticket.repairRounds).toBe(0)
+        expect(current().runs).toHaveLength(1)
+        await c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: request.context,
+          outcome: 'repair',
+          reason: content,
+        })
+        const preview = await c.review.previewRepair(ticket.id)
+        expect(await application()).toBe('pending')
+        expect(current().runs).toHaveLength(1)
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        await until(
+          () =>
+            state.executions.get(repair.executionId).state.execution.status !==
+            'running',
+        )
+        const revised = await c.review.getResult({
+          stepRunId: repair.stepRunId,
+        })
+        expect(revised.approval).toBeNull()
+        expect(revised.review.remaining).toBe(change ? 1 : 0)
+        expect(await application()).toBe(
+          change === 'Revised' ? 'applied' : 'pending',
+        )
+        expect(thread().ticket.repairRounds).toBe(1)
+        expect(current().runs).toHaveLength(2)
+        expect(prompts).toHaveLength(1)
+        expect(
+          (await c.tickets.getQuestion(question.id)).answer?.authorization,
+        ).toBeNull()
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+for (const merged of [false, true])
+  linux(
+    `discussion repair, verification and gate remain separate (merged ${merged})`,
+    async () => {
+      const t = await reviewFixture(
+        `/bin/sh -c 'if test -f report.md; then echo Revised >> report.md; else printf "%s" "${report}" > report.md; fi'`,
+      )
+      try {
+        const { c, run, result, state } = t
+        await c.review.confirmAll(result.ref)
+        if (merged) await c.review.approve(result.ref)
+        const request = feedback(t)
+        const ticket = await c.tickets.createFeedback({
+          ...request,
+          intent: 'discuss',
+          blocking: true,
+        })
+        await c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: request.context,
+          outcome: 'repair',
+          reason: 'Extend the second section.',
+        })
+        await expect(
+          t.observer.review.previewRepair(ticket.id),
+        ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+        const old = await c.review.previewRepair(ticket.id)
+        await c.tickets.sendMessage({
+          ticketId: ticket.id,
+          content: 'Include timing.',
+        })
+        await expect(
+          c.review.confirmRepair({ previewId: old.id }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        const preview = await c.review.previewRepair(ticket.id)
+        expect(preview.repair.kind).toBe(merged ? 'new' : 'active')
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        expect(repair.original).toEqual(result.ref)
+        expect(repair.stepRunId).not.toBe(run.id)
+        expect(repair.executionId === t.id).toBe(!merged)
+        expect(
+          state.executions.run(repair.stepRunId).workId === run.workId,
+        ).toBe(!merged)
+        await expect(
+          c.review.confirmRepair({ previewId: preview.id }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        await until(
+          () =>
+            state.executions.get(repair.executionId).state.execution.status !==
+            'running',
+        )
+        const revised = await c.review.getResult({
+          stepRunId: repair.stepRunId,
+        })
+        expect(revised.originalResult).toEqual(result.ref)
+        expect(revised.review.remaining).toBe(1)
+        expect((await c.review.getResult(result.ref)).repairStarted).toBe(true)
+        const resolved = await c.tickets.getTicket(ticket.id)
+        expect(resolved.status).toBe('resolved')
+        expect(resolved.repairRounds).toBe(1)
+        expect(
+          (await c.tickets.getResolution(ticket.id))?.verification?.outcome,
+        ).toBe('passed')
+        const q = await c.tickets.getQuestion(
+          resolved.openQuestions[0] ?? 'missing',
+        )
+        await c.review.confirmAll(revised.ref)
+        await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+          code: 'BLOCKED',
+        })
+        const target = {
+          questionId: q.id,
+          workId: q.context.workId,
+          revision: q.context.revision,
+        }
+        await c.tickets.submitAnswer({ questions: [target], content: 'Accept' })
+        await expect(
+          c.tickets.submitAnswer({ questions: [target], content: 'Reopen' }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        expect((await c.tickets.getTicket(ticket.id)).status).toBe('done')
+        expect((await c.review.getResult(revised.ref)).approval).toBeNull()
+        await c.review.approve(revised.ref)
+        expect(t.git('show', 'HEAD:report.md').toString()).toContain('Revised')
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+linux(
+  'reopened ticket preserves both repair rounds',
+  async () => {
+    const t = await reviewFixture(
+      `/bin/sh -c 'if test -f report.md; then echo Revised >> report.md; else printf "%s" "${report}" > report.md; fi'`,
+    )
+    try {
+      const { c, state } = t
+      const request = feedback(t)
+      const ticket = await c.tickets.createFeedback(request)
+      await c.tickets.decideFeedback({
+        ticketId: ticket.id,
+        context: request.context,
+        outcome: 'repair',
+        reason: 'Extend section.',
+      })
+      let prior = t.result.ref
+      for (const content of ['Reopen', 'Accept']) {
+        const preview = await c.review.previewRepair(ticket.id)
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        expect(repair.original).toEqual(prior)
+        await until(
+          () =>
+            state.executions.get(repair.executionId).state.execution.status !==
+            'running',
+        )
+        prior = (await c.review.getResult({ stepRunId: repair.stepRunId })).ref
+        const resolved = await c.tickets.getTicket(ticket.id)
+        const q = await c.tickets.getQuestion(
+          resolved.openQuestions[0] ?? 'missing',
+        )
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: q.id,
+              workId: q.context.workId,
+              revision: q.context.revision,
+            },
+          ],
+          content,
+        })
+      }
+      const thread = state.tickets.get(ticket.id)
+      expect(thread.ticket.repairRounds).toBe(2)
+      expect(thread.ticket.status).toBe('done')
+      expect(thread.resolutions.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'DV repairs a tool-only producer using the captured default model and a selected mandatory check',
+  async () => {
+    const producer = `---
+schema_version: 1
+version: "1.0.0"
+description: Generate and validate a report
+gate: manual
+outputs:
+  report:
+    paths: [report.md]
+tasks:
+  - generate:
+      type: tool
+      tool: lint
+      with: {role: generate}
+      write: [report]
+  - validate:
+      type: tool
+      tool: lint
+      with: {role: validate}
+      read: [report]
+run:
+  - generate
+  - validate: {as: verify}
+pass:
+  - kind: exists
+    artifact: report
+  - kind: tool
+    call: verify
+    select: $.exit_code
+    operator: eq
+    value: 0
+---
+`
+    const dv = `---
+schema_version: 1
+version: "1.0.0"
+description: Verify reset polarity
+gate: manual
+model: team/vendor/dv
+inputs: [report]
+outputs:
+  summary:
+    paths: [summary.md]
+tasks:
+  - draft:
+      type: llm
+      output_format: markdown
+      read: [report]
+      write:
+        - summary: {from: response}
+pass:
+  - kind: exists
+    artifact: summary
+---
+<!-- draft -->
+Verify reset polarity.
+<!-- /draft -->
+`
+    const recipient = 'chip.chip'
+    const change = 'Add reset polarity.'
+    const reason = 'Missing polarity'
+    const responses = [
+      'Q3_TOOL ' +
+        JSON.stringify({
+          tool: 'create_ticket',
+          recipient,
+          title: 'Report mismatch',
+          content: 'Investigate missing reset polarity.',
+          artifacts: ['report'],
+        }),
+      JSON.stringify({
+        tool: 'propose_repair',
+        artifact: 'report',
+        recipient,
+        reason,
+        change,
+      }),
+      'Q3_TOOL {"tool":"write","path":"report.md","content":"Active low."}',
+      '{"tool":"run_task","invocation":"verify"}',
+      'Fixed',
+      'Verified active low.',
+    ]
+    const calls: { model: string; prompt: string }[] = []
+    const t = await setup(
+      `/bin/sh -c 'if test "$1" = generate; then echo initial > report.md; else test -s report.md; fi' shell {role}`,
+      '    cwd: .\n',
+      producer,
+      dv,
+      '',
+      async ({ connectionId, modelId, prompt }) => {
+        const text = responses[calls.length]
+        calls.push({ model: `${connectionId}/${modelId}`, prompt })
+        if (!text) throw Error('Unexpected model request')
+        return {
+          text,
+          tokens: { input: 20, output: 3 },
+          charge: { amount: 1, currency: 'USD' },
+        }
+      },
+    )
+    try {
+      const { c, state } = t
+      const home = join(t.root, 'user')
+      mkdirSync(home, { recursive: true })
+      const setDefault = (model: string) =>
+        writeFileSync(
+          join(home, 'config.yaml'),
+          `llm:
+  model: team/vendor/${model}
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/dv: {}
+        vendor/repair: {}
+        vendor/later: {}
+`,
+        )
+      setDefault('repair')
+      await t.trust()
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const first = current().runs[0]
+      if (!first) throw Error('Missing producer')
+      expect(calls).toHaveLength(0)
+      setDefault('later')
+      await c.review.approve(state.results.get(first.id).result.ref)
+      const issue = () => state.tickets.all()[0]?.ticket
+      await until(() => !!issue()?.proposal || !!issue()?.escalation)
+      const ticket = issue()
+      if (!ticket?.proposal) throw Error('Missing repair proposal')
+      const reporter = state.executions.run(ticket.context.stepRunId)
+      await until(() => state.executions.run(reporter.id).status === 'waiting')
+      const preview = await c.review.previewRepair(ticket.id)
+      const { stepRunId } = await c.review.confirmRepair({
+        previewId: preview.id,
+      })
+      await until(() => issue()?.status === 'done' || !!issue()?.escalation)
+      expect(issue()?.status).toBe('done')
+      expect(state.executions.run(stepRunId)).toMatchObject({
+        stepId: recipient,
+        workId: reporter.workId,
+        worktree: reporter.worktree,
+      })
+      expect(calls).toHaveLength(responses.length)
+      for (const call of calls.slice(2, 5)) {
+        expect(call.model).toBe('team/vendor/repair')
+        expect(JSON.parse(call.prompt)).toMatchObject({
+          kind: 'ticket',
+          step: recipient,
+          work_id: reporter.workId,
+          assignment: {
+            ticket_id: ticket.id,
+            step_run_id: stepRunId,
+            change,
+            reason,
+          },
+        })
+      }
+      const invocations = state.tools.invocations(stepRunId)
+      expect(invocations.map((i) => i.type)).toEqual(['llm', 'tool', 'llm'])
+      const selected = invocations[1]
+      expect(selected).toMatchObject({
+        taskId: 'validate',
+        declarationId: 'verify',
+        status: 'completed',
+      })
+      expect(selected?.toolCallIds).toHaveLength(1)
+      const repaired = await c.review.getResult({ stepRunId })
+      expect(await c.review.getChecks(repaired.ref)).toMatchObject([
+        { status: 'passed' },
+        {
+          status: 'passed',
+          evidence: [{ kind: 'tool_call', id: selected?.toolCallIds[0] }],
+        },
+      ])
+      expect(await Bun.file(join(reporter.worktree, 'report.md')).text()).toBe(
+        'Active low.',
+      )
+      expect(
+        (await c.tickets.getResolution(ticket.id))?.verification?.outcome,
+      ).toBe('passed')
+      expect(current().runs).toHaveLength(3)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'only a live trusted tool invocation can report a recorded shared input',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'if test "$1" = read; then echo Q3_TOOL create_ticket; touch ready; while test ! -f release; do sleep 0.1; done; else echo initial > report.md; fi' shell {role}`,
+      '    cwd: .\n',
+      reviewedStep
+        .replace('    view: {kind: sections, review: true}', '')
+        .replace('      write:', '      with: {role: write}\n      write:'),
+      true,
+      '      with: {role: read}\n',
+    )
+    try {
+      const { c, state } = t
+      await t.trust()
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const producer = current().runs[0]
+      if (!producer) throw Error('Missing producer')
+      await c.review.approve(state.results.get(producer.id).result.ref)
+      const reader = current().runs[0]
+      if (!reader) throw Error('Missing reader')
+      await until(() => existsSync(join(reader.worktree, 'ready')))
+      const invocation = state.tools.invocations(reader.id)[0]
+      if (!invocation) throw Error('Missing tool invocation')
+      const report = {
+        recipient: producer.stepId,
+        title: 'Reset polarity',
+        content: 'Review polarity.',
+        artifacts: ['report'],
+        blocking: true,
+      }
+      try {
+        expect(() =>
+          reportToolTicket(state, reader, invocation.id, {
+            ...report,
+            artifacts: ['unknown'],
+          }),
+        ).toThrow()
+        expect(state.tickets.all()).toHaveLength(0)
+        const question = reportToolTicket(state, reader, invocation.id, report)
+        const ticket = await c.tickets.getTicket(question.ticketId)
+        expect(ticket.context).toEqual({
+          stepRunId: reader.id,
+          workId: reader.workId,
+          revision: reader.revision,
+        })
+        expect(ticket.evidence).toContainEqual({
+          kind: 'artifact',
+          id: 'report',
+          revision: current().inputs?.[reader.id]?.report,
+        })
+        expect(ticket.evidence).toContainEqual({
+          kind: 'step_ticket',
+          id: invocation.id,
+          revision: reader.revision,
+        })
+      } finally {
+        writeFileSync(join(reader.worktree, 'release'), '')
+      }
+      await until(
+        () => state.tools.invocation(invocation.id).status === 'completed',
+      )
+      expect(() =>
+        reportToolTicket(state, reader, invocation.id, report),
+      ).toThrow()
+      await until(() => state.executions.run(reader.id).status === 'waiting')
+      const result = state.results.get(reader.id).result
+      expect(result.blockingTickets).toEqual(
+        state.tickets.all().map((row) => row.ticket.id),
+      )
+      expect(result.canApprove).toBe(false)
+      expect(state.tickets.all()).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const extension of [false, true])
+  linux(
+    `handback dispatch verifies the repair with a ${extension ? 'custom' : 'built-in'} check without bypassing gates`,
+    async () => {
+      const t = await setup(
+        "/bin/sh -c 'if test ! -f report.md; then echo initial > report.md; elif test ! -f checked; then touch checked; elif grep -q initial report.md; then echo repaired > report.md; else grep repaired report.md; fi'",
+        '    cwd: .\n',
+        reviewedStep.replace('    view: {kind: sections, review: true}', ''),
+        true,
+        extension
+          ? 'pass:\n  - {kind: extension, check: verify}\n'
+          : 'pass:\n  - {kind: tool, call: read, select: $.exit_code, operator: eq, value: 0}\n',
+      )
+      try {
+        const { c, state } = t
+        if (extension) {
+          writeFileSync(
+            join(t.root, '.q3studio', 'steps', 'verify', 'addons.ts'),
+            `
+export default {checks:{async verify(ctx){
+  const call=await ctx.tool('read')
+  if(!call||call.exitCode!==0)return {passed:false,reason:'Missing read'}
+  return {passed:true}
+}}}`,
+          )
+          for (let i = 0; i < 3; i++) {
+            const item = (await c.tools.check()).find(
+              (x) => x.status === 'untrusted',
+            )
+            if (!item) break
+            await c.workspace.trustExternalSource(item.source, item.revision)
+          }
+        } else await t.trust()
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        await until(() => current().state.execution.status !== 'running')
+        const first = current().runs[0]
+        if (!first) throw Error('Missing producer')
+        await c.review.approve(state.results.get(first.id).result.ref)
+        await until(() => current().state.execution.status !== 'running')
+        const second = current().runs[0]
+        if (second?.status !== 'waiting')
+          throw Error(JSON.stringify(current().state))
+        const ticketId = crypto.randomUUID()
+        const context = {
+          stepRunId: second.id,
+          workId: second.workId,
+          revision: second.revision,
+        }
+        const now = new Date().toISOString()
+        state.tickets.put({
+          ticket: {
+            id: ticketId,
+            title: 'Check report',
+            status: 'in-progress',
+            requester: { type: 'step', stepId: second.stepId },
+            recipient: { type: 'step', stepId: first.stepId },
+            blocking: true,
+            needsUserReply: false,
+            createdAt: now,
+            updatedAt: now,
+            flow,
+            executionId: id,
+            context,
+            description: 'Fix report',
+            evidence: [],
+            openQuestions: [],
+            queuedAt: null,
+            discussionTurns: 0,
+            repairRounds: 0,
+            escalation: null,
+          },
+          messages: [],
+          questions: [],
+          resolutions: [
+            {
+              ticketId,
+              answerIds: [],
+              summary: 'Repair report',
+              evidence: [],
+              repair: {
+                artifactId: 'report',
+                assignedTo: first.stepId,
+                context,
+                handback: true,
+              },
+              verification: null,
+            },
+          ],
+        })
+        const preview = await c.review.previewRepair(ticketId)
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        await until(() => current().state.execution.status !== 'running')
+        const verifier = current().repairs?.[repair.stepRunId]?.verifier
+        if (!verifier) throw Error(JSON.stringify(current().state))
+        expect(state.executions.run(verifier).workId).toBe(second.workId)
+        expect(state.executions.run(verifier).stepId).toBe(second.stepId)
+        expect((await c.tickets.getTicket(ticketId)).status).toBe('done')
+        const resolution = await c.tickets.getResolution(ticketId)
+        expect(resolution?.verification?.outcome).toBe('passed')
+        expect(resolution?.verification?.context.stepRunId).toBe(verifier)
+        expect(state.results.get(verifier).result.approval).toBeNull()
+        expect(await Bun.file(join(t.root, 'report.md')).text()).toBe(
+          'initial\n',
+        )
+        await expect(
+          c.review.approve(state.results.get(verifier).result.ref),
+        ).rejects.toMatchObject({ code: 'BLOCKED' })
+        await c.review.approve(state.results.get(repair.stepRunId).result.ref)
+        expect(await Bun.file(join(t.root, 'report.md')).text()).toBe(
+          'repaired\n',
+        )
+        await c.review.approve(state.results.get(verifier).result.ref)
+        expect(current().state.execution.status).toBe('completed')
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+for (const choice of ['stop', 'keep_running'] as const)
+  linux(
+    `downstream repair ${choice} never merges stale input`,
+    async () => {
+      const t = await setup(
+        `/bin/sh -c 'if test "$1" = read; then touch ready; while test ! -f release; do sleep 0.1; done; cat report.md; else echo content >> report.md; fi' shell {role}`,
+        '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+        reviewedStep
+          .replace('    view: {kind: sections, review: true}', '')
+          .replace('      write:', '      with: {role: write}\n      write:'),
+        true,
+        '      with: {role: read}\n',
+      )
+      try {
+        const { c, state } = t
+        await t.trust()
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        await until(() => current().state.execution.status !== 'running')
+        const run = current().runs[0]
+        if (!run) throw Error('Missing producer')
+        const result = state.results.get(run.id).result
+        await c.review.approve(result.ref)
+        const reader = current().runs[0]
+        if (!reader) throw Error('Missing consumer')
+        await until(() => existsSync(join(reader.worktree, 'ready')))
+        const context = {
+          stepRunId: run.id,
+          workId: run.workId,
+          revision: run.revision,
+        }
+        const ticket = await c.tickets.createFeedback({
+          context,
+          target: { kind: 'step' },
+          intent: 'request_changes',
+          content: 'Extend the report.',
+        })
+        await c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context,
+          outcome: 'repair',
+          reason: 'Extend report.',
+        })
+        const preview = await c.review.previewRepair(ticket.id)
+        expect(preview.affectedRuns.map((r) => r.stepRunId)).toEqual([
+          reader.id,
+        ])
+        await expect(
+          c.review.confirmRepair({ previewId: preview.id }),
+        ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+        const repair = await c.review.confirmRepair({
+          previewId: (await c.review.previewRepair(ticket.id)).id,
+          affectedRuns: choice,
+        })
+        await until(
+          () => state.executions.run(repair.stepRunId).status === 'waiting',
+        )
+        if (choice === 'keep_running') {
+          const liveContext = {
+            stepRunId: reader.id,
+            workId: reader.workId,
+            revision: reader.revision,
+          }
+          const live = await c.tickets.createFeedback({
+            context: liveContext,
+            target: { kind: 'step' },
+            intent: 'request_changes',
+            content: 'Check the running task.',
+          })
+          writeFileSync(join(reader.worktree, 'release'), '')
+          await until(
+            () => state.executions.run(reader.id).status === 'waiting',
+          )
+          expect(state.results.get(reader.id).result.blockingTickets).toContain(
+            live.id,
+          )
+          await c.tickets.decideFeedback({
+            ticketId: live.id,
+            context: liveContext,
+            outcome: 'no_change',
+            reason: 'Input reviewed.',
+          })
+          expect(state.results.get(reader.id).result.blockingTickets).toEqual(
+            [],
+          )
+          await expect(
+            c.review.approve(state.results.get(reader.id).result.ref),
+          ).rejects.toMatchObject({ code: 'BLOCKED' })
+        }
+        const resolved = await c.tickets.getTicket(ticket.id)
+        const q = await c.tickets.getQuestion(
+          resolved.openQuestions[0] ?? 'missing',
+        )
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: q.id,
+              workId: q.context.workId,
+              revision: q.context.revision,
+            },
+          ],
+          content: 'Accept',
+        })
+        await c.review.approve(state.results.get(repair.stepRunId).result.ref)
+        if (choice === 'keep_running') {
+          await expect(
+            c.review.approve(state.results.get(reader.id).result.ref),
+          ).rejects.toMatchObject({ code: 'CONFLICT' })
+          expect(state.executions.run(reader.id).freshness).toBe('stale')
+        }
+        const replacement = current().runs[0]
+        if (!replacement) throw Error('Missing replacement')
+        expect(replacement.id).not.toBe(reader.id)
+        await until(() => existsSync(join(replacement.worktree, 'ready')))
+        writeFileSync(join(replacement.worktree, 'release'), '')
+        await until(
+          () => state.executions.run(replacement.id).status === 'waiting',
+        )
+        await c.review.approve(state.results.get(replacement.id).result.ref)
+        expect(current().state.execution.status).toBe('completed')
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+linux(
+  'a step evaluates lint findings and publishes a waiver file for a downstream tool',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'echo UNUSED_INPUT:debug > lint.txt'",
+      `    cwd: .
+  verify:
+    cwd: .
+    cmd: /bin/grep -Fx "waive UNUSED_INPUT debug" lint_waiver.tcl
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Evaluate lint findings
+runner: extension
+gate: manual
+outputs:
+  report:
+    paths: [lint.txt]
+  exceptions:
+    paths: [lint_waiver.tcl]
+tasks:
+  - check:
+      type: tool
+      tool: lint
+      write: [report]
+pass:
+  - kind: exists
+    artifact: exceptions
+---
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Verify approved lint exceptions
+gate: manual
+inputs: [exceptions]
+tasks:
+  - verify:
+      type: tool
+      tool: verify
+      read: [exceptions]
+---
+`,
+    )
+    try {
+      writeFileSync(
+        join(t.root, '.q3studio', 'steps', 'chip', 'addons.ts'),
+        `
+export default {async runner(ctx) {
+  await ctx.task('check')
+  const finding = await ctx.artifacts.text('report')
+  if (finding.trim() === 'UNUSED_INPUT:debug') {
+    await ctx.artifacts.write('exceptions','lint_waiver.tcl','waive UNUSED_INPUT debug')
+  }
+}}`,
+      )
+      for (let i = 0; i < 3; i++) {
+        const item = (await t.c.tools.check()).find(
+          (x) => x.status === 'untrusted',
+        )
+        if (!item) break
+        await t.c.workspace.trustExternalSource(item.source, item.revision)
+      }
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const run = current().runs[0]
+      if (run?.status !== 'waiting')
+        throw Error(JSON.stringify(current().state.steps))
+      const { result } = t.state.results.get(run.id)
+      expect(result.outputs.map((o) => o.artifactId).sort()).toEqual([
+        'exceptions',
+        'report',
+      ])
+      expect(t.state.tickets.all()).toHaveLength(0)
+      const path = join(t.root, 'lint_waiver.tcl')
+      expect(existsSync(path)).toBe(false)
+      expect(current().runs).toHaveLength(1)
+      await t.c.review.approve(result.ref)
+      await until(() => current().state.execution.status !== 'running')
+      const consumer = current().runs.find((r) => r.stepId === 'verify.verify')
+      if (consumer?.status !== 'waiting')
+        throw Error(JSON.stringify(current().state.steps))
+      expect(consumer.revision).toBe(
+        t.git('rev-parse', 'HEAD').toString().trim(),
+      )
+      const callId = t.state.tools.invocations(consumer.id)[0]?.toolCallIds[0]
+      if (!callId) throw Error('Missing downstream tool call')
+      expect(await t.c.tools.getCall(callId)).toMatchObject({
+        tool: 'verify',
+        status: 'completed',
+        exitCode: 0,
+      })
+      await t.c.review.approve(t.state.results.get(consumer.id).result.ref)
+      expect(current().state.execution.status).toBe('completed')
+      expect(await Bun.file(path).text()).toBe('waive UNUSED_INPUT debug')
+      expect((await Bun.file(join(t.root, 'lint.txt')).text()).trim()).toBe(
+        'UNUSED_INPUT:debug',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  20000,
+)
+
+linux(
+  'trust follows the resolved Python script revision in the actual cwd',
+  async () => {
+    const t = await setup(
+      '/usr/bin/python3 -u {entry}',
+      '    cwd: scripts\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Test
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+      with: {entry: "check script.py"}
+---
+`,
+    )
+    try {
+      mkdirSync(join(t.root, 'scripts'))
+      const name = join('scripts', 'check script.py')
+      writeFileSync(join(t.root, name), 'print("initial")')
+      t.git('add', name)
+      t.git('commit', '-qm', 'script')
+      await t.trust()
+      expect((await t.c.tools.check())[0]?.status).toBe('pending_worktree')
+      const id = await t.start()
+      const latest = () => t.state.executions.get(id)
+      await until(() => latest().state.execution.status === 'blocked')
+      const run = latest().runs[0]
+      if (!run) throw Error('Expected blocked run.')
+      const [before] = await t.c.tools.check()
+      if (before?.status !== 'untrusted') throw Error(JSON.stringify(before))
+      expect(before.source).toBe('worktree-script:scripts/check script.py')
+      writeFileSync(join(run.worktree, name), 'print("updated")')
+      await expect(
+        t.c.workspace.trustExternalSource(before.source, before.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(t.state.tools.calls()).toHaveLength(0)
+      await t.trust()
+      await until(() => latest().state.execution.status === 'waiting')
+      const [call] = t.state.tools.calls()
+      if (!call) throw Error('Missing Python call.')
+      expect(call.status).toBe('completed')
+      expect((await t.c.tools.readLog(call.id)).text).toBe('updated\n')
+      expect(latest().runs[0]?.id).toBe(run.id)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'absolute shell scripts are checked without execution and stale revocations fail',
+  async () => {
+    const t = await setup('/bin/true')
+    try {
+      const script = join(t.root, 'entry.sh')
+      const marker = join(t.root, 'ran')
+      const config = join(t.root, '.q3studio', 'config.yaml')
+      writeFileSync(config, `tools:\n  lint:\n    cmd: /bin/bash ${script}\n`)
+      writeFileSync(script, `touch "${marker}"`)
+      await t.trust()
+      const [check] = await t.c.tools.check()
+      if (check?.status !== 'untrusted') throw Error(JSON.stringify(check))
+      expect(check.source).toBe(`script:${script}`)
+      await t.trust()
+      expect((await t.c.tools.check())[0]?.status).toBe('ready')
+      expect(existsSync(marker)).toBe(false)
+      await t.c.workspace.denyExternalSource(check.source, check.revision)
+      expect((await t.c.tools.check())[0]?.status).toBe('untrusted')
+      await t.trust()
+      writeFileSync(script, 'echo changed')
+      await expect(
+        t.c.workspace.denyExternalSource(check.source, check.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'blocked',
+      )
+      expect(t.state.tools.calls()).toHaveLength(0)
+      await t.trust()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const [call] = t.state.tools.calls()
+      if (!call) throw Error('Missing Bash call.')
+      expect((await t.c.tools.readLog(call.id)).text).toBe('changed\n')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'an extension resolves the Bun script at dispatch and resumes after trust',
+  async () => {
+    const t = await setup(
+      `${process.execPath} run {entry}`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Dynamic script
+runner: extension
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+---
+`,
+    )
+    try {
+      writeFileSync(join(t.root, 'entry.ts'), 'console.log("checked")')
+      t.git('add', 'entry.ts')
+      t.git('commit', '-qm', 'script')
+      writeFileSync(
+        join(t.root, '.q3studio', 'steps', 'chip', 'addons.ts'),
+        `
+import {defineAddon} from '@q3studio/sdk'
+export default defineAddon({
+  async runner(ctx){await ctx.task('verify',{with:{entry:'entry.ts'}})}
+})`,
+      )
+      for (let i = 0; i < 4; i++) {
+        const check = (await t.c.tools.check()).find(
+          (c) => c.status === 'untrusted',
+        )
+        if (!check) break
+        await t.c.workspace.trustExternalSource(check.source, check.revision)
+      }
+      const id = await t.start()
+      const latest = () => t.state.executions.get(id)
+      await until(() => latest().state.execution.status !== 'running')
+      expect(t.state.tools.calls()).toHaveLength(0)
+      const item = (await t.c.tools.check()).find(
+        (c) => c.status === 'untrusted',
+      )
+      if (!item) throw Error(JSON.stringify(latest().state.steps))
+      expect(item.source).toBe('worktree-script:entry.ts')
+      await t.c.workspace.trustExternalSource(item.source, item.revision)
+      await until(() => latest().state.execution.status !== 'running')
+      const [call] = t.state.tools.calls()
+      if (!call) throw Error(JSON.stringify(latest().state.steps))
+      expect((await t.c.tools.readLog(call.id)).text).toBe('checked\n')
+      expect(call.status).toBe('completed')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a missing setup holds Resume and a changed setup makes the paused execution stale',
+  async () => {
+    const t = await setup('/bin/sleep 60', '    setup_script: env.sh\n')
+    try {
+      writeFileSync(t.script, 'export MODE=first')
+      await t.trust()
+      await t.trust()
+      const id = await t.start()
+      await until(() => !!t.state.tools.live()[0]?.ramBytes)
+      await t.c.execution.pause(id)
+      rmSync(t.script)
+      await expect(t.c.execution.resume(id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await t.c.getSnapshot()
+      expect((await t.c.execution.getState(id)).execution.status).toBe('paused')
+      writeFileSync(t.script, 'export MODE=second')
+      await expect(t.c.execution.resume(id)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      const { execution } = await t.c.execution.getState(id)
+      expect(execution.status).toBe('stale')
+      expect(execution.reason).toContain('env.sh')
+      expect(execution.reason).toContain('chip.chip')
+      expect(t.state.tools.calls()).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)

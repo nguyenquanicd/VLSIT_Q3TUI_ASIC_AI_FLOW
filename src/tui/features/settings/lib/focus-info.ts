@@ -1,0 +1,26 @@
+import { commonKeymap, treeNavigation } from '@tui/lib/keymap'
+export const modelPickerFocus = {
+  path: ['Settings', 'Default model'],
+  hints: [commonKeymap.navigate, commonKeymap.select, commonKeymap.close],
+}
+
+export const deleteToolFocus = {
+  path: ['Settings', 'Delete tool'],
+  hints: [commonKeymap.focus, commonKeymap.close],
+}
+
+export const deleteConnectionFocus = {
+  path: ['Settings', 'Delete connection'],
+  hints: [commonKeymap.focus, commonKeymap.close],
+}
+
+export function settingsTreeFocus(label: string, leaf: boolean) {
+  return {
+    path: ['SidePanel', 'Settings', label],
+    hints: [
+      treeNavigation.navigate,
+      treeNavigation.expand,
+      leaf ? commonKeymap.open : treeNavigation.toggle,
+    ],
+  }
+}

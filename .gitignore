@@ -1,17 +1,19 @@
-.venv/
-__pycache__/
-*.egg-info/
-.pytest_cache/
-q3tui_artifacts/
-*Log/
-*.conf
-*.log
-!tests/data/**/*.log
-.q3tui/
-.nfs*
+node_modules/
+dist/
+.tcn/transaction.lock
+coverage/
+.env
+.env.*
+!.env.example
+design/component-review.draft.json
+design/*.tmp
+design/*.backup.json
 
-# q3tui project files of a run in the repo root
-/spec/
-/schemas/
-!examples/axi4_sram_ctrl/.q3tui/
-!examples/axi4_sram_ctrl/.q3tui/pipeline.json
+# Temporary files from CLI writes and route generation
+*.tcn-*.tmp
+.tcn-router/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db

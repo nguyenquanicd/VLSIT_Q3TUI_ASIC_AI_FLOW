@@ -1,0 +1,905 @@
+import { expect, test } from 'bun:test'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SubmitAnswerRequest, Ticket } from '../../src/api/tickets'
+import { connectProject } from '../../src/api/transport/project-client'
+import { ticketRequest } from '../../src/server/application/ticket-requests'
+import { serveProject } from '../../src/server/ipc/server'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import {
+  askQuestion,
+  checkLimits,
+  save,
+} from '../../src/server/tickets/questions'
+import { initializeProject } from '../../src/server/workspace/project'
+import { setup, until } from './runtime-fixture'
+
+const flow = { id: 'test', source: { kind: 'project' as const } }
+const context = { stepRunId: 'run', workId: 'work', revision: 'rev' }
+const feedback = {
+  context,
+  target: { kind: 'step' as const },
+  intent: 'discuss' as const,
+  content: 'Check the reset.',
+}
+const ticketId = 'ticket+1'
+const target = { questionId: 'question', workId: 'work', revision: 'rev' }
+
+function unexpected(): never {
+  throw Error('Unexpected service call')
+}
+
+test('ticket requests validate the complete decision before dispatch', async () => {
+  const service = {
+    tickets: {
+      listTickets: unexpected,
+      getTicket: unexpected,
+      createFeedback: unexpected,
+      decideFeedback: unexpected,
+      listParticipants: unexpected,
+      listMessages: unexpected,
+      sendMessage: unexpected,
+      getQuestion: unexpected,
+      getResolution: unexpected,
+      submitAnswer: unexpected,
+    },
+    review: { previewRepair: unexpected, confirmRepair: unexpected },
+  }
+  const cases: [string, unknown][] = [
+    ['GET /tickets/listMessages', { flow, ticketId }],
+    ['GET /tickets/listMessages', {}],
+    ['GET /tickets/listTickets', { flow, limit: 501 }],
+    ['GET /tickets/listTickets', { flow, status: 'closed' }],
+    [
+      'POST /tickets/createFeedback',
+      { ...feedback, selection: { kind: 'lines', first: 2, last: 1 } },
+    ],
+    ['POST /tickets/createFeedback', { ...feedback, target: { kind: 'log' } }],
+    [
+      'POST /tickets/createFeedback',
+      {
+        ...feedback,
+        target: {
+          kind: 'output',
+          artifactId: 'a',
+          artifactRevision: 'v',
+          path: '../x',
+        },
+      },
+    ],
+    [
+      'POST /tickets/decideFeedback',
+      { ticketId, context, outcome: 'repair', reason: ' ' },
+    ],
+    [
+      'POST /tickets/sendMessage',
+      { ticketId, content: 'reply', sender: { type: 'assistant' } },
+    ],
+    [
+      'POST /tickets/sendMessage',
+      {
+        ticketId,
+        content: 'reply',
+        mentions: [{ participant: { type: 'step', stepId: 'short' } }],
+      },
+    ],
+    ['POST /tickets/submitAnswer', { content: 'yes', questions: [] }],
+    [
+      'POST /tickets/submitAnswer',
+      { content: 'yes', questions: [target, target] },
+    ],
+    [
+      'POST /tickets/submitAnswer',
+      { content: 'yes', questions: [target, { questionId: 'other' }] },
+    ],
+    [
+      'POST /tickets/submitAnswer',
+      {
+        content: 'yes',
+        questions: [target],
+        authorization: { kind: 'step', id: 'other' },
+      },
+    ],
+    ['GET /review/previewRepair', {}],
+    [
+      'POST /review/confirmRepair',
+      { previewId: 'plan', affectedRuns: 'continue' },
+    ],
+  ]
+  const route = 'POST /tickets/submitAnswer'
+  const request = { content: 'Authorize another attempt.', questions: [target] }
+  for (const intervention of [
+    null,
+    { kind: 'retry' },
+    { kind: 'extend' },
+    ...[0, 101, 1.5, '1'].map((attempts) => ({ kind: 'extend', attempts })),
+    { kind: 'extend', attempts: 1, commit: 'a'.repeat(40) },
+    { kind: 'verify', attempts: 1 },
+    ...[
+      null,
+      'HEAD',
+      'a'.repeat(39),
+      'a'.repeat(41),
+      'g'.repeat(40),
+      'a'.repeat(63),
+      'a'.repeat(65),
+    ].map((commit) => ({ kind: 'verify', commit })),
+  ])
+    cases.push([route, { ...request, intervention }])
+  const verify = { kind: 'verify' }
+  cases.push(
+    [route, { ...request, intervention: verify, content: ' ' }],
+    [
+      route,
+      {
+        ...request,
+        intervention: verify,
+        questions: [target, { ...target, questionId: 'other' }],
+      },
+    ],
+  )
+  for (const [route, input] of cases)
+    await expect(ticketRequest(route, input, service)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+  for (const intervention of [
+    { kind: 'extend', attempts: 1 },
+    { kind: 'extend', attempts: 100 },
+    { kind: 'verify' },
+    { kind: 'verify', commit: 'A'.repeat(40) },
+    { kind: 'verify', commit: 'b'.repeat(64) },
+  ] as const) {
+    const input = { ...request, intervention }
+    await ticketRequest(route, input, {
+      ...service,
+      tickets: {
+        ...service.tickets,
+        async submitAnswer(parsed: SubmitAnswerRequest) {
+          expect(parsed).toMatchObject(input)
+          return {
+            id: 'answer',
+            author: { type: 'user' },
+            authorization: null,
+            kind: 'decision',
+            content: parsed.content,
+            createdAt: new Date().toISOString(),
+            targets: [{ ...target, application: 'not_required' }],
+            intervention: parsed.intervention,
+          }
+        },
+      },
+    })
+  }
+})
+
+function seedExecution(state: ProjectState, root: string, now: string) {
+  const scope = { type: 'all' as const }
+  const stepId = 'rtl.lint'
+  const grant = {
+    stepId,
+    gate: 'manual',
+    approval: false,
+    questions: false,
+  } as const
+  state.executions.start({
+    flow: {
+      key: flow,
+      displayName: 'Test',
+      stages: [],
+      dependencies: [],
+      artifacts: [],
+    },
+    target: { branch: 'main', commit: context.revision },
+    settingsHash: 'settings',
+    definitionsHash: 'definitions',
+    capacity: 1,
+    version: 0,
+    activities: [],
+    preview: {
+      id: 'preview',
+      mode: 'default',
+      flow,
+      scope,
+      force: false,
+      blockers: [],
+      steps: [{ ...grant, action: 'run' }],
+    },
+    state: {
+      execution: {
+        id: 'execution',
+        flow,
+        scope,
+        mode: 'default',
+        status: 'waiting',
+        startedAt: now,
+        finishedAt: null,
+        progress: {
+          total: 1,
+          waiting: 1,
+          completed: 0,
+          running: 0,
+          blocked: 0,
+          failed: 0,
+          pending: 0,
+          paused: 0,
+          skipped: 0,
+        },
+      },
+      steps: {
+        [stepId]: {
+          status: 'waiting',
+          freshness: 'missing',
+          currentRunId: context.stepRunId,
+          reused: false,
+        },
+      },
+      delegation: [grant],
+    },
+    runs: [
+      {
+        id: context.stepRunId,
+        executionId: 'execution',
+        stepId,
+        workId: context.workId,
+        revision: context.revision,
+        worktree: root,
+        status: 'waiting',
+        freshness: 'missing',
+        startedAt: now,
+        finishedAt: null,
+      },
+    ],
+  })
+}
+
+test.skipIf(process.platform !== 'linux')(
+  'ticket snapshots omit thread data and observers can only inspect discussions',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'q3-ticket-ipc-'))
+    const previous = process.env.Q3STUDIO_HOME
+    process.env.Q3STUDIO_HOME = join(root, 'home')
+    try {
+      const project = await initializeProject(root)
+      const state = ProjectState.open(root)
+      const socket = join(root, 'server.sock')
+      const server = serveProject(
+        socket,
+        project,
+        state,
+        () => {},
+        15000,
+        unexpected,
+      )
+      const clients: Awaited<ReturnType<typeof connectProject>>[] = []
+      try {
+        const now = new Date().toISOString()
+        const ticket: Ticket = {
+          id: ticketId,
+          title: 'Reset review',
+          description: 'Discussion details',
+          flow,
+          executionId: 'execution',
+          context,
+          status: 'open',
+          requester: { type: 'user' },
+          recipient: { type: 'step', stepId: 'rtl.lint' },
+          createdAt: '2020-01-02T00:00:00.000Z',
+          updatedAt: '2020-01-02T00:00:00.000Z',
+          blocking: true,
+          needsUserReply: false,
+          queuedAt: null,
+          discussionTurns: 0,
+          repairRounds: 0,
+          openQuestions: [],
+          evidence: [],
+          escalation: null,
+        }
+        for (const entry of [
+          { ...ticket, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: now },
+          { ...ticket, id: 'done', status: 'done' as const },
+          { ...ticket, id: 'optional', blocking: false },
+        ]) {
+          state.tickets.put({
+            ticket: entry,
+            messages: [],
+            questions: [],
+            resolutions: [],
+          })
+        }
+        const manager = await connectProject(socket)
+        clients.push(manager)
+        const observer = await connectProject(socket)
+        clients.push(observer)
+        seedExecution(state, root, now)
+        expect((await observer.getSnapshot()).pendingTickets).toEqual([
+          {
+            id: ticketId,
+            title: ticket.title,
+            flow,
+            executionId: ticket.executionId,
+            status: 'open',
+            blocking: true,
+            needsUserReply: false,
+          },
+        ])
+        expect((await observer.tickets.getTicket(ticketId)).description).toBe(
+          ticket.description,
+        )
+        const first = await observer.tickets.listTickets({ flow, limit: 2 })
+        expect(first.items.map((t) => t.id)).toEqual([ticketId, 'optional'])
+        expect(first.nextCursor).toBe('optional')
+        const last = await observer.tickets.listTickets({
+          flow,
+          cursor: first.nextCursor,
+          limit: 2,
+        })
+        expect(last.items.map((t) => t.id)).toEqual(['done'])
+        expect(last.nextCursor).toBeUndefined()
+        const open = await observer.tickets.listTickets({
+          flow,
+          status: 'open',
+        })
+        expect(open.items.map((t) => t.id)).toEqual([ticketId, 'optional'])
+        expect(
+          (await observer.tickets.listMessages({ ticketId })).items,
+        ).toEqual([])
+        expect(await observer.tickets.getResolution(ticketId)).toBeNull()
+        const denied = { code: 'PERMISSION_DENIED' }
+        await expect(
+          observer.tickets.createFeedback(feedback),
+        ).rejects.toMatchObject(denied)
+        await expect(
+          observer.tickets.sendMessage({ ticketId, content: 'reply' }),
+        ).rejects.toMatchObject(denied)
+        await expect(
+          observer.tickets.submitAnswer({
+            content: 'yes',
+            questions: [target],
+          }),
+        ).rejects.toMatchObject(denied)
+        await expect(
+          observer.tickets.decideFeedback({
+            ticketId,
+            context,
+            outcome: 'repair',
+            reason: 'fix',
+          }),
+        ).rejects.toMatchObject(denied)
+        await expect(
+          observer.review.previewRepair(ticketId),
+        ).rejects.toMatchObject(denied)
+        await expect(
+          observer.review.confirmRepair({ previewId: 'plan' }),
+        ).rejects.toMatchObject(denied)
+        expect(state.tickets.get(ticketId).messages).toEqual([])
+
+        const { id, recipient, requester } =
+          state.tickets.get('optional').ticket
+        const question = askQuestion(state, id, {
+          asker: recipient,
+          recipient: requester,
+          content: 'Confirm reset polarity?',
+          blocking: true,
+        })
+        const selected = { ...target, questionId: question.id }
+        const worktree = {
+          workId: context.workId,
+          path: root,
+          revision: context.revision,
+        }
+        expect(await observer.tickets.listParticipants(id)).toEqual([
+          { participant: requester, worktrees: [] },
+          { participant: { type: 'assistant' }, worktrees: [] },
+          { participant: recipient, worktrees: [worktree] },
+        ])
+        const reply = {
+          ticketId: id,
+          replyTo: question.messageId,
+          content: 'Please check the reset waveform.',
+          recipients: [recipient],
+        }
+        await expect(
+          manager.tickets.sendMessage({ ...reply, ticketId }),
+        ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+        await expect(
+          manager.tickets.sendMessage({
+            ...reply,
+            mentions: [{ participant: recipient, workId: 'missing' }],
+          }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        const sent = await manager.tickets.sendMessage(reply)
+        expect(sent).toMatchObject({
+          ...reply,
+          sender: requester,
+          context,
+          mentions: [],
+          answers: [],
+        })
+        expect((await observer.tickets.getQuestion(question.id)).status).toBe(
+          'open',
+        )
+        expect(
+          (await observer.getSnapshot()).pendingTickets.some(
+            (t) => t.id === id,
+          ),
+        ).toBe(true)
+        const updates: string[][] = []
+        const unsubscribe = observer.subscribe((event) => {
+          if (event.type === 'project.changed') updates.push(event.areas)
+        })
+        const answer = await manager.tickets.submitAnswer({
+          content: 'Active low',
+          questions: [selected],
+        })
+        expect(answer.author).toEqual({ type: 'user' })
+        expect(answer.targets).toMatchObject([
+          { ...selected, application: 'pending' },
+        ])
+        for (let n = 0; !updates.length && n < 100; n++) await Bun.sleep(10)
+        unsubscribe()
+        expect(updates.flat()).toContain('tickets')
+        expect(
+          (await observer.tickets.getQuestion(question.id)).answer?.id,
+        ).toBe(answer.id)
+        const thread = await observer.tickets.listMessages({ ticketId: id })
+        expect(thread.items).toHaveLength(2)
+        expect(thread.items[1]).toEqual(sent)
+        expect(thread.items[0]?.answers[0]?.id).toBe(answer.id)
+        const feed = await observer.tickets.listMessages({ flow })
+        expect(feed.items).toEqual(thread.items)
+        await expect(
+          observer.tickets.listMessages({ ticketId: 'missing' }),
+        ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+        expect(
+          (await observer.getSnapshot()).pendingTickets.some(
+            (t) => t.id === id,
+          ),
+        ).toBe(false)
+        await expect(
+          manager.tickets.submitAnswer({
+            content: 'Changed',
+            questions: [selected],
+          }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        const limited = state.tickets.get(ticketId)
+        limited.ticket.repairRounds = 5
+        checkLimits(state, limited, context)
+        save(state, limited)
+        const { escalation } = await observer.tickets.getTicket(ticketId)
+        if (!escalation) throw Error('Missing limit escalation')
+        expect(escalation.actions).toEqual(['extend'])
+        const request: SubmitAnswerRequest = {
+          questions: [{ ...target, questionId: escalation.questionId }],
+          content: 'Authorize one more attempt.',
+          intervention: { kind: 'extend', attempts: 1 },
+        }
+        await expect(
+          observer.tickets.submitAnswer(request),
+        ).rejects.toMatchObject(denied)
+        const granted = await manager.tickets.submitAnswer(request)
+        expect(granted.intervention).toEqual(request.intervention)
+        expect(
+          (await observer.tickets.getQuestion(escalation.questionId)).answer,
+        ).toEqual(granted)
+        const done = state.tickets.get('done')
+        const resolution = {
+          ticketId: 'done',
+          answerIds: [],
+          summary: 'Accepted',
+          evidence: [{ kind: 'check', id: 'reset' }],
+          repair: null,
+          verification: null,
+        }
+        done.resolutions.push(resolution)
+        state.tickets.put(done)
+        expect(await observer.tickets.getResolution('done')).toEqual(resolution)
+        done.resolutions.push({
+          ...resolution,
+          evidence: [{ kind: 'check', id: '' }],
+        })
+        state.tickets.put(done)
+        await expect(
+          observer.tickets.getResolution('done'),
+        ).rejects.toMatchObject({
+          code: 'UNAVAILABLE',
+        })
+      } finally {
+        await Promise.allSettled(clients.map((c) => c.close()))
+        await server.stop(true)
+        state.close()
+      }
+    } finally {
+      if (previous === undefined) delete process.env.Q3STUDIO_HOME
+      else process.env.Q3STUDIO_HOME = previous
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'a finished step consults the Assistant and the manager answers its question',
+  async () => {
+    const stepReply = {
+      content: 'Please confirm the reset convention.',
+      mentions: ['Assistant'],
+    }
+    const assistantReply = {
+      content: 'Should reset be active low?',
+      question: { to: 'User', blocking: true },
+    }
+    const replies = [stepReply, assistantReply, { content: 'Confirmed.' }]
+    let calls = 0
+    const stepResponse = Promise.withResolvers<void>()
+    const assistantResponse = Promise.withResolvers<void>()
+    const requests: { modelId: string; prompt: string }[] = []
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution:\n  llm_budget: {amount: 1, currency: USD}\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Check reset
+gate: manual
+model: team/vendor/model
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+---
+`,
+      false,
+      '',
+      async ({ modelId, prompt }) => {
+        requests.push({ modelId, prompt })
+        const reply = replies[calls++]
+        if (!reply) throw Error('Unexpected additional discussion turn')
+        if (reply === stepReply) await stepResponse.promise
+        if (reply === assistantReply) await assistantResponse.promise
+        return {
+          text: JSON.stringify(reply),
+          charge: { amount: 1, currency: 'USD' },
+          tokens: { input: 1, output: 1 },
+        }
+      },
+    )
+    try {
+      const home = join(t.root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        `llm:
+  model: team/vendor/public
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+        vendor/public: {}
+`,
+      )
+      await t.c.assistant.setModel('team/vendor/model')
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => t.state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const stepRunId = current().runs[0]?.id
+      if (!stepRunId) throw Error('Missing step run')
+      const { ref } = await t.c.review.getResult({ stepRunId })
+      await t.c.review.approve(ref)
+      await until(() => current().state.execution.status === 'completed')
+      const [run] = current().runs
+      if (!run?.finishedAt) throw Error('Expected a finished step')
+      const { stepId, workId, revision } = run
+      const context = { stepRunId, workId, revision }
+      const { tickets } = t.c
+      const { id } = await tickets.createFeedback({ ...feedback, context })
+      expect(calls).toBe(0)
+      const step = { type: 'step' as const, stepId }
+      const sent = await tickets.sendMessage({
+        ticketId: id,
+        content:
+          'Ask the Assistant to confirm reset polarity. token=fixture-private-value',
+        mentions: [{ participant: step }],
+      })
+      expect(sent.mentions).toEqual([{ participant: step, workId }])
+      await until(() => calls === 1)
+      const running = { actor: step, status: 'running', queued: 0 } as const
+      expect((await t.observer.tickets.getTicket(id)).agentActivity).toEqual(
+        running,
+      )
+      const rows = await t.observer.tickets.listTickets({
+        flow: current().state.execution.flow,
+      })
+      expect(rows.items.find((row) => row.id === id)?.agentActivity).toEqual(
+        running,
+      )
+      let changed = false
+      const unsubscribe = t.observer.subscribe((event) => {
+        if (event.type === 'project.changed' && event.areas.includes('tickets'))
+          changed = true
+      })
+      stepResponse.resolve()
+      await until(() => calls === 2 && changed)
+      unsubscribe()
+      expect((await t.observer.tickets.getTicket(id)).agentActivity).toEqual({
+        actor: { type: 'assistant' },
+        status: 'running',
+        queued: 0,
+      })
+      assistantResponse.resolve()
+      let ticket = await tickets.getTicket(id)
+      for (let n = 0; !ticket.needsUserReply && n < 200; n++) {
+        await Bun.sleep(25)
+        ticket = await tickets.getTicket(id)
+      }
+      expect(calls).toBe(2)
+      for (const r of requests) {
+        expect(r.prompt).not.toContain('fixture-private-value')
+        expect(JSON.parse(r.prompt).discussion.result.ref).toEqual(ref)
+      }
+      expect(requests.map((r) => r.modelId)).toEqual([
+        'vendor/model',
+        'vendor/public',
+      ])
+      expect(
+        requests.map((r) => JSON.parse(r.prompt).discussion.actor),
+      ).toEqual([stepId, 'Assistant'])
+      expect(
+        t.state.usage
+          .calls(t.state.session.id)
+          .map((c) => c.owner)
+          .sort(),
+      ).toEqual(['assistant', 'step'])
+      expect(ticket.agentActivity).toBeUndefined()
+      expect(ticket).toMatchObject({ discussionTurns: 2, needsUserReply: true })
+      expect(ticket.openQuestions).toHaveLength(1)
+      const [questionId] = ticket.openQuestions
+      if (!questionId) throw Error('Missing Assistant question')
+      const user = { type: 'user' }
+      const assistant = { type: 'assistant' }
+      const question = await tickets.getQuestion(questionId)
+      expect(question).toMatchObject({
+        context,
+        asker: assistant,
+        recipient: user,
+        status: 'open',
+        blocking: true,
+        content: assistantReply.content,
+      })
+      const messages = await tickets.listMessages({ ticketId: id })
+      expect(messages.items).toHaveLength(4)
+      expect(messages.items).toMatchObject([
+        { sender: user, content: feedback.content },
+        sent,
+        {
+          sender: step,
+          replyTo: sent.id,
+          content: stepReply.content,
+          mentions: [{ participant: assistant }],
+        },
+        {
+          id: question.messageId,
+          replyTo: messages.items[2]?.id,
+          sender: assistant,
+          recipients: [user],
+          content: assistantReply.content,
+        },
+      ])
+      const selected = { questionId, workId, revision }
+      const answer = await tickets.submitAnswer({
+        content: 'Yes, active low.',
+        questions: [selected],
+      })
+      expect(answer).toMatchObject({ author: user, targets: [selected] })
+      expect(await t.observer.tickets.getQuestion(questionId)).toMatchObject({
+        status: 'answered',
+        answer,
+      })
+      expect(await tickets.getTicket(id)).toMatchObject({
+        needsUserReply: false,
+        openQuestions: [],
+      })
+      expect(current().state.execution.status).toBe('completed')
+      const followUp = await tickets.sendMessage({
+        ticketId: id,
+        content: 'Confirm.',
+        mentions: [{ participant: step }],
+      })
+      await until(
+        () => t.state.tickets.get(id).discussion?.[0]?.status === 'budget',
+      )
+      expect(calls).toBe(2)
+      expect((await tickets.getTicket(id)).agentActivity).toEqual({
+        actor: step,
+        status: 'budget',
+        queued: 0,
+      })
+      const budget = await t.c.usage.getBudget({
+        owner: 'execution',
+        executionId,
+      })
+      if (budget?.owner !== 'execution' || !budget.held)
+        throw Error('Missing execution budget hold')
+      expect(budget.spent).toBe(1)
+      await t.c.usage.increaseBudget({
+        executionId,
+        revision: budget.revision,
+        ticketId: budget.ticketId,
+        newLimit: 3,
+      })
+      await until(() => t.state.tickets.get(id).ticket.discussionTurns === 3)
+      expect(calls).toBe(3)
+      expect((await tickets.getTicket(id)).agentActivity).toBeUndefined()
+      expect(
+        (await tickets.listMessages({ ticketId: id })).items.at(-1),
+      ).toMatchObject({ replyTo: followUp.id, content: 'Confirmed.' })
+      expect(current().runs).toEqual([run])
+      expect((await t.c.review.getResult(ref)).ref).toEqual(ref)
+    } finally {
+      stepResponse.resolve()
+      assistantResponse.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'a blocking discussion question holds the gate only until its answer and never approves it',
+  async () => {
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\n',
+      undefined,
+      false,
+      '',
+      async () => ({
+        text: JSON.stringify({
+          content: 'Which clock?',
+          question: { to: 'User', blocking: true },
+        }),
+        tokens: { input: 1, output: 1 },
+      }),
+    )
+    try {
+      const home = join(t.root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        `llm:
+  model: team/vendor/model
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+      )
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => t.state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('No step')
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const { tickets, review } = t.c
+      const { id } = await tickets.createFeedback({ ...feedback, context })
+      const { ref } = await review.getResult({ stepRunId: run.id })
+      expect((await review.getResult(ref)).canApprove).toBe(true)
+      await tickets.sendMessage({
+        ticketId: id,
+        content: 'Confirm clock',
+        mentions: [{ participant: { type: 'assistant' } }],
+      })
+      await until(() => t.state.tickets.get(id).ticket.needsUserReply)
+      const [questionId] = (await tickets.getTicket(id)).openQuestions
+      if (!questionId) throw Error('No user question')
+      expect((await review.getResult(ref)).blockingTickets).toEqual([id])
+      await expect(review.approve(ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await tickets.submitAnswer({
+        content: 'System clock',
+        questions: [{ questionId, workId: run.workId, revision: run.revision }],
+      })
+      expect(await review.getResult(ref)).toMatchObject({
+        approval: null,
+        blockingTickets: [],
+        canApprove: true,
+      })
+      expect(current().state.execution.status).toBe('waiting')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'only the manager can decide feedback, dismiss and reopen a repair preview, then confirm over IPC',
+  async () => {
+    const t = await setup('/bin/true')
+    try {
+      const { c, observer, state } = t
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Missing original run')
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const { ref } = await c.review.getResult({ stepRunId: run.id })
+      const { id } = await c.tickets.createFeedback({
+        ...feedback,
+        context,
+        intent: 'request_changes',
+      })
+      const decision = {
+        ticketId: id,
+        context,
+        outcome: 'repair' as const,
+        reason: 'Recheck reset polarity.',
+      }
+      const denied = { code: 'PERMISSION_DENIED' }
+      await expect(
+        observer.tickets.decideFeedback(decision),
+      ).rejects.toMatchObject(denied)
+      await expect(c.review.previewRepair(id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await c.tickets.decideFeedback(decision)
+      const decided = await observer.tickets.getTicket(id)
+      expect(decided).toMatchObject({
+        status: 'in-progress',
+        feedback: { decision },
+        repairRounds: 0,
+      })
+      await expect(observer.review.previewRepair(id)).rejects.toMatchObject(
+        denied,
+      )
+
+      // Cancel dismisses the preview without sending a confirmation.
+      const dismissed = await c.review.previewRepair(id)
+      expect(dismissed).toMatchObject({
+        ticketId: id,
+        result: ref,
+        repair: { kind: 'active', executionId },
+        affectedRuns: [],
+      })
+      const reopened = await c.review.previewRepair(id)
+      expect(reopened.id).not.toBe(dismissed.id)
+      expect(reopened).toEqual({ ...dismissed, id: reopened.id })
+      const request = { previewId: reopened.id }
+      await expect(
+        observer.review.confirmRepair(request),
+      ).rejects.toMatchObject(denied)
+      expect(await observer.tickets.getTicket(id)).toEqual(decided)
+      expect(current().runs).toEqual([run])
+      expect((await c.review.getResult(ref)).repairStarted).toBe(false)
+
+      const repair = await c.review.confirmRepair(request)
+      expect(repair).toMatchObject({ ticketId: id, original: ref, executionId })
+      expect(repair.stepRunId).not.toBe(run.id)
+      await until(
+        () => state.executions.run(repair.stepRunId).status === 'waiting',
+      )
+      expect((await observer.review.getResult(ref)).repairStarted).toBe(true)
+      expect((await observer.tickets.getTicket(id)).repairRounds).toBe(1)
+      await expect(c.review.confirmRepair(request)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)

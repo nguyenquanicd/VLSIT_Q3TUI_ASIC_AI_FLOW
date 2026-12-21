@@ -1,0 +1,1252 @@
+import { expect, test } from 'bun:test'
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { SubmitAnswerRequest } from '../../src/api/tickets'
+import {
+  ModelFailure,
+  type ModelSend,
+} from '../../src/server/runtime/models/types'
+import { setup, until } from './runtime-fixture'
+
+const linux = test.skipIf(process.platform !== 'linux')
+const step = `---
+schema_version: 1
+version: "1.0.0"
+description: Verify model integration
+gate: manual
+model: team/vendor/model
+outputs:
+  report:
+    paths: [report.md]
+tasks:
+  - draft:
+      type: llm
+      output_format: markdown
+      write:
+        - report: {from: response}
+pass:
+  - kind: exists
+    artifact: report
+---
+<!-- draft -->
+Generate the report.
+<!-- /draft -->
+<!-- inspect -->
+Review the task.
+<!-- /inspect -->
+`
+const reply = {
+  text: '# Report\n',
+  tokens: { input: 20, output: 3 },
+  charge: { amount: 1, currency: 'USD' },
+}
+async function start(
+  send: ModelSend,
+  definition = step,
+  extra = '',
+  consumer: boolean | string = false,
+  userConfig = '',
+  priorReport = false,
+) {
+  const t = await setup(
+    '/bin/true',
+    `    cwd: .\n${extra}`,
+    definition,
+    consumer,
+    '',
+    send,
+  )
+  try {
+    const home = join(t.root, 'user')
+    mkdirSync(home, { recursive: true })
+    writeFileSync(
+      join(home, 'config.yaml'),
+      `${userConfig}llm:
+  model: team/vendor/model
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+    )
+    if (definition.includes('type: tool')) await t.trust()
+    if (priorReport) {
+      writeFileSync(join(t.root, 'report.md'), 'Earlier reviewed version')
+      t.git('add', 'report.md')
+      t.git('commit', '-qm', 'previous report')
+    }
+    const id = await t.start()
+    const current = () => t.state.executions.get(id)
+    const run = current().runs[0]
+    if (!run) throw Error('No reserved work.')
+    const history = () => t.state.tools.invocations(run.id)
+    const settled = async () => {
+      await until(() => current().state.execution.status !== 'running')
+      return current().state.steps[run.stepId]
+    }
+    return { ...t, id, run, current, history, settled }
+  } catch (error) {
+    await t.close()
+    throw error
+  }
+}
+linux(
+  'model dispatch records a streamed turn, preserves slash IDs and passes its response through the ordinary gate',
+  async () => {
+    const calls: string[] = []
+    const t = await start(
+      async (input) => {
+        calls.push(`${input.connectionId}/${input.modelId}`)
+        input.onText('# Rep')
+        input.onText('ort\n')
+        return reply
+      },
+      step.replace(
+        '  - draft:',
+        '  - lint:\n      type: tool\n      tool: lint\n  - draft:',
+      ),
+    )
+    try {
+      expect(await t.settled()).toMatchObject({ status: 'waiting' })
+      expect(calls).toEqual(['team/vendor/model'])
+      expect(t.history().map((i) => [i.type, i.status])).toEqual([
+        ['tool', 'completed'],
+        ['llm', 'completed'],
+      ])
+      const result = await t.c.review.getResult({ stepRunId: t.run.id })
+      expect(result.canApprove).toBe(true)
+      const usage = await t.observer.usage.listCalls({
+        scope: 'project',
+        executionId: t.id,
+      })
+      expect(usage.items).toHaveLength(1)
+      expect(usage.items[0]).toMatchObject({
+        taskInvocationId: t.history()[1]?.id,
+        modelId: 'vendor/model',
+        cost: { kind: 'reported', charge: reply.charge },
+      })
+      expect(
+        (await t.observer.getSnapshot()).usage.session.byCurrency[0]?.amount,
+      ).toBe(1)
+      await t.c.review.approve(result.ref)
+      expect(t.git('show', 'HEAD:report.md').toString().trim()).toBe('# Report')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'reconnecting while paused waits for Resume and never authorizes a quota Retry',
+  async () => {
+    let attempts = 0
+    const t = await start(async () => {
+      attempts++
+      if (attempts === 1) throw new ModelFailure('auth')
+      if (attempts === 2) throw new ModelFailure('quota')
+      return reply
+    })
+    try {
+      await t.settled()
+      const work = t.history()[0]
+      const request = work?.heldRequest
+      if (!request) throw Error('Expected a held request')
+      await t.c.execution.pause(t.id)
+      const connection = await t.c.connections.authenticate({
+        connectionId: 'team',
+        method: 'api_key',
+        apiKey: crypto.randomUUID(),
+      })
+      expect(connection.status).toBe('connected')
+      expect(t.current().state.execution.status).toBe('paused')
+      expect(attempts).toBe(1)
+      await t.c.execution.resume(t.id)
+      await t.settled()
+      expect(t.history()[0]?.heldRequest).toMatchObject({
+        action: 'retry',
+        requestId: request.requestId,
+      })
+      await t.c.connections.reconnect('team')
+      expect(t.current().state.execution.status).toBe('waiting')
+      expect(attempts).toBe(2)
+      await t.c.connections.retryRequest(request.requestId)
+      await t.settled()
+      expect(attempts).toBe(3)
+      expect(t.history()).toMatchObject([{ id: work?.id, status: 'completed' }])
+    } finally {
+      await t.close()
+    }
+  },
+  120000,
+)
+
+linux(
+  'authentication resumes only its held invocation and clears the connection problem',
+  async () => {
+    let attempts = 0
+    const t = await start(async () => {
+      if (!attempts++) throw new ModelFailure('auth')
+      return reply
+    })
+    try {
+      await t.settled()
+      const held = t.history()[0]
+      const request = held?.heldRequest
+      if (!request) throw Error(JSON.stringify(t.current().state.steps))
+      expect(request.action).toBe('reconnect')
+      await expect(
+        t.observer.connections.retryRequest(request.requestId),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await expect(
+        t.c.connections.retryRequest(request.requestId),
+      ).rejects.toMatchObject({ code: 'BLOCKED' })
+      const problem = (await t.c.problems.list()).items.find(
+        (p) =>
+          p.target.kind === 'connection' && p.target.connectionId === 'team',
+      )
+      if (!problem) throw Error('Missing connection problem')
+      await expect(
+        t.observer.connections.reconnect('team'),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      expect((await t.c.connections.reconnect('team')).status).toBe(
+        'unauthenticated',
+      )
+      expect(attempts).toBe(1)
+      expect(
+        (
+          await t.c.connections.authenticate({
+            connectionId: 'team',
+            method: 'api_key',
+            apiKey: crypto.randomUUID(),
+          })
+        ).status,
+      ).toBe('connected')
+      await t.settled()
+      await t.c.connections.reconnect('team')
+      expect(attempts).toBe(2)
+      await expect(t.c.problems.get(problem.id)).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      })
+      expect(t.history()).toMatchObject([{ id: held?.id, status: 'completed' }])
+      await expect(
+        t.c.connections.retryRequest(request.requestId),
+      ).rejects.toThrow()
+      expect(
+        (await t.c.usage.listCalls({ scope: 'project' })).items.map(
+          (c) => c.requestId,
+        ),
+      ).toEqual([request.requestId, request.requestId])
+    } finally {
+      await t.close()
+    }
+  },
+  120000,
+)
+
+linux(
+  'budget release while paused waits for Resume without repeating paid work',
+  async () => {
+    let calls = 0
+    const t = await start(
+      async () => {
+        calls++
+        return reply
+      },
+      step.replace(
+        '  - draft:',
+        '  - inspect:\n      type: llm\n      output_format: text\n  - draft:',
+      ),
+      'execution:\n  llm_budget: {amount: 1, currency: USD}\n',
+    )
+    try {
+      await t.settled()
+      expect(calls).toBe(1)
+      const budget = await t.c.usage.getBudget({
+        owner: 'execution',
+        executionId: t.id,
+      })
+      if (budget?.owner !== 'execution' || !budget.held)
+        throw Error(JSON.stringify(budget))
+      expect(budget.spent).toBe(1)
+      expect(t.history()[1]?.heldRequest?.action).toBe('wait')
+      const increase = {
+        executionId: t.id,
+        ticketId: budget.ticketId,
+        revision: budget.revision,
+        newLimit: 3,
+      }
+      await expect(
+        t.observer.usage.increaseBudget(increase),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await t.c.execution.pause(t.id)
+      expect((await t.c.usage.increaseBudget(increase)).held).toBe(false)
+      expect(calls).toBe(1)
+      expect(t.current().state.execution.status).toBe('paused')
+      await t.c.execution.resume(t.id)
+      await t.settled()
+      expect(calls).toBe(2)
+      expect(t.history().map((i) => i.status)).toEqual([
+        'completed',
+        'completed',
+      ])
+      expect((await t.c.tickets.getTicket(budget.ticketId)).status).toBe('done')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
+  linux(
+    `model ask continues the same invocation without a classification call (${mode})`,
+    async () => {
+      const blocking = mode !== 'nonblocking'
+      const ask = blocking
+        ? 'Q3_TOOL {"tool":"ask","recipient":"User","content":"Reset?"}'
+        : 'Q3_TOOL {"tool":"ask","recipient":"User","content":"Reset?","blocking":false}'
+      const prompts: string[] = []
+      const t = await start(async ({ prompt }) => {
+        prompts.push(prompt)
+        if (prompts.length === 1) return { ...reply, text: ask }
+        if (prompts.length === 2) return reply
+        throw Error('Unexpected model request')
+      })
+      try {
+        await t.settled()
+        const [invocation] = t.history()
+        const [thread] = t.state.tickets.all()
+        const question = thread?.questions[0]
+        if (!invocation || !thread || !question)
+          throw Error('Missing model invocation or question')
+        const { id: questionId, ticketId, context } = question
+        expect(question).toMatchObject({
+          ticketId: thread.ticket.id,
+          asker: { type: 'step', stepId: t.run.stepId },
+          recipient: { type: 'user' },
+          content: 'Reset?',
+          blocking,
+          status: 'open',
+          context: {
+            stepRunId: t.run.id,
+            workId: t.run.workId,
+            revision: t.run.revision,
+          },
+        })
+        const content = 'Active low.'
+        if (blocking) {
+          expect(invocation).toMatchObject({
+            status: 'waiting',
+            waitingQuestion: { questionId, ticketId },
+          })
+          expect(prompts).toHaveLength(1)
+          if (mode === 'paused') await t.c.execution.pause(t.id)
+          await t.c.tickets.submitAnswer({
+            questions: [
+              {
+                questionId,
+                workId: context.workId,
+                revision: context.revision,
+              },
+            ],
+            content,
+          })
+          if (mode === 'paused') {
+            expect(t.current().state.execution.status).toBe('paused')
+            expect(prompts).toHaveLength(1)
+            await t.c.execution.resume(t.id)
+          }
+          await until(() => prompts.length >= 2)
+          await t.settled()
+        }
+        expect(prompts).toHaveLength(2)
+        const { history } = JSON.parse(prompts[1] ?? '{}')
+        expect(history).toHaveLength(1)
+        expect(history[0].text).toBe(ask)
+        if (blocking) expect(history[0].feedback.result.answer).toBe(content)
+        else {
+          expect(history[0].feedback.result).toMatchObject({
+            questionId,
+            ticketId,
+            status: 'open',
+          })
+          expect((await t.c.tickets.getQuestion(questionId)).status).toBe(
+            'open',
+          )
+        }
+        expect(t.history()).toHaveLength(1)
+        expect(t.history()[0]).toMatchObject({
+          id: invocation.id,
+          status: 'completed',
+        })
+        expect(t.history()[0]).not.toHaveProperty('waitingQuestion')
+        expect(
+          t.state.tickets
+            .all()
+            .flatMap((ticket) => ticket.questions.map((q) => q.id)),
+        ).toEqual([questionId])
+        const calls = (await t.c.usage.listCalls({ scope: 'project' })).items
+        expect(calls).toHaveLength(2)
+        for (const call of calls)
+          expect(call).toMatchObject({ taskInvocationId: invocation.id })
+        expect(new Set(calls.map((call) => call.requestId)).size).toBe(2)
+        expect(
+          (await t.c.review.getResult({ stepRunId: t.run.id })).canApprove,
+        ).toBe(true)
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+linux(
+  'direct writes stay scoped and an unauthorized read returns no path evidence',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        const text = [
+          'Q3_TOOL {"tool":"read","path":".git/config"}',
+          'Q3_TOOL {"tool":"write","path":"report.md","content":"Scoped result"}',
+          'Finished.',
+        ][prompts.length - 1]
+        if (!text) throw Error('Unexpected request')
+        return { ...reply, text }
+      },
+      step.replace('report: {from: response}', 'report'),
+    )
+    try {
+      await t.settled()
+      expect(prompts).toHaveLength(3)
+      expect(JSON.parse(prompts[1] ?? '{}').history[0].feedback).toEqual({
+        error: 'Invalid or unauthorized tool request.',
+      })
+      expect(JSON.parse(prompts[2] ?? '{}').history[1].feedback).toEqual({
+        result: 'Written.',
+      })
+      expect(t.history()).toHaveLength(1)
+      const calls = (await t.c.usage.listCalls({ scope: 'project' })).items
+      expect(new Set(calls.map((i) => i.requestId)).size).toBe(3)
+      await t.c.review.approve(t.state.results.get(t.run.id).result.ref)
+      expect(t.git('show', 'HEAD:report.md').toString()).toBe('Scoped result')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'invalid branch is corrected in place before dispatching only the selected task',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        const text = [
+          '{"response":"analysis","next":"bad"}',
+          '{"response":"analysis","next":"draft"}',
+          '# Report',
+        ][prompts.length - 1]
+        if (!text) throw Error('Unexpected request')
+        return { ...reply, text }
+      },
+      step
+        .replace(
+          '  - draft:',
+          '  - inspect:\n      type: llm\n      output_format: text\n  - draft:',
+        )
+        .replace(
+          'pass:',
+          'run:\n  - inspect:\n      next: [draft]\n  - draft\npass:',
+        ),
+    )
+    try {
+      await t.settled()
+      expect(prompts).toHaveLength(3)
+      expect(prompts[1]).toContain('Invalid branch')
+      expect(t.history().map((i) => i.taskId)).toEqual(['inspect', 'draft'])
+      expect(t.state.models.choice(t.history()[0]?.id ?? '')).toBe('draft')
+      expect(t.state.results.get(t.run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'quota backoff releases a slot and Resume rechecks the persisted request',
+  async () => {
+    let count = 0
+    let due = 0
+    const t = await start(async () => {
+      if (!count++) {
+        due = Date.now() + 1500
+        throw new ModelFailure('quota', new Date(due).toISOString())
+      }
+      expect(Date.now()).toBeGreaterThanOrEqual(due)
+      return reply
+    })
+    try {
+      await t.settled()
+      expect(t.history()[0]?.heldRequest?.quotaResetAt).toBe(
+        new Date(due).toISOString(),
+      )
+      expect(t.current().state.execution.progress.running).toBe(0)
+      await t.c.execution.pause(t.id)
+      await Bun.sleep(Math.max(0, due - Date.now() + 30))
+      expect(count).toBe(1)
+      await t.c.execution.resume(t.id)
+      await until(() => count === 2)
+      await t.settled()
+      expect(t.history()).toHaveLength(1)
+      expect(t.history()[0]?.status).toBe('completed')
+      const calls = await t.c.usage.listCalls({ scope: 'project' })
+      expect(calls.items).toHaveLength(2)
+      expect(calls.items[0]?.requestId).toBe(calls.items[1]?.requestId)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'loop ticket authorizes a single additional return from the saved branch',
+  async () => {
+    let calls = 0
+    const t = await start(
+      async () => {
+        const next = ['inspect', 'inspect', 'draft'][calls++]
+        return {
+          ...reply,
+          text: next
+            ? JSON.stringify({ next, response: 'Assess' })
+            : 'Complete',
+        }
+      },
+      step
+        .replace(
+          '  - draft:',
+          '  - inspect:\n      type: llm\n      output_format: text\n  - draft:',
+        )
+        .replace(
+          'pass:',
+          'run:\n  - inspect:\n      next: [inspect, draft]\n  - draft\npass:',
+        ),
+      'execution:\n  max_step_loops: 1\n',
+    )
+    try {
+      await t.settled()
+      expect(calls).toBe(2)
+      const ticket = (await t.c.getSnapshot()).pendingTickets[0]
+      if (!ticket) throw Error('Missing loop ticket')
+      const id = (await t.c.tickets.getTicket(ticket.id)).openQuestions[0]
+      if (!id) throw Error('Missing authorization question')
+      const q = await t.c.tickets.getQuestion(id)
+      const questions: SubmitAnswerRequest['questions'] = [
+        {
+          questionId: id,
+          workId: q.context.workId,
+          revision: q.context.revision,
+        },
+      ]
+      await expect(
+        t.c.tickets.submitAnswer({ questions, content: 'Maybe' }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+      await t.c.tickets.submitAnswer({
+        questions,
+        content: q.options?.[0] ?? '',
+      })
+      await t.settled()
+      expect(calls).toBe(4)
+      expect(t.history().map((i) => i.taskId)).toEqual([
+        'inspect',
+        'inspect',
+        'inspect',
+        'draft',
+      ])
+      expect(t.state.results.get(t.run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a direct Assistant reply wakes only the asking model task and supports follow-ups',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(async ({ prompt }) => {
+      prompts.push(prompt)
+      const { history, discussion } = JSON.parse(prompt)
+      if (discussion)
+        return { ...reply, text: JSON.stringify({ content: 'Active low.' }) }
+      if (!history?.length)
+        return {
+          ...reply,
+          text: 'Q3_TOOL {"tool":"ask","recipient":"Assistant","content":"What polarity?"}',
+        }
+      if (history.length === 1)
+        return {
+          ...reply,
+          text:
+            'Q3_TOOL ' +
+            JSON.stringify({
+              tool: 'ask',
+              recipient: 'Assistant',
+              ticketId: history[0].feedback.result.ticketId,
+              content: 'Confirm polarity?',
+            }),
+        }
+      return reply
+    })
+    try {
+      await until(() => t.history()[0]?.status === 'completed')
+      await t.settled()
+      expect(prompts).toHaveLength(5)
+      const { history } = JSON.parse(prompts[4] ?? '{}')
+      expect(
+        history.map(
+          (x: { feedback: { result: unknown } }) => x.feedback.result,
+        ),
+      ).toMatchObject([
+        { answer: 'Active low.', author: { type: 'assistant' } },
+        { answer: 'Active low.', author: { type: 'assistant' } },
+      ])
+      const threads = t.state.tickets.all()
+      expect(threads).toHaveLength(1)
+      expect(threads[0]?.ticket.status).toBe('done')
+      expect(threads[0]?.questions).toHaveLength(2)
+      expect(t.history()).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+const dv = step
+  .replace('outputs:', 'inputs: [report]\noutputs:')
+  .replace('  report:', '  summary:')
+  .replace('[report.md]', '[summary.md]')
+  .replace('      write:', '      read: [report]\n      write:')
+  .replace('- report: {from:', '- summary: {from:')
+  .replace('artifact: report', 'artifact: summary')
+
+linux(
+  'DV reports an input finding to its producer and resumes with the investigation in the same checkout',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        if (prompts.length === 1) return reply
+        if (prompts.length === 2 || prompts.length === 3)
+          return {
+            ...reply,
+            text:
+              'Q3_TOOL ' +
+              JSON.stringify({
+                tool: 'create_ticket',
+                recipient: 'chip.chip',
+                title: 'Report mismatch',
+                content: 'Investigate missing reset polarity.',
+                artifacts: prompts.length === 2 ? ['private'] : ['report'],
+              }),
+          }
+        if (prompts.length === 4)
+          return {
+            ...reply,
+            text: JSON.stringify({
+              content: 'Which reset polarity?',
+              question: { to: 'User', blocking: true },
+            }),
+          }
+        if (prompts.length === 5)
+          return {
+            ...reply,
+            text: JSON.stringify({
+              content: 'The report contains only a heading.',
+            }),
+          }
+        if (prompts.length === 6) return reply
+        throw Error('Unexpected model request.')
+      },
+      step,
+      '',
+      dv,
+    )
+    try {
+      await t.settled()
+      await t.c.review.approve(t.state.results.get(t.run.id).result.ref)
+      await until(() => !!t.state.tickets.all()[0]?.ticket.needsUserReply)
+      const issue = t.state.tickets.all()[0]
+      const clarification = issue?.questions[1]
+      if (!issue || !clarification)
+        throw Error('Missing investigation question')
+      expect(issue.ticket.status).toBe('in-progress')
+      expect(prompts).toHaveLength(4)
+      await t.c.tickets.submitAnswer({
+        content: 'Active low',
+        questions: [
+          {
+            questionId: clarification.id,
+            revision: clarification.context.revision,
+            workId: clarification.context.workId,
+          },
+        ],
+      })
+      await until(
+        () =>
+          prompts.length >= 6 || !!t.state.tickets.all()[0]?.ticket.escalation,
+      )
+      await t.settled()
+      const threads = t.state.tickets.all()
+      expect(threads).toHaveLength(1)
+      const ticket = threads[0]?.ticket
+      const reporter = t.current().runs.find((r) => r.id !== t.run.id)
+      if (!ticket || !reporter) throw Error('Missing step ticket')
+      expect(ticket).toMatchObject({
+        status: 'resolved',
+        requester: { stepId: reporter.stepId },
+        recipient: { stepId: t.run.stepId },
+        context: {
+          workId: reporter.workId,
+          stepRunId: reporter.id,
+          revision: reporter.revision,
+        },
+      })
+      expect(ticket.context.workId).not.toBe(t.run.workId)
+      expect(
+        JSON.parse(prompts[2] ?? '{}').history[0].feedback.error,
+      ).toContain('recorded input')
+      const first = JSON.parse(prompts[3] ?? '{}')
+      expect(first).toMatchObject({
+        kind: 'ticket',
+        step: t.run.stepId,
+        work_id: reporter.workId,
+        assignment: { ticket_id: ticket.id },
+        access: { write: [] },
+      })
+      const resumed = JSON.parse(prompts[4] ?? '{}')
+      expect(resumed.continuation.new_answers[0]).toMatchObject({
+        question_id: clarification.id,
+        content: 'Active low',
+      })
+      expect(JSON.parse(prompts[5] ?? '{}').kind).toBe('invocation')
+      expect(prompts[5]).not.toContain('Active low')
+      const investigation = first.discussion
+      expect(investigation.actor).toBe(t.run.stepId)
+      expect(investigation.investigation.inputs).toMatchObject([
+        { artifactId: 'report', content: reply.text },
+      ])
+      expect(
+        JSON.parse(prompts[5] ?? '{}').history[1].feedback.result,
+      ).toMatchObject({
+        ticketId: ticket.id,
+        answer: 'The report contains only a heading.',
+      })
+      expect(threads[0]?.resolutions[0]?.repair).toBeNull()
+      expect(t.state.tools.invocations(reporter.id)).toHaveLength(1)
+      expect(t.current().runs).toHaveLength(2)
+      expect(prompts).toHaveLength(6)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+for (const scenario of [
+  'manual',
+  'auto',
+  'unattended',
+  'invalid',
+  'unchanged',
+  'stale',
+] as const)
+  linux(
+    `DV requests a producer repair in its own checkout (${scenario})`,
+    async () => {
+      const mode =
+        scenario === 'stale'
+          ? 'manual'
+          : scenario === 'invalid' || scenario === 'unchanged'
+            ? 'auto'
+            : scenario
+      const recipient = 'chip.chip'
+      const change = 'Add polarity.'
+      const reason = 'Missing polarity'
+      const finishDV = Promise.withResolvers<void>()
+      const prompts: string[] = []
+      const producerGates: string[] = []
+      const t = await start(
+        async ({ prompt }) => {
+          const request = JSON.parse(prompt)
+          if (
+            mode !== 'manual' &&
+            request.delegation?.stepId === recipient &&
+            request.target?.kind === 'result'
+          ) {
+            producerGates.push(request.target.id)
+            // Publish the original input, then leave the verified repair for review.
+            const decision = producerGates.length === 1 ? 'approve' : 'ask_user'
+            return { ...reply, text: JSON.stringify({ decision }) }
+          }
+          prompts.push(prompt)
+          const retry = scenario === 'unchanged' && prompts.length > 4
+          switch (retry ? prompts.length - 2 : prompts.length) {
+            case 1:
+              return reply
+            case 2:
+              return {
+                ...reply,
+                text:
+                  'Q3_TOOL ' +
+                  JSON.stringify({
+                    tool: 'create_ticket',
+                    recipient,
+                    title: 'Report mismatch',
+                    content: 'Investigate missing reset polarity.',
+                    artifacts: ['report'],
+                  }),
+              }
+            case 3:
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  tool: 'propose_repair',
+                  artifact: scenario === 'invalid' ? 'summary' : 'report',
+                  recipient,
+                  reason,
+                  change,
+                }),
+              }
+            case 4:
+              if (scenario === 'unchanged' && !retry)
+                return { ...reply, text: 'Fixed' }
+              return {
+                ...reply,
+                text: 'Q3_TOOL {"tool":"write","path":"report.md","content":"Active low."}',
+              }
+            case 5:
+              return { ...reply, text: 'Fixed' }
+            case 6:
+              await finishDV.promise
+              return reply
+            default:
+              throw Error('Unexpected model request')
+          }
+        },
+        step.replace('gate: manual', `gate: ${mode}`),
+        '',
+        dv,
+      )
+      try {
+        if (mode === 'manual') {
+          await t.settled()
+          await t.c.review.approve(t.state.results.get(t.run.id).result.ref)
+        }
+        const issue = () => t.state.tickets.all()[0]?.ticket
+        await until(() => !!issue()?.proposal || !!issue()?.escalation)
+        const ticket = issue()
+        if (!ticket) throw Error('Missing DV ticket')
+        const reporter = t.state.executions.run(ticket.context.stepRunId)
+        const report = () =>
+          readFileSync(join(reporter.worktree, 'report.md'), 'utf8')
+        const prompt = (index: number) => JSON.parse(prompts[index] ?? '{}')
+        expect(prompt(0)).toMatchObject({ kind: 'invocation', step: recipient })
+        expect(prompt(1)).toMatchObject({
+          kind: 'invocation',
+          step: reporter.stepId,
+          work_id: reporter.workId,
+          assignment: { step_run_id: reporter.id },
+        })
+        expect(prompt(2)).toMatchObject({
+          kind: 'ticket',
+          step: recipient,
+          work_id: reporter.workId,
+          access: { write: [] },
+        })
+        expect(prompt(2).discussion.investigation.inputs).toMatchObject([
+          { artifactId: 'report', content: reply.text },
+        ])
+        if (scenario === 'invalid') {
+          expect(ticket.escalation).toBeTruthy()
+          expect(ticket.proposal).toBeUndefined()
+          expect(prompts).toHaveLength(3)
+          expect(t.current().runs).toHaveLength(2)
+          expect(report()).toBe(reply.text)
+          return
+        }
+        expect(ticket.proposal).toMatchObject({
+          artifactId: 'report',
+          recipient,
+          reason,
+          change,
+          mode,
+          revision: ticket.evidence.find(
+            (ref) => ref.kind === 'artifact' && ref.id === 'report',
+          )?.revision,
+        })
+        if (mode === 'manual') {
+          await until(
+            () => t.state.executions.run(reporter.id).status === 'waiting',
+          )
+          const preview = await t.c.review.previewRepair(ticket.id)
+          expect(preview).toMatchObject({
+            source: 'invocation',
+            result: { stepRunId: reporter.id },
+          })
+          expect(issue()?.proposal?.runId).toBeUndefined()
+          expect(prompts).toHaveLength(3)
+          expect(report()).toBe(reply.text)
+          if (scenario === 'stale') {
+            writeFileSync(
+              join(reporter.worktree, 'report.md'),
+              'Edited after preview',
+            )
+            await expect(
+              t.c.review.confirmRepair({ previewId: preview.id }),
+            ).rejects.toThrow()
+            expect(issue()?.proposal?.runId).toBeUndefined()
+            expect(t.current().runs).toHaveLength(2)
+            return
+          }
+          const repair = await t.c.review.confirmRepair({
+            previewId: preview.id,
+          })
+          expect(issue()?.proposal?.runId).toBe(repair.stepRunId)
+        }
+        if (scenario === 'unchanged') {
+          await until(() => !!issue()?.escalation)
+          expect(issue()?.status).not.toBe('done')
+          expect(issue()?.proposal?.runId).toBeDefined()
+          expect(report()).toBe(reply.text)
+          expect(prompts).toHaveLength(4)
+          const id = issue()?.escalation?.questionId
+          if (!id) throw Error('Missing escalation')
+          const { context } = await t.c.tickets.getQuestion(id)
+          await t.c.tickets.submitAnswer({
+            questions: [
+              {
+                questionId: id,
+                workId: context.workId,
+                revision: context.revision,
+              },
+            ],
+            content: 'Write the actual reset polarity in the report.',
+          })
+          finishDV.resolve()
+          await until(() => issue()?.status === 'done' || !!issue()?.escalation)
+          expect(issue()?.escalation).toBeNull()
+          expect(issue()?.status).toBe('done')
+          expect(
+            t.state.tickets
+              .all()[0]
+              ?.resolutions.map((r) => r.verification?.outcome),
+          ).toEqual(['failed', 'passed'])
+          expect(report()).toBe('Active low.')
+          return
+        }
+        await until(() => prompts.length >= 6 || !!issue()?.escalation)
+        const repairId = issue()?.proposal?.runId
+        if (!repairId) throw Error('Missing repair run')
+        const repair = t.state.executions.run(repairId)
+        expect(repair).toMatchObject({
+          stepId: recipient,
+          executionId: t.id,
+          workId: reporter.workId,
+          worktree: reporter.worktree,
+        })
+        expect(repair.workId).not.toBe(t.run.workId)
+        const repaired = await t.c.review.getResult({ stepRunId: repairId })
+        expect(await t.c.review.getChecks(repaired.ref)).toMatchObject([
+          { status: 'passed' },
+        ])
+        for (const index of [3, 4])
+          expect(prompt(index)).toMatchObject({
+            kind: 'ticket',
+            step: recipient,
+            work_id: reporter.workId,
+            assignment: { ticket_id: ticket.id, change },
+          })
+        expect(report()).toBe('Active low.')
+        expect(prompt(5)).toMatchObject({
+          kind: 'invocation',
+          work_id: reporter.workId,
+          assignment: {
+            step_run_id: reporter.id,
+            invocation_id: prompt(1).assignment.invocation_id,
+          },
+        })
+        const answer = t.state.tickets.get(ticket.id).questions[0]?.answer
+        expect(answer?.content).toBeTruthy()
+        expect(prompt(5).history[0].feedback.result).toMatchObject({
+          ticketId: ticket.id,
+          answer: answer?.content,
+        })
+        const resolution = () => t.c.tickets.getResolution(ticket.id)
+        expect(issue()?.status).toBe('resolved')
+        expect((await resolution())?.verification?.outcome).toBe('pending')
+        finishDV.resolve()
+        await t.settled()
+        expect((await resolution())?.verification?.outcome).toBe('passed')
+        expect(issue()?.status).toBe('done')
+        if (mode !== 'manual') await until(() => producerGates.length >= 2)
+        expect(producerGates).toEqual(
+          mode === 'manual' ? [] : [t.run.id, repairId],
+        )
+        const result = await t.c.review.getResult({ stepRunId: reporter.id })
+        expect(result.approval).toBeNull()
+        expect(result.canApprove).toBe(true)
+        expect(t.state.tools.invocations(reporter.id)).toHaveLength(1)
+        expect(t.current().runs).toHaveLength(3)
+        expect(prompts).toHaveLength(6)
+      } finally {
+        finishDV.resolve()
+        await t.close()
+      }
+    },
+    45000,
+  )
+
+for (const mode of [
+  'manual',
+  'auto',
+  'unattended',
+  'limit',
+  'edit',
+  'commit',
+  'explanation',
+  'stale',
+] as const)
+  linux(
+    `failed DV verification reopens the same ticket (${mode})`,
+    async () => {
+      const manual = mode === 'manual' || mode === 'stale'
+      const intervention = mode === 'commit' || mode === 'edit'
+      const gate = manual
+        ? 'manual'
+        : mode === 'limit' || intervention || mode === 'explanation'
+          ? 'unattended'
+          : mode
+      const recipient = 'chip.chip'
+      const requests: string[] = []
+      const proposal = JSON.stringify({
+        tool: 'propose_repair',
+        artifact: 'report',
+        recipient,
+        reason: 'Mismatch',
+        change: 'Fix polarity',
+      })
+      const write = (content: string) =>
+        `Q3_TOOL ${JSON.stringify({ tool: 'write', path: 'report.md', content })}`
+      const replies = [
+        reply.text,
+        'Q3_TOOL ' +
+          JSON.stringify({
+            tool: 'create_ticket',
+            recipient,
+            title: 'Mismatch',
+            content: 'Check polarity',
+            artifacts: ['report'],
+          }),
+        proposal,
+        write('First'),
+        'Fixed',
+        '{"errors":["wrong"]}',
+        mode === 'explanation' ? '{"content":"No change needed"}' : proposal,
+        write('Second'),
+        'Fixed',
+        ...(mode === 'auto'
+          ? ['{"errors":["still wrong"]}', proposal, write('Third'), 'Fixed']
+          : []),
+        '{"errors":[]}',
+      ]
+      const t = await start(
+        async ({ prompt }) => {
+          const request = JSON.parse(prompt)
+          if (
+            request.target?.kind === 'result' &&
+            request.delegation?.stepId === recipient
+          )
+            return {
+              ...reply,
+              text: JSON.stringify({
+                decision: requests.length === 1 ? 'approve' : 'ask_user',
+              }),
+            }
+          const text = replies[requests.length]
+          requests.push(prompt)
+          if (!text) throw Error('Unexpected model request')
+          return { ...reply, text }
+        },
+        step.replace('gate: manual', `gate: ${gate}`),
+        '',
+        dv.replace(
+          'kind: exists\n    artifact: summary',
+          'kind: json\n    artifact: summary\n    select: $.errors\n    measure: length\n    operator: eq\n    value: 0',
+        ),
+        mode === 'limit' || intervention
+          ? 'tickets:\n  max_repair_rounds: 1\n'
+          : '',
+        mode === 'commit',
+      )
+      try {
+        if (manual) {
+          await t.settled()
+          await t.c.review.approve(t.state.results.get(t.run.id).result.ref)
+        }
+        const thread = () => t.state.tickets.all()[0]
+        if (manual)
+          for (const round of [0, 1]) {
+            await until(() => {
+              const ticket = thread()?.ticket
+              return (
+                !!ticket?.escalation ||
+                (!!ticket?.proposal &&
+                  !ticket.proposal.runId &&
+                  ticket.repairRounds === round &&
+                  t.current().state.execution.status === 'waiting')
+              )
+            })
+            const ticket = thread()?.ticket
+            if (!ticket) throw Error('No ticket')
+            expect(ticket.escalation).toBeNull()
+            expect(requests).toHaveLength(round === 0 ? 3 : 7)
+            if (round === 1) {
+              expect(thread()?.resolutions[0]?.verification?.outcome).toBe(
+                'failed',
+              )
+              const prompt = JSON.parse(requests[6] ?? '{}')
+              expect(prompt.discussion.investigation.inputs).toMatchObject([
+                { content: 'First' },
+              ])
+              expect(prompt.failed_checks.length).toBeGreaterThan(0)
+            }
+            const preview = await t.c.review.previewRepair(ticket.id)
+            if (mode === 'stale' && round === 1) {
+              const source = t.state.executions.run(preview.result.stepRunId)
+              writeFileSync(join(source.worktree, 'report.md'), 'Changed again')
+              await expect(
+                t.c.review.confirmRepair({ previewId: preview.id }),
+              ).rejects.toThrow()
+              expect(thread()?.resolutions).toHaveLength(1)
+              return
+            }
+            const result = await t.c.review.confirmRepair({
+              previewId: preview.id,
+            })
+            expect(t.state.executions.run(result.stepRunId).workId).toBe(
+              ticket.context.workId,
+            )
+          }
+        await until(
+          () =>
+            thread()?.ticket.status === 'done' || !!thread()?.ticket.escalation,
+        )
+        expect(t.state.tickets.all()).toHaveLength(1)
+        if (mode === 'explanation') {
+          expect(thread()?.ticket.escalation?.reason).toContain(
+            'no further repair',
+          )
+          expect(thread()?.ticket.needsUserReply).toBe(true)
+          return
+        }
+        if (mode === 'auto') {
+          const retry = JSON.parse(requests[10] ?? '{}')
+          expect(retry.discussion.investigation.inputs).toMatchObject([
+            { content: 'Second' },
+          ])
+          expect(retry.assignment.step_run_id).toBe(
+            thread()?.resolutions[1]?.verification?.context.stepRunId,
+          )
+        }
+        if (mode === 'limit' || intervention) {
+          expect(thread()?.ticket).toMatchObject({
+            repairRounds: 1,
+            needsUserReply: true,
+          })
+          expect(thread()?.ticket.escalation?.reason).toContain('Repair limit')
+          expect(requests).toHaveLength(6)
+          const escalation = thread()?.ticket.escalation
+          if (!escalation) throw Error('Missing escalation')
+          expect(escalation.actions).toEqual(['extend', 'verify'])
+          const question = await t.c.tickets.getQuestion(escalation.questionId)
+          const { workId, revision, stepRunId } = question.context
+          const checkout = t.state.executions.run(stepRunId).worktree
+          const commit =
+            mode === 'commit'
+              ? t.git('-C', checkout, 'rev-parse', 'HEAD^').toString().trim()
+              : undefined
+          const request: SubmitAnswerRequest = {
+            questions: [{ questionId: question.id, workId, revision }],
+            content: 'Recheck polarity',
+            intervention: intervention
+              ? { kind: 'verify', ...(commit ? { commit } : {}) }
+              : { kind: 'extend', attempts: 1 },
+          }
+          if (intervention) {
+            await expect(t.c.tickets.submitAnswer(request)).rejects.toThrow()
+            expect(thread()?.ticket.escalation?.questionId).toBe(question.id)
+            const path = join(
+              t.state.executions.run(stepRunId).worktree,
+              'report.md',
+            )
+            expect(readFileSync(path, 'utf8')).toBe('First')
+            if (commit) {
+              // Revert only the two generated fixture files before switching.
+              t.git('-C', checkout, 'restore', 'report.md')
+              unlinkSync(join(checkout, 'summary.md'))
+            } else writeFileSync(path, 'Manually fixed')
+            replies.splice(6, 3)
+          }
+          const answer = await t.c.tickets.submitAnswer(request)
+          expect(answer.intervention).toEqual(request.intervention)
+          await expect(t.c.tickets.submitAnswer(request)).rejects.toThrow()
+          await until(
+            () =>
+              thread()?.ticket.status === 'done' ||
+              !!thread()?.ticket.escalation,
+          )
+          if (intervention) {
+            if (commit) {
+              expect(
+                t.git('-C', checkout, 'rev-parse', 'HEAD').toString().trim(),
+              ).toBe(commit)
+              expect(readFileSync(join(checkout, 'report.md'), 'utf8')).toBe(
+                'Earlier reviewed version',
+              )
+            }
+            expect(requests).toHaveLength(7)
+            expect(JSON.parse(requests[6] ?? '{}').kind).toBe('invocation')
+          } else
+            expect(JSON.parse(requests[6] ?? '{}').user_guidance).toMatchObject(
+              [{ content: 'Recheck polarity' }],
+            )
+        }
+        expect(thread()?.ticket).toMatchObject({
+          status: 'done',
+          repairRounds: mode === 'auto' ? 3 : 2,
+        })
+        expect(
+          thread()?.resolutions.map((r) => r.verification?.outcome),
+        ).toEqual(
+          mode === 'auto'
+            ? ['failed', 'failed', 'passed']
+            : ['failed', 'passed'],
+        )
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )

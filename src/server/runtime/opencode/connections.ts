@@ -1,0 +1,393 @@
+import { fork } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import type { RequestOptions } from '../../../api/common'
+import { ApiError } from '../../../api/error'
+import type {
+  ConnectionApi,
+  ConnectionConfig,
+  ConnectionInfo,
+  SettingsApi,
+} from '../../../api/settings'
+import {
+  connectionKey,
+  connectionProblem,
+  embeddedHosts,
+  environmentKey,
+  hasAccountStore,
+  integrationId,
+} from './hosts'
+import { subscriptionSessions } from './subscription-worker'
+
+type Accounts = Pick<
+  ConnectionApi,
+  'list' | 'listModels' | 'authenticate' | 'reconnect' | 'cancelAuthentication'
+> & { close(): Promise<void> }
+type Query = { id: string; config: ConnectionConfig; key?: string }
+type Snapshot = { stored: boolean; models: string[] }
+
+function unavailable() {
+  return new ApiError('UNAVAILABLE', 'Connection storage is unavailable.')
+}
+
+// SDK migrations can import global auth.json. Isolate the entire runtime before
+// importing the SDK, including its environment, config search and working directory.
+function start(home: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'q3-accounts-'))
+  function launch() {
+    return fork(compiled ? '--internal-accounts' : import.meta.path, [], {
+      cwd: dir,
+      execArgv: compiled ? [] : ['--no-install'],
+      silent: true,
+      env: {
+        Q3_ACCOUNTS_HOME: resolve(home),
+        HOME: dir,
+        USERPROFILE: dir,
+        APPDATA: dir,
+        LOCALAPPDATA: dir,
+        TEMP: dir,
+        TMP: dir,
+        SystemRoot: process.env.SystemRoot,
+        TMPDIR: dir,
+        PATH: '/usr/bin:/bin',
+        XDG_CONFIG_HOME: join(dir, 'config'),
+        XDG_DATA_HOME: join(dir, 'data'),
+        XDG_CACHE_HOME: join(dir, 'cache'),
+        XDG_STATE_HOME: join(dir, 'state'),
+      },
+    })
+  }
+  const cleanup = () => rmSync(dir, { recursive: true, force: true })
+  let child: ReturnType<typeof launch>
+  try {
+    child = launch()
+  } catch {
+    cleanup()
+    throw unavailable()
+  }
+  child.stdout?.resume()
+  child.stderr?.resume()
+  const exited = new Promise<void>((done) =>
+    child.once('close', () => {
+      cleanup()
+      done()
+    }),
+  )
+  child.on('error', () => child.kill())
+  // Only one operation at a time so replacement and discovery cannot interleave.
+  let queue = Promise.resolve()
+  return {
+    run(query: Query) {
+      const request = queue.then(
+        () =>
+          new Promise<Snapshot>((accept, reject) => {
+            if (!child.connected) return reject(unavailable())
+            const timer = setTimeout(() => {
+              child.kill()
+              finish(null)
+            }, 60000)
+            function finish(value: Snapshot | null) {
+              clearTimeout(timer)
+              child.off('message', finish)
+              child.off('close', failed)
+              if (value) accept(value)
+              else reject(unavailable())
+            }
+            function failed() {
+              finish(null)
+            }
+            child.once('message', finish)
+            child.once('close', failed)
+            child.send(query, (err) => {
+              if (err) failed()
+            })
+          }),
+      )
+      queue = request.then(
+        () => {},
+        () => {},
+      )
+      return request
+    },
+    async close() {
+      await queue
+      if (child.connected) child.disconnect()
+      await exited
+    },
+  }
+}
+
+const compiled = Bun.main.includes('$bunfs') || Bun.main.includes('~BUN')
+if (
+  !compiled &&
+  import.meta.main &&
+  process.send &&
+  process.env.Q3_ACCOUNTS_HOME
+)
+  runAccountWorker()
+export function runAccountWorker() {
+  if (!process.send || !process.env.Q3_ACCOUNTS_HOME)
+    throw Error('Missing private worker environment.')
+  const hosts = embeddedHosts(process.env.Q3_ACCOUNTS_HOME, {
+    models: { fetch: false, snapshot: true },
+    config: { project: false, claude: false },
+    fetch: async () => new Response(null, { status: 403 }),
+    log: { emit: () => {} },
+  })
+  process.on('message', ({ id, config, key }: Query) => {
+    void hosts
+      .use(id, config, async (host) => {
+        const integrationID = integrationId(config)
+        const entries = async () =>
+          (await host.credential.list()).filter(
+            (c) => c.integrationID === integrationID && c.value.type === 'key',
+          )
+        if (key) {
+          const previous = await entries()
+          const added = await host.credential.create({
+            integrationID,
+            value: { type: 'key', key },
+            activate: true,
+          })
+          if (!added.active) throw unavailable()
+          for (const old of previous)
+            await host.credential.remove({ credentialID: old.id })
+        }
+        const stored = (await entries()).some((c) => c.active)
+        if (!stored || config.provider === 'openai-compatible')
+          return { stored, models: [] }
+        // Catalog and provider plugins register asynchronously after create().
+        for (let i = 0; i < 100; i++) {
+          const models = (await host.model.list()).data
+            .filter(
+              (m) =>
+                m.enabled &&
+                m.providerID === integrationID &&
+                (!m.type || m.type === 'chat'),
+            )
+            .map((m) => m.id)
+          if (models.length) return { stored, models }
+          await Bun.sleep(100)
+        }
+        return { stored, models: [] }
+      })
+      .then(
+        (result) => process.send?.(result),
+        () => process.send?.(null),
+      )
+  })
+  process.on('disconnect', async () => {
+    await hosts.close()
+    process.exit(0)
+  })
+}
+
+export function connections(
+  home: string,
+  settings: SettingsApi,
+  idleMs = 60000,
+  settled?: (info: ConnectionInfo) => void,
+): Accounts {
+  // A polling client must receive the completed login once before a new probe starts.
+  const delivered = new WeakSet<ConnectionInfo>()
+  const subscriptions = subscriptionSessions(home, (info) => {
+    if (!settled || closed) return
+    // A saved connection can be removed or replaced while the browser is open.
+    void get(info.id).then(
+      (current) => {
+        if (
+          !closed &&
+          current.info.provider === info.provider &&
+          current.info.status === info.status &&
+          subscriptions.state(info)?.info === info
+        )
+          settled(info)
+      },
+      () => {
+        /* Removed or no longer readable. */
+      },
+    )
+  })
+  let runtime: ReturnType<typeof start> | undefined
+  let closed = false
+  let idle: ReturnType<typeof setTimeout> | undefined
+  let stopping = Promise.resolve()
+  let requests = 0
+  function retire() {
+    clearTimeout(idle)
+    if (runtime) {
+      stopping = runtime.close()
+      runtime = undefined
+    }
+    return stopping
+  }
+  async function query(input: Query) {
+    clearTimeout(idle)
+    requests++
+    try {
+      await stopping
+      check()
+      runtime ??= start(home)
+      return await runtime.run(input)
+    } finally {
+      if (--requests === 0 && !closed) {
+        idle = setTimeout(retire, idleMs)
+        idle.unref()
+      }
+    }
+  }
+  const known = new Map<string, ConnectionInfo>()
+  function check() {
+    if (closed) throw unavailable()
+  }
+  async function saved(options?: RequestOptions) {
+    check()
+    const view = await settings.get('user', options)
+    if (view.layer !== 'user') throw unavailable()
+    return view.connections
+  }
+  function describe(id: string, config: ConnectionConfig): ConnectionInfo {
+    const provider = config.provider
+    const method =
+      provider === 'chatgpt'
+        ? 'chatgpt'
+        : provider === 'claude-agent'
+          ? 'claude'
+          : 'api_key'
+    const info: ConnectionInfo = {
+      id,
+      provider,
+      method,
+      status: 'unauthenticated',
+    }
+    const reason = connectionProblem(config)
+    if (reason) return { ...info, status: 'unavailable', reason }
+    if ('credential_env' in config && config.credential_env)
+      return environmentKey(config)
+        ? {
+            ...info,
+            status: 'connected',
+            reason:
+              'Environment credential available. Provider access has not been verified.',
+          }
+        : {
+            ...info,
+            status: 'reconnect_required',
+            reason:
+              'Set the configured credential environment variable and reconnect.',
+          }
+    if (method !== 'api_key') return subscriptions.state(info)?.info ?? info
+    const cached = known.get(connectionKey(id, config))
+    return cached?.provider === provider ? { ...cached } : info
+  }
+  async function get(id: string, options?: RequestOptions) {
+    const configs = await saved(options)
+    const config = Object.hasOwn(configs, id) ? configs[id] : undefined
+    if (!config) throw new ApiError('NOT_FOUND', 'Connection not found.')
+    return { id, config, info: describe(id, config) }
+  }
+  async function inspect(
+    { id, config, info }: Awaited<ReturnType<typeof get>>,
+    key?: string,
+  ) {
+    const models = new Set(Object.keys(config.models ?? {}))
+    if (info.method !== 'api_key') {
+      for (const model of subscriptions.state(info)?.models ?? [])
+        models.add(model)
+    } else if (
+      info.status !== 'unavailable' &&
+      !('credential_env' in config && config.credential_env)
+    ) {
+      check()
+      const result = await query({ id, config, key })
+      // Settings can change while the SDK stores a key or discovers models.
+      const current = await get(id)
+      if (
+        connectionKey(id, current.config) !== connectionKey(id, config) ||
+        current.info.status === 'unavailable'
+      )
+        throw new ApiError(
+          'CONFLICT',
+          'Connection changed. Refresh and try again.',
+        )
+      for (const model of result.models) models.add(model)
+      if (result.stored) {
+        info.status = 'connected'
+        info.reason =
+          'API key stored in the SDK. Provider access has not been verified.'
+      } else {
+        info.status = 'unauthenticated'
+        info.reason = 'Enter an API key.'
+      }
+      known.set(connectionKey(id, config), { ...info })
+    }
+    return { info, models: Array.from(models, (m) => `${id}/${m}`) }
+  }
+  return {
+    async list(options) {
+      const configs = await saved(options)
+      return Object.entries(configs).map(([id, config]) => describe(id, config))
+    },
+    async listModels(id, options) {
+      const target = await get(id, options)
+      // Static gateway catalogs need no host. Check an existing store on first
+      // access so reopening Settings does not ask for a saved key again.
+      if (
+        target.config.provider === 'openai-compatible' &&
+        (target.info.status !== 'unauthenticated' ||
+          !hasAccountStore(home, id, target.config))
+      )
+        return Object.keys(target.config.models ?? {}).map(
+          (model) => `${id}/${model}`,
+        )
+      return (await inspect(target)).models
+    },
+    async authenticate(request) {
+      const target = await get(request.connectionId)
+      if (target.info.method !== request.method)
+        throw new ApiError('VALIDATION_ERROR', 'Wrong authentication method.')
+      if (target.info.status === 'unavailable') return target.info
+      if (request.method !== 'api_key')
+        return subscriptions.begin(target.info, true)
+      if ('credential_env' in target.config && target.config.credential_env)
+        throw new ApiError(
+          'VALIDATION_ERROR',
+          'This connection uses an environment credential.',
+        )
+      if (
+        typeof request.apiKey !== 'string' ||
+        !request.apiKey.trim() ||
+        /[\r\n]/.test(request.apiKey)
+      )
+        throw new ApiError('VALIDATION_ERROR', 'API key required.')
+      return (await inspect(target, request.apiKey.trim())).info
+    },
+    async reconnect(id) {
+      const target = await get(id)
+      if (target.info.status === 'unavailable') return target.info
+      if (target.info.method !== 'api_key') {
+        const session = subscriptions.state(target.info)
+        if (
+          session &&
+          (session.info.status === 'connecting' || !delivered.has(session.info))
+        ) {
+          if (session.info.status !== 'connecting') delivered.add(session.info)
+          return session.prompt
+            ? { ...session.info, signIn: session.prompt }
+            : session.info
+        }
+        return subscriptions.begin(target.info, false)
+      }
+      return (await inspect(target)).info
+    },
+    async cancelAuthentication(id) {
+      await get(id)
+      await subscriptions.cancel(id)
+    },
+    async close() {
+      closed = true
+      await Promise.all([subscriptions.close(), retire()])
+    },
+  }
+}

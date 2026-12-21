@@ -1,0 +1,690 @@
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
+import { useRouter } from 'tcn-router/navigation'
+import { Badge } from '@tui/components/ui/badge'
+import { Button } from '@tui/components/ui/button'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogFooter,
+  DialogTitle,
+} from '@tui/components/ui/dialog'
+import {
+  ScrollArea,
+  type ScrollAreaHandle,
+} from '@tui/components/ui/scroll-area'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+} from '@tui/components/ui/select'
+import { Separator } from '@tui/components/ui/separator'
+import { Switch } from '@tui/components/ui/switch'
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@tui/components/ui/tabs'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@tui/components/ui/tooltip'
+import { useProject } from '@tui/features/project/lib/client'
+import { ToolLog } from '@tui/features/tools/components/tool-log'
+import { useOverlayFocus } from '@tui/hooks/use-focus-info'
+import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
+import { useTheme } from '@tui/lib/ui/theme/use-theme'
+import { useBoxSize } from '@tui/lib/ui/use-box-size'
+import { useFeedback } from '../hooks/use-feedback'
+import type { InspectTarget } from '../hooks/use-flow-tree'
+import { useOutputReview } from '../hooks/use-output-review'
+import { useStepInspect } from '../hooks/use-step-inspect'
+import { executionFocus } from '../lib/focus-info'
+import { stepStatus } from '../lib/step-status'
+import type { TreeData, TreeStep } from '../utils/flow-tree'
+import { FeedbackDialog } from './feedback-dialog'
+import { OutputView } from './output-view'
+import { StepOverview } from './step-overview'
+
+export function StepInspect({
+  item,
+  data,
+  inspectRef,
+  inspectTarget,
+}: {
+  inspectTarget?: InspectTarget
+  item: TreeStep
+  data: TreeData
+  inspectRef: RefObject<ScrollAreaHandle | null>
+}) {
+  const { step, stage, run } = item
+  const { flow, runs } = data
+  const theme = useTheme()
+  const [tab, setTab] = useState(inspectTarget ? 'Log' : 'Overview')
+  const [historyId, setHistoryId] = useState(inspectTarget?.runId)
+  const history = runs.filter(
+    (r) => r.stepId === step.id && r.executionId === run?.executionId,
+  )
+  const displayed =
+    tab === 'Log' ? (history.find((r) => r.id === historyId) ?? run) : run
+  const historical = displayed?.id !== run?.id
+  const { status, freshness } = historical && displayed ? displayed : item
+  const reason = historical ? undefined : item.reason
+
+  const [open, setOpen] = useState(false)
+  useOverlayFocus(
+    open ? (tab === 'Log' ? executionFocus.call : executionFocus.output) : null,
+  )
+  const state = stepStatus[status]
+  const tabs = ['Overview', 'Outputs', 'Log']
+  const {
+    error,
+    content,
+    tasks,
+    loadingTasks,
+    checks,
+    groups,
+    group,
+    file,
+    choose,
+    result,
+    setResult,
+  } = useStepInspect(run, tab, step, flow, data.artifactVersion, displayed?.id)
+  const router = useRouter()
+  function openTicket(id: string) {
+    router.push(`/group-chat?ticket=${encodeURIComponent(id)}`)
+  }
+  const size = useBoxSize()
+  const client = useProject()
+  const observer = client.info.access === 'read_only'
+  const review = useOutputReview(result, setResult, group, file?.key, choose)
+  const remaining = result?.review.remaining ?? 0
+  const counts = new Map(
+    result?.review.byArtifact.map((a) => [a.artifactId, a.remaining]),
+  )
+  const [call, setCall] = useState(inspectTarget?.callId)
+  const [bulk, setBulk] = useState(false)
+  const { draft, created, log, setLog, feedback, close, createdTicket } =
+    useFeedback(
+      displayed,
+      tab,
+      group,
+      file,
+      review.viewer,
+      inspectTarget?.invocationId,
+      call,
+    )
+  useOverlayFocus(
+    bulk ? executionFocus.bulk : draft ? executionFocus.feedback : null,
+  )
+  const scrollTo = useCallback(
+    (top: number) => inspectRef.current?.scrollTo(top),
+    [inspectRef],
+  )
+  const reasonGate = result?.blockingTickets.length
+    ? 'Unresolved blocking tickets'
+    : remaining
+      ? 'Review pending items first'
+      : 'Required checks or gate conditions are pending'
+  const canReview = !!file && remaining > 0
+  const compact = size.width < 58
+  // Leave room for the table header, one full row and horizontal scrollbar.
+  const shortTable = group?.kind === 'table' && size.height < 14
+  const focusContent = useCallback(
+    (reset = false) => {
+      inspectRef.current?.focus()
+      if (reset) inspectRef.current?.scrollTo(0)
+    },
+    [inspectRef],
+  )
+  const openingOutput = useRef(false)
+  useLayoutEffect(() => {
+    if (tab === 'Log' && (log || inspectTarget)) focusContent()
+    if (tab === 'Outputs' && openingOutput.current) {
+      openingOutput.current = false
+      focusContent()
+    }
+  }, [tab, focusContent, log, inspectTarget])
+  const calls = tasks.find((task) => task.id === log)?.toolCallIds ?? []
+  const [callState, setCallState] = useState<{ id: string; status: string }>()
+  useEffect(() => {
+    if (!call || tab !== 'Log' || !tasks.length) return
+    let active = true
+    void client.tools
+      .getCall(call)
+      .then(({ id, status }) => {
+        if (active) setCallState({ id, status })
+      })
+      .catch(() => {
+        if (active) setCallState(undefined)
+      })
+    return () => {
+      active = false
+    }
+  }, [client, call, tab, tasks])
+  const callStatus =
+    callState && callState.id === call ? callState.status : undefined
+  const mark = Object.values(stepStatus).find(
+    (s) => s.label.toLowerCase() === callStatus,
+  )
+  return (
+    <box
+      id="step-inspect"
+      ref={size.ref}
+      onSizeChange={size.onSizeChange}
+      height="100%"
+      gap={0}
+      overflow="hidden"
+    >
+      <box height={2} flexShrink={0} marginBottom={shortTable ? 0 : 1}>
+        <box flexDirection="row" height={1} gap={1}>
+          <text flexShrink={0} maxWidth="100%" wrapMode="none" truncate>
+            <strong>{`${stage} / ${step.displayName}`}</strong>
+          </text>
+          <text
+            minWidth={0}
+            flexShrink={1}
+            fg={theme.mutedForeground}
+            wrapMode="none"
+            truncate
+          >{`(${step.path})`}</text>
+        </box>
+        <box flexDirection="row" height={1}>
+          <text
+            flexShrink={0}
+            fg={state.color}
+          >{`${state.icon} ${state.label}`}</text>
+          <text
+            minWidth={0}
+            flexGrow={1}
+            flexShrink={1}
+            wrapMode="none"
+            truncate
+          >
+            {[
+              displayed && freshness,
+              reason,
+              displayed?.id,
+              displayed?.worktree,
+              displayed?.revision,
+            ]
+              .filter(Boolean)
+              .map((value) => ` · ${value}`)
+              .join('')}
+          </text>
+          {!historical &&
+            result &&
+            result.gate === 'manual' &&
+            !result.approval &&
+            !result.repairStarted &&
+            !observer && (
+              <box marginLeft={1} flexShrink={0} width={14}>
+                {result.canApprove ? (
+                  <Button
+                    disabled={review.busy}
+                    onPress={() => void review.approve('step')}
+                  >
+                    Approve Step
+                  </Button>
+                ) : (
+                  <Tooltip>
+                    <TooltipTrigger label="Approve Step">
+                      <text fg={theme.mutedForeground} selectable={false}>
+                        Approve Step
+                      </text>
+                    </TooltipTrigger>
+                    <TooltipContent width="auto">{reasonGate}</TooltipContent>
+                  </Tooltip>
+                )}
+              </box>
+            )}
+          {!historical && result?.approval && (
+            <text marginLeft={1} flexShrink={0} fg={stepStatus.completed.color}>
+              Approved
+            </text>
+          )}
+        </box>
+      </box>
+      <box flexGrow={1} minHeight={0}>
+        <Tabs value={tab} onValueChange={setTab}>
+          <box height="100%">
+            <box id="inspect-tabs" height={2} flexShrink={0}>
+              <ScrollArea
+                label="Step tabs"
+                orientation="horizontal"
+                focusable={false}
+                height={1}
+              >
+                <TabsList>
+                  {tabs.map((id) => (
+                    <TabsTrigger key={id} value={id}>
+                      {id === 'Outputs' && remaining ? (
+                        <box height={1} flexDirection="row" gap={1}>
+                          <text
+                            selectable={false}
+                            fg={
+                              tab === id
+                                ? theme.primaryForeground
+                                : theme.foreground
+                            }
+                          >
+                            Outputs
+                          </text>
+                          <Badge variant="secondary">{String(remaining)}</Badge>
+                        </box>
+                      ) : (
+                        id
+                      )}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </ScrollArea>
+              <Separator />
+            </box>
+            {tabs.map((id) => (
+              <TabsContent key={id} value={id}>
+                <box height="100%" gap={id === 'Log' && log ? 1 : 0}>
+                  {id === 'Outputs' && file && (
+                    <box
+                      flexDirection="row"
+                      flexShrink={0}
+                      height={1}
+                      marginBottom={1}
+                      gap={compact ? 0 : 1}
+                    >
+                      <box flexGrow={1} flexBasis={0} minWidth={0}>
+                        <Select
+                          open={open}
+                          onOpenChange={setOpen}
+                          value={file.key}
+                          onValueChange={(key) => {
+                            review.clear()
+                            choose(key)
+                          }}
+                        >
+                          <SelectTrigger label="Output" focusRing={false}>
+                            <text
+                              selectable={false}
+                              minWidth={0}
+                              flexShrink={1}
+                              wrapMode="none"
+                              truncate
+                            >
+                              {file.path}
+                            </text>
+                            <text selectable={false} flexShrink={0}>
+                              {compact
+                                ? cod.chevron_down
+                                : ` ${cod.chevron_down}`}
+                            </text>
+                          </SelectTrigger>
+                          <SelectContent>
+                            {groups.map((group) => (
+                              <SelectGroup key={group.ref.artifactId}>
+                                {groups.length > 1 && (
+                                  <box height={1} flexDirection="row" gap={1}>
+                                    <SelectLabel>{group.label}</SelectLabel>
+                                    {!!counts.get(group.ref.artifactId) && (
+                                      <Badge variant="secondary">
+                                        {String(
+                                          counts.get(group.ref.artifactId),
+                                        )}
+                                      </Badge>
+                                    )}
+                                  </box>
+                                )}
+                                {group.files.map((entry) => (
+                                  <SelectItem key={entry.key} value={entry.key}>
+                                    {entry.path}
+                                  </SelectItem>
+                                ))}
+                              </SelectGroup>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </box>
+                      {!!result?.review.total && (
+                        <box
+                          flexDirection="row"
+                          flexShrink={0}
+                          height={1}
+                          gap={1}
+                        >
+                          <Switch
+                            label={compact ? 'Pending' : 'Pending only'}
+                            focusRing={false}
+                            disabled={!remaining}
+                            checked={review.viewer.pendingOnly}
+                            onCheckedChange={(v) => {
+                              review.filter(v)
+                              if (
+                                v &&
+                                (!review.current || review.current.confirmedAt)
+                              ) {
+                                review.jump(1, true)
+                                scrollTo(0)
+                              }
+                            }}
+                          />
+                          <Button
+                            variant="secondary"
+                            icon={cod.chevron_left}
+                            label="Previous item"
+                            onPress={() => review.jump(-1)}
+                          />
+                          <Badge variant="secondary">{`${review.position || '\u2013'}/${review.total}`}</Badge>
+                          <Button
+                            variant="secondary"
+                            icon={cod.chevron_right}
+                            label="Next item"
+                            onPress={() => review.jump(1)}
+                          />
+                        </box>
+                      )}
+                    </box>
+                  )}
+                  {id === 'Log' && log ? (
+                    <>
+                      <box flexDirection="row" gap={1} flexWrap="wrap">
+                        <Button
+                          variant="secondary"
+                          icon={cod.arrow_left}
+                          focusRing={false}
+                          onPress={() => {
+                            setLog(undefined)
+                            setCall(undefined)
+                          }}
+                        >
+                          Back
+                        </Button>
+                        {calls.length > 1 && call && (
+                          <Select
+                            open={open}
+                            onOpenChange={setOpen}
+                            value={call}
+                            onValueChange={setCall}
+                          >
+                            <SelectTrigger
+                              label="Call"
+                              focusRing={false}
+                            >{`Call ${calls.indexOf(call) + 1} ${cod.chevron_down}`}</SelectTrigger>
+                            <SelectContent>
+                              {calls.map((id, index) => (
+                                <SelectItem
+                                  key={id}
+                                  value={id}
+                                >{`Call ${index + 1}`}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                        {callStatus && (
+                          <text
+                            selectable={false}
+                            fg={mark?.color ?? theme.mutedForeground}
+                          >
+                            {`${mark?.icon ?? cod.circle} ${mark?.label ?? callStatus}`}
+                          </text>
+                        )}
+                      </box>
+                      {call ? (
+                        <ToolLog
+                          key={call}
+                          callId={call}
+                          scrollRef={inspectRef}
+                        />
+                      ) : (
+                        <text>No tool calls for this invocation.</text>
+                      )}
+                    </>
+                  ) : id === 'Outputs' && group && file && run ? (
+                    <OutputView
+                      key={JSON.stringify([
+                        run.id,
+                        run.workId,
+                        run.revision,
+                        group.ref.revision,
+                        group.view,
+                        file.key,
+                      ])}
+                      inspectRef={inspectRef}
+                      width={size.width}
+                      group={group}
+                      review={review.viewer}
+                      scrollTo={scrollTo}
+                      file={file}
+                      stepRunId={run.id}
+                      focusContent={focusContent}
+                    />
+                  ) : (
+                    <ScrollArea
+                      key={id}
+                      ref={inspectRef}
+                      label={id}
+                      flexGrow={1}
+                      focusRing={false}
+                    >
+                      {error && <text fg={theme.destructive}>{error}</text>}
+                      {id === 'Overview' ? (
+                        <StepOverview
+                          key={run?.id}
+                          item={item}
+                          flow={flow}
+                          tasks={tasks}
+                          onOpenTicket={openTicket}
+                          checks={checks}
+                          outputs={groups}
+                          onOpenOutput={(key) => {
+                            openingOutput.current = true
+                            review.clear()
+                            choose(key)
+                            setTab('Outputs')
+                          }}
+                        />
+                      ) : id === 'Log' ? (
+                        <box gap={size.height < 14 ? 0 : 1}>
+                          <text>
+                            <strong>Run history</strong>
+                          </text>
+                          {history.length ? (
+                            <box alignItems="flex-start">
+                              {history.map((r) => (
+                                <Button
+                                  key={r.id}
+                                  label={`Run history / ${r.id}`}
+                                  focusRing={false}
+                                  variant={
+                                    r.id === displayed?.id
+                                      ? 'secondary'
+                                      : 'ghost'
+                                  }
+                                  onPress={() => {
+                                    setHistoryId(r.id)
+                                    setLog(undefined)
+                                    setCall(undefined)
+                                  }}
+                                >{`${r.id === displayed?.id ? '› ' : '  '}${r.id} · ${r.status} · ${r.worktree} · ${r.revision}`}</Button>
+                              ))}
+                            </box>
+                          ) : (
+                            <text>No runs yet.</text>
+                          )}
+                          <text>
+                            <strong>Task invocations</strong>
+                          </text>
+                          {loadingTasks ? (
+                            <text>Loading…</text>
+                          ) : tasks.length ? (
+                            tasks.map(({ waitingQuestion, ...t }) => (
+                              <box
+                                key={t.id}
+                                flexShrink={0}
+                                alignItems="flex-start"
+                              >
+                                <Button
+                                  label={t.taskId}
+                                  focusRing={false}
+                                  variant="ghost"
+                                  onPress={() => {
+                                    setLog(t.id)
+                                    setCall(t.toolCallIds.at(-1))
+                                  }}
+                                >{`${t.taskId} - ${t.status}`}</Button>
+                                {waitingQuestion && (
+                                  <Button
+                                    variant="link"
+                                    paddingX={0}
+                                    focusRing={false}
+                                    onPress={() =>
+                                      openTicket(waitingQuestion.ticketId)
+                                    }
+                                  >
+                                    Waiting for answer
+                                  </Button>
+                                )}
+                              </box>
+                            ))
+                          ) : (
+                            <text>No invocations.</text>
+                          )}
+                        </box>
+                      ) : (
+                        <text>
+                          {!run
+                            ? 'No run selected.'
+                            : content || (!error ? 'Loading…' : '')}
+                        </text>
+                      )}
+                    </ScrollArea>
+                  )}
+                </box>
+              </TabsContent>
+            ))}
+          </box>
+        </Tabs>
+      </box>
+      {run && (
+        <box flexShrink={0}>
+          <Separator />
+          {review.error && (
+            <box flexDirection="row">
+              <text fg={theme.destructive} flexShrink={1}>
+                {review.error}
+              </text>
+              <Button onPress={() => void review.approve('reload')}>
+                Reload
+              </Button>
+            </box>
+          )}
+          <box flexDirection="row" flexWrap="wrap" gap={1}>
+            {observer ? (
+              <text fg={theme.mutedForeground}>Read only</text>
+            ) : (
+              <>
+                <Button
+                  focusRing={false}
+                  variant="secondary"
+                  paddingX={compact ? 0 : 1}
+                  onPress={() => feedback('discuss')}
+                >
+                  Discuss
+                </Button>
+                <Button
+                  focusRing={false}
+                  variant="secondary"
+                  paddingX={compact ? 0 : 1}
+                  onPress={() => feedback('request_changes')}
+                >
+                  Request Changes
+                </Button>
+              </>
+            )}
+            {[
+              ...new Set([
+                ...(created ? [created] : []),
+                ...(review.current?.tickets ?? []),
+              ]),
+            ].map((id) => (
+              <Button
+                key={id}
+                variant="link"
+                focusRing={false}
+                paddingX={0}
+                onPress={() => openTicket(id)}
+              >
+                {compact ? id.replace(/^ticket-/, '#') : id}
+              </Button>
+            ))}
+            {!observer && (
+              <>
+                <box flexGrow={1} />
+                {review.current && !review.current.confirmedAt && (
+                  <Button
+                    focusRing={false}
+                    paddingX={compact ? 0 : 1}
+                    disabled={review.busy || !!review.error}
+                    onPress={() => void review.approve('item')}
+                  >
+                    Approve
+                  </Button>
+                )}
+                {canReview && (
+                  <Button
+                    variant="secondary"
+                    focusRing={false}
+                    paddingX={compact ? 0 : 1}
+                    disabled={review.busy || !!review.error}
+                    onPress={() => setBulk(true)}
+                  >
+                    Approve All
+                  </Button>
+                )}
+              </>
+            )}
+          </box>
+        </box>
+      )}
+      {draft && (
+        <FeedbackDialog
+          binary={!!file?.binary}
+          draft={draft}
+          itemLabel={review.current?.label}
+          name={step.displayName}
+          onClose={close}
+          onCreated={createdTicket}
+        />
+      )}
+      {bulk && (
+        <Dialog open onOpenChange={setBulk}>
+          <DialogContent width={48} gap={1} paddingY={1}>
+            <DialogTitle>Approve All</DialogTitle>
+            <text>{`Approve all ${remaining} pending items across every artifact of ${step.displayName} at ${result?.ref.revision}? Step approval stays separate.`}</text>
+            <DialogFooter>
+              <DialogClose>Cancel</DialogClose>
+              <Button
+                onPress={() => {
+                  setBulk(false)
+                  void review.approve('all')
+                }}
+              >
+                Approve items
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </box>
+  )
+}

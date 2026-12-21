@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Q3 Studio FLOW.md frontmatter",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "version",
+    "description",
+    "stages"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "display_name": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "description": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "stages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/stageEntry"
+      }
+    },
+    "sources": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/artifactSource"
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stringList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "stageEntry": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "propertyNames": {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/stageOptions"
+          }
+        }
+      ]
+    },
+    "stageOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "as": {
+          "$ref": "#/$defs/instanceId"
+        },
+        "with": {
+          "type": "object"
+        },
+        "drop": {
+          "items": {
+            "$ref": "#/$defs/instanceId"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/instanceId"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/stepOverride"
+          }
+        }
+      }
+    },
+    "stepOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "with": {
+          "type": "object"
+        },
+        "gate": {
+          "enum": [
+            "manual",
+            "auto",
+            "unattended"
+          ]
+        },
+        "run_after": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stepReference"
+          }
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[^/]+/[\\s\\S]+",
+          "description": "A configured provider or gateway ID followed by a slash and the model ID."
+        }
+      }
+    },
+    "artifactSource": {
+      "type": "object",
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "$ref": "#/$defs/stringList",
+          "minItems": 1
+        },
+        "excludes": {
+          "$ref": "#/$defs/stringList",
+          "default": []
+        },
+        "writable": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "instanceId": {
+      "type": "string",
+      "pattern": "^[^.]+$"
+    },
+    "stepReference": {
+      "type": "string",
+      "pattern": "^[^.]+(?:\\.[^.]+)?$"
+    }
+  }
+}

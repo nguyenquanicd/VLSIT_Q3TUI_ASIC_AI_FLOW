@@ -1,0 +1,49 @@
+import type { StepRun, TaskInvocation } from '../../../api/execution'
+import type { ModelOptions } from '../../../api/settings'
+import type { Money, UsageCall } from '../../../api/usage'
+import type {
+  ResolvedInvocation,
+  ResolvedStep,
+  ResolvedTask,
+} from '../../../api/workflow'
+import type { ExecutionRecord } from '../../persistence/execution-store'
+import type { ProjectState } from '../../persistence/project-state'
+
+export interface ModelInput {
+  assistantActions?: boolean
+  connectionId: string
+  modelId: string
+  prompt: string
+  signal: AbortSignal
+  onText: (text: string) => void
+}
+export interface ModelReply {
+  text: string
+  tokens: UsageCall['tokens']
+  charge?: Money
+  rates?: NonNullable<ModelOptions['pricing']>
+  subscription?: boolean
+}
+export type ModelSend = (input: ModelInput) => Promise<ModelReply>
+
+export class ModelFailure extends Error {
+  constructor(
+    readonly kind: 'retry' | 'quota' | 'auth' | 'invalid' | 'interrupted',
+    readonly retryAt?: string,
+    readonly usage?: Partial<ModelReply>,
+  ) {
+    super(`Model request failed (${kind}).`)
+  }
+}
+
+export interface ModelContext {
+  root: string
+  state: ProjectState
+  record: ExecutionRecord
+  run: StepRun
+  step: ResolvedStep
+  task: Extract<ResolvedTask, { type: 'llm' }>
+  declaration: ResolvedInvocation
+  invocation: TaskInvocation
+  signal: AbortSignal
+}

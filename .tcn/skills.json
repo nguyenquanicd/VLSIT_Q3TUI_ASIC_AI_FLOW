@@ -1,0 +1,16 @@
+{
+  "release": "0.4.0",
+  "files": {
+    "SKILL.md": "566ef289891e7f37e66be56276aa375f1463787f05ddf894d5e193bcff1d685c",
+    "references/architecture.md": "d261cba596cf5fa3913c04dd18a1f196358815d373b86e8c508c2b9a7e26bd7d",
+    "references/cli.md": "6a9055d65ead1adbd4e88616d179ab06c997e2280557d882b69b6b9ee9c9329c",
+    "references/components.md": "fa9ef1d24c8c423e37f0de02a78d9fe4a22c71a6cfd7e28683961ae1d08dca49",
+    "references/configuration.md": "f41808f0f066b12ee795ad80b818a4255af50119fd678a7e13e5f1a6d34c2cdf",
+    "references/features.md": "6dcf098cfa3e68218ef8bd9363c4a40e63e1427d2d79de7e5fce9e5cc33a5213",
+    "references/interaction.md": "11481757c8b4cedb5fe9f2ab11d80281a8d20f30a235fde4c0c2af5702097a0c",
+    "references/routing.md": "27248458775a2249b9c1cc94f6c1885a1a6b6ee362217f3eb275ec24bf7fc992",
+    "references/state-management.md": "795e8030ed396f5266b6321d0c6d253a2a0a7f15c2ef95df6de1780aabc3eff3",
+    "references/styling.md": "a51ed2b2186d8393b98848e51cfe76fea2998cb06e84b4a144d3f885a8880748",
+    "references/testing.md": "06720091629bf30f6d0008befcff9e68d9c0446e0656650144f03e0320a970e9"
+  }
+}

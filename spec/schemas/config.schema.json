@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Q3 Studio configuration layer",
+  "type": "object",
+  "properties": {
+    "execution": {
+      "type": "object",
+      "properties": {
+        "max_parallel_worktrees": {
+          "$ref": "#/$defs/positiveInteger",
+          "default": 2
+        },
+        "max_step_loops": {
+          "$ref": "#/$defs/positiveInteger",
+          "default": 5
+        },
+        "llm_budget": {
+          "$ref": "#/$defs/llmBudget"
+        }
+      }
+    },
+    "assistant": {
+      "type": "object",
+      "properties": {
+        "llm_budget": {
+          "$ref": "#/$defs/llmBudget"
+        }
+      }
+    },
+    "tickets": {
+      "type": "object",
+      "properties": {
+        "max_discussion_turns": {
+          "$ref": "#/$defs/positiveInteger",
+          "default": 6
+        },
+        "max_repair_rounds": {
+          "$ref": "#/$defs/positiveInteger",
+          "default": 5
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "cmd": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Command template. Required for an effective tool binding that is used by a task."
+          },
+          "ok_returncodes": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "integer"
+            },
+            "default": [0],
+            "description": "Exit codes accepted as successful for the tool."
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "\\S",
+            "description": "Directory relative to the assigned worktree. Null uses the managed directory for this tool call."
+          },
+          "setup_script": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "\\S",
+            "default": null,
+            "description": "Trusted environment setup script for this tool."
+          },
+          "env": {
+            "type": "object",
+            "propertyNames": {
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Environment variables applied after setup_script."
+          },
+          "parse": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "\\S",
+            "default": null,
+            "description": "Registered parser for the log of a successful tool call."
+          }
+        }
+      }
+    },
+    "llm": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "step.schema.json#/properties/model"
+        },
+        "connections": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$" },
+          "additionalProperties": { "$ref": "#/$defs/modelConnection" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "modelConnection": {
+      "type": "object",
+      "required": ["provider"],
+      "properties": {
+        "provider": { "type": "string", "enum": ["openai", "anthropic", "openai-compatible", "chatgpt", "claude-agent"] },
+        "base_url": { "type": "string", "pattern": "\\S" },
+        "credential_env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+        "stream_usage": { "type": "boolean" },
+        "models": {
+          "type": "object",
+          "propertyNames": { "pattern": "\\S" },
+          "additionalProperties": { "$ref": "#/$defs/modelOptions" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "provider": { "const": "chatgpt" } }, "required": ["provider"] },
+          "then": {
+            "properties": { "base_url": false, "credential_env": false, "stream_usage": false }
+          }
+        },
+        {
+          "if": { "properties": { "provider": { "const": "claude-agent" } }, "required": ["provider"] },
+          "then": { "properties": { "stream_usage": false } }
+        }
+      ]
+    },
+    "modelOptions": {
+      "type": "object",
+      "properties": {
+        "json": { "type": "boolean" },
+        "max_output_tokens": { "$ref": "#/$defs/positiveInteger" },
+        "pricing": { "$ref": "#/$defs/modelPricing" }
+      }
+    },
+    "modelPricing": {
+      "type": "object",
+      "required": ["currency", "input", "output"],
+      "properties": {
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "input": { "type": "number", "minimum": 0 },
+        "output": { "type": "number", "minimum": 0 },
+        "cache_read": { "type": "number", "minimum": 0 },
+        "cache_write": { "type": "number", "minimum": 0 },
+        "reasoning": { "type": "number", "minimum": 0 }
+      }
+    },
+    "llmBudget": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    },
+    "positiveInteger": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

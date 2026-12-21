@@ -1,0 +1,686 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { FlowKey } from '../../src/api/common'
+import type { StepRun } from '../../src/api/execution'
+import type {
+  Participant,
+  SubmitAnswerRequest,
+  TicketContext,
+} from '../../src/api/tickets'
+import { Hold } from '../../src/server/assistant/model'
+import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import { discussion } from '../../src/server/tickets/discussion'
+import { DiscussionBudgetHold } from '../../src/server/tickets/discussion-model'
+import {
+  askDuringTask,
+  askQuestion,
+  submitAnswer,
+} from '../../src/server/tickets/questions'
+import { tickets } from '../../src/server/tickets/service'
+
+let root: string
+let state: ProjectState
+const flow: FlowKey = { source: { kind: 'project' }, id: 'chip' }
+const time = '2026-12-18T00:00:00.000Z'
+const step = (id: string): Participant => ({
+  type: 'step',
+  stepId: `chip.${id}`,
+})
+const user: Participant = { type: 'user' }
+function run(id: string, stepId = 'dv', workId = 'work'): StepRun {
+  return {
+    id,
+    executionId: 'exec',
+    workId,
+    stepId: `chip.${stepId}`,
+    revision: 'base',
+    worktree: join(root, workId),
+    startedAt: time,
+    finishedAt: null,
+    status: 'waiting',
+    freshness: 'fresh',
+  }
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'q3-discussion-'))
+  state = ProjectState.open(root)
+  const steps: ExecutionRecord['state']['steps'] = {}
+  for (const id of ['dv', 'rtl', 'lint'])
+    steps[`chip.${id}`] = {
+      currentRunId: id,
+      status: 'waiting',
+      freshness: 'fresh',
+      reused: false,
+    }
+  state.executions.start({
+    version: 0,
+    state: {
+      execution: {
+        id: 'exec',
+        flow,
+        mode: 'unattended',
+        scope: { type: 'all' },
+        status: 'paused',
+        startedAt: time,
+        finishedAt: null,
+        progress: {
+          total: 3,
+          completed: 0,
+          running: 0,
+          waiting: 3,
+          blocked: 0,
+          failed: 0,
+          pending: 0,
+          paused: 0,
+          skipped: 0,
+        },
+      },
+      steps,
+      delegation: [],
+    },
+    flow: {
+      key: flow,
+      displayName: 'Chip',
+      stages: [],
+      artifacts: [],
+      dependencies: [{ from: 'chip.rtl', to: 'chip.dv', reason: 'run_after' }],
+    },
+    target: { branch: 'main', commit: 'base' },
+    preview: {
+      id: 'plan',
+      mode: 'unattended',
+      flow,
+      scope: { type: 'all' },
+      force: false,
+      steps: [],
+      blockers: [],
+    },
+    settingsHash: 'settings',
+    definitionsHash: 'definitions',
+    capacity: 2,
+    settings: [
+      ['turns', { path: ['tickets', 'max_discussion_turns'], value: 2 }],
+      ['rounds', { path: ['tickets', 'max_repair_rounds'], value: 2 }],
+    ],
+    runs: [run('dv'), run('lint', 'lint', 'other'), run('rtl', 'rtl')],
+    activities: [],
+  })
+})
+afterEach(() => {
+  state.close()
+  rmSync(root, { recursive: true, force: true })
+})
+
+function thread(id = 'a', limit = 6) {
+  const stepId = 'dv'
+  const record = state.executions.get('exec')
+  record.settings = [
+    ['turns', { path: ['tickets', 'max_discussion_turns'], value: limit }],
+  ]
+  state.executions.save(record)
+  const source = state.executions.run(stepId)
+  const context: TicketContext = {
+    stepRunId: source.id,
+    workId: source.workId,
+    revision: source.revision,
+  }
+  state.tickets.put({
+    ticket: {
+      id,
+      title: 'Reset',
+      description: 'Verify reset',
+      requester: user,
+      recipient: step(stepId),
+      blocking: true,
+      status: 'in-progress',
+      context,
+      flow,
+      executionId: 'exec',
+      createdAt: time,
+      updatedAt: time,
+      queuedAt: time,
+      discussionTurns: 0,
+      repairRounds: 0,
+      openQuestions: [],
+      needsUserReply: false,
+      escalation: null,
+      evidence: [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
+    },
+    messages: [],
+    questions: [],
+    resolutions: [],
+  })
+}
+
+const assistant: Participant = { type: 'assistant' }
+async function send(actors: Participant[], ticketId = 'a') {
+  return tickets(root, state).sendMessage({
+    ticketId,
+    content: 'Check reset',
+    mentions: actors.map((participant) => ({ participant })),
+  })
+}
+async function drain(respond: Parameters<typeof discussion>[1]) {
+  const group = discussion(state, respond, () => {})
+  try {
+    group.scan()
+    group.scan()
+    for (let i = 0; group.background() && i < 100; i++) await Bun.sleep(2)
+    expect(group.background()).toBe(false)
+  } finally {
+    await group.close()
+  }
+}
+test('recipients and quoted text do not trigger models, plain User mentions never ask questions', async () => {
+  thread()
+  await tickets(root, state).sendMessage({
+    ticketId: 'a',
+    content: 'Quoted @Assistant',
+    recipients: [assistant],
+  })
+  await send([user])
+  expect(state.tickets.pendingDiscussions()).toEqual([])
+  const trigger = await send([assistant, assistant])
+  let calls = 0
+  await drain(async () => {
+    calls++
+    return { content: 'FYI @User', mentions: ['User'] }
+  })
+  expect(calls).toBe(1)
+  const t = state.tickets.get('a')
+  expect(t.ticket.needsUserReply).toBe(false)
+  expect(t.messages.at(-1)).toMatchObject({
+    sender: assistant,
+    replyTo: trigger.id,
+    mentions: [{ participant: user }],
+  })
+})
+test('a step can consult the Assistant once through both a mention and a question', async () => {
+  thread()
+  await send([step('rtl')])
+  const calls: Participant[] = []
+  await drain(async (_t, _m, actor) => {
+    calls.push(actor)
+    return actor.type === 'step'
+      ? {
+          content: 'Which reset?',
+          question: { to: 'Assistant', blocking: false },
+          mentions: ['Assistant'],
+        }
+      : { content: 'Active low' }
+  })
+  expect(calls).toEqual([step('rtl'), assistant])
+  const t = state.tickets.get('a')
+  expect(t.ticket.discussionTurns).toBe(2)
+  expect(t.questions[0]).toMatchObject({
+    status: 'answered',
+    answer: { kind: 'information', author: assistant },
+  })
+  expect(t.ticket.openQuestions).toEqual([])
+})
+test('a shared limit stops concurrent mentions before the next dispatch and escalates in unattended mode', async () => {
+  thread('a', 2)
+  await send([step('rtl'), assistant, step('dv')])
+  let calls = 0
+  await drain(async () => {
+    calls++
+    return { content: 'Investigating' }
+  })
+  expect(calls).toBe(2)
+  const t = state.tickets.get('a')
+  expect(t.ticket.discussionTurns).toBe(2)
+  expect(t.ticket.needsUserReply).toBe(true)
+  expect(t.ticket.escalation?.reason).toContain('limit')
+  expect(state.tickets.pendingDiscussions()).toEqual([])
+})
+test('Assistant questions wait for the user until explicitly answered', async () => {
+  thread()
+  await send([assistant])
+  await drain(async () => ({
+    content: 'Confirm reset?',
+    question: { to: 'User', blocking: true },
+  }))
+  const t = state.tickets.get('a')
+  const q = t.questions[0]
+  if (!q) throw Error('Missing question')
+  expect(t.ticket.needsUserReply).toBe(true)
+  expect(q.asker).toEqual(assistant)
+  submitAnswer(state, {
+    content: 'Yes',
+    questions: [
+      {
+        questionId: q.id,
+        workId: q.context.workId,
+        revision: q.context.revision,
+      },
+    ],
+  })
+  expect(state.tickets.get('a').ticket.needsUserReply).toBe(false)
+})
+test('direct questions trigger the addressed agent and stay scoped to the chosen worktree', async () => {
+  thread()
+  askQuestion(state, 'a', {
+    asker: user,
+    recipient: step('dv'),
+    content: 'Ready?',
+    blocking: false,
+  })
+  await tickets(root, state).sendMessage({
+    ticketId: 'a',
+    content: 'Lint?',
+    mentions: [{ participant: step('lint'), workId: 'other' }],
+  })
+  const contexts: TicketContext[] = []
+  await drain(async (_t, _m, _a, c) => {
+    contexts.push(c)
+    return { content: 'Ready' }
+  })
+  expect(contexts.map((c) => c.workId)).toEqual(['work', 'other'])
+  expect(state.tickets.get('a').questions[0]?.status).toBe('answered')
+})
+test('a budget hold does not consume a turn or block unrelated tickets', async () => {
+  thread()
+  thread('b')
+  await send([step('dv')])
+  await send([assistant], 'b')
+  await drain(async (t) => {
+    if (t.ticket.id === 'a') throw new DiscussionBudgetHold()
+    return { content: 'OK' }
+  })
+  expect(state.tickets.get('a').ticket.discussionTurns).toBe(0)
+  expect(state.tickets.get('a').discussion?.[0]?.status).toBe('budget')
+  expect(state.tickets.get('b').ticket.discussionTurns).toBe(1)
+  await drain(async () => ({ content: 'Resumed' }))
+  expect(state.tickets.get('a').ticket.discussionTurns).toBe(1)
+})
+test('interrupted dispatch asks for guidance without repeating a possibly paid call', async () => {
+  thread()
+  await send([assistant])
+  const group = discussion(
+    state,
+    async (_t, _m, _a, _c, signal) => {
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true }),
+      )
+      return { content: 'Too late' }
+    },
+    () => {},
+  )
+  group.scan()
+  await Bun.sleep(5)
+  await group.close()
+  state.close()
+  state = ProjectState.open(root)
+  let called = false
+  await drain(async () => {
+    called = true
+    return { content: 'duplicate' }
+  })
+  expect(called).toBe(false)
+  expect(state.tickets.get('a').ticket.escalation?.reason).toContain(
+    'interrupted',
+  )
+})
+
+test('a late reply for a changed worktree cannot be published', async () => {
+  thread()
+  await tickets(root, state).sendMessage({
+    ticketId: 'a',
+    content: 'Lint?',
+    mentions: [{ participant: step('lint'), workId: 'other' }],
+  })
+  await drain(async () => {
+    const record = state.executions.get('exec')
+    const run = record.runs.find((r) => r.id === 'lint')
+    if (!run) throw Error('Missing worktree')
+    run.revision = 'replaced'
+    state.executions.save(record)
+    return { content: 'Obsolete answer' }
+  })
+  const saved = state.tickets.get('a')
+  expect(saved.ticket.discussionTurns).toBe(0)
+  expect(saved.messages.some((m) => m.content === 'Obsolete answer')).toBe(
+    false,
+  )
+  expect(saved.ticket.needsUserReply).toBe(true)
+})
+test('a missing model does not manufacture a question and reconnect only retries the right connection', async () => {
+  thread()
+  await send([assistant])
+  await drain(async () => {
+    throw new Hold({
+      requestId: 'request',
+      connectionId: 'team',
+      model: 'team/model',
+      reason: 'Reconnect',
+      action: 'reconnect',
+    })
+  })
+  expect(state.tickets.get('a').ticket.openQuestions).toEqual([])
+  expect(state.tickets.get('a').discussion?.[0]?.held?.connectionId).toBe(
+    'team',
+  )
+  let calls = 0
+  const group = discussion(
+    state,
+    async () => {
+      calls++
+      return { content: 'OK' }
+    },
+    () => {},
+  )
+  try {
+    group.scan({ connectionId: 'different' })
+    await Bun.sleep(15)
+    expect(calls).toBe(0)
+    group.scan({ connectionId: 'team' })
+    await Bun.sleep(15)
+    expect(calls).toBe(1)
+    expect(state.tickets.get('a').ticket.discussionTurns).toBe(1)
+  } finally {
+    await group.close()
+  }
+})
+test('a waiting step and the Assistant cannot create a circular blocking question', () => {
+  thread()
+  askQuestion(state, 'a', {
+    asker: step('rtl'),
+    recipient: assistant,
+    content: 'Which clock?',
+    blocking: true,
+  })
+  expect(() =>
+    askQuestion(state, 'a', {
+      asker: assistant,
+      recipient: step('rtl'),
+      content: 'You decide?',
+      blocking: true,
+    }),
+  ).toThrow(expect.objectContaining({ code: 'BLOCKED' }))
+})
+
+test('a human clarification resumes the original question once, without granting Assistant authority', async () => {
+  thread()
+  const parent = askQuestion(state, 'a', {
+    asker: step('rtl'),
+    recipient: assistant,
+    content: 'Which clock?',
+    blocking: true,
+  })
+  await drain(async () => ({
+    content: 'Use system clock?',
+    question: { to: 'User', blocking: true },
+  }))
+  const child = state.tickets.get('a').questions[1]
+  if (!child) throw Error('Missing clarification')
+  const request: SubmitAnswerRequest = {
+    content: 'Yes',
+    questions: [
+      {
+        questionId: child.id,
+        workId: child.context.workId,
+        revision: child.context.revision,
+      },
+    ],
+  }
+  expect(() =>
+    submitAnswer(state, request, { kind: 'delegation', id: 'grant' }),
+  ).toThrow(expect.objectContaining({ code: 'PERMISSION_DENIED' }))
+  submitAnswer(state, request)
+  const ids: string[] = []
+  await drain(async (_t, m) => {
+    ids.push(m.id)
+    return { content: 'Use the system clock.' }
+  })
+  expect(ids).toEqual([parent.messageId])
+  const t = state.tickets.get('a')
+  expect(t.ticket.openQuestions).toEqual([])
+  expect(t.questions[0]?.answer?.author).toEqual(assistant)
+  expect(t.questions[1]?.answer?.author).toEqual(user)
+})
+
+test('the asking step classifies a clarification without authorizing a repair', async () => {
+  thread()
+  const q = askQuestion(state, 'a', {
+    asker: step('dv'),
+    recipient: user,
+    content: 'Which clock?',
+    blocking: false,
+  })
+  const answer = submitAnswer(state, {
+    content: 'Use clk',
+    questions: [
+      {
+        questionId: q.id,
+        workId: q.context.workId,
+        revision: q.context.revision,
+      },
+    ],
+  })
+  expect(answer.targets[0]?.application).toBe('pending')
+  await drain(async (t, m, actor, context) => {
+    expect(t.discussion?.[0]?.answerId).toBe(answer.id)
+    expect(m.id).toBe(q.messageId)
+    expect(actor).toEqual(q.asker)
+    expect(context).toEqual(q.context)
+    return { content: 'Understood', application: { kind: 'information' } }
+  })
+  const saved = state.tickets.get('a')
+  expect(saved.questions[0]?.answer?.targets[0]?.application).toBe(
+    'not_required',
+  )
+  expect(saved.messages[0]?.answers[0]?.targets[0]?.application).toBe(
+    'not_required',
+  )
+  expect(saved.ticket.repairRounds).toBe(0)
+  expect(saved.applications).toBeUndefined()
+})
+
+for (const recipient of [assistant, step('lint')])
+  test(`task question to ${recipient.type} records the answer in the original thread`, async () => {
+    const record = state.executions.get('exec')
+    const current = record.state.steps['chip.dv']
+    if (!current) throw Error('Missing step')
+    current.status = 'running'
+    state.executions.save(record)
+    const q = askDuringTask(state, state.executions.run('dv'), 'invocation', {
+      recipient,
+      content: 'Which reset?',
+      blocking: true,
+    })
+    await drain(async (_t, m, actor) => {
+      expect(m.questionId).toBe(q.id)
+      expect(actor).toEqual(recipient)
+      return { content: 'Active low.' }
+    })
+    const saved = state.tickets.get(q.ticketId)
+    expect(saved.questions[0]?.answer).toMatchObject({
+      author: recipient,
+      content: 'Active low.',
+    })
+    expect(saved.ticket.blocking).toBe(false)
+    expect(saved.ticket.openQuestions).toEqual([])
+  })
+
+function stepIssue() {
+  thread()
+  const initial = state.tickets.get('a')
+  initial.ticket.evidence.unshift({
+    kind: 'step_ticket',
+    id: 'inv',
+    revision: 'base',
+  })
+  initial.ticket.requester = step('dv')
+  initial.ticket.recipient = step('rtl')
+  // Use a new ticket so the requester remains immutable.
+  initial.ticket.id = 'report'
+  initial.ticket.status = 'open'
+  state.tickets.put(initial)
+  const issue = askQuestion(state, 'report', {
+    asker: step('dv'),
+    recipient: step('rtl'),
+    blocking: true,
+    content: 'Why did reset fail?',
+    evidence: [{ kind: 'model_question', id: 'inv', revision: 'base' }],
+  })
+  return issue
+}
+
+test('a paused ticket needs scheduler dispatch and never repeats an interrupted request automatically', async () => {
+  const issue = stepIssue()
+  let attempts = 0
+  let scans = 0
+  const group = discussion(
+    state,
+    async (_t, _m, _a, _c, signal) => {
+      attempts++
+      if (attempts === 1)
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        )
+      return { content: 'Explanation' }
+    },
+    () => {},
+    () => {
+      scans++
+    },
+  )
+  try {
+    group.scan()
+    expect(scans).toBe(1)
+    expect(attempts).toBe(0)
+    const controller = new AbortController()
+    const work = group.runTicket(issue.ticketId, controller.signal)
+    expect(attempts).toBe(1)
+    controller.abort()
+    await work
+    const signal = new AbortController().signal
+    await group.runTicket(issue.ticketId, signal)
+    expect(attempts).toBe(1)
+    const thread = state.tickets.get(issue.ticketId)
+    const q = thread.questions.find(
+      (q) => q.id === thread.ticket.escalation?.questionId,
+    )
+    if (!q) throw Error('Missing interruption guidance')
+    expect(state.tickets.stepQueue('exec')[0]?.status).toBeNull()
+    submitAnswer(state, {
+      content: 'Retry the investigation',
+      questions: [
+        {
+          questionId: q.id,
+          revision: q.context.revision,
+          workId: q.context.workId,
+        },
+      ],
+    })
+    expect(state.tickets.stepQueue('exec')[0]?.status).toBe('pending')
+    await group.runTicket(issue.ticketId, signal)
+    expect(attempts).toBe(2)
+    expect(state.tickets.stepQueue('exec')).toEqual([])
+  } finally {
+    await group.close()
+  }
+})
+
+test('a step investigation retains its original question while the recipient asks for clarification', async () => {
+  const issue = stepIssue()
+  await drain(async (t) => {
+    expect(t.ticket.status).toBe('in-progress')
+    return { content: 'Active low?', question: { to: 'User', blocking: true } }
+  })
+  const clarification = state.tickets.get('report').questions[1]
+  if (!clarification) throw Error('Missing clarification')
+  submitAnswer(state, {
+    content: 'Yes',
+    questions: [
+      {
+        questionId: clarification.id,
+        workId: clarification.context.workId,
+        revision: clarification.context.revision,
+      },
+    ],
+  })
+  await drain(async (_t, m, actor) => {
+    expect(actor).toEqual(step('rtl'))
+    expect(m.questionId).toBe(issue.id)
+    return { content: 'The test uses the wrong polarity.' }
+  })
+  const saved = state.tickets.get('report')
+  expect(saved.ticket.status).toBe('resolved')
+  const answer = saved.questions[0]?.answer
+  if (!answer) throw Error('Missing investigation answer')
+  expect(saved.resolutions[0]?.answerIds).toEqual([answer.id])
+  expect(saved.ticket.repairRounds).toBe(0)
+})
+
+test('extending a discussion after restart resumes only the queued participant and preserves the count', async () => {
+  thread('a', 2)
+  await send([step('rtl'), assistant, step('dv')])
+  const responders: Participant[] = []
+  const respond: Parameters<typeof discussion>[1] = async (
+    _thread,
+    _message,
+    actor,
+  ) => {
+    responders.push(actor)
+    return { content: 'Checking' }
+  }
+  await drain(respond)
+  const escalation = state.tickets.get('a').ticket.escalation
+  if (!escalation) throw Error('Expected escalation')
+  expect(escalation.actions).toEqual(['extend'])
+  state.close()
+  state = ProjectState.open(root)
+  const q = await tickets(root, state).getQuestion(escalation.questionId)
+  const target = {
+    questionId: q.id,
+    workId: q.context.workId,
+    revision: q.context.revision,
+  }
+  const content = 'Continue investigation'
+  expect(() =>
+    submitAnswer(state, {
+      content,
+      questions: [target],
+      intervention: { kind: 'extend', attempts: 0 },
+    }),
+  ).toThrow()
+  expect(() =>
+    submitAnswer(state, {
+      content,
+      questions: [target],
+      intervention: { kind: 'verify' },
+    }),
+  ).toThrow()
+  expect(() =>
+    submitAnswer(
+      state,
+      {
+        content,
+        questions: [target],
+        intervention: { kind: 'extend', attempts: 2 },
+      },
+      { kind: 'delegation', id: 'grant' },
+    ),
+  ).toThrow()
+  submitAnswer(state, {
+    content,
+    questions: [target],
+    intervention: { kind: 'extend', attempts: 2 },
+  })
+  await drain(respond)
+  expect(responders).toEqual([step('rtl'), assistant, step('dv')])
+  expect(state.tickets.get('a').ticket).toMatchObject({
+    discussionTurns: 3,
+    repairRounds: 0,
+    escalation: null,
+  })
+  await send([assistant])
+  await drain(respond)
+  expect(state.tickets.get('a').ticket.discussionTurns).toBe(4)
+  expect(state.tickets.get('a').ticket.escalation?.actions).toEqual(['extend'])
+})

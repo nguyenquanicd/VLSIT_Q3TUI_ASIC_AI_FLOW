@@ -1,0 +1,198 @@
+# Q3 Studio v2.0.0 verification inventory
+
+Target Linux and WSL 2. This review covers the [acceptance clauses](../../spec/conformance.md)
+and identifies the related tests. A clause can require several independent
+assertions. Links point to the first and last bullet in each group. Read the
+intervening bullets too. The specification is authoritative for exact behavior.
+
+## Reproduce the review
+
+Use an isolated Linux checkout with the dependencies installed. Follow the
+[verification commands](testing.md) and [binary checks](backend.md#b11-release-checks).
+Run the [chip flow](../../tests/fixtures/flows/chip/README.md) with both the test
+server and the standalone application. The test uses an isolated Git repository,
+local tools, a manual review and two publication commits. Failure to reject
+early approval, wrong file contents or unexpected reruns fails the check.
+
+- **Covered** means the selected checks exercise the stated outcome. It does
+  not grant independent release acceptance.
+- **Partial** means related checks exist but do not prove the entire group,
+  including all UI, timing, topology or failure variants.
+- **Live** requires the tester's accounts. For each of API key, ChatGPT and
+  Claude, record the candidate, connection type, Assistant outcome and STEP
+  outcome. Use no credentials or raw provider responses in the report.
+
+## Schema and authoring checks
+
+| Contract | Evidence | Limits |
+| --- | --- | --- |
+| [Flow](../../spec/schemas/flow.schema.json) and [stage](../../spec/schemas/stage.schema.json) | [Preview](../../tests/api/definition-preview.test.ts), [workflow](../../tests/integration/workflow.test.ts), [fixture](../../tests/integration/fixture-flow.test.ts) | Check parameters, stage reuse, drops, overrides, qualified references, ordering and invalid graphs. The fixture uses a single stage. |
+| [Step](../../spec/schemas/step.schema.json) | [Completions](../../tests/api/definition-completions.test.ts), [runtime](../../tests/integration/model-runtime.test.ts), [extensions](../../tests/integration/extension-runtime.test.ts) | Exercise transitions, model responses and extension authorization. A completion suggestion alone does not validate a definition. |
+| [Settings](../../spec/schemas/config.schema.json) | [Settings](../../tests/integration/settings.test.ts), [connections](../../tests/integration/connections.test.ts) | Validate precedence, invalid edits, server propagation and credential isolation. |
+| [Stage system prompt](../../spec/stage.md#system-prompt) | [Model context](../../tests/integration/model-context.test.ts), [definition changes](../../tests/integration/definition-update.test.ts) | Compare captured instructions with effective stage and step scope. |
+
+## Acceptance clauses
+
+### [Application](../../spec/application.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L111](../../spec/application.md#L111), [L113](../../spec/application.md#L113), [L115](../../spec/application.md#L115) | An observer cannot end a session. Rejected or failed exits preserve both clients and the running work. | [server](../../tests/integration/server.test.ts), [project-state](../../tests/integration/project-state.test.ts), [connection](../../tests/runtime/connection.test.tsx) | Covered |
+| [L117](../../spec/application.md#L117) | Detaching leaves the flow running and reattachment restores state. | [background](../../tests/integration/background.test.ts), [server](../../tests/integration/server.test.ts) | Partial |
+| [L120](../../spec/application.md#L120) | The same question can be answered through the supported entry points. | [ticket-service](../../tests/integration/ticket-service.test.ts), [ticket-transport](../../tests/integration/ticket-transport.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L121](../../spec/application.md#L121) | Concurrent starts produce one execution. | [scheduler](../../tests/integration/scheduler.test.ts), [execution-store](../../tests/integration/execution-store.test.ts) | Covered |
+| [L123](../../spec/application.md#L123) | Stale approvals leave the latest result unchanged. | [assistant-actor](../../tests/integration/assistant-actor.test.ts), [result-store](../../tests/integration/result-store.test.ts) | Covered |
+| [L125](../../spec/application.md#L125), [L127](../../spec/application.md#L127), [L129](../../spec/application.md#L129) | Initial reads, reconnect and reopening retain current state and log position. | [listeners](../../tests/integration/listeners.test.ts), [background](../../tests/integration/background.test.ts), [connection](../../tests/runtime/connection.test.tsx), [execution](../../tests/runtime/execution.test.tsx) | Partial |
+
+### [Artifacts](../../spec/artifacts.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L99](../../spec/artifacts.md#L99), [L101](../../spec/artifacts.md#L101), [L103](../../spec/artifacts.md#L103) | Content and membership changes invalidate affected consumers. Modifiers keep ordered ownership. | [evidence](../../tests/integration/evidence.test.ts), [artifact-claims](../../tests/integration/artifact-claims.test.ts), [tool-runtime](../../tests/integration/tool-runtime.test.ts) | Partial |
+| [L105](../../spec/artifacts.md#L105) | Detect overlapping normalized write claims. | [artifact-claims](../../tests/integration/artifact-claims.test.ts), [definition-preview](../../tests/api/definition-preview.test.ts) | Covered |
+| [L107](../../spec/artifacts.md#L107), [L110](../../spec/artifacts.md#L110) | Failed outputs cannot satisfy readers. Missing inputs block affected tasks. | [tool-runtime](../../tests/integration/tool-runtime.test.ts), [manual](../../tests/integration/manual.test.ts) | Partial |
+| [L112](../../spec/artifacts.md#L112) | Parameter changes invalidate the affected steps. | [definition-update](../../tests/integration/definition-update.test.ts), [scheduler](../../tests/integration/scheduler.test.ts) | Partial |
+
+### [Assistant](../../spec/assistant.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L192](../../spec/assistant.md#L192) | Explanations preserve project state. | [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [assistant-context](../../tests/integration/assistant-context.test.ts) | Partial |
+| [L195](../../spec/assistant.md#L195) | Execute uses the requested scope and checks. | [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [assistant-actor](../../tests/integration/assistant-actor.test.ts) | Partial |
+| [L197](../../spec/assistant.md#L197) | Validate proposed definitions and reject stale edits. | [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [assistant-context](../../tests/integration/assistant-context.test.ts), [assistant-transport](../../tests/integration/assistant-transport.test.ts) | Covered |
+| [L200](../../spec/assistant.md#L200), [L203](../../spec/assistant.md#L203), [L206](../../spec/assistant.md#L206) | Compare authorized reports and bind requests to the original context. | [assistant-context](../../tests/integration/assistant-context.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+| [L209](../../spec/assistant.md#L209) | Model selection applies to the intended conversation. | [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L211](../../spec/assistant.md#L211), [L214](../../spec/assistant.md#L214), [L217](../../spec/assistant.md#L217) | Questions do not approve results. Delegation respects revision, policy and fallback. | [assistant-delegation](../../tests/integration/assistant-delegation.test.ts), [assistant-actor](../../tests/integration/assistant-actor.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+| [L219](../../spec/assistant.md#L219) | Separate changes at different settings scopes. | [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Covered |
+
+### [Cli](../../spec/cli.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L18](../../spec/cli.md#L18), [L20](../../spec/cli.md#L20) | Verify help, initialization, discovery and terminal launch outside the build directory. | [standalone checks](../../scripts/check-release.sh) | Partial |
+
+### [Configuration](../../spec/configuration.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L104](../../spec/configuration.md#L104), [L108](../../spec/configuration.md#L108), [L110](../../spec/configuration.md#L110) | Respect inheritance, per-field precedence and diagnostics. Preserve drafts across external changes. | [settings](../../tests/integration/settings.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Covered |
+| [L112](../../spec/configuration.md#L112) | Enforce capacity across worktrees. | [scheduler](../../tests/integration/scheduler.test.ts), [settings](../../tests/integration/settings.test.ts) | Covered |
+| [L114](../../spec/configuration.md#L114) | Isolate identically named resources and extension trust. | [extension-runtime](../../tests/integration/extension-runtime.test.ts), [extension-source](../../tests/integration/extension-source.test.ts), [sites](../../tests/integration/sites.test.ts) | Partial |
+
+### [Engine](../../spec/engine.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L380](../../spec/engine.md#L380), [L382](../../spec/engine.md#L382) | Independent ready steps use independent worktrees and run IDs. | [scheduler](../../tests/integration/scheduler.test.ts), [worktrees](../../tests/integration/worktrees.test.ts) | Partial |
+| [L385](../../spec/engine.md#L385), [L389](../../spec/engine.md#L389), [L392](../../spec/engine.md#L392) | Serialize per-step work and preserve queue order across waits. | [step-queue](../../tests/integration/step-queue.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts), [ticket-discussion](../../tests/integration/ticket-discussion.test.ts) | Partial |
+| [L395](../../spec/engine.md#L395), [L397](../../spec/engine.md#L397), [L400](../../spec/engine.md#L400) | A new assignment cannot inherit broader context or tool permissions. | [model-context](../../tests/integration/model-context.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
+| [L404](../../spec/engine.md#L404), [L406](../../spec/engine.md#L406) | Preserve branch identity, revisions and ordered integration across stages. | [git-target](../../tests/integration/git-target.test.ts), [merge-state](../../tests/integration/merge-state.test.ts), [worktrees](../../tests/integration/worktrees.test.ts) | Partial |
+| [L409](../../spec/engine.md#L409), [L413](../../spec/engine.md#L413), [L415](../../spec/engine.md#L415) | Respect competing work, approvals and uncommitted changes. Recheck affected readers. | [merge-flow](../../tests/integration/merge-flow.test.ts), [merge-ticket](../../tests/integration/merge-ticket.test.ts), [merge-state](../../tests/integration/merge-state.test.ts), [manual](../../tests/integration/manual.test.ts) | Partial |
+| [L418](../../spec/engine.md#L418) | Import only the selected edits and retain the original draft. | [manual](../../tests/integration/manual.test.ts), [manual-transport](../../tests/integration/manual-transport.test.ts) | Covered |
+| [L421](../../spec/engine.md#L421), [L423](../../spec/engine.md#L423) | Scope and force determine prerequisites, reuse and completion. | [plan](../../tests/integration/plan.test.ts), [previews](../../tests/integration/previews.test.ts), [scheduler](../../tests/integration/scheduler.test.ts) | Covered |
+| [L425](../../spec/engine.md#L425) | Repair remains attached to the original work. | [repair](../../tests/integration/repair.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
+| [L428](../../spec/engine.md#L428), [L431](../../spec/engine.md#L431) | Pause preserves invocations. A changed effective definition or setting invalidates Resume. | [scheduler](../../tests/integration/scheduler.test.ts), [settings](../../tests/integration/settings.test.ts), [sites](../../tests/integration/sites.test.ts) | Covered |
+
+### [Flow](../../spec/flow.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L222](../../spec/flow.md#L222), [L224](../../spec/flow.md#L224), [L225](../../spec/flow.md#L225) | Resolve repeated stages, conditional exclusions and qualified dependencies. | [definition-preview](../../tests/api/definition-preview.test.ts), [workflow](../../tests/integration/workflow.test.ts) | Covered |
+| [L227](../../spec/flow.md#L227), [L231](../../spec/flow.md#L231) | Respect partial substitution and required checks on supplied outputs. | [workflow](../../tests/integration/workflow.test.ts), [plan](../../tests/integration/plan.test.ts), [artifact-claims](../../tests/integration/artifact-claims.test.ts) | Partial |
+
+### [Interactions](../../spec/interactions.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L106](../../spec/interactions.md#L106), [L109](../../spec/interactions.md#L109) | Route mentions to the correct actor and work. | [ticket-discussion](../../tests/integration/ticket-discussion.test.ts), [ticket-transport](../../tests/integration/ticket-transport.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L111](../../spec/interactions.md#L111), [L113](../../spec/interactions.md#L113) | Apply approval to eligible items only, respecting blocking discussions. | [result-store](../../tests/integration/result-store.test.ts), [assistant-actor](../../tests/integration/assistant-actor.test.ts), [execution](../../tests/runtime/execution.test.tsx) | Partial |
+| [L116](../../spec/interactions.md#L116), [L119](../../spec/interactions.md#L119) | Keep the original thread and distinguish delegated answers. | [ticket-service](../../tests/integration/ticket-service.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L121](../../spec/interactions.md#L121) | Retain valid item approvals across revisions. | [result-store](../../tests/integration/result-store.test.ts), [artifact-views](../../tests/integration/artifact-views.test.ts) | Partial |
+
+### [Llm](../../spec/llm.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L218](../../spec/llm.md#L218), [L221](../../spec/llm.md#L221) | Keep actor context and model identity separate. | [model-context](../../tests/integration/model-context.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+| [L222](../../spec/llm.md#L222) | Run both an Assistant turn and a STEP invocation with each required credential type. | Live accounts | Live |
+| [L224](../../spec/llm.md#L224), [L228](../../spec/llm.md#L228), [L230](../../spec/llm.md#L230), [L231](../../spec/llm.md#L231), [L233](../../spec/llm.md#L233) | Preserve model precedence, destination, credential isolation and nested IDs. | [connections](../../tests/integration/connections.test.ts), [opencode-hosts](../../tests/integration/opencode-hosts.test.ts), [opencode-model](../../tests/integration/opencode-model.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
+| [L235](../../spec/llm.md#L235) | A tool-only flow completes without a model account. | [fixture-flow](../../tests/integration/fixture-flow.test.ts) | Covered |
+| [L238](../../spec/llm.md#L238), [L240](../../spec/llm.md#L240) | Reuse only compatible context and respect model changes. | [model-runtime](../../tests/integration/model-runtime.test.ts), [settings](../../tests/integration/settings.test.ts) | Partial |
+| [L242](../../spec/llm.md#L242), [L245](../../spec/llm.md#L245), [L248](../../spec/llm.md#L248), [L252](../../spec/llm.md#L252), [L254](../../spec/llm.md#L254), [L257](../../spec/llm.md#L257), [L260](../../spec/llm.md#L260) | Distinguish retry, authentication, quota, Pause and uncertain delivery without replay. | [model-runtime](../../tests/integration/model-runtime.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts), [subscriptions](../../tests/integration/subscriptions.test.ts) | Partial |
+| [L263](../../spec/llm.md#L263), [L265](../../spec/llm.md#L265) | Attribute charges to connections. Keep reported, estimated and unknown charges distinct. | [usage](../../tests/integration/usage.test.ts), [opencode-model](../../tests/integration/opencode-model.test.ts), [usage-transport](../../tests/integration/usage-transport.test.ts) | Partial |
+| [L270](../../spec/llm.md#L270), [L273](../../spec/llm.md#L273), [L275](../../spec/llm.md#L275) | Enforce execution and Assistant budgets and avoid double charging delegated calls. | [usage](../../tests/integration/usage.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+
+### [Scope](../../spec/scope.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L52](../../spec/scope.md#L52) | Author and reopen all three definition kinds. | [workflow](../../tests/integration/workflow.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Covered |
+| [L53](../../spec/scope.md#L53), [L54](../../spec/scope.md#L54) | Apply the same validation to local and third-party definitions. | [workflow](../../tests/integration/workflow.test.ts), [sites](../../tests/integration/sites.test.ts), [fixture-flow](../../tests/integration/fixture-flow.test.ts) | Partial |
+| [L56](../../spec/scope.md#L56) | Use declared outputs and checks as the success criteria. | [fixture-flow](../../tests/integration/fixture-flow.test.ts) | Covered |
+
+### [Step](../../spec/step.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L465](../../spec/step.md#L465), [L467](../../spec/step.md#L467), [L470](../../spec/step.md#L470) | Preserve invocation identity, declared access and resolved artifact parameters. | [extension-runtime](../../tests/integration/extension-runtime.test.ts), [model-context](../../tests/integration/model-context.test.ts), [workflow](../../tests/integration/workflow.test.ts) | Partial |
+| [L472](../../spec/step.md#L472), [L474](../../spec/step.md#L474) | Evaluate recorded checks using the intended invocation. | [extension-checks](../../tests/integration/extension-checks.test.ts), [tool-runtime](../../tests/integration/tool-runtime.test.ts) | Partial |
+| [L477](../../spec/step.md#L477), [L480](../../spec/step.md#L480) | Expose only the declared resources and allowed reads. | [model-context](../../tests/integration/model-context.test.ts), [extension-access](../../tests/integration/extension-access.test.ts) | Partial |
+| [L483](../../spec/step.md#L483), [L485](../../spec/step.md#L485), [L488](../../spec/step.md#L488), [L492](../../spec/step.md#L492) | Apply branching, loop limits and response validation. | [model-runtime](../../tests/integration/model-runtime.test.ts), [loop-limit](../../tests/integration/loop-limit.test.ts), [extension-runtime](../../tests/integration/extension-runtime.test.ts) | Covered |
+
+### [Tickets](../../spec/tickets.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L226](../../spec/tickets.md#L226), [L229](../../spec/tickets.md#L229) | Respect turn limits and user-directed questions. | [ticket-discussion](../../tests/integration/ticket-discussion.test.ts), [questions](../../tests/integration/questions.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+| [L231](../../spec/tickets.md#L231), [L233](../../spec/tickets.md#L233), [L236](../../spec/tickets.md#L236) | Retain item anchors, blocking flags and routing context. | [ticket-service](../../tests/integration/ticket-service.test.ts), [ticket-discussion](../../tests/integration/ticket-discussion.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
+| [L239](../../spec/tickets.md#L239), [L241](../../spec/tickets.md#L241), [L243](../../spec/tickets.md#L243), [L245](../../spec/tickets.md#L245) | Reject unavailable recipients, unrelated scopes and stale shared answers. | [questions](../../tests/integration/questions.test.ts), [ticket-service](../../tests/integration/ticket-service.test.ts), [ticket-transport](../../tests/integration/ticket-transport.test.ts) | Partial |
+| [L248](../../spec/tickets.md#L248) | Apply the delegated answer policy. | [assistant-delegation](../../tests/integration/assistant-delegation.test.ts), [assistant-actor](../../tests/integration/assistant-actor.test.ts) | Partial |
+| [L251](../../spec/tickets.md#L251), [L254](../../spec/tickets.md#L254), [L257](../../spec/tickets.md#L257) | Repair only authorized artifacts and reopen failed verification. | [repair](../../tests/integration/repair.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Covered |
+| [L258](../../spec/tickets.md#L258), [L260](../../spec/tickets.md#L260), [L263](../../spec/tickets.md#L263) | Escalate exhausted limits. Preserve resolution and rejection history. | [ticket-service](../../tests/integration/ticket-service.test.ts), [ticket-discussion](../../tests/integration/ticket-discussion.test.ts), [repair](../../tests/integration/repair.test.ts) | Partial |
+
+### [Tools](../../spec/tools.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L248](../../spec/tools.md#L248), [L250](../../spec/tools.md#L250), [L252](../../spec/tools.md#L252) | Resolve templates and list arguments or reject missing and incompatible values. | [tool-command](../../tests/integration/tool-command.test.ts), [tool-runtime](../../tests/integration/tool-runtime.test.ts) | Covered |
+| [L254](../../spec/tools.md#L254), [L257](../../spec/tools.md#L257) | Diagnose missing tools and run checks without starting a flow. | [problems](../../tests/integration/problems.test.ts), [tool-source](../../tests/integration/tool-source.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L261](../../spec/tools.md#L261), [L263](../../spec/tools.md#L263), [L265](../../spec/tools.md#L265) | Apply setup, working directory and per-call isolation. | [tool-runtime](../../tests/integration/tool-runtime.test.ts), [tool-process](../../tests/integration/tool-process.test.ts), [tool-command](../../tests/integration/tool-command.test.ts) | Partial |
+| [L267](../../spec/tools.md#L267), [L270](../../spec/tools.md#L270), [L272](../../spec/tools.md#L272), [L274](../../spec/tools.md#L274) | Preserve evidence and distinguish interrupted, long-running and concurrent calls. | [tool-recovery](../../tests/integration/tool-recovery.test.ts), [tool-process](../../tests/integration/tool-process.test.ts), [tool-store](../../tests/integration/tool-store.test.ts) | Covered |
+| [L276](../../spec/tools.md#L276), [L279](../../spec/tools.md#L279), [L282](../../spec/tools.md#L282), [L284](../../spec/tools.md#L284) | Preserve failed outputs and parser evidence for downstream checks. | [tool-runtime](../../tests/integration/tool-runtime.test.ts), [extension-runtime](../../tests/integration/extension-runtime.test.ts), [extension-checks](../../tests/integration/extension-checks.test.ts) | Partial |
+| [L287](../../spec/tools.md#L287), [L290](../../spec/tools.md#L290) | Target the intended call when interrupting or retrying. Retain process status. | [tool-process](../../tests/integration/tool-process.test.ts), [tool-runtime](../../tests/integration/tool-runtime.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+
+### [Tui](../../spec/tui.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L557](../../spec/tui.md#L557), [L559](../../spec/tui.md#L559) | Cancel exit safely and preserve read-only access. | [connection](../../tests/runtime/connection.test.tsx), [shell](../../tests/runtime/shell.test.tsx), [standalone checks](../../scripts/check-release.sh) | Partial |
+| [L561](../../spec/tui.md#L561), [L563](../../spec/tui.md#L563), [L565](../../spec/tui.md#L565) | Retain invalid drafts and support palette and selector navigation. | [shell](../../tests/runtime/shell.test.tsx) | Covered |
+| [L567](../../spec/tui.md#L567), [L570](../../spec/tui.md#L570), [L572](../../spec/tui.md#L572), [L574](../../spec/tui.md#L574) | Show correct cost, menus, project path, focus and complete key hints. | [shell](../../tests/runtime/shell.test.tsx), [usage-transport](../../tests/integration/usage-transport.test.ts) | Partial |
+| [L576](../../spec/tui.md#L576), [L581](../../spec/tui.md#L581) | Open the home prompt or execution as appropriate. | [home](../../tests/runtime/home.test.tsx), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L583](../../spec/tui.md#L583), [L585](../../spec/tui.md#L585), [L587](../../spec/tui.md#L587), [L589](../../spec/tui.md#L589), [L591](../../spec/tui.md#L591) | Preserve inspection and navigation across tabs, item pages and live updates. | [execution](../../tests/runtime/execution.test.tsx), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L594](../../spec/tui.md#L594), [L596](../../spec/tui.md#L596) | Open the target log and diagnose untrusted tools. | [execution](../../tests/runtime/execution.test.tsx), [problems](../../tests/runtime/problems.test.tsx) | Partial |
+| [L599](../../spec/tui.md#L599), [L602](../../spec/tui.md#L602) | Keep the diagram, selected definition and draft diagnostics synchronized. | [shell](../../tests/runtime/shell.test.tsx), [definition-completions](../../tests/api/definition-completions.test.ts) | Partial |
+| [L604](../../spec/tui.md#L604), [L607](../../spec/tui.md#L607) | Route Group Chat replies and pending user action. | [shell](../../tests/runtime/shell.test.tsx), [ticket-transport](../../tests/integration/ticket-transport.test.ts) | Partial |
+| [L610](../../spec/tui.md#L610) | Show distinct process and worktree identities. | [shell](../../tests/runtime/shell.test.tsx), [tool-store](../../tests/integration/tool-store.test.ts) | Partial |
+| [L613](../../spec/tui.md#L613) | Display inherited and overridden values per scope. | [shell](../../tests/runtime/shell.test.tsx), [settings](../../tests/integration/settings.test.ts) | Partial |
+| [L617](../../spec/tui.md#L617), [L620](../../spec/tui.md#L620) | Retain drafts and the Assistant conversation when switching workbenches. | [home](../../tests/runtime/home.test.tsx), [shell](../../tests/runtime/shell.test.tsx) | Covered |
+
+### [Workspace](../../spec/workspace.md#acceptance)
+
+| Clauses | Expected outcome | Related checks | Review |
+| --- | --- | --- | --- |
+| [L302](../../spec/workspace.md#L302), [L303](../../spec/workspace.md#L303) | Duplicate read-only definitions and prevent deleting referenced entries. | [workflow](../../tests/integration/workflow.test.ts), [sites](../../tests/integration/sites.test.ts) | Covered |
+| [L306](../../spec/workspace.md#L306), [L307](../../spec/workspace.md#L307), [L309](../../spec/workspace.md#L309), [L311](../../spec/workspace.md#L311) | Discover the correct root, exclude user home and preserve ignore rules. | [project](../../tests/integration/project.test.ts), [standalone checks](../../scripts/check-release.sh) | Covered |
+| [L313](../../spec/workspace.md#L313), [L314](../../spec/workspace.md#L314), [L316](../../spec/workspace.md#L316), [L318](../../spec/workspace.md#L318), [L321](../../spec/workspace.md#L321) | Resolve scoped definitions and bundled files. Restore the exact pin and preserve aliases. | [sites](../../tests/integration/sites.test.ts), [definition-resources](../../tests/integration/definition-resources.test.ts), [workflow](../../tests/integration/workflow.test.ts) | Partial |
+| [L322](../../spec/workspace.md#L322), [L324](../../spec/workspace.md#L324), [L327](../../spec/workspace.md#L327) | Keep invalid entries inspectable and histories separate during switches. | [workflow](../../tests/integration/workflow.test.ts), [scheduler](../../tests/integration/scheduler.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Partial |
+| [L329](../../spec/workspace.md#L329), [L333](../../spec/workspace.md#L333), [L335](../../spec/workspace.md#L335) | Recover recorded work without replay and clean up only safe worktrees. | [tool-recovery](../../tests/integration/tool-recovery.test.ts), [acceptance](../../tests/integration/acceptance.test.ts), [cleanup](../../tests/integration/cleanup.test.ts), [merge-state](../../tests/integration/merge-state.test.ts) | Partial |
+| [L337](../../spec/workspace.md#L337) | Compare effective changes with the prior recorded definition. | [definition-update](../../tests/integration/definition-update.test.ts), [definition-resources](../../tests/integration/definition-resources.test.ts), [sites](../../tests/integration/sites.test.ts) | Covered |
+
+## Release decision
+
+Record the exact candidate revision and rerun the affected cases after every
+change. Before release, split compound clauses into their individual positive,
+rejection and recovery cases. Confirm the normative requirements outside the
+Acceptance sections too. A passing suite or a link to a test is insufficient
+to mark every clause accepted. Live verification and any partial rows remain
+open. The platform rollout beyond Linux and WSL 2 is tracked separately.

@@ -1,0 +1,772 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Question } from '../../src/api/tickets'
+import type { ResolvedArtifact, ResolvedStep } from '../../src/api/workflow'
+import { fingerprint } from '../../src/server/artifacts/evidence'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import type { Thread } from '../../src/server/persistence/ticket-store'
+import {
+  applyResponse,
+  buildPrompt,
+  buildTicketContext,
+} from '../../src/server/runtime/models/context'
+import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
+import type { ModelContext } from '../../src/server/runtime/models/types'
+
+let ctx: ModelContext
+let root: string
+let work: string
+let controller: AbortController
+const time = '2026-01-01T00:00:00Z'
+const source = { kind: 'project' } as const
+const flow = { source, id: 'demo' }
+const stageKey = { source, kind: 'stage', id: 'checks' } as const
+const stepKey = { source, kind: 'step', id: 'review' } as const
+const stepId = 'checks.review'
+const input = 'reports/summary.txt'
+const output = 'results/answer.json'
+const returned = JSON.stringify({ next: 'fix', response: { errors: 3 } })
+function artifact(id: string, path: string, write = false): ResolvedArtifact {
+  return {
+    id,
+    paths: [path],
+    excludes: [],
+    source: write
+      ? { kind: 'output', stepId, mode: 'create' }
+      : { kind: 'supplied', writable: false },
+    modifiers: [],
+    consumers: [],
+  }
+}
+function context(): ModelContext {
+  const state = ProjectState.open(root)
+  const path = join(root, '.q3studio', 'steps', 'review', 'STEP.md')
+  const task: ModelContext['task'] = {
+    id: 'assess',
+    type: 'llm',
+    outputFormat: 'json',
+    outputSchema: 'reply.json',
+    assets: ['rules'],
+    skills: ['guide'],
+    read: ['reports'],
+    write: [
+      { artifactId: 'answer', from: 'response' },
+      { artifactId: 'notes', from: 'direct' },
+    ],
+    arguments: { audience: 'default' },
+  }
+  const declaration: ModelContext['declaration'] = {
+    id: 'alias',
+    taskId: 'assess',
+    arguments: { audience: 'reviewers' },
+    next: ['fix', 'finish'],
+  }
+  const step: ResolvedStep = {
+    id: stepId,
+    definition: stepKey,
+    path,
+    displayName: 'Review',
+    parameters: { unit: 'uart' },
+    gate: 'manual',
+    model: null,
+    inputs: [
+      { id: 'reports', required: true, invalidateOnChange: true },
+      { id: 'private', required: true, invalidateOnChange: true },
+    ],
+    outputs: ['answer', 'notes'],
+    modifies: [],
+    checks: [],
+    tasks: [task],
+    taskFlow: {
+      runner: 'builtin',
+      invocations: [
+        declaration,
+        ...['fix', 'finish'].map((id) => ({
+          id,
+          taskId: task.id,
+          arguments: {},
+          next: null,
+        })),
+      ],
+    },
+  }
+  const run: ModelContext['run'] = {
+    id: 'run',
+    executionId: 'exec',
+    workId: 'work',
+    worktree: work,
+    stepId,
+    status: 'running',
+    freshness: 'missing',
+    startedAt: time,
+    finishedAt: null,
+    revision: 'base',
+  }
+  const reports = artifact('reports', 'reports/*.txt')
+  reports.excludes = ['reports/excluded.txt']
+  return {
+    state,
+    root,
+    run,
+    step,
+    task,
+    declaration,
+    signal: controller.signal,
+    invocation: {
+      id: 'current',
+      taskId: task.id,
+      stepRunId: run.id,
+      type: 'llm',
+      declarationId: 'alias',
+      startedAt: time,
+      finishedAt: null,
+      status: 'running',
+      toolCallIds: [],
+    },
+    record: {
+      version: 0,
+      settingsHash: 'settings',
+      definitionsHash: 'definitions',
+      capacity: 1,
+      activities: [],
+      runs: [run],
+      target: { branch: 'main', commit: 'base' },
+      preview: {
+        id: 'plan',
+        flow,
+        scope: { type: 'all' },
+        mode: 'default',
+        force: false,
+        steps: [],
+        blockers: [],
+      },
+      state: {
+        execution: {
+          id: 'exec',
+          flow,
+          scope: { type: 'all' },
+          mode: 'default',
+          status: 'running',
+          startedAt: time,
+          finishedAt: null,
+          progress: {
+            total: 1,
+            running: 1,
+            pending: 0,
+            waiting: 0,
+            failed: 0,
+            blocked: 0,
+            skipped: 0,
+            paused: 0,
+            completed: 0,
+          },
+        },
+        steps: {
+          [stepId]: {
+            status: 'running',
+            currentRunId: run.id,
+            reused: false,
+            freshness: 'missing',
+          },
+        },
+        delegation: [],
+      },
+      flow: {
+        key: flow,
+        displayName: 'Demo',
+        stages: [
+          {
+            id: 'checks',
+            definition: stageKey,
+            parameters: { role: 'Verifier' },
+            displayName: 'Checks',
+            steps: [step],
+          },
+        ],
+        dependencies: [],
+        artifacts: [
+          reports,
+          artifact('private', 'private.txt'),
+          artifact('answer', output, true),
+          artifact('notes', 'notes/*.md', true),
+        ],
+      },
+      documents: [
+        {
+          key: stageKey,
+          readOnly: false,
+          displayName: 'Stage',
+          revision: 'stage',
+          path: 'STAGE.md',
+          content:
+            'Hidden prose\n<!-- SYSTEM PROMPT -->Role {{role}}<!-- /SYSTEM PROMPT -->',
+        },
+        {
+          key: stepKey,
+          readOnly: false,
+          displayName: 'Step',
+          revision: 'step',
+          path,
+          content: `---
+assets:
+  rules: assets/rules.md
+  other: assets/hidden.md
+skills:
+  guide: skills/guide/SKILL.md
+---
+Hidden prose
+<!-- other -->Hidden instructions<!-- /other -->
+<!-- assess -->Check {{unit}} for {{audience}}<!-- /assess -->`,
+        },
+      ],
+    },
+  }
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'q3-model-context-'))
+  work = join(root, 'work')
+  controller = new AbortController()
+  for (const path of [
+    'work/reports',
+    'work/results',
+    '.q3studio/steps/review',
+    '.q3studio/assets',
+    '.q3studio/skills/guide',
+  ])
+    mkdirSync(join(root, path), { recursive: true })
+  writeFileSync(join(work, input), 'lint: warning')
+  writeFileSync(join(work, 'reports/excluded.txt'), 'Hidden warning')
+  writeFileSync(join(work, 'private.txt'), 'Hidden data')
+  writeFileSync(join(work, output), 'unchanged')
+  writeFileSync(join(root, '.q3studio/assets/rules.md'), 'Rules content')
+  writeFileSync(join(root, '.q3studio/assets/hidden.md'), 'Hidden resource')
+  writeFileSync(
+    join(root, '.q3studio/skills/guide/SKILL.md'),
+    'Selected instructions',
+  )
+  writeFileSync(
+    join(root, '.q3studio/steps/review/reply.json'),
+    JSON.stringify({
+      type: 'object',
+      required: ['errors'],
+      properties: { errors: { type: 'integer' } },
+      additionalProperties: false,
+    }),
+  )
+  ctx = context()
+})
+afterEach(() => {
+  ctx.state.close()
+  rmSync(root, { recursive: true, force: true })
+})
+
+function ticketPass() {
+  const { record, state, run, invocation, step } = ctx
+  const stage = record.flow.stages[0]
+  const reports = record.flow.artifacts.find((a) => a.id === 'reports')
+  if (!stage || !reports) throw Error('Missing reporting step')
+  const receiver: ResolvedStep = {
+    ...step,
+    id: 'checks.producer',
+    inputs: [],
+    outputs: ['reports'],
+    tasks: [],
+  }
+  reports.source = { kind: 'output', stepId: receiver.id, mode: 'create' }
+  stage.steps.push(receiver)
+  record.state.steps[receiver.id] = {
+    status: 'completed',
+    currentRunId: null,
+    freshness: 'missing',
+    reused: false,
+  }
+  state.tools.putInvocation(invocation)
+  const revision = fingerprint(work, reports)
+  record.inputs = { [run.id]: { reports: revision } }
+  const context = {
+    stepRunId: run.id,
+    workId: run.workId,
+    revision: run.revision,
+  }
+  const thread: Thread = {
+    ticket: {
+      id: 'ticket',
+      executionId: run.executionId,
+      flow,
+      context,
+      requester: { type: 'step', stepId },
+      recipient: { type: 'step', stepId: receiver.id },
+      title: 'Lint',
+      description: 'Explain this warning',
+      status: 'in-progress',
+      blocking: true,
+      needsUserReply: false,
+      createdAt: time,
+      updatedAt: time,
+      evidence: [
+        { kind: 'step_ticket', id: invocation.id, revision: run.revision },
+        { kind: 'artifact', id: 'reports', revision },
+      ],
+      openQuestions: [],
+      queuedAt: null,
+      discussionTurns: 0,
+      repairRounds: 0,
+      escalation: null,
+    },
+    messages: [],
+    questions: [],
+    resolutions: [],
+  }
+  const build = () =>
+    buildTicketContext(ctx, thread, context, receiver.id, 'issue')
+  return { build, thread, receiver, reports, revision }
+}
+
+test('step ticket uses the receiving step grants in the reporting checkout', () => {
+  const { build, revision } = ticketPass()
+  const pass = build()
+  expect(pass).toMatchObject({
+    kind: 'ticket',
+    work_id: 'work',
+    step: 'checks.producer',
+    flow_execution_id: 'exec',
+    workspace: {
+      worktree_id: 'work',
+      head_revision: 'base',
+      input_fingerprints: { reports: revision },
+    },
+    access: {
+      read: ['reports'],
+      write: [],
+      assets: [],
+      skills: [],
+      tools: ['ask'],
+    },
+    assignment: {
+      ticket_id: 'ticket',
+      requester: stepId,
+      recipient: 'checks.producer',
+      state: 'in-progress',
+      request: 'Explain this warning',
+      blocking: true,
+    },
+    discussion: {
+      actor: 'checks.producer',
+      investigation: {
+        inputs: [
+          { artifactId: 'reports', path: input, content: 'lint: warning' },
+        ],
+      },
+    },
+  })
+  expect(pass.evidence[1]).toMatchObject({
+    ref: 'reports',
+    revision,
+    worktree_id: 'work',
+  })
+  expect(pass.workspace.input_fingerprint).toBeTruthy()
+  expect(pass.continuation).toBeUndefined()
+  expect(pass.history).toEqual([])
+  expect(JSON.stringify(pass)).not.toContain('Hidden')
+  expect(JSON.stringify(pass)).not.toContain(root)
+})
+
+test('ticket dispatch rechecks receiver ownership, reporting grants and working files', () => {
+  const { build, receiver, reports } = ticketPass()
+  build()
+  receiver.outputs = []
+  expect(build).toThrow('no longer authorized')
+  receiver.outputs = ['reports']
+  reports.source = { kind: 'output', stepId, mode: 'create' }
+  expect(build).toThrow('no longer authorized')
+  reports.source = { kind: 'output', stepId: receiver.id, mode: 'create' }
+  ctx.task.read = []
+  expect(build).toThrow('no longer authorized')
+  ctx.task.read = ['reports']
+  writeFileSync(join(work, input), 'changed after dispatch')
+  expect(build).toThrow('Reported input changed')
+})
+
+test('ticket continuation separates earlier answers and omits unrelated work', () => {
+  const { build, thread } = ticketPass()
+  const { ticket } = thread
+  function clarification(id: string): Question {
+    return {
+      id,
+      ticketId: ticket.id,
+      messageId: id,
+      context: ticket.context,
+      asker: ticket.recipient,
+      recipient: { type: 'user' },
+      content: 'Which warning?',
+      blocking: true,
+      evidence: ticket.evidence,
+      status: 'answered',
+      answer: {
+        id: `answer-${id}`,
+        author: { type: 'user' },
+        authorization: null,
+        kind: 'information',
+        content: id,
+        createdAt: time,
+        targets: [
+          {
+            questionId: id,
+            workId: 'work',
+            revision: 'base',
+            application: 'not_required',
+          },
+        ],
+      },
+    }
+  }
+  thread.resolutions.push({
+    ticketId: ticket.id,
+    summary: 'Initial investigation',
+    answerIds: ['initial'],
+    evidence: [],
+    repair: null,
+    verification: null,
+    reopenReason: 'The warning returned',
+  })
+  thread.questions.push(
+    clarification('first'),
+    clarification('second'),
+    { ...clarification('Hidden ticket'), ticketId: 'other' },
+    {
+      ...clarification('Hidden checkout'),
+      context: { ...ticket.context, workId: 'other' },
+    },
+    {
+      ...clarification('Hidden evidence'),
+      evidence: [{ kind: 'artifact', id: 'private' }],
+    },
+  )
+  const pass = build()
+  expect(pass.assignment).toMatchObject({
+    state: 'in-progress',
+    reopen_reason: 'The warning returned',
+    previous_resolution: { ticket_id: ticket.id, answer_ids: ['initial'] },
+  })
+  expect(pass.history).toMatchObject([
+    { question_id: 'first', content: 'first' },
+  ])
+  expect(pass.continuation).toMatchObject({
+    checkpoint: {
+      ticket_id: ticket.id,
+      message_id: 'issue',
+      question_id: 'second',
+    },
+    completed_tool_calls: [],
+    new_answers: [
+      { question_id: 'second', answer_id: 'answer-second', content: 'second' },
+    ],
+  })
+  expect(JSON.stringify(pass)).not.toContain('Hidden')
+})
+
+test('captured stage, task and selected resources are scoped to the active invocation', async () => {
+  const prompt = await buildPrompt(ctx)
+  expect(prompt).not.toContain('Hidden')
+  expect(prompt).not.toContain(root)
+  const parsed = JSON.parse(prompt)
+  expect(parsed.assignment).toMatchObject({
+    task_id: 'assess',
+    run_entry: 'alias',
+    system_prompt: 'Role Verifier',
+    prompt: 'Check uart for reviewers',
+    next: ['fix', 'finish'],
+  })
+  expect(prompt).toContain('lint: warning')
+  expect(prompt).toContain('Rules content')
+  expect(prompt).toContain('Selected instructions')
+  writeFileSync(join(work, input), 'new finding')
+  expect(
+    JSON.parse(await buildPrompt(ctx)).workspace.input_fingerprint,
+  ).not.toEqual(parsed.workspace.input_fingerprint)
+})
+
+test('durable invocation history omits inaccessible prior inputs, other runs and provider identifiers', async () => {
+  const { state, task, step, invocation } = ctx
+  step.tasks.push({ ...task, id: 'private-task', read: ['private'] })
+  const captured = JSON.parse(await buildPrompt(ctx))
+  for (const [id, taskId, stepRunId, text] of [
+    ['prior', 'assess', 'run', 'Allowed finding'],
+    ['other', 'private-task', 'run', 'Hidden answer'],
+    ['different', 'assess', 'different-run', 'Hidden run'],
+    ['unknown', 'assess', 'run', 'Hidden missing provenance'],
+  ] as const) {
+    state.tools.putInvocation({
+      ...invocation,
+      id,
+      taskId,
+      stepRunId,
+      status: 'completed',
+      finishedAt: time,
+    })
+    state.models.put({
+      invocationId: id,
+      requestId: id,
+      stepRunId,
+      connectionId: 'Hidden connection',
+      modelId: 'Hidden model',
+      retries: 0,
+      prompt:
+        id === 'unknown'
+          ? undefined
+          : JSON.stringify({
+              ...captured,
+              assignment: {
+                ...captured.assignment,
+                invocation_id: id,
+                task_id: taskId,
+              },
+            }),
+      text,
+    })
+  }
+  state.tools.putInvocation(invocation)
+  state.close()
+  ctx.state = ProjectState.open(root)
+  const prompt = await buildPrompt(ctx)
+  expect(prompt).toContain('Allowed finding')
+  expect(prompt).not.toContain('Hidden')
+})
+
+test('history survives a new execution with unchanged grants, then narrows as inputs or resources change', async () => {
+  const { record, state, invocation } = ctx
+  const prompt = await buildPrompt(ctx)
+  state.tools.putInvocation({
+    ...invocation,
+    status: 'completed',
+    finishedAt: time,
+  })
+  state.models.put({
+    invocationId: invocation.id,
+    stepRunId: ctx.run.id,
+    requestId: 'request',
+    connectionId: 'provider',
+    modelId: 'model',
+    retries: 0,
+    history: [
+      { prompt, text: 'Earlier exchange' },
+      { prompt: '', text: 'Hidden unscoped exchange' },
+    ],
+    prompt,
+    text: 'Previous completed response',
+  })
+  record.state.execution.status = 'completed'
+  state.executions.start(record)
+  ctx.run = {
+    ...ctx.run,
+    id: 'new-run',
+    executionId: 'later',
+    workId: 'other',
+    worktree: join(root, 'another-tree'),
+  }
+  mkdirSync(join(ctx.run.worktree, 'reports'), { recursive: true })
+  writeFileSync(join(ctx.run.worktree, input), 'lint: warning')
+  record.state.execution.id = 'later'
+  record.state.execution.status = 'running'
+  record.runs = [ctx.run]
+  ctx.invocation = { ...invocation, id: 'new-call', stepRunId: 'new-run' }
+  const next = await buildPrompt(ctx)
+  expect(next).toContain('Previous completed response')
+  expect(next).toContain('Earlier exchange')
+  expect(next).not.toContain('Hidden')
+  writeFileSync(join(ctx.run.worktree, input), 'changed')
+  expect(await buildPrompt(ctx)).not.toContain('Previous completed response')
+  writeFileSync(join(ctx.run.worktree, input), 'lint: warning')
+  const reports = ctx.record.flow.artifacts.find((a) => a.id === 'reports')
+  if (!reports) throw new Error('Missing report grant')
+  reports.paths = [input]
+  expect(await buildPrompt(ctx)).not.toContain('Earlier exchange')
+  reports.paths = ['reports/*.txt']
+  ctx.task.skills = []
+  expect(await buildPrompt(ctx)).not.toContain('Earlier exchange')
+  ctx.task.skills = ['guide']
+  ctx.task.read = []
+  expect(await buildPrompt(ctx)).not.toContain('Previous completed response')
+})
+
+test('later turns only receive structured results from authorized completed tools', async () => {
+  ctx.step.tasks.push({
+    type: 'tool',
+    id: 'lint',
+    tool: 'lint',
+    arguments: {},
+    read: ['reports'],
+    write: [],
+  })
+  const invocation = {
+    ...ctx.invocation,
+    id: 'lint-invocation',
+    type: 'tool' as const,
+    taskId: 'lint',
+    declarationId: 'lint',
+    status: 'completed' as const,
+    finishedAt: time,
+  }
+  ctx.state.tools.putInvocation(invocation)
+  for (const id of ['call-1', 'call-2']) {
+    ctx.state.tools.putCall({
+      id,
+      executionId: 'exec',
+      taskInvocationId: invocation.id,
+      stepId,
+      tool: 'lint',
+      worktree: work,
+      retryOf: null,
+      startedAt: time,
+      endedAt: time,
+      status: 'completed',
+      statusAt: time,
+      cpuCores: null,
+      ramBytes: null,
+      readBytesPerSecond: null,
+      writeBytesPerSecond: null,
+      lastLogAt: null,
+      progress: null,
+      waitReason: 'Hidden tool details',
+      actions: [],
+      exitCode: 0,
+      errors: 0,
+      warnings: 1,
+    })
+  }
+  const prompt = await buildPrompt(ctx)
+  expect(JSON.parse(prompt).evidence).toMatchObject([
+    { tool_call_id: 'call-1', warnings: 1 },
+    { tool_call_id: 'call-2', warnings: 1 },
+  ])
+  expect(prompt).not.toContain('Hidden')
+  ctx.task.read = []
+  expect(JSON.parse(await buildPrompt(ctx)).evidence).toEqual([])
+})
+
+test('resource fallback is confined to the selected resource and rejects traversal', async () => {
+  const old = process.env.Q3STUDIO_HOME
+  const home = join(root, 'user')
+  process.env.Q3STUDIO_HOME = home
+  try {
+    mkdirSync(join(home, 'assets'), { recursive: true })
+    writeFileSync(join(home, 'assets/rules.md'), 'Fallback rules')
+    expect(await buildPrompt(ctx)).not.toContain('Fallback rules')
+    rmSync(join(root, '.q3studio/assets'), { recursive: true })
+    expect(await buildPrompt(ctx)).toContain('Fallback rules')
+    const doc = ctx.record.documents?.find((d) => d.key.kind === 'step')
+    if (!doc) throw new Error('Missing step')
+    doc.content = doc.content.replace(
+      'assets/rules.md',
+      'assets/../state/project.sqlite',
+    )
+    await expect(buildPrompt(ctx)).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+  } finally {
+    if (old === undefined) delete process.env.Q3STUDIO_HOME
+    else process.env.Q3STUDIO_HOME = old
+  }
+})
+
+test('plugin lists and searches only permitted inputs and writes only direct grants', () => {
+  const plugin = createTaskPlugin(ctx)
+  expect(plugin.list()).toEqual([input])
+  expect(plugin.read(input)).toBe('lint: warning')
+  expect(plugin.search('warning')).toEqual([
+    { path: input, line: 1, text: 'lint: warning' },
+  ])
+  for (const name of [
+    'private.txt',
+    'absent.txt',
+    'reports/excluded.txt',
+    'reports/../private.txt',
+    '../private.txt',
+    join(work, input),
+    output,
+    'notes/write.md',
+  ]) {
+    expect(() => plugin.read(name)).toThrow('Operation outside the task scope.')
+    expect(() =>
+      plugin.write(name === 'notes/write.md' ? input : name, 'bad'),
+    ).toThrow()
+  }
+  plugin.write('notes/allowed.md', 'reviewed')
+  expect(readFileSync(join(work, 'notes/allowed.md'), 'utf8')).toBe('reviewed')
+  expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
+})
+
+test('branch and schema validation precede every response write', async () => {
+  for (const response of [
+    '',
+    'invalid',
+    '{}',
+    '{"next":"unknown","response":{"errors":1}}',
+    '{"next":"fix","response":{"errors":"3"}}',
+    '{"next":"fix","response":{"errors":2},"extra":1}',
+  ]) {
+    await expect(applyResponse(ctx, response)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
+  }
+  expect(await applyResponse(ctx, returned)).toBe('fix')
+  expect(readFileSync(join(work, output), 'utf8')).toBe('{"errors":3}')
+  ctx.declaration.next = 'finish'
+  expect(await applyResponse(ctx, '{"errors":0}')).toBeUndefined()
+  ctx.task.outputFormat = 'markdown'
+  expect(await applyResponse(ctx, '# Report\n')).toBeUndefined()
+  expect(readFileSync(join(work, output), 'utf8')).toBe('# Report\n')
+})
+
+test('a denied second destination leaves the first unchanged', async () => {
+  ctx.step.outputs.push('second')
+  ctx.task.write.push({ artifactId: 'second', from: 'response' })
+  ctx.record.flow.artifacts.push(artifact('second', '../escape.txt', true))
+  await expect(applyResponse(ctx, returned)).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+  })
+  expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
+  expect(existsSync(join(root, 'escape.txt'))).toBe(false)
+})
+
+test('rejects links, aliases and writes through a linked directory', async () => {
+  const other = join(root, 'outside')
+  mkdirSync(other)
+  writeFileSync(join(other, 'private.txt'), 'Hidden data')
+  symlinkSync(
+    other,
+    join(work, 'notes'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  linkSync(join(other, 'private.txt'), join(work, 'reports/link.txt'))
+  const plugin = createTaskPlugin(ctx)
+  expect(() => plugin.read('reports/link.txt')).toThrow()
+  expect(() => plugin.write('notes/new.md', 'bad')).toThrow()
+  expect(existsSync(join(other, 'new.md'))).toBe(false)
+  await expect(buildPrompt(ctx)).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+  })
+})
+
+test('aborting the assignment revokes plugin access and response publication', async () => {
+  const plugin = createTaskPlugin(ctx)
+  controller.abort()
+  expect(() => plugin.list()).toThrow()
+  await expect(applyResponse(ctx, returned)).rejects.toMatchObject({
+    kind: 'interrupted',
+  })
+  expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
+})

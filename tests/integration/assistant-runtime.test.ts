@@ -1,0 +1,1208 @@
+import { expect, spyOn, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AssistantEvent, AssistantTurn } from '../../src/api/assistant'
+import { ApiError } from '../../src/api/error'
+import type { ConnectionInfo } from '../../src/api/settings'
+import { assistant } from '../../src/server/assistant/service'
+import type { Call } from '../../src/server/assistant/types'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import {
+  ModelFailure,
+  type ModelInput,
+} from '../../src/server/runtime/models/types'
+import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
+import { flow, setup, until } from './runtime-fixture'
+
+const linux = test.skipIf(process.platform !== 'linux')
+const home = { workbench: 'home' } as const
+function serviceFixture(responses: string[], call: Call = async () => []) {
+  const root = mkdtempSync(join(tmpdir(), 'q3-assistant-service-'))
+  const state = ProjectState.open(root)
+  const sessionId = state.assistant.session().id
+  const prompts: string[] = []
+  const events: Extract<AssistantEvent, { type: 'assistant.operation' }>[] = []
+  const snapshots: unknown[] = []
+  const unexpected = async (): Promise<never> => {
+    throw Error('Unexpected decision')
+  }
+  const service = assistant(
+    state,
+    call,
+    { approve: unexpected, answer: unexpected },
+    async (prompt) => {
+      prompts.push(prompt)
+      return responses.shift() ?? 'Finished'
+    },
+    (event) => {
+      if (event.type !== 'assistant.operation') return
+      events.push(event)
+      const reply = state.assistant
+        .messages(sessionId)
+        .find((m) => m.id === event.messageId)
+      snapshots.push(
+        reply?.role === 'assistant' ? reply.operations?.at(-1) : null,
+      )
+    },
+  )
+  const { api } = service
+  async function reply() {
+    await until(() => !service.background())
+    const message = (await api.listMessages(sessionId)).items.find(
+      (m) => m.role === 'assistant',
+    )
+    if (!message) throw Error('No reply')
+    return message
+  }
+  return {
+    api,
+    events,
+    snapshots,
+    prompts,
+    reply,
+    send: () =>
+      api.send({ sessionId, message: 'Check project', context: home }),
+    async close() {
+      await service.close()
+      state.close()
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+}
+
+for (const action of ['install', 'restore', 'update', 'uninstall']) {
+  test(`Assistant confirms scoped site ${action} and rejects registration swaps`, async () => {
+    const site = {
+      scope: 'user',
+      id: 'tools',
+      source: '/repo',
+      commit: 'a'.repeat(40),
+      version: 'main',
+      links: [],
+    }
+    const input = {
+      scope: site.scope,
+      id: site.id,
+      action,
+      ...(action === 'install'
+        ? { source: site.source }
+        : { commit: site.commit }),
+      ...(['install', 'update'].includes(action) ? { version: 'v2' } : {}),
+    }
+    let sites = action === 'install' ? [] : [site]
+    const writes: unknown[] = []
+    const t = serviceFixture(
+      [
+        'Q3_ACTION ' +
+          JSON.stringify({ operation: 'workflow/changeSite', input }),
+      ],
+      async (route, data, auth) => {
+        if (route === 'GET /workflow/listSites')
+          return [{ ...site, scope: 'project' }, ...sites]
+        if (route === 'POST /workflow/changeSite') writes.push({ data, auth })
+        return []
+      },
+    )
+    try {
+      await t.send()
+      const { state } = await t.reply()
+      if (state.status !== 'confirmation') throw Error('Missing confirmation')
+      expect(state.description).toContain('user site tools')
+      expect(writes).toHaveLength(0)
+      if (action === 'update') {
+        sites = [{ ...site, source: '/another' }]
+        await expect(
+          t.api.confirm(state.confirmationId, 'confirm'),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        expect(writes).toHaveLength(0)
+      } else {
+        await t.api.confirm(state.confirmationId, 'confirm')
+        expect(writes).toEqual([
+          {
+            data: input,
+            auth: expect.objectContaining({ kind: 'assistant_confirmation' }),
+          },
+        ])
+      }
+    } finally {
+      await t.close()
+    }
+  })
+}
+
+for (const duplicate of [true, false]) {
+  test(`Assistant ${duplicate ? 'copies a site definition' : 'rejects stale deletion'} with a Markdown diff`, async () => {
+    const source = {
+      kind: 'step',
+      id: 'lint',
+      source: duplicate
+        ? { kind: 'site', siteId: 'user:tools' }
+        : { kind: 'project' },
+    }
+    const destination = { ...flow, kind: 'step' }
+    const operation = duplicate
+      ? 'workflow/duplicateDefinition'
+      : 'workflow/deleteDefinition'
+    const input = duplicate ? { source, destination } : source
+    let revision = 'old'
+    const writes: unknown[] = []
+    const t = serviceFixture(
+      [`Q3_ACTION ${JSON.stringify({ operation, input })}`],
+      async (route, data, auth, pin) => {
+        if (route === 'GET /workflow/getDefinition') {
+          if ((data as typeof source).id === destination.id)
+            throw new ApiError('NOT_FOUND', 'Missing destination')
+          return {
+            key: source,
+            content: 'Lint rules\n',
+            revision,
+            readOnly: duplicate,
+          }
+        }
+        if (route === `POST /${operation}`)
+          writes.push({ data, pin, auth: auth?.kind })
+        return []
+      },
+    )
+    try {
+      await t.send()
+      const { state } = await t.reply()
+      if (state.status !== 'confirmation') throw Error('Missing confirmation')
+      const diff = await t.api.getConfirmationDiff(state.confirmationId)
+      expect(diff.patch).toContain(duplicate ? '+Lint rules' : '-Lint rules')
+      expect(writes).toHaveLength(0)
+      revision = 'new'
+      await expect(
+        t.api.getConfirmationDiff(state.confirmationId),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      if (duplicate) {
+        revision = 'old'
+        await t.api.confirm(state.confirmationId, 'confirm')
+        expect(writes).toEqual([
+          { data: input, pin: 'old', auth: 'assistant_confirmation' },
+        ])
+      } else {
+        await expect(
+          t.api.confirm(state.confirmationId, 'confirm'),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        expect(writes).toHaveLength(0)
+      }
+    } finally {
+      await t.close()
+    }
+  })
+}
+
+test('Assistant cannot delete site or referenced definitions or install with credentials', async () => {
+  for (const request of [
+    {
+      operation: 'workflow/deleteDefinition',
+      input: {
+        ...flow,
+        kind: 'flow',
+        source: { kind: 'site', siteId: 'project:tools' },
+      },
+    },
+    {
+      operation: 'workflow/deleteDefinition',
+      input: { ...flow, kind: 'flow' },
+    },
+    {
+      operation: 'workflow/changeSite',
+      input: {
+        action: 'install',
+        id: 'tools',
+        scope: 'user',
+        version: 'main',
+        source: 'https://user:password@example.invalid/tools',
+      },
+    },
+  ]) {
+    const writes: string[] = []
+    const t = serviceFixture(
+      [`Q3_ACTION ${JSON.stringify(request)}`],
+      async (route, key) => {
+        if (route === 'GET /workflow/getDefinition')
+          return { key, content: 'flow', revision: '1' }
+        if (route === 'GET /workflow/getDefinitionDependents') return [flow]
+        if (route.startsWith('POST /workflow/')) writes.push(route)
+        return []
+      },
+    )
+    try {
+      await t.send()
+      const reply = await t.reply()
+      expect(reply.operations?.[0]?.status).toBe('failed')
+      expect(JSON.stringify(reply)).not.toContain('user:password')
+      expect(writes).toHaveLength(0)
+    } finally {
+      await t.close()
+    }
+  }
+})
+
+const executeRequest = `Q3_ACTION ${JSON.stringify({
+  operation: 'execution/execute',
+  input: { flow, scope: { type: 'to', to: 'chip.chip' } },
+})}`
+const preview: Call = async (route) =>
+  route === 'POST /execution/preview'
+    ? {
+        id: 'preview',
+        blockers: [],
+        flow,
+        mode: 'manual',
+        steps: [],
+        force: false,
+      }
+    : []
+
+test('late draft saves target their conversation and only accepted matching messages clear it', async () => {
+  const t = serviceFixture([])
+  const { api } = t
+  try {
+    const first = await api.setModel('team/vendor/model')
+    await api.saveDraft('Original')
+    const second = await api.newSession()
+    expect(await api.getDraft()).toBe('')
+    await api.saveDraft('Second')
+    const message = 'Check  pending\ncalls'
+    await api.saveDraft(message, first.id)
+    expect(await api.getDraft()).toBe('Second')
+    const submission = {
+      sessionId: first.id,
+      message,
+      context: { workbench: 'task_manager' as const },
+    }
+    await expect(api.send(submission)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+    expect(await api.switchSession(first.id)).toEqual(first)
+    expect(await api.getDraft()).toBe(message)
+    await api.send(submission)
+    expect(await api.getDraft()).toBe('')
+    await t.reply()
+    await api.saveDraft('Keep this')
+    await t.send()
+    expect(await api.getDraft()).toBe('Keep this')
+    await t.reply()
+    const sessions = (await api.listSessions()).items
+    expect(sessions.find((s) => s.id === first.id)).toMatchObject({
+      title: 'Check pending calls',
+      status: 'idle',
+    })
+    expect(await api.switchSession(second.id)).toEqual(second)
+    expect(await api.getDraft()).toBe('Second')
+  } finally {
+    await t.close()
+  }
+})
+
+test('blocked previews fail the operation and leave the model free to explain', async () => {
+  const t = serviceFixture([executeRequest], async (route) =>
+    route === 'POST /execution/preview'
+      ? { blockers: [{ severity: 'error', message: 'Missing tool' }] }
+      : [],
+  )
+  try {
+    await t.send()
+    expect(await t.reply()).toMatchObject({
+      state: { status: 'completed' },
+      operations: [{ status: 'failed', reason: 'Missing tool' }],
+    })
+  } finally {
+    await t.close()
+  }
+})
+
+test('definition previews recheck revision and cannot outlive a confirmation', async () => {
+  const key = { ...flow, kind: 'step' }
+  const input = { key, revision: 'original', content: 'new line\n' }
+  let revision = input.revision
+  let writes = 0
+  const t = serviceFixture(
+    [
+      'Q3_ACTION ' +
+        JSON.stringify({ operation: 'workflow/saveDefinition', input }),
+    ],
+    async (route, data) => {
+      if (route === 'GET /workflow/getDefinition')
+        return { key, revision, content: 'old line\n' }
+      if (route === 'POST /workflow/saveDefinition') {
+        expect(data).toEqual(input)
+        writes++
+      }
+      return []
+    },
+  )
+  try {
+    await t.send()
+    const { state } = await t.reply()
+    if (state.status !== 'confirmation') throw Error('Missing confirmation')
+    expect(state.hasDiff).toBe(true)
+    const diff = () => t.api.getConfirmationDiff(state.confirmationId)
+    const view = await diff()
+    expect(view.path).toContain(key.id)
+    expect(view.patch).toContain('-old line\n+new line')
+    revision = 'changed'
+    await expect(diff()).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(writes).toBe(0)
+    revision = input.revision
+    const late = diff()
+    await t.api.confirm(state.confirmationId, 'confirm')
+    await expect(late).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(diff()).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect((await t.reply()).operations?.[0]?.status).toBe('completed')
+    expect(t.events.map((e) => e.operation.status)).toEqual([
+      'running',
+      'confirmation',
+      'running',
+      'completed',
+    ])
+    expect(writes).toBe(1)
+  } finally {
+    await t.close()
+  }
+})
+
+test('operations persist before delivery and cancellation continues the same reply', async () => {
+  const t = serviceFixture(
+    ['Q3_ACTION {"operation":"workflow/listFlows"}', executeRequest],
+    preview,
+  )
+  try {
+    const turn = await t.send()
+    const pending = await t.reply()
+    const s = pending.state
+    if (s.status !== 'confirmation') throw Error('Missing confirmation')
+    expect(s).toMatchObject({
+      hasDiff: false,
+      title: expect.any(String),
+      description: expect.any(String),
+      confirmLabel: expect.any(String),
+      destructive: expect.any(Boolean),
+    })
+    await expect(t.api.getConfirmationDiff(s.confirmationId)).rejects.toThrow()
+    await t.api.newSession()
+    expect(
+      (await t.api.listSessions()).items.find(
+        (item) => item.id === turn.sessionId,
+      )?.status,
+    ).toBe('confirmation')
+    await t.api.switchSession(turn.sessionId)
+    await t.api.confirm(s.confirmationId, 'cancel')
+    await expect(
+      t.api.confirm(s.confirmationId, 'confirm'),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    const done = await t.reply()
+    expect(done).toMatchObject({
+      id: pending.id,
+      text: 'Finished',
+      state: { status: 'completed' },
+    })
+    expect(
+      JSON.parse(t.prompts.at(-1) ?? '{}').observations.at(-1).cancelled,
+    ).toEqual(s.target)
+    expect(
+      t.events.every(
+        (e) =>
+          e.turnId === turn.turnId &&
+          e.sessionId === turn.sessionId &&
+          e.messageId === done.id,
+      ),
+    ).toBe(true)
+    const operations = t.events.map((e) => e.operation)
+    expect(t.snapshots).toEqual(operations)
+    expect(operations.map((op) => op.status)).toEqual([
+      'running',
+      'completed',
+      'running',
+      'confirmation',
+      'cancelled',
+    ])
+    const [read, execute] = done.operations ?? []
+    if (!read || !execute) throw Error('Missing operation history')
+    expect(read.id).not.toBe(execute.id)
+    expect(operations.map((op) => op.id)).toEqual([
+      read.id,
+      read.id,
+      execute.id,
+      execute.id,
+      execute.id,
+    ])
+    expect(done.operations).toEqual(
+      operations.filter(
+        (op) => op.status === 'completed' || op.status === 'cancelled',
+      ),
+    )
+  } finally {
+    await t.close()
+  }
+})
+
+test('a declined operation cannot be retried with reordered input in the same turn', async () => {
+  let previews = 0
+  const retry = {
+    input: {
+      scope: { to: 'chip.chip', type: 'to' },
+      flow: { id: flow.id, source: flow.source },
+    },
+    operation: 'execution/execute',
+  }
+  const t = serviceFixture(
+    [executeRequest, `Q3_ACTION ${JSON.stringify(retry)}`],
+    async (route) => {
+      if (route === 'POST /execution/preview') previews++
+      return preview(route)
+    },
+  )
+  try {
+    await t.send()
+    const { state } = await t.reply()
+    if (state.status !== 'confirmation') throw Error('Missing confirmation')
+    await t.api.confirm(state.confirmationId, 'cancel')
+    expect((await t.reply()).state.status).toBe('rejected')
+    expect(previews).toBe(1)
+  } finally {
+    await t.close()
+  }
+})
+
+test('inactive confirmations cannot be consumed and stop cancels the pending operation', async () => {
+  const t = serviceFixture([executeRequest], preview)
+  try {
+    const turn = await t.send()
+    const { state } = await t.reply()
+    if (state.status !== 'confirmation') throw Error('Missing confirmation')
+    await t.api.newSession()
+    for (const decision of ['confirm', 'cancel'] as const)
+      await expect(
+        t.api.confirm(state.confirmationId, decision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await t.api.stop(turn.turnId)
+    expect(await t.reply()).toMatchObject({
+      state: { status: 'stopped' },
+      operations: [{ status: 'cancelled' }],
+    })
+    expect(t.prompts).toHaveLength(1)
+  } finally {
+    await t.close()
+  }
+})
+
+test('stop keeps a late read from completing the operation or resuming the turn', async () => {
+  const read = Promise.withResolvers<void>()
+  const t = serviceFixture(
+    ['Q3_ACTION {"operation":"usage/getSummary"}'],
+    async (route) => (route === 'GET /usage/getSummary' ? read.promise : []),
+  )
+  try {
+    const turn = await t.send()
+    await until(() => t.events.length > 0)
+    await t.api.stop(turn.turnId)
+    read.resolve()
+    expect(await t.reply()).toMatchObject({
+      state: { status: 'stopped' },
+      operations: [{ status: 'cancelled' }],
+    })
+    expect(t.events.map((e) => e.operation.status)).toEqual([
+      'running',
+      'cancelled',
+    ])
+    expect(t.prompts).toHaveLength(1)
+  } finally {
+    read.resolve()
+    await t.close()
+  }
+})
+
+test('failed operations expose no raw error details', async () => {
+  const t = serviceFixture(
+    ['Q3_ACTION {"operation":"usage/getSummary"}'],
+    async (route) => {
+      if (route === 'GET /usage/getSummary')
+        throw Error('password=hidden-value')
+      return []
+    },
+  )
+  try {
+    await t.send()
+    const result = await t.reply()
+    expect(result.operations?.[0]).toMatchObject({
+      status: 'failed',
+      reason: expect.any(String),
+    })
+    expect(JSON.stringify([result, t.events])).not.toContain('hidden-value')
+  } finally {
+    await t.close()
+  }
+})
+async function fixture(reply: (input: ModelInput) => Promise<string> | string) {
+  const t = await setup(
+    '/bin/true',
+    '    cwd: .\n',
+    undefined,
+    false,
+    '',
+    async (input) => ({
+      text: await reply(input),
+      tokens: { input: 2, output: 1 },
+      charge: { currency: 'USD', amount: 1 },
+    }),
+  )
+  const api = t.c.assistant
+  const sessionId = (await api.setModel('team/vendor/model')).id
+  const send = (message: string, delivery?: 'queue' | 'steer') =>
+    api.send({ message, sessionId, delivery, context: home })
+  function current(turn: AssistantTurn) {
+    return t.state.assistant
+      .messages(turn.sessionId)
+      .find((m) => m.turnId === turn.turnId)?.state
+  }
+  async function wait(turn: AssistantTurn, status: string) {
+    await until(() => {
+      const s = current(turn)
+      if (s?.status === 'failed' || s?.status === 'rejected')
+        throw Error(JSON.stringify(s))
+      return s?.status === status
+    })
+    return current(turn)
+  }
+  return { ...t, api, sessionId, send, wait, current }
+}
+linux(
+  'Retry resumes the held Assistant turn without duplicating its request or messages',
+  async () => {
+    let calls = 0
+    const t = await fixture(() => {
+      if (++calls === 1) throw new ModelFailure('quota')
+      return 'Resumed'
+    })
+    try {
+      const turn = await t.send('Explain')
+      const held = await t.wait(turn, 'held')
+      if (held?.status !== 'held') throw Error('Expected a held turn')
+      expect(held.request.action).toBe('retry')
+      const { requestId } = held.request
+      await t.c.connections.retryRequest(requestId)
+      await t.wait(turn, 'completed')
+      await expect(t.c.connections.retryRequest(requestId)).rejects.toThrow()
+      expect(t.state.usage.calls().map((c) => c.requestId)).toEqual([
+        requestId,
+        requestId,
+      ])
+      const messages = t.state.assistant.messages(t.sessionId)
+      expect(messages.map((m) => m.text)).toEqual(['Explain', 'Resumed'])
+      expect(messages.every((m) => m.turnId === turn.turnId)).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+)
+
+linux(
+  'subscription completion resumes the matching Assistant turn once on its original model',
+  async () => {
+    const team: ConnectionInfo = {
+      id: 'team',
+      provider: 'chatgpt',
+      method: 'chatgpt',
+      status: 'connecting',
+    }
+    let complete: ((info: ConnectionInfo) => void) | undefined
+    // Keep the real connection API and replace the worker before it can start sign-in.
+    const worker = spyOn(
+      subscriptions,
+      'subscriptionSessions',
+    ).mockImplementation((_home, settled) => {
+      complete = settled
+      return {
+        async begin() {
+          throw Error('Unexpected subscription sign-in')
+        },
+        state(info) {
+          return {
+            info: info.id === 'team' ? team : { ...info, status: 'connected' },
+            models: ['vendor/model'],
+            async cancel() {},
+          }
+        },
+        async cancel() {},
+        async close() {},
+      }
+    })
+    const calls: string[] = []
+    const t = await fixture(({ connectionId, modelId }) => {
+      calls.push(`${connectionId}/${modelId}`)
+      if (calls.length === 1) throw new ModelFailure('auth')
+      return 'Resumed'
+    }).finally(() => worker.mockRestore())
+    try {
+      const user = join(t.root, 'user')
+      mkdirSync(user, { recursive: true })
+      writeFileSync(
+        join(user, 'config.yaml'),
+        'llm: {connections: {team: {provider: chatgpt}, other: {provider: chatgpt}}}',
+      )
+      const turn = await t.send('Explain')
+      const held = await t.wait(turn, 'held')
+      if (held?.status !== 'held') throw Error('Expected a held Assistant turn')
+      const { requestId } = held.request
+      expect(held.request.action).toBe('reconnect')
+      await expect(t.c.connections.retryRequest(requestId)).rejects.toThrow()
+      await t.api.setModel('other/vendor/model')
+      const next = await t.api.newSession()
+      expect(
+        (await t.api.listSessions()).items.find(
+          (item) => item.id === turn.sessionId,
+        )?.status,
+      ).toBe('held')
+      expect((await t.c.connections.reconnect('other')).status).toBe(
+        'connected',
+      )
+      expect((await t.c.connections.reconnect('team')).status).toBe(
+        'connecting',
+      )
+      expect(t.current(turn)).toEqual(held)
+      team.status = 'connected'
+      await expect(
+        t.observer.connections.reconnect('team'),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      expect(calls).toHaveLength(1)
+      if (!complete) throw Error('Missing subscription completion listener')
+      const events: string[] = []
+      t.observer.subscribe((e) => {
+        if (e.type === 'project.changed') events.push(...e.areas)
+      })
+      complete(team)
+      await t.wait(turn, 'completed')
+      expect(await t.api.getSession()).toEqual(next)
+      expect((await t.api.switchSession(turn.sessionId)).modelOverride).toBe(
+        'other/vendor/model',
+      )
+      await until(
+        () => events.includes('connections') && events.includes('assistant'),
+      )
+      await t.c.connections.reconnect('team')
+      expect(calls).toEqual(['team/vendor/model', 'team/vendor/model'])
+      expect(t.state.usage.calls().map((c) => c.requestId)).toEqual([
+        requestId,
+        requestId,
+      ])
+      expect(
+        t.state.assistant
+          .messages(t.sessionId)
+          .every((m) => m.state.status === 'completed'),
+      ).toBe(true)
+      expect(
+        (await t.c.problems.list()).items.some(
+          (p) =>
+            p.target.kind === 'connection' && p.target.connectionId === 'team',
+        ),
+      ).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+linux(
+  'steer preserves a new binding before the next call and queue waits for the turn',
+  async () => {
+    const ready = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const prompts: string[] = []
+    const t = await fixture(async (input) => {
+      prompts.push(input.prompt)
+      if (prompts.length === 1) {
+        ready.resolve()
+        await release.promise
+        return 'Interim'
+      }
+      input.onText('Ready')
+      return 'Ready'
+    })
+    try {
+      await t.api.saveDraft('Explain')
+      const turn = await t.send('Explain')
+      await ready.promise
+      expect(await t.api.getDraft()).toBe('')
+      const later = await t.send('Later', 'queue')
+      expect(later.state.status).toBe('queued')
+      const steer = await t.api.send({
+        sessionId: t.sessionId,
+        message: 'Include settings',
+        context: { workbench: 'settings', layer: 'project' },
+      })
+      expect(steer.turnId).toBe(turn.turnId)
+      release.resolve()
+      await t.wait(later, 'completed')
+      expect(prompts).toHaveLength(3)
+      expect(
+        JSON.parse(prompts[1] ?? '{}').guidance[0].binding.binding.workbench,
+      ).toBe('settings')
+      expect(JSON.parse(prompts[2] ?? '{}').user).toBe('Later')
+      const messages = await t.observer.assistant.listMessages(t.sessionId)
+      expect(messages.items.filter((m) => m.role === 'assistant')).toHaveLength(
+        2,
+      )
+      expect(messages.items.every((m) => m.state.status === 'completed')).toBe(
+        true,
+      )
+    } finally {
+      release.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+linux(
+  'a late response stays with the prior session and stopping an assistant turn leaves the execution intact',
+  async () => {
+    const ready = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const t = await fixture(async ({ signal, prompt, modelId }) => {
+      if (JSON.parse(prompt).user === 'Queued') return modelId
+      if (JSON.parse(prompt).user === 'Old') {
+        ready.resolve()
+        await release.promise
+        return 'Old response'
+      }
+      await new Promise<void>((done) =>
+        signal.addEventListener('abort', () => done(), { once: true }),
+      )
+      return 'Discarded'
+    })
+    try {
+      const old = await t.send('Old')
+      await ready.promise
+      const queued = await t.send('Queued', 'queue')
+      const next = await t.api.newSession()
+      expect(next.modelOverride).toBeNull()
+      await t.api.setModel('team/model')
+      expect(
+        (await t.api.listSessions()).items.find(
+          (item) => item.id === old.sessionId,
+        )?.status,
+      ).toBe('running')
+      release.resolve()
+      await t.wait(old, 'completed')
+      await t.wait(queued, 'completed')
+      expect((await t.api.listMessages(next.id)).items).toHaveLength(0)
+      const history = (await t.api.listMessages(t.sessionId)).items
+      expect(
+        history.filter((m) => m.role === 'assistant').map((m) => m.text),
+      ).toEqual(['Old response', 'vendor/model'])
+      await t.trust()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const task = await t.api.send({
+        sessionId: next.id,
+        message: 'New',
+        context: home,
+      })
+      await t.api.stop(task.turnId)
+      expect(t.current(task)?.status).toBe('stopped')
+      expect(t.state.executions.get(id).state.execution.status).toBe('waiting')
+    } finally {
+      release.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+linux(
+  'Assistant executes the confirmed preview once and reports the accepted outcome',
+  async () => {
+    const t = await fixture(({ prompt }) =>
+      JSON.parse(prompt).observations.length
+        ? 'Execution accepted.'
+        : 'Q3_ACTION ' +
+          JSON.stringify({
+            operation: 'execution/execute',
+            input: { flow, scope: { type: 'to', to: 'chip.chip' } },
+          }),
+    )
+    try {
+      await t.trust()
+      const turn = await t.send('Execute to chip.chip')
+      const s = await t.wait(turn, 'confirmation')
+      if (s?.status !== 'confirmation') throw Error('No confirmation')
+      expect(s.confirmLabel).toBe('Execute')
+      expect(s.hasDiff).toBe(false)
+      expect(t.state.executions.latest()).toBeNull()
+      await expect(
+        t.observer.assistant.confirm(s.confirmationId, 'confirm'),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await t.api.confirm(s.confirmationId, 'confirm')
+      await expect(
+        t.api.confirm(s.confirmationId, 'confirm'),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await t.wait(turn, 'completed')
+      expect(t.state.executions.latest()?.state.execution.scope).toMatchObject({
+        type: 'to',
+      })
+      await until(
+        () => t.state.executions.latest()?.state.execution.status === 'waiting',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'auto approval records the Assistant and charges only the Assistant budget',
+  async () => {
+    const t = await fixture(() => JSON.stringify({ decision: 'approve' }))
+    try {
+      await t.trust()
+      const preview = await t.c.execution.preview({ flow, mode: 'auto' })
+      const { executionId } = await t.c.execution.execute({
+        previewId: preview.id,
+      })
+      await until(
+        () =>
+          t.state.executions.get(executionId).state.execution.status ===
+          'completed',
+      )
+      const run = t.state.executions.get(executionId).runs[0]
+      if (!run) throw Error('Missing approved run')
+      expect(t.state.results.get(run.id).result.approval?.actor).toBe(
+        'assistant',
+      )
+      const calls = await t.c.usage.listCalls({ scope: 'session', executionId })
+      expect(calls.items.map((c) => c.owner)).toEqual(['assistant'])
+      expect(t.state.usage.executionCalls(executionId)).toHaveLength(0)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a missing Assistant model leaves a manual fallback and explicit selection retries the eligible gate once',
+  async () => {
+    let attempts = 0
+    const t = await fixture(() => {
+      attempts++
+      return '{"decision":"approve"}'
+    })
+    try {
+      await t.api.setModel(null)
+      await t.trust()
+      const preview = await t.c.execution.preview({ flow, mode: 'auto' })
+      const { executionId } = await t.c.execution.execute({
+        previewId: preview.id,
+      })
+      const current = () => t.state.executions.get(executionId)
+      await until(() =>
+        current().activities.some((a) => a.id.includes('-readiness-')),
+      )
+      expect(current().state.execution.status).toBe('waiting')
+      expect(Object.values(current().state.steps)[0]?.reason).toContain(
+        'Assistant model or connection unavailable',
+      )
+      expect((await t.c.getSnapshot()).problems.errors).toBe(1)
+      expect(attempts).toBe(0)
+      await t.api.setModel('team/model')
+      await until(() => current().state.execution.status === 'completed')
+      expect((await t.c.getSnapshot()).problems.errors).toBe(0)
+      expect(attempts).toBe(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'manual approval requires a current confirmation bound to the exact result',
+  async () => {
+    let ref: unknown
+    const t = await fixture(({ prompt }) => {
+      const request = JSON.parse(prompt)
+      if (request.observations.length) return 'Approved'
+      if (request.user === 'Assess') return 'All checks passed'
+      return (
+        'Q3_ACTION ' +
+        JSON.stringify({ operation: 'review/approve', input: ref })
+      )
+    })
+    try {
+      await t.trust()
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      await until(() => current().state.execution.status === 'waiting')
+      const run = current().runs[0]
+      if (!run) throw Error('Missing step')
+      const result = () => t.state.results.get(run.id).result
+      ref = result().ref
+      await t.wait(await t.send('Assess'), 'completed')
+      expect(result().approval).toBeNull()
+      const turn = await t.send('Approve')
+      const s = await t.wait(turn, 'confirmation')
+      if (s?.status !== 'confirmation') throw Error('Missing confirmation')
+      expect(s.target.revision).toBe(result().ref.revision)
+      expect(result().approval).toBeNull()
+      await t.api.confirm(s.confirmationId, 'confirm')
+      await t.wait(turn, 'completed')
+      expect(result().approval).toMatchObject({
+        actor: 'assistant',
+        authorization: { id: s.confirmationId },
+      })
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a confirmed discussion records the Assistant sender separately from the user request',
+  async () => {
+    let context: unknown
+    const t = await fixture(({ prompt }) =>
+      JSON.parse(prompt).observations.length
+        ? 'Discussion opened.'
+        : 'Q3_ACTION ' +
+          JSON.stringify({
+            operation: 'tickets/createFeedback',
+            input: {
+              context,
+              target: { kind: 'step' },
+              intent: 'discuss',
+              content: 'Review the timing assumptions.',
+            },
+          }),
+    )
+    try {
+      await t.trust()
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      await until(() => current().state.execution.status === 'waiting')
+      const run = current().runs[0]
+      if (!run) throw Error('No run')
+      context = {
+        stepRunId: run.id,
+        revision: run.revision,
+        workId: run.workId,
+      }
+      const turn = await t.send('Open a discussion about timing.')
+      const pending = await t.wait(turn, 'confirmation')
+      if (pending?.status !== 'confirmation')
+        throw Error('Missing confirmation')
+      await t.api.confirm(pending.confirmationId, 'confirm')
+      await t.wait(turn, 'completed')
+      const first = (await t.c.tickets.listMessages({ flow })).items[0]
+      if (!first) throw Error('Missing thread')
+      expect(first.sender.type).toBe('assistant')
+      const ticket = await t.c.tickets.getTicket(first.ticketId)
+      expect(
+        ticket.evidence.some(
+          (e) =>
+            e.kind === 'assistant_confirmation' &&
+            e.id === pending.confirmationId,
+        ),
+      ).toBe(true)
+      expect(ticket.blocking).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'Assistant checks tools after a Project edit and waits for separate authorization before changing User',
+  async () => {
+    const t = await fixture(({ prompt }) => {
+      const { binding, observations } = JSON.parse(prompt)
+      if (observations.length === 1)
+        return 'Q3_ACTION {"operation":"tools/check"}'
+      if (observations.length > 2) return 'Done'
+      const updated = observations[0]?.result.settings
+      return `Q3_ACTION ${JSON.stringify({
+        operation: 'settings/apply',
+        input: {
+          layer: updated ? 'user' : 'project',
+          revision: updated?.revision ?? binding.revision,
+          edits: [
+            {
+              op: 'set',
+              path: ['tools', 'lint', 'cmd'],
+              value: '/bin/echo lint',
+            },
+          ],
+        },
+      })}`
+    })
+    try {
+      const project = await t.c.settings.get('project')
+      const userCommand = async () =>
+        (await t.c.settings.get('user')).fields.find(
+          (field) => field.path.join('.') === 'tools.lint.cmd',
+        )?.value
+      const original = await userCommand()
+      const turn = await t.api.send({
+        sessionId: t.sessionId,
+        message: 'Fix the Project lint command and check the tools again.',
+        context: {
+          workbench: 'settings',
+          layer: 'project',
+          setting: 'tools.lint',
+        },
+      })
+      const first = await t.wait(turn, 'confirmation')
+      if (first?.status !== 'confirmation')
+        throw Error('Expected a Project confirmation')
+      expect(first.description).toContain('project settings')
+      await t.api.confirm(first.confirmationId, 'confirm')
+      await until(() => {
+        const next = t.current(turn)
+        if (
+          next &&
+          next.status !== 'running' &&
+          next.status !== 'confirmation'
+        ) {
+          throw Error(`Unexpected turn status: ${next.status}`)
+        }
+        return (
+          next?.status === 'confirmation' &&
+          next.confirmationId !== first.confirmationId
+        )
+      })
+      const second = t.current(turn)
+      if (second?.status !== 'confirmation')
+        throw Error('Expected separate User confirmation')
+      expect(second.description).toContain('user settings')
+      expect((await t.c.settings.get('project')).revision).not.toBe(
+        project.revision,
+      )
+      expect(await userCommand()).toEqual(original)
+      await t.api.confirm(second.confirmationId, 'cancel')
+      await t.wait(turn, 'completed')
+      expect(await userCommand()).toEqual(original)
+      const reply = t.state.assistant
+        .messages(t.sessionId)
+        .find((m) => m.role === 'assistant')
+      if (reply?.role !== 'assistant') throw Error('Missing reply')
+      expect(reply.operations?.map((op) => op.status)).toEqual([
+        'completed',
+        'completed',
+        'cancelled',
+      ])
+      expect(reply.operations?.[1]?.label).toContain('Check tools')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'confirmed Assistant edits publish their affected areas to both clients',
+  async () => {
+    let action: unknown
+    const t = await fixture(({ prompt }) =>
+      JSON.parse(prompt).observations.length
+        ? 'Saved.'
+        : `Q3_ACTION ${JSON.stringify(action)}`,
+    )
+    try {
+      const events = [t.c, t.observer].map((client) => {
+        const areas = new Set<string>()
+        client.subscribe((event) => {
+          if (event.type === 'project.changed')
+            for (const area of event.areas) areas.add(area)
+        })
+        return areas
+      })
+      async function apply(operation: string, input: unknown, area: string) {
+        action = { operation, input }
+        const turn = await t.send(operation)
+        const s = await t.wait(turn, 'confirmation')
+        if (s?.status !== 'confirmation') throw Error('No confirmation')
+        for (const seen of events) expect(seen.has(area)).toBe(false)
+        await t.api.confirm(s.confirmationId, 'confirm')
+        await t.wait(turn, 'completed')
+        await until(() => events.every((seen) => seen.has(area)))
+      }
+      const view = await t.c.settings.get('project')
+      await apply(
+        'settings/apply',
+        {
+          layer: 'project',
+          revision: view.revision,
+          edits: [
+            { op: 'set', path: ['execution', 'max_step_loops'], value: 7 },
+          ],
+        },
+        'settings',
+      )
+      expect((await t.observer.settings.get('project')).revision).not.toBe(
+        view.revision,
+      )
+      const key = { ...flow, kind: 'step' as const, id: 'extra' }
+      await apply(
+        'workflow/createDefinition',
+        { key, content: await t.c.workflow.getDefinitionTemplate('step') },
+        'workflow',
+      )
+      expect((await t.observer.workflow.getDefinition(key)).key).toEqual(key)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a stale file proposal cannot overwrite a newer edit after viewing the diff',
+  async () => {
+    const key = { ...flow, kind: 'step' as const, id: 'diffcheck' }
+    let revision = ''
+    let content = ''
+    const t = await fixture(
+      () =>
+        `Q3_ACTION ${JSON.stringify({ operation: 'workflow/saveDefinition', input: { key, revision, content } })}`,
+    )
+    try {
+      const original = await t.c.workflow.createDefinition({
+        key,
+        content: await t.c.workflow.getDefinitionTemplate('step'),
+      })
+      revision = original.revision
+      content = `${original.content}\nAssistant edit.\n`
+      const turn = await t.send('Propose a step edit')
+      const s = await t.wait(turn, 'confirmation')
+      if (s?.status !== 'confirmation') throw Error('Missing proposal')
+      expect(s.destructive).toBe(false)
+      const diff = () => t.api.getConfirmationDiff(s.confirmationId)
+      expect((await diff()).patch).toContain('+Assistant edit.')
+      const edited = await t.c.workflow.saveDefinition({
+        key,
+        revision,
+        content: `${original.content}\nLocal edit.\n`,
+      })
+      await expect(diff()).rejects.toMatchObject({ code: 'CONFLICT' })
+      await expect(
+        t.api.confirm(s.confirmationId, 'confirm'),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect((await t.c.workflow.getDefinition(key)).revision).toBe(
+        edited.revision,
+      )
+      const history = await t.api.listMessages(turn.sessionId)
+      const reply = history.items.find((m) => m.role === 'assistant')
+      expect(reply?.operations?.at(-1)?.status).toBe('failed')
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)

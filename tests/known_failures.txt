@@ -1,2 +1,0 @@
-# Tests allowed to fail in the CI (scripts/ci_check_failures.py): one test id per line, e.g. tests/test_x.py::test_name.
-# The CI fails only on a failure not listed here. Remove a line when its test passes again. Empty: every test must pass.

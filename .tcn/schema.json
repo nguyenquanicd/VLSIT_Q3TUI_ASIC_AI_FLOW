@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "title": "TCN project configuration",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "registry", "packageManager", "paths", "aliases"],
+      "properties": {
+        "$schema": {
+          "type": "string"
+        },
+        "version": {
+          "const": 1
+        },
+        "registry": {
+          "const": "bundled"
+        },
+        "packageManager": {
+          "const": "bun"
+        },
+        "paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ui", "lib"],
+          "properties": {
+            "ui": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lib": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "aliases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ui", "lib"],
+          "properties": {
+            "ui": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lib": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ui": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lib": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "router": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "appDir": {
+              "type": "string",
+              "minLength": 1
+            },
+            "entry": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "outDir": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "theme": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preset": {
+              "type": "string",
+              "pattern": "^[ab][a-zA-Z0-9]{1,9}$"
+            }
+          }
+        },
+        "$schema": {
+          "type": "string"
+        },
+        "registry": {
+          "const": "bundled"
+        },
+        "packageManager": {
+          "const": "bun"
+        }
+      },
+      "required": ["version"]
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "vcs": {
+    "enabled": false
+  },
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": {
+          "level": "on",
+          "options": {
+            "groups": [
+              "bun:*",
+              ":NODE:",
+              [":PACKAGE:", "!@tui/**"],
+              "@tui/**",
+              ":PATH:"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "files": {
+    "includes": ["src/**", "scripts/**", "tests/**", "*.json"]
+  },
+  "overrides": [
+    {
+      "includes": [
+        "tests/fixtures/flows/chip/flows/chip/FLOW.md",
+        "tests/fixtures/flows/chip/stages/verify/STAGE.md",
+        "tests/fixtures/flows/chip/steps/lint/STEP.md",
+        "tests/fixtures/flows/chip/steps/report/STEP.md"
+      ],
+      "formatter": { "enabled": false }
+    },
+    {
+      "includes": ["src/tui/components/ui/**", "src/tui/lib/ui/**"],
+      "formatter": { "enabled": false }
+    }
+  ],
+  "formatter": {
+    "indentStyle": "space",
+    "indentWidth": 2
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "asNeeded"
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    }
+  }
+}

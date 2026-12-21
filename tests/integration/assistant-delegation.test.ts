@@ -1,0 +1,461 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AssistantEvent } from '../../src/api/assistant'
+import type { FlowKey } from '../../src/api/common'
+import { ApiError } from '../../src/api/error'
+import type { StepRun } from '../../src/api/execution'
+import type { Participant, TicketContext } from '../../src/api/tickets'
+import { delegation } from '../../src/server/assistant/delegation'
+import { Hold } from '../../src/server/assistant/model'
+import type { Decide, Decisions } from '../../src/server/assistant/types'
+import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import { askQuestion, submitAnswer } from '../../src/server/tickets/questions'
+
+let worker: ReturnType<typeof delegation>
+let root: string
+let state: ProjectState
+const flow: FlowKey = { source: { kind: 'project' }, id: 'chip' }
+const time = '2026-12-18T00:00:00.000Z'
+const step = (id: string): Participant => ({
+  type: 'step',
+  stepId: `chip.${id}`,
+})
+const user: Participant = { type: 'user' }
+function run(id: string, stepId = 'dv', workId = 'work'): StepRun {
+  return {
+    id,
+    executionId: 'exec',
+    workId,
+    stepId: `chip.${stepId}`,
+    revision: 'base',
+    worktree: join(root, workId),
+    startedAt: time,
+    finishedAt: null,
+    status: 'waiting',
+    freshness: 'fresh',
+  }
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'q3-delegation-'))
+  state = ProjectState.open(root)
+  const steps: ExecutionRecord['state']['steps'] = {}
+  for (const id of ['dv', 'rtl', 'lint'])
+    steps[`chip.${id}`] = {
+      currentRunId: id,
+      status: 'waiting',
+      freshness: 'fresh',
+      reused: false,
+    }
+  state.executions.start({
+    version: 0,
+    state: {
+      execution: {
+        id: 'exec',
+        flow,
+        mode: 'default',
+        scope: { type: 'all' },
+        status: 'waiting',
+        startedAt: time,
+        finishedAt: null,
+        progress: {
+          total: 3,
+          completed: 0,
+          running: 0,
+          waiting: 3,
+          blocked: 0,
+          failed: 0,
+          pending: 0,
+          paused: 0,
+          skipped: 0,
+        },
+      },
+      steps,
+      delegation: [
+        {
+          stepId: 'chip.dv',
+          gate: 'unattended',
+          approval: true,
+          questions: true,
+        },
+        {
+          stepId: 'chip.rtl',
+          gate: 'manual',
+          approval: false,
+          questions: false,
+        },
+        { stepId: 'chip.lint', gate: 'auto', approval: true, questions: false },
+      ],
+    },
+    flow: {
+      key: flow,
+      displayName: 'Chip',
+      stages: [],
+      artifacts: [],
+      dependencies: [{ from: 'chip.rtl', to: 'chip.dv', reason: 'run_after' }],
+    },
+    target: { branch: 'main', commit: 'base' },
+    preview: {
+      id: 'plan',
+      mode: 'default',
+      flow,
+      scope: { type: 'all' },
+      force: false,
+      steps: [],
+      blockers: [],
+    },
+    settingsHash: 'settings',
+    definitionsHash: 'definitions',
+    capacity: 2,
+    settings: [
+      ['turns', { path: ['tickets', 'max_discussion_turns'], value: 2 }],
+      ['rounds', { path: ['tickets', 'max_repair_rounds'], value: 2 }],
+    ],
+    runs: [run('dv'), run('lint', 'lint', 'other'), run('rtl', 'rtl')],
+    activities: [],
+  })
+})
+afterEach(async () => {
+  await worker?.close()
+  state.close()
+  rmSync(root, { recursive: true, force: true })
+})
+
+function thread(id: string, requester: Participant = user, stepId = 'dv') {
+  const source = state.executions.run(stepId)
+  const context: TicketContext = {
+    stepRunId: source.id,
+    workId: source.workId,
+    revision: source.revision,
+  }
+  state.tickets.put({
+    ticket: {
+      id,
+      title: 'Reset',
+      description: 'Verify reset',
+      requester,
+      recipient: step(stepId),
+      blocking: true,
+      status: 'in-progress',
+      context,
+      flow,
+      executionId: 'exec',
+      createdAt: time,
+      updatedAt: time,
+      queuedAt: time,
+      discussionTurns: 0,
+      repairRounds: 0,
+      openQuestions: [],
+      needsUserReply: false,
+      escalation: null,
+      evidence: [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
+    },
+    messages: [],
+    questions: [],
+    resolutions: [],
+  })
+}
+function result(id: string, revision = `${id}-result`, passed = true) {
+  const r = state.executions.run(id)
+  state.results.put({
+    flow,
+    executionId: r.executionId,
+    workId: r.workId,
+    items: [],
+    checks: [
+      {
+        check: { kind: 'exists', artifact: 'rtl', onFail: 'fail' },
+        status: 'passed',
+        evidence: [{ kind: 'artifact', id: 'rtl', revision }],
+      },
+    ],
+    evidence: [],
+    inputs: {},
+    approvable: passed,
+    result: {
+      ref: { stepRunId: id, revision },
+      stepId: r.stepId,
+      gate: id === 'lint' ? 'auto' : id === 'dv' ? 'unattended' : 'manual',
+      outputs: [{ flow, artifactId: 'rtl', revision }],
+      blockingTickets: [],
+      review: { total: 0, remaining: 0, byArtifact: [] },
+      approval: null,
+      repairStarted: false,
+      canApprove: false,
+    },
+  })
+  return r
+}
+function ask(id: string, stepId = 'dv', kind = 'artifact') {
+  thread(id, user, stepId)
+  return askQuestion(state, id, {
+    asker: step(stepId),
+    recipient: user,
+    blocking: true,
+    content: 'Which reset?',
+    options: ['low', 'high'],
+    defaultOption: 'low',
+    evidence: [{ kind, id: 'reset', revision: 'source' }],
+  })
+}
+const approve = '{"decision":"approve"}'
+const answer = '{"decision":"answer","content":"low"}'
+const auth = { kind: 'delegation', id: 'exec', revision: 'plan' }
+function start(decide: Decide, overrides: Partial<Decisions> = {}) {
+  const events: AssistantEvent[] = []
+  const prompts: string[] = []
+  const decisions: Decisions = {
+    async approve(ref, authorization) {
+      return state.results.approve(ref, 'commit', {
+        actor: 'assistant',
+        authorization,
+      })
+    },
+    async answer(request, authorization) {
+      return submitAnswer(state, request, authorization)
+    },
+    ...overrides,
+  }
+  worker = delegation(
+    state,
+    (prompt, id, signal) => {
+      prompts.push(prompt)
+      return decide(prompt, id, signal)
+    },
+    decisions,
+    (event) => events.push(event),
+    () => worker.scan(),
+  )
+  worker.scan()
+  return { events, prompts }
+}
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test('only the recorded auto grant approves an eligible result once, with evidence and an exact target', async () => {
+  result('lint')
+  result('rtl')
+  result('dv', 'failed', false)
+  const { prompts, events } = start(async () => approve)
+  worker.scan()
+  await settle()
+  expect(prompts).toHaveLength(1)
+  expect(JSON.parse(prompts[0] ?? '')).toMatchObject({
+    context: { stepRunId: 'lint', workId: 'other', revision: 'base' },
+    target: { kind: 'result', id: 'lint', revision: 'lint-result' },
+    evidence: { checks: [{ status: 'passed' }] },
+  })
+  expect(state.results.get('lint').result.approval).toMatchObject({
+    actor: 'assistant',
+    authorization: auth,
+    result: { stepRunId: 'lint', revision: 'lint-result' },
+  })
+  expect(state.results.get('rtl').result.approval).toBeNull()
+  expect(events).toEqual([
+    {
+      type: 'assistant.decision',
+      actor: 'assistant',
+      executionId: 'exec',
+      decision: 'approve',
+      target: { kind: 'result', id: 'lint', revision: 'lint-result' },
+    },
+  ])
+})
+
+test('unattended answers use shared operations and skip user-only authorization, loop, budget and auto questions', async () => {
+  const q = ask('design')
+  ask('auto', 'lint')
+  ask('manual', 'rtl')
+  ask('loop', 'dv', 'step_loop')
+  ask('permission', 'dv', 'user_authorization')
+  ask('budget')
+  const budget = state.tickets.get('budget')
+  budget.ticket.action = 'increase_budget'
+  state.tickets.put(budget)
+  const { events, prompts } = start(async () => answer)
+  await settle()
+  expect(prompts).toHaveLength(1)
+  expect(state.tickets.question(q.id).questions[0]?.answer).toMatchObject({
+    author: { type: 'assistant' },
+    authorization: auth,
+    content: 'low',
+    targets: [
+      {
+        questionId: q.id,
+        revision: 'base',
+        workId: 'work',
+        evidence: q.evidence,
+      },
+    ],
+  })
+  expect(events).toEqual([
+    {
+      type: 'assistant.decision',
+      actor: 'assistant',
+      executionId: 'exec',
+      decision: 'answer',
+      target: { kind: 'question', id: q.id, revision: 'base' },
+    },
+  ])
+})
+
+test('a user answer wins a race with a delegated reply', async () => {
+  const q = ask('design')
+  const { events } = start(async () => {
+    submitAnswer(state, {
+      questions: [{ questionId: q.id, workId: 'work', revision: 'base' }],
+      content: 'high',
+    })
+    return answer
+  })
+  await settle()
+  expect(state.tickets.question(q.id).questions[0]?.answer?.author.type).toBe(
+    'user',
+  )
+  expect(events).toEqual([])
+  expect(worker.problems()).toEqual([])
+})
+
+test('new evidence invalidates in-flight approval and a later scan evaluates the new revision', async () => {
+  result('lint')
+  let first = true
+  const { prompts, events } = start(async () => {
+    if (first) {
+      first = false
+      result('lint', 'revised')
+    }
+    return approve
+  })
+  await settle()
+  worker.scan()
+  await settle()
+  expect(prompts).toHaveLength(2)
+  expect(state.results.get('lint', 'lint-result').result.approval).toBeNull()
+  expect(events).toHaveLength(1)
+  expect(events[0]).toMatchObject({ target: { revision: 'revised' } })
+})
+
+test('a newly blocking ticket or paused execution stops approval', async () => {
+  result('lint')
+  const { events } = start(async () => {
+    ask('block', 'lint')
+    return approve
+  })
+  await settle()
+  expect(events).toEqual([])
+  expect(state.results.get('lint').result.approval).toBeNull()
+  const record = state.executions.get('exec')
+  record.state.execution.status = 'paused'
+  state.executions.save(record)
+  result('dv')
+  worker.scan()
+  await settle()
+  expect(state.results.get('dv').result.approval).toBeNull()
+})
+
+test('ambiguous output and failures keep gates waiting without exposing errors or repeating calls', async () => {
+  result('dv')
+  result('lint')
+  const { prompts, events } = start(async (prompt) => {
+    if (JSON.parse(prompt).target.id === 'lint')
+      throw new ApiError('UNAVAILABLE', 'private provider details')
+    return '{"decision":"approve","other":"action"}'
+  })
+  await settle()
+  worker.scan()
+  await settle()
+  expect(events).toEqual([])
+  expect(prompts).toHaveLength(2)
+  expect(worker.problems()).toHaveLength(1)
+  expect(worker.problems().join(' ')).not.toContain('private provider details')
+  expect(state.results.get('lint').result.canApprove).toBe(true)
+  await worker.close()
+  state.close()
+  state = ProjectState.open(root)
+  const again = start(async () => approve)
+  await settle()
+  expect(again.prompts).toHaveLength(0)
+  expect(worker.problems()).toHaveLength(1)
+  worker.retryFailed()
+  worker.retryFailed()
+  await settle()
+  expect(again.prompts).toHaveLength(1)
+  expect(state.results.get('lint').result.approval?.actor).toBe('assistant')
+  expect(state.results.get('dv').result.approval).toBeNull()
+  expect(worker.problems()).toEqual([])
+})
+
+test('only a reconnect hold retries after explicit recovery, never quota or an operation failure', async () => {
+  result('lint')
+  result('dv')
+  let recovered = false
+  const { prompts, events } = start(
+    async (prompt) => {
+      if (recovered) return approve
+      const action =
+        JSON.parse(prompt).target.id === 'lint' ? 'reconnect' : 'retry'
+      throw new Hold({
+        requestId: 'r',
+        model: 'test/model',
+        connectionId: 'test',
+        action,
+        reason: 'private failure',
+      })
+    },
+    {
+      approve: async () => {
+        throw new ApiError('UNAVAILABLE', 'operation failed')
+      },
+    },
+  )
+  await settle()
+  expect(worker.problems()).toHaveLength(1)
+  recovered = true
+  worker.retryFailed()
+  await settle()
+  worker.retryFailed()
+  await settle()
+  expect(worker.problems()).toEqual([])
+  expect(prompts).toHaveLength(3)
+  expect(events).toEqual([])
+})
+
+test('explicit recovery alone cannot start a new gate decision', async () => {
+  const { prompts } = start(async () => approve)
+  result('lint')
+  worker.retryFailed()
+  await settle()
+  expect(prompts).toHaveLength(0)
+  worker.scan()
+  await settle()
+  expect(prompts).toHaveLength(1)
+})
+
+test('a revoked grant cancels a response even without an intervening scan', async () => {
+  result('dv')
+  const { events } = start(async () => {
+    const record = state.executions.get('exec')
+    record.state.delegation = []
+    state.executions.save(record)
+    return approve
+  })
+  await settle()
+  expect(events).toEqual([])
+  expect(state.results.get('dv').result.approval).toBeNull()
+})
+
+test('close aborts ongoing model work and does not submit a late reply', async () => {
+  result('lint')
+  const { events } = start(async (_prompt, _execution, signal) => {
+    await new Promise<void>((resolve) =>
+      signal.addEventListener('abort', () => resolve(), { once: true }),
+    )
+    return approve
+  })
+  await settle()
+  await worker.close()
+  expect(events).toEqual([])
+  expect(state.results.get('lint').result.approval).toBeNull()
+})

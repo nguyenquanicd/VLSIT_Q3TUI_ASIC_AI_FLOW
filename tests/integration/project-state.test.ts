@@ -1,0 +1,153 @@
+import { Database } from 'bun:sqlite'
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ApiError } from '../../src/api/error'
+import { ProjectState } from '../../src/server/persistence/project-state'
+
+let root: string
+const handles: (ProjectState | Database)[] = []
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'q3-session-'))
+})
+
+afterEach(() => {
+  for (const handle of handles.splice(0)) handle.close()
+  rmSync(root, { recursive: true, force: true })
+})
+
+function open() {
+  const state = ProjectState.open(root)
+  handles.push(state)
+  return state
+}
+
+function inspect() {
+  const directory = join(root, '.q3studio', 'state')
+  mkdirSync(directory, { recursive: true })
+  const db = new Database(join(directory, 'project.sqlite'), { create: true })
+  handles.push(db)
+  return db
+}
+
+const values = { execution: { max_step_loops: 3 } }
+
+test('reopening restores the session and overrides until explicit end', () => {
+  const first = ProjectState.open(root)
+  const session = first.session
+  try {
+    expect(first.advanceEvent()).toBe(1)
+    first.writeSessionOverrides(
+      session.id,
+      first.readSessionOverrides().revision,
+      values,
+    )
+  } finally {
+    first.close()
+  }
+  const restored = open()
+  expect(restored.session).toEqual(session)
+  expect(restored.eventRevision).toBe(1)
+  expect(restored.advanceEvent()).toBe(2)
+  expect(restored.readSessionOverrides().values).toEqual(values)
+  restored.endSession(session.id)
+  expect(restored.eventRevision).toBe(3)
+  expect(() => restored.advanceEvent()).toThrow(ApiError)
+  const next = open()
+  expect(next.eventRevision).toBe(0)
+  expect(next.session.id).not.toBe(session.id)
+  expect(next.readSessionOverrides().values).toEqual({})
+  expect(
+    inspect()
+      .query('SELECT ended_at, overrides FROM project_sessions WHERE id = ?')
+      .get(session.id),
+  ).toEqual({ ended_at: expect.any(String), overrides: '{}' })
+})
+
+test('shared handles reject stale settings and stale session commands', () => {
+  const a = open()
+  const b = open()
+  const { id } = a.session
+  expect(b.session).toEqual(a.session)
+  const { revision } = b.readSessionOverrides()
+  a.writeSessionOverrides(id, revision, values)
+  expect(() => b.writeSessionOverrides(id, revision, {})).toThrow(ApiError)
+  expect(b.readSessionOverrides().values).toEqual(values)
+  expect(() => a.endSession('wrong')).toThrow(ApiError)
+  a.endSession(id)
+  const next = open()
+  expect(() => b.endSession(id)).toThrow(
+    expect.objectContaining({ code: 'CONFLICT' }),
+  )
+  expect(() => b.endSession(next.session.id)).toThrow(ApiError)
+  expect(() => b.readSessionOverrides()).toThrow(ApiError)
+  expect(open().session).toEqual(next.session)
+})
+
+test('explicit open reuses the handle and rejects commands from the previous session', () => {
+  const state = open()
+  const peer = open()
+  const previous = state.session
+  const { revision } = state.readSessionOverrides()
+  expect(state.startSession()).toEqual(previous)
+  state.writeSessionOverrides(previous.id, revision, values)
+  state.endSession(previous.id)
+
+  const next = state.startSession()
+  expect(next.id).not.toBe(previous.id)
+  expect(state.session).toEqual(next)
+  expect(peer.startSession()).toEqual(next)
+  expect(() => state.endSession(previous.id)).toThrow(ApiError)
+  expect(() =>
+    state.writeSessionOverrides(previous.id, revision, values),
+  ).toThrow(ApiError)
+  expect(state.readSessionOverrides().values).toEqual({})
+  state.endSession(next.id)
+  expect(open().session.id).not.toBe(next.id)
+})
+
+test('failed closure rolls back the interval and overrides together', () => {
+  const state = open()
+  const { id } = state.session
+  state.writeSessionOverrides(id, state.readSessionOverrides().revision, values)
+  inspect().run(`CREATE TRIGGER fail_end AFTER UPDATE OF ended_at ON project_sessions
+    BEGIN SELECT RAISE(FAIL, 'closure failed'); END`)
+  expect(() => state.endSession(id)).toThrow('closure failed')
+  expect(state.eventRevision).toBe(0)
+  expect(open().session.id).toBe(id)
+  expect(state.readSessionOverrides().values).toEqual(values)
+})
+
+test('upgrades a populated version one database in place', () => {
+  const db = inspect()
+  db.run(`CREATE TABLE project_sessions (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT) STRICT;
+    CREATE UNIQUE INDEX one_active_session ON project_sessions ((1)) WHERE ended_at IS NULL;
+    INSERT INTO project_sessions VALUES ('existing', '2026-01-01T00:00:00.000Z', NULL);
+    PRAGMA user_version = 1;`)
+  const state = open()
+  expect(state.session.id).toBe('existing')
+  expect(state.readSessionOverrides().values).toEqual({})
+  expect(state.executions.latest()).toBeNull()
+  expect(state.tools.calls()).toEqual([])
+  expect(
+    state.results.all({ source: { kind: 'project' }, id: 'chip' }),
+  ).toEqual([])
+  expect(state.assistant.sessions()).toEqual([state.assistant.session()])
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+})
+
+test('refuses future schemas without overwriting their version', () => {
+  const db = inspect()
+  db.run('PRAGMA user_version = 999')
+  expect(() => open()).toThrow('Unsupported project schema version')
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 999 })
+})
+
+test('refuses state redirected outside its project', () => {
+  const directory = join(root, '.q3studio')
+  mkdirSync(directory)
+  symlinkSync(root, join(directory, 'state'), 'junction')
+  expect(() => open()).toThrow('Expected a local state directory')
+})

@@ -1,0 +1,394 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { ResolvedStep } from '../../src/api/workflow'
+import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import { requestModel } from '../../src/server/runtime/models/requests'
+import {
+  type ModelContext,
+  ModelFailure,
+  type ModelSend,
+} from '../../src/server/runtime/models/types'
+
+let ctx: ModelContext
+let controller: AbortController
+const reply = { text: 'done', tokens: { input: 0, output: 2 } }
+const success: ModelSend = async () => reply
+const request = (send: ModelSend = success, notify = () => {}) =>
+  requestModel(ctx, 'fixture', send, notify)
+
+beforeEach(() => {
+  const root = mkdtempSync(join(tmpdir(), 'q3-model-requests-'))
+  const state = ProjectState.open(root)
+  controller = new AbortController()
+  const scope = { type: 'all' as const }
+  const key = { id: 'demo', source: { kind: 'project' as const } }
+  const task: ModelContext['task'] = {
+    type: 'llm',
+    id: 'write',
+    read: [],
+    write: [],
+    arguments: {},
+    outputFormat: 'text',
+    assets: [],
+    skills: [],
+  }
+  const declaration = {
+    id: 'start',
+    taskId: task.id,
+    arguments: {},
+    next: null,
+  }
+  const step: ResolvedStep = {
+    id: 'stage.edit',
+    definition: { kind: 'step', ...key },
+    path: 'STEP.md',
+    displayName: 'Edit',
+    parameters: {},
+    outputs: [],
+    inputs: [],
+    modifies: [],
+    gate: 'manual',
+    model: null,
+    tasks: [task],
+    taskFlow: { runner: 'builtin', invocations: [declaration] },
+    checks: [],
+  }
+  const run: ModelContext['run'] = {
+    id: 'run',
+    executionId: 'exec',
+    workId: 'work',
+    worktree: root,
+    revision: 'base',
+    stepId: step.id,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    freshness: 'missing',
+  }
+  const record: ExecutionRecord = {
+    flow: {
+      key,
+      displayName: 'Demo',
+      stages: [],
+      artifacts: [],
+      dependencies: [],
+    },
+    settingsHash: 'settings',
+    definitionsHash: 'definitions',
+    target: { branch: 'main', commit: 'base' },
+    settings: [['model', { path: ['llm', 'model'], value: 'team/org/model' }]],
+    activities: [],
+    capacity: 1,
+    version: 0,
+    preview: {
+      flow: key,
+      id: 'p',
+      mode: 'default',
+      scope,
+      force: false,
+      steps: [],
+      blockers: [],
+    },
+    state: {
+      execution: {
+        id: 'exec',
+        status: 'running',
+        mode: 'default',
+        flow: key,
+        scope,
+        startedAt: 'now',
+        finishedAt: null,
+        progress: {
+          total: 1,
+          waiting: 0,
+          running: 1,
+          skipped: 0,
+          completed: 0,
+          pending: 0,
+          paused: 0,
+          failed: 0,
+          blocked: 0,
+        },
+      },
+      steps: {
+        'stage.edit': {
+          status: 'running',
+          currentRunId: 'run',
+          freshness: 'fresh',
+          reused: false,
+        },
+      },
+      delegation: [],
+    },
+
+    runs: [run],
+  }
+  state.executions.start(record)
+  const invocation: ModelContext['invocation'] = {
+    id: 'inv',
+    stepRunId: run.id,
+    type: 'llm',
+    toolCallIds: [],
+    taskId: task.id,
+    declarationId: declaration.id,
+    status: 'running',
+    startedAt: run.startedAt,
+    finishedAt: null,
+  }
+  state.tools.putInvocation(invocation)
+  ctx = {
+    root,
+    state,
+    record,
+    run,
+    task,
+    step,
+    declaration,
+    invocation,
+    signal: controller.signal,
+  }
+})
+afterEach(() => {
+  ctx.state.close()
+  rmSync(ctx.root, { recursive: true, force: true })
+})
+function reopen() {
+  ctx.state.close()
+  ctx.state = ProjectState.open(ctx.root)
+  ctx.invocation = ctx.state.tools.invocation('inv')
+  controller = new AbortController()
+  ctx.signal = controller.signal
+}
+
+test('three retries share a request and record each dispatch, then require explicit authorization', async () => {
+  let sent = 0
+  const result = await request(async (input) => {
+    sent++
+    expect(input.connectionId).toBe('team')
+    expect(input.modelId).toBe('org/model')
+    expect(ctx.state.usage.calls()).toHaveLength(sent)
+    throw new ModelFailure('retry', new Date().toISOString(), {
+      tokens: { input: 1 },
+      charge: { amount: 0.1, currency: 'USD' },
+    })
+  })
+  if (!('held' in result)) throw Error()
+  expect(result.held.action).toBe('retry')
+  expect(sent).toBe(4)
+  const calls = ctx.state.usage.calls()
+  expect(new Set(calls.map((c) => c.id)).size).toBe(4)
+  for (const call of calls)
+    expect(call).toMatchObject({
+      owner: 'step',
+      stepRunId: 'run',
+      taskInvocationId: 'inv',
+      executionId: 'exec',
+      sessionId: ctx.state.session.id,
+      requestId: result.held.requestId,
+      tokens: { input: 1 },
+      cost: { kind: 'reported' },
+    })
+  expect(ctx.state.usage.getQuota('team').status).toBe('rate_limited')
+  expect(ctx.state.executions.get('exec').activities).toHaveLength(3)
+  reopen()
+  expect(await request()).toEqual(result)
+  expect(ctx.state.models.retry(result.held.requestId)).toBe('inv')
+  expect(() => ctx.state.models.retry(result.held.requestId)).toThrow()
+  expect(await request()).toEqual({ text: 'done' })
+  expect(ctx.state.usage.calls()).toHaveLength(5)
+  expect(ctx.state.usage.calls()[0]?.requestId).toBe(result.held.requestId)
+})
+
+test('pause interrupts a timed wait and resume uses the original model and remaining allowance', async () => {
+  const at = new Date(Date.now() + 350).toISOString()
+  await expect(
+    request(
+      async () => {
+        throw new ModelFailure('retry', at)
+      },
+      () => {
+        setTimeout(() => controller.abort(), 10)
+      },
+    ),
+  ).rejects.toThrow()
+  const saved = ctx.state.tools.invocation('inv').heldRequest
+  if (!saved) throw Error()
+  expect(saved).toMatchObject({ action: 'wait', retryAt: at })
+  expect(() => ctx.state.models.retry(saved.requestId)).toThrow()
+  reopen()
+  ctx.step.model = 'other/something'
+  let first = 0
+  const result = await request(async (input) => {
+    first ||= Date.now()
+    expect(input.connectionId).toBe('team')
+    throw new ModelFailure('retry', new Date().toISOString())
+  })
+  expect(first).toBeGreaterThanOrEqual(Date.parse(at))
+  expect(result).toMatchObject({
+    held: { action: 'retry', requestId: saved.requestId },
+  })
+  expect(ctx.state.usage.calls()).toHaveLength(4)
+})
+
+test('a future quota reset permits one attempt and an elapsed reset never loops', async () => {
+  let reset = ''
+  let count = 0
+  const result = await request(async () => {
+    if (++count === 1) reset = new Date(Date.now() + 200).toISOString()
+    else expect(Date.now()).toBeGreaterThanOrEqual(Date.parse(reset))
+    throw new ModelFailure('quota', reset)
+  })
+  expect(count).toBe(2)
+  expect(result).toMatchObject({
+    held: { action: 'retry', quotaResetAt: reset },
+  })
+  expect(ctx.state.usage.getQuota('team')).toEqual({
+    status: 'exhausted',
+    resetAt: reset,
+  })
+  expect(ctx.state.executions.get('exec').activities[0]?.message).toContain(
+    reset,
+  )
+})
+
+test('budget is checked again before a scheduled retry and a higher limit releases the same request', async () => {
+  const { usage } = ctx.state
+  usage.setBudget('exec', {
+    limit: { currency: 'USD', amount: 1 },
+    revision: 'first',
+  })
+  const result = await request(async () => {
+    throw new ModelFailure('retry', new Date().toISOString(), {
+      charge: { amount: 1, currency: 'USD' },
+    })
+  })
+  if (!('held' in result)) throw Error()
+  expect(result.held.action).toBe('wait')
+  expect(result.held.retryAt).toBeUndefined()
+  expect(result.held.quotaResetAt).toBeUndefined()
+  expect(usage.calls()).toHaveLength(1)
+  expect(() => ctx.state.models.retry(result.held.requestId)).toThrow()
+  usage.setBudget('exec', {
+    limit: { currency: 'USD', amount: 2 },
+    revision: 'second',
+  })
+  expect(await request()).toEqual({ text: 'done' })
+  expect(usage.calls()[0]?.requestId).toBe(result.held.requestId)
+})
+
+test('missing selection, authentication, and undated quota holds require explicit retry', async () => {
+  ctx.record.settings = []
+  const missing = await request()
+  if (!('held' in missing)) throw Error()
+  const { requestId } = missing.held
+  expect(missing.held.action).toBe('select_model')
+  expect(ctx.state.usage.calls()).toHaveLength(0)
+  ctx.state.models.retry(requestId)
+  ctx.step.model = 'account/selected'
+  const auth = await request(async () => {
+    throw new ModelFailure('auth')
+  })
+  expect(auth).toMatchObject({
+    held: { action: 'reconnect', requestId, connectionId: 'account' },
+  })
+  ctx.state.models.retry(requestId)
+  const quota = await request(async () => {
+    throw new ModelFailure('quota')
+  })
+  expect(quota).toMatchObject({ held: { action: 'retry', requestId } })
+  expect(ctx.state.usage.calls()).toHaveLength(2)
+})
+
+test('completed responses and branch choices survive reopening until an explicit reset', async () => {
+  ctx.step.model = 'chosen/provider/id'
+  expect(await request()).toEqual({ text: 'done' })
+  const first = ctx.state.usage.calls()[0]
+  expect(first).toMatchObject({
+    connectionId: 'chosen',
+    modelId: 'provider/id',
+    tokens: { input: 0, output: 2 },
+  })
+  ctx.state.models.choose('inv', 'next')
+  reopen()
+  expect(ctx.state.models.choice('inv')).toBe('next')
+  expect(await request()).toEqual({ text: 'done' })
+  expect(ctx.state.usage.calls()).toHaveLength(1)
+  ctx.state.models.reset('inv')
+  expect(ctx.state.models.choice('inv')).toBeUndefined()
+  await request()
+  expect(ctx.state.usage.calls()[0]?.requestId).not.toBe(first?.requestId)
+  expect(ctx.state.usage.calls()).toHaveLength(2)
+})
+
+test('follow-ups archive completed pairs and start independent retries on the same invocation', async () => {
+  let attempts = 0
+  await request(async () => {
+    if (++attempts <= 3)
+      throw new ModelFailure('retry', new Date().toISOString())
+    return { ...reply, text: 'invalid branch' }
+  })
+  const models = ctx.state.models
+  const first = models.get('inv')
+  expect(first?.retries).toBe(3)
+  expect(first?.prompt).toBe('fixture')
+  models.followUp('inv')
+  const second = models.get('inv')
+  expect(second?.requestId).not.toBe(first?.requestId)
+  expect(second?.retries).toBe(0)
+  expect(second?.text).toBeUndefined()
+  expect(second?.prompt).toBeUndefined()
+  expect(() => models.followUp('inv')).toThrow()
+  reopen()
+  expect(ctx.state.models.history('inv')).toEqual([
+    { prompt: 'fixture', text: 'invalid branch' },
+  ])
+  ctx.step.model = 'other/model'
+  let sent = 0
+  const outcome = await requestModel(
+    ctx,
+    'Choose again',
+    async (input) => {
+      expect(input.connectionId).toBe('team')
+      if (++sent === 1)
+        throw new ModelFailure('retry', new Date().toISOString())
+      return reply
+    },
+    () => {},
+  )
+  expect(outcome).toEqual({ text: 'done' })
+  expect(ctx.state.usage.calls()[0]?.requestId).toBe(second?.requestId)
+  reopen()
+  expect(ctx.state.models.get('inv')).toMatchObject({
+    prompt: 'Choose again',
+    text: 'done',
+    history: [{ prompt: 'fixture', text: 'invalid branch' }],
+  })
+  ctx.state.models.followUp('inv')
+  reopen()
+  expect(ctx.state.models.history('inv')).toEqual([
+    { prompt: 'fixture', text: 'invalid branch' },
+    { prompt: 'Choose again', text: 'done' },
+  ])
+  expect(ctx.state.models.history('other')).toEqual([])
+})
+
+test('interrupted dispatch keeps partial usage and prevents dispatch while paused', async () => {
+  await expect(
+    request(async () => {
+      controller.abort()
+      throw new ModelFailure('interrupted', undefined, {
+        tokens: { output: 3 },
+      })
+    }),
+  ).rejects.toThrow()
+  expect(ctx.state.usage.calls()[0]?.tokens).toEqual({ output: 3 })
+  reopen()
+  const record = ctx.state.executions.get('exec')
+  record.state.execution.status = 'paused'
+  ctx.state.executions.save(record)
+  await expect(request()).rejects.toMatchObject({ code: 'BLOCKED' })
+  expect(ctx.state.usage.calls()).toHaveLength(1)
+})

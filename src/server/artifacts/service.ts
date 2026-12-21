@@ -1,0 +1,755 @@
+import { artifactConflict, matchesArtifact } from '../../api/artifact-claims'
+import type {
+  ArtifactApi,
+  ArtifactContext,
+  ArtifactKey,
+  ArtifactRef,
+  ArtifactRevision,
+  OutputView,
+} from '../../api/artifacts'
+import type { DetailRef, PageRequest } from '../../api/common'
+import { ApiError } from '../../api/error'
+import type { ExecuteRequest, StepRun } from '../../api/execution'
+import type { Approval, ResultRef, ReviewApi } from '../../api/review'
+import type { SettingsView } from '../../api/settings'
+import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
+import { signature } from '../engine/definition-update'
+import {
+  checkpointApproval,
+  competingWork,
+  ownsSlot,
+  type scheduler,
+} from '../engine/scheduler'
+import { resourcesFresh, type ToolResources } from '../engine/tool-resources'
+import type { ApprovalParty } from '../persistence/integration-store'
+import type { ProjectState } from '../persistence/project-state'
+import type { StoredResult } from '../persistence/result-store'
+import { mergeDecision } from '../tickets/merge'
+import {
+  acceptChanges,
+  CheckoutBlocked,
+  recoverPublication,
+  retainComparison,
+  targetCheckout,
+} from '../workspace/acceptance'
+import { cleanupMerged } from '../workspace/cleanup'
+import {
+  diff,
+  type Evidence,
+  fingerprint,
+  matchingPaths,
+  readPage,
+} from './evidence'
+import { applyEdit, edits } from './manual'
+import { artifact, finishResult, fresh, reader, recordInputs } from './results'
+import { buildView } from './views'
+
+function page<T>(items: T[], { cursor, limit = 100 }: PageRequest) {
+  const start = Number(cursor ?? 0)
+  if (!Number.isSafeInteger(start) || start < 0 || start > items.length)
+    throw new ApiError('VALIDATION_ERROR', 'Invalid page cursor.')
+  return {
+    items: items.slice(start, start + limit),
+    nextCursor:
+      start + limit < items.length ? String(start + limit) : undefined,
+  }
+}
+
+function paginate(view: OutputView, request: PageRequest): OutputView {
+  switch (view.kind) {
+    case 'files':
+      return { ...view, files: page(view.files.items, request) }
+    case 'table':
+      return { ...view, rows: page(view.rows.items, request) }
+    case 'sections':
+      return { ...view, sections: page(view.sections.items, request) }
+    case 'document':
+      return view
+  }
+}
+export function reusable(
+  root: string,
+  state: ProjectState,
+  flow: ResolvedFlow,
+  documents: DefinitionDocument[],
+  config: SettingsView,
+  request: ExecuteRequest,
+  resources: ToolResources = {},
+) {
+  const runs = new Map<string, string>()
+  const history = state.results.all(flow.key)
+  if (config.layer !== 'user') return runs
+  const visited = new Set<string>()
+  for (const data of history) {
+    const { stepId, ref, approval } = data.result
+    if (visited.has(stepId)) continue
+    visited.add(stepId)
+    if (
+      !approval ||
+      !data.commit ||
+      data.result.repairStarted ||
+      data.result.blockingTickets.length
+    )
+      continue
+    const record = state.executions.get(data.executionId)
+    if (
+      signature(
+        record.flow,
+        record.documents ?? [],
+        record.toolFields ?? [],
+        stepId,
+      ) !== signature(flow, documents, config.fields, stepId) ||
+      record.state.steps[stepId]?.status !== 'completed' ||
+      !resourcesFresh(root, record, ref.stepRunId, stepId, resources[stepId])
+    )
+      continue
+    const step = flow.stages
+      .flatMap((s) => s.steps)
+      .find((s) => s.id === stepId)
+    const gate =
+      request.mode && request.mode !== 'default' ? request.mode : step?.gate
+    if (
+      gate === 'manual' &&
+      (data.result.review.remaining || approval.actor !== 'user')
+    )
+      continue
+    if (fresh(root, flow, data, history)) runs.set(stepId, ref.stepRunId)
+  }
+  return runs
+}
+
+function complete(
+  state: ProjectState,
+  ref: ResultRef,
+  commit: string,
+  party?: ApprovalParty,
+) {
+  return state.integration.atomic(() => {
+    const approval = state.results.approve(ref, commit, party)
+    checkpointApproval(state.executions, ref.stepRunId, commit)
+    return approval
+  })
+}
+
+// Reconcile the exact transaction, never infer approval from a matching file.
+export function recoverIntegration(root: string, state: ProjectState) {
+  const intent = state.integration.pending()
+  if (!intent) return true
+  const { ref, base, next, executionId, branch } = intent
+  const current = state.executions.latest()
+  if (
+    current?.state.execution.id !== executionId ||
+    current.target.branch !== branch ||
+    !current.runs.some(
+      (run) => run.id === ref.stepRunId && run.status === 'waiting',
+    )
+  )
+    return false
+  const data = state.results.get(ref.stepRunId)
+  if (
+    data.result.ref.revision !== ref.revision ||
+    (!data.result.canApprove && data.mergeState !== 'pending')
+  )
+    return false
+  const status = recoverPublication(root, branch, base, next)
+  if (status === 'conflict') return false
+  if (status === 'published') complete(state, ref, next, intent.party)
+  else state.integration.clear()
+  return true
+}
+
+type Entry = { data: StoredResult; output: ArtifactRef; evidence: Evidence }
+export function resultService(
+  root: string,
+  state: ProjectState,
+  engine: ReturnType<typeof scheduler>,
+  selected: () => Promise<ResolvedFlow | null>,
+) {
+  const store = state.results
+  const publishing = new Set<string>()
+  let cleanup = Promise.resolve()
+  function collect() {
+    cleanup = cleanup.then(() => cleanupMerged(root, state))
+    return cleanup
+  }
+  function reason(run: StepRun, message: string) {
+    const latest = state.executions.get(run.executionId)
+    const step = latest.state.steps[run.stepId]
+    if (
+      step?.currentRunId !== run.id ||
+      step.status !== 'waiting' ||
+      step.reason === message
+    )
+      return
+    step.reason = message
+    latest.activities.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      executionId: run.executionId,
+      stepId: run.stepId,
+      stepRunId: run.id,
+      level: 'info',
+      message,
+    })
+    state.executions.save(latest)
+  }
+  function* entries(
+    key: ArtifactKey,
+    context?: ArtifactContext,
+  ): Generator<Entry> {
+    for (const data of store.all(key.flow)) {
+      if (context?.kind === 'worktree' && data.workId !== context.workId)
+        continue
+      const index = data.result.outputs.findIndex(
+        (o) => o.artifactId === key.artifactId,
+      )
+      const output = data.result.outputs[index]
+      const evidence = data.evidence[index]
+      if (output && evidence) yield { data, output, evidence }
+    }
+  }
+  function lookup(ref: ArtifactRef, context?: ArtifactContext, runId?: string) {
+    for (const e of entries(ref, context)) {
+      if (
+        e.output.revision === ref.revision &&
+        (!runId || runId === e.data.result.ref.stepRunId)
+      )
+        return e
+    }
+    throw new ApiError(
+      'NOT_FOUND',
+      'Unknown artifact revision in this context.',
+    )
+  }
+  function describe(
+    { data, output, evidence }: Entry,
+    context: ArtifactContext,
+  ): ArtifactRevision {
+    const stepRunId = data.result.ref.stepRunId
+    const run = state.executions.run(stepRunId)
+    const record = state.executions.get(run.executionId)
+    const target = context.kind === 'target'
+    const current =
+      target && !targetCheckout(root, record.target.branch)
+        ? record.state.steps[run.stepId]?.currentRunId === run.id &&
+          record.state.steps[run.stepId]?.freshness === 'fresh'
+        : fresh(
+            target ? root : run.worktree,
+            record.flow,
+            data,
+            target ? store.all(data.flow) : [],
+          )
+    const base = {
+      ...output,
+      stepRunId,
+      context,
+      workId: data.workId,
+      files: evidence.files,
+      createdAt: run.finishedAt ?? run.startedAt,
+    }
+    if (!data.approvable)
+      return {
+        ...base,
+        origin: 'failed_attempt',
+        usable: false,
+        freshness: 'missing',
+      }
+    const valid =
+      current &&
+      resourcesFresh(target ? root : run.worktree, record, run.id, run.stepId)
+    return {
+      ...base,
+      origin: data.manual ? 'manual' : 'step',
+      usable: valid && !!data.commit && !!data.result.approval,
+      freshness: valid ? 'fresh' : 'stale',
+    }
+  }
+  function active(ref: ResultRef) {
+    const data = store.get(ref.stepRunId)
+    const details = {
+      target: { kind: 'result', id: ref.stepRunId, revision: ref.revision },
+      currentRevision: data.result.ref.revision,
+    }
+    const record = state.executions.latest()
+    const run = record?.runs.find((r) => r.id === ref.stepRunId)
+    if (
+      !record ||
+      !run ||
+      run.status !== 'waiting' ||
+      !ownsSlot(record.state.execution.status) ||
+      record.state.steps[run.stepId]?.currentRunId !== run.id ||
+      data.result.ref.revision !== ref.revision
+    )
+      throw new ApiError(
+        'CONFLICT',
+        'Result is no longer awaiting review.',
+        details,
+      )
+    if (
+      !fresh(run.worktree, record.flow, data) ||
+      !resourcesFresh(run.worktree, record, run.id, run.stepId)
+    )
+      throw new ApiError(
+        'CONFLICT',
+        'Review evidence changed. Run the step again.',
+        details,
+      )
+    return { data, run, record }
+  }
+  const review: Omit<ReviewApi, 'previewRepair' | 'confirmRepair'> = {
+    async getResult(r) {
+      return store.get(r.stepRunId, r.revision).result
+    },
+    async getChecks(r) {
+      return store.get(r.stepRunId, r.revision).checks
+    },
+    async getReviewItems(r) {
+      const { items } = store.get(r.result.stepRunId, r.result.revision)
+      return page(
+        items.filter(
+          (i) =>
+            (!r.artifactId || r.artifactId === i.artifactId) &&
+            (!r.pendingOnly || !i.confirmedAt),
+        ),
+        r,
+      )
+    },
+    async confirmItem(item) {
+      active(item.result)
+      return store.confirmItem(item)
+    },
+    async confirmAll(ref) {
+      active(ref)
+      return store.confirmAll(ref)
+    },
+    approve: (ref) => approve(ref, { actor: 'user', authorization: null }),
+  }
+  async function approveAsAssistant(
+    ref: ResultRef,
+    authorization: DetailRef,
+  ): Promise<Approval> {
+    if (
+      typeof authorization?.kind !== 'string' ||
+      !authorization.kind.trim() ||
+      typeof authorization.id !== 'string' ||
+      !authorization.id.trim() ||
+      (authorization.revision !== undefined &&
+        (typeof authorization.revision !== 'string' ||
+          !authorization.revision.trim()))
+    )
+      throw new ApiError(
+        'VALIDATION_ERROR',
+        'Assistant approval requires an authorization reference.',
+      )
+    return approve(ref, {
+      actor: 'assistant',
+      authorization: { ...authorization },
+    })
+  }
+  async function approve(
+    ref: ResultRef,
+    party: ApprovalParty,
+  ): Promise<Approval> {
+    if (publishing.has(ref.stepRunId))
+      throw new ApiError('CONFLICT', 'Integration already in progress.')
+    publishing.add(ref.stepRunId)
+    try {
+      return await publish(ref, party)
+    } finally {
+      publishing.delete(ref.stepRunId)
+    }
+  }
+  async function publish(
+    { stepRunId, revision }: ResultRef,
+    party: ApprovalParty,
+  ): Promise<Approval> {
+    const ref = { stepRunId, revision }
+    const { data, run, record } = active(ref)
+    if (
+      run.freshness === 'stale' ||
+      record.state.steps[run.stepId]?.freshness === 'stale'
+    )
+      throw new ApiError('CONFLICT', 'Stale work requires a fresh result.')
+    if (
+      Object.entries(record.repairs ?? {}).some(
+        ([id, entry]) =>
+          entry.kept.includes(run.id) &&
+          record.runs.find((r) => r.id === id)?.status !== 'completed',
+      )
+    )
+      throw new ApiError('BLOCKED', 'Approve the upstream repair first.')
+    if (!data.result.canApprove && data.mergeState !== 'pending')
+      throw new ApiError(
+        'BLOCKED',
+        'Complete the required checks and review before approving.',
+      )
+    const files = new Map<string, string | null>(
+      data.evidence.flatMap((e) => Object.entries(e.hashes)),
+    )
+    for (const path of data.deleted ?? []) files.set(path, null)
+    const parentId = Object.entries(record.repairs ?? {}).find(
+      ([, entry]) => entry.verifier === run.id,
+    )?.[0]
+    const parent = parentId ? store.get(parentId) : undefined
+    if (parent && !parent.commit)
+      throw new ApiError(
+        'BLOCKED',
+        'Approve the repaired output before the verification result.',
+      )
+    // The reporter checked these exact files before the owner published them.
+    const handedBack = new Set(
+      parent?.evidence.flatMap((e) => Object.keys(e.hashes)),
+    )
+    const held = new Error('Merge decision pending')
+    let approval: Approval | undefined
+    const verify = (
+      changed: string[],
+      head: string,
+      directory = root,
+      candidate?: string,
+    ) => {
+      const latest = active(ref)
+      const paths = new Set(files.keys())
+      for (const output of data.result.outputs) {
+        const declaration = artifact(record.flow, output.artifactId)
+        for (const path of [
+          ...matchingPaths(directory, declaration),
+          ...changed.filter(matchesArtifact(declaration)),
+        ])
+          paths.add(path)
+      }
+      const conflict = artifactConflict(
+        record.flow.artifacts,
+        paths,
+        run.stepId,
+      )
+      if (conflict) throw new ApiError('CONFLICT', conflict.message)
+      for (const path of paths)
+        if (!files.has(path))
+          throw new ApiError(
+            'CONFLICT',
+            `Target file is outside the reviewed change set: ${path}`,
+          )
+      const step = record.flow.stages
+        .flatMap((s) => s.steps)
+        .find((s) => s.id === run.stepId)
+      for (const input of [
+        ...(step?.inputs ?? []),
+        ...(step?.modifies ?? []).map((id) => ({
+          id,
+          invalidateOnChange: true,
+        })),
+      ]) {
+        if (
+          input.invalidateOnChange &&
+          Object.hasOwn(data.inputs, input.id) &&
+          (changed
+            .filter(
+              (path) =>
+                !head || head !== parent?.commit || !handedBack.has(path),
+            )
+            .some(matchesArtifact(artifact(record.flow, input.id))) ||
+            fingerprint(directory, artifact(record.flow, input.id)) !==
+              data.inputs[input.id])
+        )
+          throw new ApiError('CONFLICT', `Target input changed: ${input.id}`)
+      }
+      // Git calls this under the expected target lock after validating the checkout.
+      const decision = state.tickets.atomic(() => {
+        approval = store.reserveApproval(ref, party)
+        const outcome = mergeDecision(
+          state,
+          latest.record,
+          run,
+          ref,
+          head,
+          competingWork(latest.record, run),
+        )
+        if (outcome === 'hold' && candidate) {
+          const previous = latest.record.comparisons?.[run.id]
+          if (
+            !previous ||
+            previous.base !== head ||
+            previous.revision !== revision
+          ) {
+            retainComparison(root, candidate)
+            latest.record.comparisons ??= {}
+            latest.record.comparisons[run.id] = {
+              base: head,
+              revision,
+              commit: candidate,
+            }
+            state.executions.save(latest.record)
+          }
+        }
+        return outcome
+      })
+      if (decision === 'hold') throw held
+    }
+    let commit: string
+    let prepared = false
+    try {
+      commit = await acceptChanges(
+        root,
+        run,
+        record,
+        files,
+        verify,
+        (base, next) => {
+          state.integration.begin({
+            ref,
+            party,
+            base,
+            next,
+            executionId: run.executionId,
+            branch: record.target.branch,
+          })
+          prepared = true
+        },
+      )
+    } catch (error) {
+      if (error === held && approval) {
+        reason(run, 'Approved. Waiting for a merge decision in Group Chat.')
+        return approval
+      }
+      if (
+        !prepared ||
+        !state.integration.pending() ||
+        !recoverIntegration(root, state)
+      ) {
+        if (error instanceof ApiError) reason(run, error.message)
+        throw error
+      }
+      const saved = store.get(ref.stepRunId)
+      if (!saved.commit || !saved.result.approval) throw error
+      engine.continueAfterApproval(run.executionId)
+      await collect()
+      return saved.result.approval
+    }
+    const accepted = complete(state, ref, commit, party)
+    engine.continueAfterApproval(run.executionId)
+    await collect()
+    return accepted
+  }
+  async function retryPending() {
+    if (state.integration.pending()) return false
+    let attempted = false
+    let blocked = false
+    for (const data of store.pendingApprovals()) {
+      const current = state.executions.latest()
+      if (
+        !current ||
+        !ownsSlot(current.state.execution.status) ||
+        current.state.execution.id !== data.executionId
+      )
+        continue
+      const { ref, approval } = data.result
+      if (!approval || publishing.has(ref.stepRunId)) continue
+      const run = current.runs.find((r) => r.id === ref.stepRunId)
+      if (!run || current.state.steps[run.stepId]?.currentRunId !== run.id) {
+        store.withdrawApproval(ref)
+        continue
+      }
+      if (run.status !== 'waiting') continue
+      const party: ApprovalParty =
+        approval.actor === 'user'
+          ? { actor: 'user', authorization: null }
+          : { actor: 'assistant', authorization: approval.authorization }
+      attempted = true
+      try {
+        await approve(ref, party)
+      } catch (error) {
+        if (error instanceof CheckoutBlocked) blocked = true
+        else if (
+          error instanceof ApiError &&
+          error.code === 'CONFLICT' &&
+          !state.integration.pending() &&
+          store.get(run.id).mergeState === 'pending'
+        )
+          store.withdrawApproval(ref)
+        reason(
+          run,
+          error instanceof ApiError
+            ? error.message
+            : 'Unable to resume merge. Check the project state.',
+        )
+      }
+    }
+    return attempted ? { blocked } : false
+  }
+  const artifacts: ArtifactApi = {
+    async listManualEdits(request = {}) {
+      const flow = await selected()
+      return page(flow ? await edits(root, state, flow) : [], request)
+    },
+    async confirmManualEdit(request) {
+      const flow = await selected()
+      if (!flow) throw new ApiError('CONFLICT', 'Select the edited flow first.')
+      const current = state.executions.latest()
+      if (
+        (request.action === 'move' || request.action === 'import') &&
+        current &&
+        (ownsSlot(current.state.execution.status) ||
+          current.state.execution.status === 'paused')
+      )
+        throw new ApiError(
+          'BLOCKED',
+          'Finish the active execution before importing target edits.',
+        )
+      const edit = await applyEdit(root, state, flow, request)
+      if (!edit) return []
+      const { directory, workId, stepId, base, branch, sourceRunId, commit } =
+        edit
+      const record = sourceRunId
+        ? state.executions.latest()
+        : await engine.manualRecord(flow, stepId, { branch, commit: base })
+      if (!record) throw new ApiError('CONFLICT', 'Execution changed.')
+      const step = record.flow.stages
+        .flatMap((s) => s.steps)
+        .find((s) => s.id === stepId)
+      const status = record.state.steps[stepId]
+      if (!step || !status) throw new ApiError('CONFLICT', 'Step changed.')
+      const run: StepRun = sourceRunId
+        ? state.executions.run(sourceRunId)
+        : {
+            id: crypto.randomUUID(),
+            executionId: record.state.execution.id,
+            stepId,
+            workId,
+            worktree: directory,
+            revision: base,
+            status: 'waiting',
+            freshness: 'missing',
+            startedAt: new Date().toISOString(),
+            finishedAt: null,
+          }
+      if (
+        run.executionId !== record.state.execution.id ||
+        run.worktree !== directory ||
+        run.status !== 'waiting' ||
+        (sourceRunId && status.currentRunId !== sourceRunId)
+      )
+        throw new ApiError('CONFLICT', 'The edited worktree changed.')
+      const outputRefs = state.integration.atomic(() => {
+        if (!sourceRunId) {
+          status.currentRunId = run.id
+          record.runs.push(run)
+          if (state.executions.start(record).outcome !== 'started')
+            throw new ApiError('CONFLICT', 'Execution changed.')
+        }
+        const inputs = recordInputs(root, state, run, record, step)
+        const latest = state.executions.get(run.executionId)
+        if (edit.inputs) {
+          Object.assign(inputs, edit.inputs)
+          latest.inputs ??= {}
+          latest.inputs[run.id] = inputs
+        }
+        latest.manualCommits ??= {}
+        latest.manualCommits[run.id] = commit
+        latest.outputPaths ??= {}
+        latest.outputPaths[run.id] = [
+          ...new Set([...(latest.outputPaths[run.id] ?? []), ...edit.deleted]),
+        ]
+        state.executions.save(latest)
+        const outcome = finishResult(
+          root,
+          state,
+          run,
+          latest,
+          step,
+          inputs,
+          undefined,
+          true,
+          edit.unselected,
+        )
+        engine.manualResult(run.id, outcome)
+        return store.get(run.id).result.outputs
+      })
+      await edit.finish()
+      return outputRefs
+    },
+    async getRevision(r) {
+      return describe(lookup(r, r.context), r.context)
+    },
+    async listRevisions(r) {
+      const p = page([...entries(r, r.context)], r)
+      return { ...p, items: p.items.map((e) => describe(e, r.context)) }
+    },
+    async getFileContent(r) {
+      const { evidence } = lookup(r)
+      const hash = evidence.hashes[r.path]
+      if (!Object.hasOwn(evidence.hashes, r.path) || !hash)
+        throw new ApiError('NOT_FOUND', 'File is outside this artifact.')
+      return readPage(root, hash, r)
+    },
+    async getDiff(r) {
+      return diff(
+        root,
+        lookup({ ...r, revision: r.from }).evidence,
+        lookup({ ...r, revision: r.to }).evidence,
+        r,
+      )
+    },
+    async getOutputView(r) {
+      const { data, evidence } = lookup(r, undefined, r.stepRunId)
+      const flow = state.executions.get(data.executionId).flow
+      const files = evidence.files.filter(
+        (f) => r.path === undefined || f.path === r.path,
+      )
+      if (!files.length)
+        throw new ApiError('NOT_FOUND', 'File is outside this artifact.')
+      const { view } = buildView(
+        artifact(flow, r.artifactId),
+        files,
+        reader(root, [evidence]),
+      )
+      return paginate(view, r)
+    },
+  }
+  function executionState(id?: string) {
+    const record =
+      id === undefined ? state.executions.latest() : state.executions.get(id)
+    if (!record) return null
+    const steps = Object.values(record.state.steps).filter(
+      (step) =>
+        step.currentRunId && (step.status === 'completed' || step.reused),
+    )
+    if (steps.length && targetCheckout(root, record.target.branch)) {
+      const history = store.all(record.flow.key)
+      for (const step of steps) {
+        const data = history.find(
+          (d) => d.result.ref.stepRunId === step.currentRunId,
+        )
+        if (!data) continue
+        try {
+          const owner =
+            data.executionId === record.state.execution.id
+              ? record
+              : state.executions.get(data.executionId)
+          step.freshness =
+            fresh(root, record.flow, data, history) &&
+            resourcesFresh(
+              root,
+              owner,
+              data.result.ref.stepRunId,
+              data.result.stepId,
+            )
+              ? 'fresh'
+              : 'stale'
+        } catch {
+          step.freshness = 'missing'
+        }
+      }
+    }
+    return record.state
+  }
+  return {
+    review,
+    artifacts,
+    executionState,
+    approveAsAssistant,
+    retryPending,
+    collect,
+    publishing: () => publishing.size > 0,
+  }
+}

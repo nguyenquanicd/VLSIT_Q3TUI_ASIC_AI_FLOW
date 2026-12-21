@@ -1,0 +1,881 @@
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
+import { ApiError } from '../../api/error'
+import type { StepRun } from '../../api/execution'
+import type { ExecutionRecord } from '../persistence/execution-store'
+import { prepareWorktree } from './worktrees'
+
+const pending = new Map<string, Promise<string>>()
+const hash = (data: Buffer | string) =>
+  createHash('sha256').update(data).digest('hex')
+
+// A local draft blocks publication without changing the reviewed evidence.
+export class CheckoutBlocked extends ApiError {
+  constructor(message: string) {
+    super('CONFLICT', message)
+  }
+}
+
+class TargetAdvanced extends ApiError {
+  constructor() {
+    super('CONFLICT', 'The target advanced again. Retry approval.')
+  }
+}
+function conflict(message: string): never {
+  throw new ApiError('CONFLICT', message)
+}
+
+const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+type Prepare = (base: string, next: string) => void
+type Verify = (
+  changed: string[],
+  head: string,
+  targetDirectory?: string,
+  candidate?: string,
+) => void
+
+function validate(path: string, digest: string | null) {
+  if (
+    typeof path !== 'string' ||
+    /[\\\p{Cc}]/u.test(path) ||
+    path
+      .split('/')
+      .some(
+        (part) =>
+          !part ||
+          part === '.' ||
+          part === '..' ||
+          /^\.git(?:attributes)?$/i.test(part),
+      ) ||
+    /^\.q3studio(\/|$)/i.test(path) ||
+    (digest !== null &&
+      (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)))
+  )
+    throw new ApiError(
+      'VALIDATION_ERROR',
+      'Expected a relative output file and its SHA-256 digest or an explicit deletion.',
+    )
+}
+
+function file(root: string, path: string) {
+  const parts = path.split('/')
+  let current = root
+  for (const [i, part] of parts.entries()) {
+    current = join(current, part)
+    const item = lstatSync(current, { throwIfNoEntry: false })
+    if (!item) return null
+    if (i === parts.length - 1) {
+      if (!item.isFile() || item.nlink !== 1)
+        conflict(`Unsafe output file: ${path}`)
+      return {
+        bytes: readFileSync(current),
+        mode: item.mode & 0o100 ? '100755' : '100644',
+      }
+    }
+    if (!item.isDirectory()) conflict(`Unsafe output parent: ${path}`)
+  }
+  return null
+}
+
+function evidence(root: string, path: string, digest: string | null) {
+  const source = file(root, path)
+  if (digest === null) {
+    if (source) conflict(`Deleted output reappeared: ${path}`)
+    return null
+  }
+  if (!source || hash(source.bytes) !== digest)
+    conflict(`Output evidence changed: ${path}`)
+  return source.bytes
+}
+
+const flags = [
+  '--literal-pathspecs',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.autocrlf=false',
+  '-c',
+  'submodule.recurse=false',
+  '-c',
+  'commit.gpgSign=false',
+  '-c',
+  'gc.auto=0',
+]
+function environment() {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+    ),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'Q3 Studio',
+    GIT_AUTHOR_EMAIL: 'q3studio@localhost',
+    GIT_COMMITTER_NAME: 'Q3 Studio',
+    GIT_COMMITTER_EMAIL: 'q3studio@localhost',
+  }
+}
+
+function repository(root: string, objects?: string) {
+  const env = objects
+    ? { ...environment(), GIT_OBJECT_DIRECTORY: objects }
+    : environment()
+  function git(
+    args: string[],
+    input?: Buffer | string,
+    index?: string,
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const child = execFile(
+        'git',
+        [...flags, ...args],
+        {
+          cwd: root,
+          env: index ? { ...env, GIT_INDEX_FILE: index } : env,
+          encoding: 'utf8',
+        },
+        (error, stdout) => {
+          if (error)
+            reject(
+              new ApiError(
+                'CONFLICT',
+                `Git could not safely complete ${args[0]}. Inspect the target and worktree.`,
+              ),
+            )
+          else resolve(stdout.replace(/\n$/, ''))
+        },
+      )
+      child.stdin?.on('error', reject)
+      child.stdin?.end(input)
+    })
+  }
+  return git
+}
+
+type Git = ReturnType<typeof repository>
+
+type Reconcile = (
+  run: StepRun,
+  head: string,
+  paths: string[],
+  apply: ((validate: () => void) => void) | undefined,
+) => void
+
+// Only the live scheduler can replace review evidence or assign a repair.
+const controllers = new Map<string, Set<Reconcile>>()
+export function onOutputConflict(root: string, handler: Reconcile) {
+  const key = realpathSync(root)
+  const owners = controllers.get(key) ?? new Set<Reconcile>()
+  controllers.set(key, owners)
+  owners.add(handler)
+  return () => {
+    owners.delete(handler)
+    if (!owners.size) controllers.delete(key)
+  }
+}
+
+// Never run repository merge drivers or accept conflict markers. Git's
+// three-way text merge must succeed without a preference for either side.
+function mergeText(
+  root: string,
+  original: string,
+  target: string,
+  incoming: Buffer,
+) {
+  const maxBuffer = 1024 * 1024
+  if (incoming.length > maxBuffer) return
+  const temp = mkdtempSync(join(tmpdir(), 'q3-reconcile-'))
+  try {
+    const git = (...args: string[]) =>
+      execFileSync('git', [...flags, ...args], {
+        cwd: root,
+        env: environment(),
+        maxBuffer,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    const files = [
+      incoming,
+      git('cat-file', 'blob', original),
+      git('cat-file', 'blob', target),
+    ]
+    const names = files.map((bytes, i) => {
+      if (
+        bytes.includes(0) ||
+        !Buffer.from(bytes.toString('utf8')).equals(bytes)
+      )
+        throw new Error('Binary output')
+      const name = join(temp, String(i))
+      writeFileSync(name, bytes, { flag: 'wx', mode: 0o600 })
+      return name
+    })
+    const merged = git('merge-file', '-p', '--', ...names)
+    if (/^(?:<{7}|={7}|>{7}|\|{7})(?:\s|$)/m.test(merged.toString())) return
+    return merged
+  } catch {
+    return undefined
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+}
+
+function replaceEvidence(
+  root: string,
+  path: string,
+  expected: Buffer,
+  next: Buffer,
+) {
+  const source = file(root, path)
+  if (!source?.bytes.equals(expected))
+    conflict(`Output evidence changed: ${path}`)
+  const temp = join(root, `.q3-reconcile-${crypto.randomUUID()}`)
+  writeFileSync(temp, next, {
+    flag: 'wx',
+    mode: lstatSync(join(root, path)).mode & 0o777,
+  })
+  try {
+    if (!file(root, path)?.bytes.equals(expected))
+      conflict(`Output evidence changed: ${path}`)
+    renameSync(temp, join(root, path))
+  } finally {
+    rmSync(temp, { force: true })
+  }
+}
+
+function readGit(cwd: string, ...args: string[]) {
+  const bytes = execFileSync('git', [...flags, ...args], {
+    cwd,
+    env: environment(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const value = bytes.toString('utf8')
+  if (!Buffer.from(value).equals(bytes))
+    conflict('Unsupported Git path encoding.')
+  return value.replace(/\n$/, '')
+}
+
+// Retain a prepared comparison independently of checkout movement and Git GC.
+// Each ref names a specific object. Never replace or follow a foreign ref.
+export function retainComparison(root: string, candidate: string) {
+  if (!commitId.test(candidate)) conflict('Invalid prepared commit.')
+  const ref = `refs/q3studio/comparisons/${candidate}`
+  try {
+    const existing = readGit(
+      root,
+      'for-each-ref',
+      '--format=%(objectname) %(symref)',
+      ref,
+    )
+    if (existing === `${candidate} `) return
+    if (existing) conflict('Unexpected comparison reference.')
+    readGit(
+      root,
+      'update-ref',
+      '--no-deref',
+      ref,
+      candidate,
+      '0'.repeat(candidate.length),
+    )
+  } catch {
+    conflict('Could not retain the pending comparison commit.')
+  }
+}
+
+export function targetCheckout(root: string, branch: string) {
+  try {
+    return readGit(root, 'symbolic-ref', 'HEAD') === `refs/heads/${branch}`
+  } catch {
+    return false
+  }
+}
+
+// Read the exact local branch, never a tag, revision expression or symbolic alias.
+export function targetHead(root: string, branch: string): string {
+  const ref = `refs/heads/${branch}`
+  try {
+    if (typeof branch !== 'string' || !branch)
+      conflict('Missing target branch.')
+    readGit(root, 'check-ref-format', ref)
+    const line = readGit(
+      root,
+      'for-each-ref',
+      '--format=%(refname) %(objecttype) %(objectname) %(symref)',
+      ref,
+    )
+    const oid = line.split(' ')[2]
+    if (oid && commitId.test(oid) && line === `${ref} commit ${oid} `)
+      return oid
+  } catch {
+    // Normalize invalid refs, missing repositories and unreadable objects.
+  }
+  return conflict('The recorded target branch is missing or invalid.')
+}
+
+function checkedOut(root: string, branch: string) {
+  // Git 2.34 has no worktree list -z. Reject ambiguous records rather than
+  // interpreting part of a path as a branch or silently missing a checkout.
+  const listing = readGit(root, 'worktree', 'list', '--porcelain')
+  const entries = listing.replace(/\n$/, '').split('\n\n')
+  const seen = new Set<string>()
+  let local = false
+  for (const entry of entries) {
+    const [line, head, state, ...extra] = entry.split('\n')
+    const path = line?.startsWith('worktree ') ? line.slice(9) : ''
+    if (
+      !isAbsolute(path) ||
+      /[\\\p{Cc}]/u.test(path) ||
+      path.split('/').some((part) => part === '.' || part === '..') ||
+      path.trimEnd() !== path ||
+      !head?.startsWith('HEAD ') ||
+      !commitId.test(head.slice(5)) ||
+      (state !== 'detached' &&
+        !/^branch refs\/heads\/[^\s\\]+$/.test(state ?? '')) ||
+      extra.some((field) => !/^(locked|prunable)( .*)?$/.test(field))
+    )
+      conflict('Cannot safely identify the Git worktree checkouts.')
+    const checkout = resolve(path)
+    if (seen.has(checkout)) conflict('Duplicate Git worktree registration.')
+    seen.add(checkout)
+    if (state !== `branch refs/heads/${branch}`) continue
+    if (checkout !== root)
+      conflict('The recorded target branch is checked out in another worktree.')
+    local = true
+  }
+  if (!seen.has(root)) conflict('Missing project worktree registration.')
+  return local
+}
+
+// Use an independent index and empty configuration. Only read objects from
+// the project. Disable Git's built-in transformations as well as filters.
+async function snapshot(git: Git, temp: string, commit: string) {
+  const objects = await git([
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'objects',
+  ])
+  const format = commit.length === 64 ? 'sha256' : 'sha1'
+  await repository(temp)([
+    'init',
+    '--quiet',
+    '--template=',
+    `--object-format=${format}`,
+  ])
+  const copy = repository(temp, objects)
+  mkdirSync(join(temp, '.git', 'info'), { recursive: true })
+  mkdirSync(join(temp, 'files'))
+  writeFileSync(
+    join(temp, '.git', 'info', 'attributes'),
+    '* -filter -ident -text -crlf -eol -working-tree-encoding\n',
+  )
+  await copy(['read-tree', commit])
+  const dir = join(temp, 'files')
+  await copy(['checkout-index', '--all', `--prefix=${dir}/`])
+  return dir
+}
+
+function treeEntry(tree: string, path: string) {
+  if (!tree) return null
+  const match = /^(100644|100755) blob ([a-f0-9]+)\t/.exec(tree)
+  if (!match?.[1] || !match[2] || tree !== `${match[0]}${path}\0`)
+    conflict(`Unsupported target entry: ${path}`)
+  return { mode: match[1], oid: match[2] }
+}
+
+async function inspectTarget(
+  git: Git,
+  root: string,
+  commit: string,
+  path: string,
+) {
+  const tree = treeEntry(await git(['ls-tree', '-z', commit, '--', path]), path)
+  const index = await git(['ls-files', '-svz', '--', path])
+  const local = file(root, path)
+  if (!tree) {
+    if (index || local)
+      throw new CheckoutBlocked(
+        `Local file or staged change overlaps output: ${path}`,
+      )
+    return null
+  }
+  const { mode, oid } = tree
+  if (
+    !local ||
+    index !== `H ${mode} ${oid} 0\t${path}\0` ||
+    local.mode !== mode ||
+    (await git(['hash-object', '--stdin', '--no-filters'], local.bytes)) !== oid
+  )
+    throw new CheckoutBlocked(`Local edits overlap output: ${path}`)
+  return { mode, oid, digest: hash(local.bytes) }
+}
+
+// Prepare a fast-forward under Git's ref lock. A two-tree checkout keeps
+// unrelated index entries and working edits. Never force a checkout or reset.
+async function publish(
+  root: string,
+  git: Git,
+  branch: string,
+  local: boolean,
+  old: string,
+  next: string,
+  check: () => Promise<void>,
+  prepare?: Prepare,
+) {
+  const ref = `refs/heads/${branch}`
+  const child = Bun.spawn(
+    ['git', ...flags, 'update-ref', '--no-deref', '--stdin'],
+    {
+      cwd: root,
+      env: environment(),
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    },
+  )
+  const reader = child.stdout.getReader()
+  let prepared = false
+  try {
+    child.stdin.write(`start\nupdate ${ref} ${next} ${old}\nprepare\n`)
+    await child.stdin.flush()
+    let response = ''
+    const decoder = new TextDecoder()
+    while (!response.includes('prepare: ok\n')) {
+      const { value, done } = await reader.read()
+      if (done) {
+        if (targetHead(root, branch) !== old) throw new TargetAdvanced()
+        conflict('Git could not lock the expected target revision.')
+      }
+      response += decoder.decode(value)
+    }
+    prepared = true
+    await check()
+    prepare?.(old, next)
+    if (checkedOut(root, branch) !== local)
+      conflict('Target checkout changed during acceptance.')
+    if (local) await git(['read-tree', '-m', '-u', old, next])
+    child.stdin.write('commit\n')
+    await child.stdin.flush()
+  } catch (error) {
+    if (prepared && child.exitCode === null) child.stdin.write('abort\n')
+    throw error
+  } finally {
+    child.stdin.end()
+    reader.releaseLock()
+    await child.exited
+  }
+  if (child.exitCode !== 0)
+    conflict(
+      'Git publication failed. Inspect the target checkout and index before retrying.',
+    )
+}
+
+function checkGitState(admin: string) {
+  for (const marker of [
+    'MERGE_HEAD',
+    'CHERRY_PICK_HEAD',
+    'REVERT_HEAD',
+    'rebase-merge',
+    'rebase-apply',
+    'sequencer',
+    'index.lock',
+  ]) {
+    if (lstatSync(join(admin, marker), { throwIfNoEntry: false }))
+      conflict(`Finish the pending Git operation first: ${marker}`)
+  }
+  if (!lstatSync(join(admin, 'index')).isFile())
+    conflict('Expected a regular Git index.')
+}
+
+async function integrate(
+  root: string,
+  run: StepRun,
+  record: ExecutionRecord,
+  files: Map<string, string | null>,
+  verify: Verify,
+  prepare?: Prepare,
+) {
+  const { branch, commit: recorded } = record.target
+  const base = run.revision
+  if (
+    !commitId.test(base) ||
+    !commitId.test(recorded) ||
+    run.executionId !== record.state.execution.id ||
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(run.workId) ||
+    run.worktree !== join(root, '.q3studio', 'state', 'worktrees', run.workId)
+  )
+    conflict('The worktree or execution identity changed.')
+  for (const [path, digest] of files) validate(path, digest)
+  if (
+    !lstatSync(join(run.worktree, '.git'), { throwIfNoEntry: false })?.isFile()
+  )
+    conflict('Missing managed worktree.')
+  await prepareWorktree(root, run.workId, base)
+  const git = repository(root)
+  const current = targetHead(root, branch)
+  const local = checkedOut(root, branch)
+  await git(['merge-base', '--is-ancestor', base, current])
+  if (recorded !== base)
+    await git(['merge-base', '--is-ancestor', recorded, current])
+  if (local) checkGitState(await git(['rev-parse', '--absolute-git-dir']))
+  const config = local
+    ? await git(['config', '--null', '--name-only', '--list'])
+    : ''
+  if (
+    config
+      .split('\0')
+      .some((name) =>
+        /^filter\..*\.(smudge|process|clean)$|^core\.sparsecheckout$/is.test(
+          name,
+        ),
+      )
+  )
+    throw new ApiError(
+      'BLOCKED',
+      'Custom checkout filters and sparse checkouts require manual integration.',
+    )
+  const changes: string[] = []
+  const unresolved: string[] = []
+  const edits: { path: string; bytes: Buffer; merged: Buffer }[] = []
+  const originals = new Map<string, string | undefined>()
+  const changed =
+    base === current
+      ? []
+      : (
+          await git([
+            'diff-tree',
+            '--no-renames',
+            '--no-commit-id',
+            '--name-only',
+            '-z',
+            '-r',
+            base,
+            current,
+          ])
+        )
+          .split('\0')
+          .filter(Boolean)
+  for (const [path, digest] of files) {
+    const bytes = evidence(run.worktree, path, digest)
+    const checkout = local
+      ? await inspectTarget(git, root, current, path)
+      : undefined
+    const before = local
+      ? checkout
+      : treeEntry(await git(['ls-tree', '-z', current, '--', path]), path)
+    if (local) originals.set(path, checkout?.digest)
+    if (bytes === null) {
+      const original = treeEntry(
+        await git(['ls-tree', '-z', base, '--', path]),
+        path,
+      )
+      if (!original) conflict(`Deletion requires a tracked output: ${path}`)
+      if (!before) continue
+      if (original.oid !== before.oid || original.mode !== before.mode) {
+        unresolved.push(path)
+        continue
+      }
+      changes.push(`0 ${'0'.repeat(current.length)}\t${path}\0`)
+      continue
+    }
+    const blob = await git(
+      ['hash-object', '-w', '--stdin', '--no-filters'],
+      bytes,
+    )
+    if (before?.oid === blob) continue
+    if (changed.includes(path)) {
+      const original = treeEntry(
+        await git(['ls-tree', '-z', base, '--', path]),
+        path,
+      )
+      const merged =
+        original && before && original.mode === before.mode
+          ? mergeText(root, original.oid, before.oid, bytes)
+          : undefined
+      if (!merged) unresolved.push(path)
+      else if (!merged.equals(bytes)) edits.push({ path, bytes, merged })
+    }
+    const attrs = local
+      ? await git([
+          'check-attr',
+          '-z',
+          'filter',
+          'ident',
+          'text',
+          'eol',
+          'working-tree-encoding',
+          '--',
+          path,
+        ])
+      : ''
+    if (
+      attrs
+        .split('\0')
+        .some(
+          (field, i) =>
+            i % 3 === 2 && field !== 'unspecified' && field !== 'unset',
+        )
+    )
+      conflict(`Checkout transformations are unsupported for ${path}`)
+    changes.push(`${before?.mode ?? '100644'} ${blob}\t${path}\0`)
+  }
+  if (unresolved.length || edits.length) {
+    const owners = controllers.get(root)
+    const handler = owners?.size === 1 ? [...owners][0] : undefined
+    if (targetHead(root, branch) !== current) throw new TargetAdvanced()
+    for (const [path, digest] of files) evidence(run.worktree, path, digest)
+    const paths = [...unresolved, ...edits.map((e) => e.path)]
+    handler?.(
+      run,
+      current,
+      paths,
+      unresolved.length
+        ? undefined
+        : (validate) => {
+            const applied: typeof edits = []
+            try {
+              for (const edit of edits) {
+                replaceEvidence(
+                  run.worktree,
+                  edit.path,
+                  edit.bytes,
+                  edit.merged,
+                )
+                applied.push(edit)
+              }
+              if (targetHead(root, branch) !== current)
+                throw new TargetAdvanced()
+              validate()
+            } catch (error) {
+              for (const edit of applied.reverse())
+                replaceEvidence(
+                  run.worktree,
+                  edit.path,
+                  edit.merged,
+                  edit.bytes,
+                )
+              throw error
+            }
+          },
+    )
+    conflict(`The target changed an accepted output: ${paths.join(', ')}`)
+  }
+  let candidate: string | undefined
+  async function check() {
+    if (targetHead(root, branch) !== current) throw new TargetAdvanced()
+    if (checkedOut(root, branch) !== local)
+      conflict('Target checkout changed during acceptance.')
+    if (local) {
+      for (const path of files.keys())
+        await inspectTarget(git, root, current, path)
+      verify(changed, current, root, candidate)
+    } else {
+      const temp = mkdtempSync(join(tmpdir(), 'q3-target-'))
+      try {
+        verify(changed, current, await snapshot(git, temp, current), candidate)
+      } finally {
+        rmSync(temp, { recursive: true, force: true })
+      }
+    }
+    if (checkedOut(root, branch) !== local)
+      conflict('Target checkout changed during verification.')
+    for (const [path, digest] of files) {
+      evidence(run.worktree, path, digest)
+      if (!local) continue
+      const checkout = file(root, path)
+      if ((checkout ? hash(checkout.bytes) : undefined) !== originals.get(path))
+        conflict(`Local file changed during acceptance: ${path}`)
+    }
+  }
+  if (!changes.length) {
+    await check()
+    if (targetHead(root, branch) !== current) throw new TargetAdvanced()
+    return current
+  }
+
+  // Build from the committed target, never from either checkout's staging area.
+  const temp = mkdtempSync(join(tmpdir(), 'q3-accept-'))
+  let tree: string
+  try {
+    const index = join(temp, 'index')
+    await git(['read-tree', current], undefined, index)
+    await git(['update-index', '-z', '--index-info'], changes.join(''), index)
+    tree = await git(['write-tree'], undefined, index)
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+  const paths = await git([
+    'diff-tree',
+    '--no-renames',
+    '--no-commit-id',
+    '--name-only',
+    '-z',
+    '-r',
+    current,
+    tree,
+  ])
+  if (paths.split('\0').some((path) => path && !files.has(path)))
+    conflict('Integration would change files outside the accepted output set.')
+  const saved = record.comparisons?.[run.id]
+  const reusable =
+    saved &&
+    saved.base === current &&
+    commitId.test(saved.commit) &&
+    (await git(['show', '--no-patch', '--format=%T %P', saved.commit])) ===
+      `${tree} ${current}`
+  const next = reusable
+    ? saved.commit
+    : await git(
+        ['commit-tree', tree, '-p', current],
+        `feat(workflow): accept step outputs\n\nExecution: ${run.executionId}\nWork: ${run.workId}\nStep-Run: ${run.id}\n`,
+      )
+  candidate = next
+  await publish(root, git, branch, local, current, next, check, prepare)
+  return next
+}
+
+export async function acceptChanges(
+  root: string,
+  run: StepRun,
+  record: ExecutionRecord,
+  files: Map<string, string | null>,
+  verify: Verify,
+  prepare?: Prepare,
+): Promise<string> {
+  const project = realpathSync(root)
+  const scope = new Map(files)
+  const previous = pending.get(project)
+  const operation = (async () => {
+    await previous?.catch(() => undefined)
+    try {
+      return await integrate(project, run, record, scope, verify, prepare)
+    } catch (error) {
+      // A concurrent commit won the CAS before the journal was prepared.
+      if (!(error instanceof TargetAdvanced)) throw error
+      return integrate(project, run, record, scope, verify, prepare)
+    }
+  })()
+  pending.set(project, operation)
+  try {
+    return await operation
+  } finally {
+    if (pending.get(project) === operation) pending.delete(project)
+  }
+}
+
+// Startup reconciliation is intentionally synchronous. Never check out files,
+// refresh the index or repair a partial checkout while determining the outcome.
+export function recoverPublication(
+  root: string,
+  branch: string,
+  base: string,
+  next: string,
+): 'published' | 'aborted' | 'conflict' {
+  try {
+    if (
+      !commitId.test(base) ||
+      !commitId.test(next) ||
+      base.length !== next.length ||
+      base === next ||
+      typeof branch !== 'string' ||
+      !branch
+    )
+      return 'conflict'
+    const cwd = realpathSync(root)
+    const marker = lstatSync(join(cwd, '.git'))
+    if (!marker.isDirectory() && !marker.isFile()) return 'conflict'
+    const git = (...args: string[]) => readGit(cwd, ...args)
+    const ref = `refs/heads/${branch}`
+    if (git('rev-parse', '--show-prefix', '--is-inside-work-tree') !== '\ntrue')
+      return 'conflict'
+    for (const oid of [base, next]) {
+      if (git('rev-parse', '--verify', `${oid}^{commit}`) !== oid)
+        return 'conflict'
+    }
+    if (git('rev-list', '--parents', '--no-walk', next) !== `${next} ${base}`)
+      return 'conflict'
+    const paths = git(
+      'diff-tree',
+      '--no-renames',
+      '--no-commit-id',
+      '--name-only',
+      '-z',
+      '-r',
+      base,
+      next,
+    )
+      .split('\0')
+      .filter(Boolean)
+    if (!paths.length) return 'conflict'
+    const changes = paths.map((path) => {
+      validate(path, null)
+      const at = (oid: string) =>
+        treeEntry(git('ls-tree', '-z', oid, '--', path), path)
+      return { path, before: at(base), after: at(next) }
+    })
+    const head = targetHead(cwd, branch)
+    if (head !== base) {
+      git('merge-base', '--is-ancestor', next, head)
+      return 'published'
+    }
+    // A ref-only publication never stages files in the unrelated checkout.
+    if (!checkedOut(cwd, branch))
+      return targetHead(cwd, branch) === base ? 'aborted' : 'conflict'
+    const admin = git('rev-parse', '--absolute-git-dir')
+    if (readFileSync(join(admin, 'HEAD'), 'utf8').trimEnd() !== `ref: ${ref}`)
+      return 'conflict'
+    checkGitState(admin)
+    let atBase = true
+    let atNext = true
+    for (const { path, before, after } of changes) {
+      const index = git('ls-files', '-svz', '--', path)
+      const local = file(cwd, path)
+      const oid =
+        local &&
+        createHash(base.length === 40 ? 'sha1' : 'sha256')
+          .update(`blob ${local.bytes.length}\0`)
+          .update(local.bytes)
+          .digest('hex')
+      function matches(entry: ReturnType<typeof treeEntry>) {
+        if (!entry) return !index && !local
+        return (
+          entry.mode === local?.mode &&
+          entry.oid === oid &&
+          index === `H ${entry.mode} ${entry.oid} 0\t${path}\0`
+        )
+      }
+      atBase &&= matches(before)
+      atNext &&= matches(after)
+      if (!atBase && !atNext) return 'conflict'
+    }
+    if (
+      !checkedOut(cwd, branch) ||
+      git('symbolic-ref', 'HEAD') !== ref ||
+      git('rev-parse', 'HEAD') !== base
+    )
+      return 'conflict'
+    if (atBase) return 'aborted'
+    if (!atNext) return 'conflict'
+    git('update-ref', '--no-deref', ref, next, base)
+    return 'published'
+  } catch {
+    return 'conflict'
+  }
+}

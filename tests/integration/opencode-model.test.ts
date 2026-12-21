@@ -1,0 +1,508 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test'
+import {
+  cpSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  inference,
+  providerRequest,
+  rejection,
+} from '../../src/server/runtime/opencode/inference'
+
+if (!process.env.Q3_OFFLINE_MODEL) {
+  test('provider requests isolate environment keys, preserve nested model IDs and reject redirects', async () => {
+    const input = {
+      signal: new AbortController().signal,
+      modelId: 'vendor/model',
+    }
+    const original = new Request('https://api.example.invalid/v1/responses', {
+      headers: { authorization: 'Bearer original' },
+    })
+    const base_url = 'https://gateway.example.invalid/team/v1/'
+    const config = {
+      provider: 'openai-compatible',
+      base_url,
+      credential_env: 'TEST_KEY',
+    } as const
+    const first = providerRequest(
+      original,
+      { stream_options: {} },
+      config,
+      input,
+      'a',
+    )
+    const second = providerRequest(
+      original,
+      {},
+      { ...config, stream_usage: true },
+      input,
+      'b',
+    )
+    expect(first.url).toBe(
+      'https://gateway.example.invalid/team/v1/chat/completions',
+    )
+    expect(first.headers.get('authorization')).toBe('Bearer a')
+    expect(second.headers.get('authorization')).toBe('Bearer b')
+    expect(original.headers.get('authorization')).toBe('Bearer original')
+    expect(first.redirect).toBe('error')
+    expect(await first.json()).toEqual({ model: input.modelId })
+    expect(await second.json()).toEqual({
+      model: input.modelId,
+      stream_options: { include_usage: true },
+    })
+    expect(() => providerRequest(original, {}, config, input)).toThrow()
+    expect(
+      providerRequest(original, {}, { provider: 'openai', base_url }, input)
+        .url,
+    ).toBe('https://gateway.example.invalid/team/v1/responses')
+    const anthropic = providerRequest(
+      new Request('https://api.example.invalid/v1/messages'),
+      {},
+      { provider: 'anthropic', base_url, credential_env: 'TEST_KEY' },
+      input,
+      'c',
+    )
+    expect(anthropic.headers.get('x-api-key')).toBe('c')
+    expect(anthropic.url).toBe(
+      'https://gateway.example.invalid/team/v1/messages',
+    )
+  })
+  test('classifies authentication and explicit subscription quota without exposing provider details', async () => {
+    const reset = Math.ceil(Date.now() / 1000) + 600
+    const quota = () =>
+      Response.json(
+        {
+          error: {
+            type: 'usage_limit_reached',
+            resets_at: reset,
+            message: 'sensitive',
+          },
+        },
+        { status: 429 },
+      )
+    expect(await rejection(quota(), true)).toMatchObject({
+      kind: 'quota',
+      retryAt: new Date(reset * 1000).toISOString(),
+    })
+    expect((await rejection(quota(), false)).kind).toBe('retry')
+    expect(
+      (await rejection(new Response('sensitive', { status: 401 }), false)).kind,
+    ).toBe('auth')
+    const limited = await rejection(
+      new Response('sensitive', {
+        status: 429,
+        headers: { 'retry-after': '90' },
+      }),
+      true,
+    )
+    expect(limited.kind).toBe('retry')
+    expect(Date.parse(limited.retryAt ?? '')).toBeGreaterThan(
+      Date.now() + 88000,
+    )
+    expect(limited.message).not.toContain('sensitive')
+  })
+  test('offline SDK in isolated environment', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'q3-model-'))
+    try {
+      const bundle = join(dir, 'opencode-model.test.js')
+      const build = Bun.spawn(
+        [
+          process.execPath,
+          'build',
+          import.meta.path,
+          '--target=bun',
+          '--splitting',
+          '--outdir',
+          dir,
+        ],
+        { stdout: 'ignore', stderr: 'inherit' },
+      )
+      expect(await build.exited).toBe(0)
+      const packages = join(import.meta.dir, '../../node_modules/@opencode')
+      for (const name of readdirSync(packages)) {
+        if (!name.startsWith(`pty-${process.platform}-${process.arch}`))
+          continue
+        cpSync(
+          join(packages, name),
+          join(dir, 'node_modules/@opencode', name),
+          { recursive: true, dereference: true },
+        )
+      }
+      const child = Bun.spawn(
+        [process.execPath, '--no-install', 'test', bundle],
+        {
+          cwd: dir,
+          env: {
+            Q3_OFFLINE_MODEL: dir,
+
+            HOME: dir,
+            USERPROFILE: dir,
+            TEMP: dir,
+            TMP: dir,
+            APPDATA: dir,
+            LOCALAPPDATA: dir,
+            SystemRoot: process.env.SystemRoot,
+            PATH: process.env.PATH,
+          },
+          stdout: 'inherit',
+          stderr: 'inherit',
+        },
+      )
+      expect(await child.exited).toBe(0)
+    } finally {
+      rmSync(dir, { force: true, recursive: true })
+    }
+  }, 120000)
+} else {
+  if (process.env.Q3_OFFLINE_MODEL !== process.cwd())
+    throw new Error('Private directory required')
+  let host: import('@opencode/sdk').OpenCode.Interface
+  let mode:
+    | 'limited'
+    | 'normal'
+    | 'missing'
+    | 'zero'
+    | 'action'
+    | 'foreign'
+    | 'multiple' = 'limited'
+  const calls: string[] = []
+  const authorized: boolean[] = []
+  const runtime = inference(async (request) => {
+    authorized.push(request.headers.get('authorization') === 'Bearer offline')
+    calls.push(await request.text())
+    if (mode === 'action' || mode === 'foreign' || mode === 'multiple') {
+      const output = Array.from(
+        { length: mode === 'multiple' ? 2 : 1 },
+        (_, index) => ({
+          type: 'function_call',
+          id: `fc_${index}`,
+          call_id: `call_${index}`,
+          name: mode === 'foreign' ? 'bash' : 'Q3_ACTION',
+          arguments: JSON.stringify({
+            operation: 'clarify',
+            input: 'Which flow?',
+          }),
+          status: 'completed',
+        }),
+      )
+      const response = { id: 'resp_tool', model: 'gpt-5.4' }
+      const frames = [
+        { type: 'response.created', response: { ...response, output: [] } },
+        ...output.flatMap((item, output_index) => [
+          {
+            type: 'response.output_item.added',
+            output_index,
+            item: { ...item, arguments: '', status: 'in_progress' },
+          },
+          {
+            type: 'response.function_call_arguments.delta',
+            item_id: item.id,
+            output_index,
+            delta: item.arguments,
+          },
+          {
+            type: 'response.function_call_arguments.done',
+            item_id: item.id,
+            output_index,
+            arguments: item.arguments,
+          },
+          { type: 'response.output_item.done', output_index, item },
+        ]),
+        {
+          type: 'response.completed',
+          response: {
+            ...response,
+            status: 'completed',
+            output,
+            usage: { input_tokens: 12, output_tokens: 7 },
+          },
+        },
+      ]
+      return new Response(
+        frames
+          .map(
+            (frame) =>
+              `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`,
+          )
+          .join(''),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+    if (mode !== 'limited') {
+      const item = {
+        type: 'message',
+        id: 'msg_1',
+        role: 'assistant',
+        content: [],
+      }
+      const done = {
+        ...item,
+        content: [{ type: 'output_text', text: 'Hello' }],
+      }
+      const frames = [
+        {
+          type: 'response.created',
+          response: { id: 'resp_1', model: 'gpt-5.4', output: [] },
+        },
+        { type: 'response.output_item.added', item, output_index: 0 },
+        ...['Hel', 'lo'].map((delta) => ({
+          type: 'response.output_text.delta',
+          item_id: item.id,
+          output_index: 0,
+          content_index: 0,
+          delta,
+        })),
+        { type: 'response.output_item.done', item: done, output_index: 0 },
+        {
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            status: 'completed',
+            output: [done],
+            usage:
+              mode === 'missing'
+                ? undefined
+                : mode === 'zero'
+                  ? { input_tokens: 0, output_tokens: 0 }
+                  : {
+                      input_tokens: 10,
+                      input_tokens_details: { cached_tokens: 4 },
+                      output_tokens: 5,
+                      output_tokens_details: { reasoning_tokens: 2 },
+                    },
+          },
+        },
+      ]
+      return new Response(
+        frames
+          .map(
+            (frame) =>
+              `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`,
+          )
+          .join(''),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+    return new Response('error', {
+      status: 429,
+      headers: { 'retry-after': '20' },
+    })
+  })
+  beforeAll(async () => {
+    writeFileSync(
+      join(process.cwd(), 'AGENTS.md'),
+      'UNAUTHORIZED_AMBIENT_CONTEXT',
+      { flag: 'wx' },
+    )
+    const { OpenCode } = await import('@opencode/sdk')
+    host = await OpenCode.create({
+      ...runtime.options,
+      database: { path: join(process.cwd(), 'accounts.db') },
+    })
+    await host.credential.create({
+      integrationID: 'openai',
+      value: { type: 'key', key: 'offline' },
+      activate: true,
+    })
+  }, 60000)
+  afterAll(async () => {
+    await host?.close()
+  })
+  test('compatible gateway routes the exact model and reports charges without a catalog price', async () => {
+    const requests: Request[] = []
+    const adapter = inference(async (request) => {
+      requests.push(request)
+      const frames = [
+        {
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: 'Hello' },
+              finish_reason: null,
+            },
+          ],
+        },
+        {
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 8,
+            completion_tokens: 1,
+            total_tokens: 9,
+            cost: 0.02,
+            currency: 'USD',
+          },
+        },
+      ]
+      return new Response(
+        frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join('') +
+          'data: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }, 'https://gateway.example.invalid/v1/')
+    const { OpenCode } = await import('@opencode/sdk')
+    const isolated = await OpenCode.create({
+      ...adapter.options,
+      database: { path: join(process.cwd(), 'gateway.db') },
+    })
+    try {
+      await isolated.credential.create({
+        integrationID: 'openai',
+        value: { type: 'key', key: 'offline-gateway' },
+        activate: true,
+      })
+      const config = {
+        provider: 'openai-compatible',
+        base_url: 'https://gateway.example.invalid/v1/',
+        stream_usage: true,
+      } as const
+      const reply = await adapter.send(isolated, config, {
+        connectionId: 'gateway',
+        modelId: 'vendor/nested/model',
+        assistantActions: true,
+        prompt: 'test',
+        signal: AbortSignal.timeout(15000),
+        onText: () => {},
+      })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.url).toBe(
+        'https://gateway.example.invalid/v1/chat/completions',
+      )
+      expect(requests[0]?.headers.get('authorization')).toBe(
+        'Bearer offline-gateway',
+      )
+      const body = await requests[0]?.json()
+      expect(body.tools).toBeUndefined()
+      expect(body).toMatchObject({
+        model: 'vendor/nested/model',
+        stream_options: { include_usage: true },
+      })
+      expect(reply).toMatchObject({
+        text: 'Hello',
+        tokens: { input: 8, output: 1 },
+        charge: { amount: 0.02, currency: 'USD' },
+      })
+      expect(reply.rates).toBeUndefined()
+    } finally {
+      await isolated.close()
+    }
+  }, 45000)
+  test('streams one authorized prompt without hidden retries or built-ins', async () => {
+    mode = 'limited'
+    const previous = calls.length
+    await expect(
+      runtime.send(
+        host,
+        { provider: 'openai' },
+        {
+          connectionId: 'local',
+          modelId: 'gpt-5.4',
+          prompt: 'hello',
+          signal: AbortSignal.timeout(15000),
+          onText: () => {},
+        },
+      ),
+    ).rejects.toMatchObject({ kind: 'retry' })
+    expect(calls.length).toBe(previous + 1)
+    mode = 'normal'
+    const chunks: string[] = []
+    const reply = await runtime.send(
+      host,
+      { provider: 'openai' },
+      {
+        connectionId: 'local',
+        modelId: 'gpt-5.4',
+        prompt: 'secret-free',
+        signal: AbortSignal.timeout(15000),
+        onText: (text) => chunks.push(text),
+      },
+    )
+    expect(chunks.join('')).toBe('Hello')
+    expect(reply.text).toBe('Hello')
+    expect(reply.tokens).toEqual({
+      input: 6,
+      output: 3,
+      reasoning: 2,
+      cacheRead: 4,
+      cacheWrite: 0,
+      inputIncludesCache: false,
+    })
+    expect(calls.length).toBe(previous + 2)
+    expect(authorized.slice(previous)).toEqual([true, true])
+    expect(reply.rates?.input).toBeGreaterThan(0)
+    expect(calls.join('')).not.toContain('UNAUTHORIZED_AMBIENT_CONTEXT')
+    const body = JSON.parse(calls[previous + 1] ?? '')
+    expect(body.input).toEqual([
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'secret-free' }],
+      },
+    ])
+    expect(body.tools).toBeUndefined()
+    expect(body.instructions).toBeUndefined()
+  }, 45000)
+  test('only Assistant chat can request one native Q3 action without an SDK follow-up', async () => {
+    const chunks: string[] = []
+    const send = (assistantActions: boolean) =>
+      runtime.send(
+        host,
+        { provider: 'openai' },
+        {
+          connectionId: 'local',
+          modelId: 'gpt-5.4',
+          prompt: 'Choose a flow',
+          assistantActions,
+          signal: AbortSignal.timeout(15000),
+          onText: (text) => chunks.push(text),
+        },
+      )
+    const start = calls.length
+    mode = 'action'
+    const reply = await send(true)
+    expect(reply.text).toBe(
+      'Q3_ACTION {"operation":"clarify","input":"Which flow?"}',
+    )
+    expect(reply.tokens).toMatchObject({ input: 12, output: 7 })
+    expect(chunks).toEqual([])
+    expect(calls).toHaveLength(start + 1)
+    expect(JSON.parse(calls[start] ?? '').tools).toMatchObject([
+      { type: 'function', name: 'Q3_ACTION' },
+    ])
+    await expect(send(false)).rejects.toMatchObject({ kind: 'invalid' })
+    expect(JSON.parse(calls[start + 1] ?? '').tools).toBeUndefined()
+    mode = 'foreign'
+    await expect(send(true)).rejects.toMatchObject({ kind: 'invalid' })
+    mode = 'multiple'
+    await expect(send(true)).rejects.toMatchObject({ kind: 'invalid' })
+    mode = 'normal'
+    expect((await send(true)).text).toBe('Hello')
+    expect(chunks.join('')).toBe('Hello')
+    expect(calls).toHaveLength(start + 5)
+  }, 90000)
+  test('distinguishes missing provider usage from reported zero after SDK normalization', async () => {
+    const send = () =>
+      runtime.send(
+        host,
+        { provider: 'openai' },
+        {
+          connectionId: 'local',
+          modelId: 'gpt-5.4',
+          prompt: 'usage check',
+          signal: AbortSignal.timeout(15000),
+          onText: () => {},
+        },
+      )
+    mode = 'missing'
+    const missing = await send()
+    expect(missing.text).toBe('Hello')
+    expect(missing.tokens).toEqual({})
+    mode = 'zero'
+    const zero = await send()
+    expect(zero.tokens).toMatchObject({ input: 0, output: 0 })
+  }, 45000)
+}

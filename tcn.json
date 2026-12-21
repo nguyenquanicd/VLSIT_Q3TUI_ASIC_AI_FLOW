@@ -1,0 +1,22 @@
+{
+  "$schema": "./.tcn/schema.json",
+  "version": 2,
+  "registry": "bundled",
+  "packageManager": "bun",
+  "paths": {
+    "ui": "components/ui",
+    "lib": "lib/ui"
+  },
+  "root": "src/tui",
+  "alias": "@tui",
+  "theme": {
+    "preset": "b4P8FAFKC"
+  },
+  "router": {
+    "appDir": "app",
+    "enabled": true
+  },
+  "build": {
+    "outDir": "dist/tui"
+  }
+}

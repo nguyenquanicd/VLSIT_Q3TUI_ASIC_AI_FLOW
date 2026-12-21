@@ -1,0 +1,152 @@
+import { ApiError } from '../../api/error'
+import type {
+  DefinitionUpdate,
+  ExecuteRequest,
+  ExecutionPreview,
+  StepExecutionPlan,
+  StepStatus,
+} from '../../api/execution'
+import type {
+  Gate,
+  ResolvedFlow,
+  ResolvedStep,
+  StepInstanceId,
+} from '../../api/workflow'
+
+type Graph = Pick<ResolvedFlow, 'key' | 'dependencies'> & {
+  stages: { steps: Pick<ResolvedStep, 'id' | 'gate'>[] }[]
+}
+
+function invalid(message: string): never {
+  throw new ApiError('VALIDATION_ERROR', message)
+}
+
+function traverse(
+  edges: Map<StepInstanceId, Set<StepInstanceId>>,
+  start: StepInstanceId,
+) {
+  if (!edges.has(start)) invalid(`Unknown step instance: ${start}`)
+  const seen = new Set([start])
+  for (const id of seen)
+    for (const adjacent of edges.get(id) ?? []) seen.add(adjacent)
+  return seen
+}
+
+export function delegation(
+  stepId: StepInstanceId,
+  gate: Gate,
+  action: 'run' | 'reuse',
+): StepExecutionPlan {
+  switch (gate) {
+    case 'manual':
+      return { stepId, action, gate, approval: false, questions: false }
+    case 'auto':
+      return { stepId, action, gate, approval: true, questions: false }
+    case 'unattended':
+      return { stepId, action, gate, approval: true, questions: true }
+  }
+}
+
+export function planExecution(
+  flow: Graph,
+  request: ExecuteRequest,
+  usable: ReadonlySet<string> = new Set(),
+  update?: DefinitionUpdate,
+) {
+  const { scope = { type: 'all' }, mode = 'default', force = false } = request
+  const steps = flow.stages.flatMap((stage) => stage.steps)
+  const incoming = new Map<StepInstanceId, Set<StepInstanceId>>()
+  const outgoing = new Map<StepInstanceId, Set<StepInstanceId>>()
+  for (const { id } of steps) {
+    if (incoming.has(id)) invalid(`Ambiguous step instance: ${id}`)
+    incoming.set(id, new Set())
+    outgoing.set(id, new Set())
+  }
+  for (const { from, to } of flow.dependencies) {
+    if (!incoming.has(to) || !outgoing.has(from))
+      invalid('Unresolved dependency.')
+    incoming.get(to)?.add(from)
+    outgoing.get(from)?.add(to)
+  }
+  const after = 'from' in scope ? traverse(outgoing, scope.from) : null
+  const before = 'to' in scope ? traverse(incoming, scope.to) : null
+  const selected = update
+    ? new Set(update.affectedSteps)
+    : new Set(
+        steps
+          .filter(
+            ({ id }) =>
+              (!after || after.has(id)) && (!before || before.has(id)),
+          )
+          .map((s) => s.id),
+      )
+  if (!selected.size) invalid('No reachable steps in the requested range.')
+  const required = new Set(selected)
+  const reuse = (id: StepInstanceId) =>
+    usable.has(id) && !((force || update) && selected.has(id))
+  // A usable prerequisite already represents validated upstream evidence.
+  for (const id of required) {
+    if (reuse(id)) continue
+    for (const parent of incoming.get(id) ?? []) required.add(parent)
+  }
+  const preview: ExecutionPreview = {
+    id: crypto.randomUUID(),
+    flow: flow.key,
+    mode,
+    scope: update
+      ? {
+          type: 'update',
+          revision: update.revision,
+          affectedSteps: update.affectedSteps,
+        }
+      : scope,
+    force,
+    blockers: [],
+    steps: steps
+      .filter((s) => required.has(s.id))
+      .map(({ id, gate }) => {
+        const effective = selected.has(id)
+          ? mode === 'default'
+            ? gate
+            : mode
+          : 'manual'
+        const row = delegation(id, effective, reuse(id) ? 'reuse' : 'run')
+        if (!selected.has(id))
+          row.reason = 'Required prerequisite outside the requested range.'
+        return row
+      }),
+  }
+  return preview
+}
+
+// Only validated, completed or explicitly reused results unblock a dependency.
+// The caller supplies free slots after accounting for existing reservations.
+export function readySteps(
+  flow: Graph,
+  plan: ExecutionPreview,
+  states: ReadonlyMap<string, StepStatus>,
+  slots: number,
+) {
+  if (slots <= 0 || plan.blockers.some((b) => b.severity === 'error')) return []
+  const satisfied = new Set(
+    plan.steps
+      .filter(
+        (s) => s.action === 'reuse' || states.get(s.stepId) === 'completed',
+      )
+      .map((s) => s.stepId),
+  )
+  const blocked = new Set(
+    flow.dependencies
+      .filter((edge) => !satisfied.has(edge.from))
+      .map((edge) => edge.to),
+  )
+  return plan.steps
+    .filter(
+      (s) =>
+        s.action === 'run' &&
+        (states.get(s.stepId) ?? 'pending') === 'pending' &&
+        !blocked.has(s.stepId),
+    )
+    .slice(0, slots)
+    .map((s) => s.stepId)
+}

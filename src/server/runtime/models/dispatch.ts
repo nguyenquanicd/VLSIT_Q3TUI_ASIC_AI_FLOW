@@ -1,0 +1,142 @@
+import { ApiError } from '../../../api/error'
+import type { Question } from '../../../api/tickets'
+import {
+  askDuringTask,
+  save as saveThread,
+  settleTaskThread,
+} from '../../tickets/questions'
+import { createStepTicket } from '../../tickets/service'
+import { applyResponse, buildPrompt } from './context'
+import { requestModel } from './requests'
+import { toolFeedback, turnPrompt } from './turn'
+import type { ModelContext, ModelSend } from './types'
+
+export async function dispatchModel(
+  ctx: ModelContext,
+  send: ModelSend,
+  notify: (questionPosted?: boolean) => void,
+) {
+  const { state, invocation, signal } = ctx
+  const save = () => state.tools.putInvocation(invocation)
+  const waiting = { status: 'waiting' as const, reason: 'Waiting for answer.' }
+  invocation.status = 'running'
+  delete invocation.heldRequest
+  save()
+  notify()
+  try {
+    const prompt = await buildPrompt(ctx)
+    signal.throwIfAborted()
+    for (;;) {
+      const outcome = await requestModel(
+        ctx,
+        turnPrompt(ctx, prompt),
+        send,
+        notify,
+        true,
+      )
+      signal.throwIfAborted()
+      if ('held' in outcome) {
+        invocation.status = 'waiting'
+        invocation.heldRequest = outcome.held
+        save()
+        return { status: 'waiting' as const, reason: outcome.held.reason }
+      }
+      const feedback = toolFeedback(ctx, outcome.text)
+      if (feedback) {
+        if (!('ask' in feedback) && !('report' in feedback)) {
+          state.models.followUp(invocation.id, feedback)
+          continue
+        }
+        // Publish and advance the checkpoint together, even for a non-blocking ask.
+        const question = state.models.atomic(() => {
+          let q: Question
+          try {
+            q =
+              'report' in feedback
+                ? createStepTicket(
+                    state,
+                    ctx.run,
+                    invocation.id,
+                    feedback.report,
+                  )
+                : askDuringTask(
+                    state,
+                    ctx.run,
+                    invocation.id,
+                    feedback.ask,
+                    feedback.ticketId,
+                  )
+          } catch (error) {
+            if (!(error instanceof ApiError)) throw error
+            state.models.followUp(invocation.id, { error: error.message })
+            return
+          }
+          const link = { questionId: q.id, ticketId: q.ticketId }
+          state.models.followUp(invocation.id, { result: link }, q.id)
+          if (q.blocking) {
+            invocation.status = 'waiting'
+            invocation.waitingQuestion = link
+            save()
+          }
+          return q
+        })
+        if (question) notify(true)
+        if (question?.blocking) return waiting
+        continue
+      }
+      let choice: string | undefined
+      try {
+        choice = await applyResponse(ctx, outcome.text)
+      } catch (error) {
+        if (
+          !(
+            error instanceof ApiError &&
+            error.message === 'Invalid model branch choice.'
+          )
+        )
+          throw error
+        state.models.followUp(invocation.id, {
+          error:
+            'Invalid branch. Choose one of the declared next invocation IDs.',
+        })
+        continue
+      }
+      state.tickets.atomic(() => {
+        if (choice) state.models.choose(invocation.id, choice)
+        invocation.status = 'completed'
+        invocation.finishedAt = new Date().toISOString()
+        save()
+        const threads = new Set<string>()
+        for (const exchange of state.models.history(invocation.id)) {
+          if (!exchange.questionId) continue
+          const thread = state.tickets.question(exchange.questionId)
+          if (
+            threads.has(thread.ticket.id) ||
+            thread.ticket.evidence[0]?.kind !== 'model_question'
+          )
+            continue
+          threads.add(thread.ticket.id)
+          settleTaskThread(state, thread, invocation.id)
+          saveThread(state, thread)
+        }
+      })
+      return { status: 'completed' as const, choice }
+    }
+  } catch (error) {
+    if (signal.aborted) {
+      invocation.status = 'paused'
+      save()
+      signal.throwIfAborted()
+    }
+    invocation.status = 'failed'
+    invocation.finishedAt = new Date().toISOString()
+    save()
+    return {
+      status: 'failed' as const,
+      reason:
+        error instanceof ApiError
+          ? error.message
+          : 'The model task could not complete.',
+    }
+  }
+}

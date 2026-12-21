@@ -1,0 +1,316 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { WorkflowApi } from '../../src/api/workflow'
+import { selectedFlow, workflow } from '../../src/server/definitions/workflow'
+import { updateSiteIgnores } from '../../src/server/workspace/project'
+
+let root: string
+let home: string
+let api: WorkflowApi
+const source = { kind: 'project' } as const
+const user = { kind: 'user' } as const
+const step = { kind: 'step', id: 'lint', source: user } as const
+const stage = { kind: 'stage', id: 'verify', source } as const
+const flow = { kind: 'flow', id: 'chip', source } as const
+const key = { source, id: flow.id }
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'workflow-'))
+  home = join(root, 'user')
+  mkdirSync(join(root, '.q3studio'))
+  api = workflow(root, home)
+})
+afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+
+async function create() {
+  for (const key of [step, stage, flow])
+    await api.createDefinition({
+      key,
+      content: await api.getDefinitionTemplate(key.kind),
+    })
+}
+test('templates create a real cross-scope flow and selection survives reopening', async () => {
+  await create()
+  expect(await selectedFlow(root)).toBeNull()
+  await api.selectFlow(key)
+  expect(await selectedFlow(root)).toEqual(key)
+  const reopened = workflow(root, home)
+  const result = await reopened.resolveFlow(key)
+  expect(result.key).toEqual(key)
+  expect((await api.getDefinition(step)).content).toContain('<!-- draft -->')
+  expect((await api.getDefinition(stage)).content).toContain(
+    '<!-- SYSTEM PROMPT -->',
+  )
+  expect(result.stages[0]?.steps[0]).toMatchObject({
+    id: 'verify.lint',
+    definition: step,
+    path: join(home, 'steps', 'lint', 'STEP.md'),
+  })
+  expect((await api.listFlows()).map((item) => item.key)).toEqual([flow])
+  expect((await api.previewStage({ stage })).resolved?.steps[0]?.step).toBe(
+    'lint',
+  )
+  expect((await api.previewStep({ step })).resolved?.tasks[0]?.type).toBe('llm')
+})
+
+test('revalidates saves, preserves bytes and rejects stale or colliding writes', async () => {
+  const content = await api.getDefinitionTemplate('step')
+  const doc = await api.createDefinition({ key: step, content })
+  await expect(
+    api.createDefinition({ key: step, content }),
+  ).rejects.toMatchObject({ code: 'CONFLICT' })
+  await expect(
+    api.saveDefinition({ ...doc, key: step, content: 'invalid' }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect(readFileSync(doc.path, 'utf8')).toBe(content)
+  const edited = content.replace(
+    'description:',
+    'display_name: Custom\ndescription:',
+  )
+  const saved = await api.saveDefinition({
+    key: step,
+    revision: doc.revision,
+    content: edited,
+  })
+  expect(saved.displayName).toBe('Custom')
+  expect(saved.revision).not.toBe(doc.revision)
+  writeFileSync(doc.path, content)
+  await expect(
+    api.saveDefinition({
+      key: step,
+      revision: saved.revision,
+      content: edited,
+    }),
+  ).rejects.toMatchObject({ code: 'CONFLICT' })
+})
+
+test('shadowing redirects dependents and deletion rechecks live references', async () => {
+  await create()
+  const local = { ...step, source }
+  await api.duplicateDefinition({ source: step, destination: local })
+  expect(await api.getDefinitionDependents(step)).toHaveLength(0)
+  expect((await api.getDefinitionDependents(local))[0]?.key).toEqual(stage)
+  expect((await api.getDefinitionDependents(stage))[0]?.key).toEqual(flow)
+  await expect(api.deleteDefinition(local)).rejects.toMatchObject({
+    code: 'BLOCKED',
+  })
+  await api.deleteDefinition(step)
+  await api.deleteDefinition(flow)
+  await api.deleteDefinition(stage)
+  await api.deleteDefinition(local)
+  await expect(api.getDefinition(local)).rejects.toMatchObject({
+    code: 'NOT_FOUND',
+  })
+})
+
+function markdown(body: string) {
+  return `---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n${body}\n---\n`
+}
+test('overlays new definitions together and diagnoses cycles without creating files', async () => {
+  const drafts = [
+    { key: step, content: await api.getDefinitionTemplate('step') },
+    { key: stage, content: markdown('steps: [lint, {lint: {as: second}}]') },
+    { key: flow, content: markdown('stages: [verify]') },
+  ]
+  const preview = await api.previewFlow({ flow: key, drafts })
+  expect(preview.resolved?.dependencies).toEqual([
+    { from: 'verify.lint', to: 'verify.second', reason: 'stage_order' },
+  ])
+  drafts[2] = {
+    key: flow,
+    content: markdown(
+      'stages:\n  - verify:\n      overrides:\n        lint:\n          run_after: [second]',
+    ),
+  }
+  const invalid = await api.previewFlow({ flow: key, drafts })
+  expect(invalid.diagnostics[0]?.message).toContain('cycle')
+  expect(await api.listFlows()).toHaveLength(0)
+  expect(existsSync(home)).toBe(false)
+  expect(await selectedFlow(root)).toBeNull()
+})
+
+test('invalid saved Markdown remains editable and selectable', async () => {
+  await create()
+  const doc = await api.getDefinition(flow)
+  writeFileSync(doc.path, '---\nstages: [\n---\n')
+  expect((await api.listFlows())[0]?.displayName).toBe(flow.id)
+  expect((await api.getDefinition(flow)).content).toContain('stages: [')
+  await api.selectFlow(key)
+  expect(await selectedFlow(root)).toEqual(key)
+  await expect(api.resolveFlow(key)).rejects.toMatchObject({
+    code: 'VALIDATION_ERROR',
+  })
+  await expect(api.selectFlow({ ...key, id: 'missing' })).rejects.toMatchObject(
+    { code: 'NOT_FOUND' },
+  )
+  expect(await selectedFlow(root)).toEqual(key)
+})
+
+test('blocks traversal, linked writes and selection escapes', async () => {
+  const content = await api.getDefinitionTemplate('step')
+  for (const id of ['..', '../escape', 'a/b', 'a\\b', '']) {
+    await expect(
+      api.createDefinition({ key: { ...step, id }, content }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  }
+  await create()
+  const base = join(root, '.q3studio')
+  mkdirSync(join(base, 'steps'))
+  symlinkSync(
+    join(home, 'steps', 'lint'),
+    join(base, 'steps', 'lint'),
+    'junction',
+  )
+  const local = { ...step, source }
+  expect((await api.getDefinition(local)).readOnly).toBe(true)
+  await expect(api.deleteDefinition(local)).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+  })
+  symlinkSync(home, join(base, 'state'), 'junction')
+  await expect(api.selectFlow(key)).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+  })
+  expect(existsSync(join(home, 'selected-flow.json'))).toBe(false)
+})
+
+test('resolves parameter forwarding, checks, output paths and artifact dependencies', async () => {
+  const producer = markdown(`params:
+  report: {type: string, required: true}
+  output: {type: string, default: reports/lint.json}
+outputs:
+  "{{report}}":
+    paths: ["{{output}}"]
+pass:
+  - kind: exists
+    artifact: "{{report}}"
+    on_fail: warn`)
+  await api.createDefinition({ key: step, content: producer })
+  await api.createDefinition({
+    key: { ...step, id: 'review' },
+    content: markdown('inputs: [result]'),
+  })
+  await api.createDefinition({
+    key: stage,
+    content: markdown(`params:
+  name: {type: string, default: result}
+steps:
+  - lint:
+      with: {report: "{{name}}"}
+  - review`),
+  })
+  await api.createDefinition({
+    key: flow,
+    content: markdown('stages: [verify]'),
+  })
+  const result = await api.resolveFlow(key)
+  expect(result.stages[0]?.parameters).toEqual({ name: 'result' })
+  expect(result.stages[0]?.steps[0]?.checks).toEqual([
+    { kind: 'exists', artifact: 'result', onFail: 'warn' },
+  ])
+  expect(result.artifacts[0]?.paths).toEqual(['reports/lint.json'])
+  expect(result.dependencies).toContainEqual({
+    from: 'verify.lint',
+    to: 'verify.review',
+    reason: 'artifact',
+    artifactId: 'result',
+  })
+  const invalid = await api.previewFlow({
+    flow: key,
+    drafts: [
+      {
+        key: flow,
+        content: markdown('stages: [{verify: {with: {name: false}}}]'),
+      },
+    ],
+  })
+  expect(invalid.diagnostics[0]?.message).toContain('Invalid parameter')
+})
+
+test('linked site definitions are read-only and can be duplicated into user storage', async () => {
+  const base = join(root, '.q3studio')
+  const site = join(base, 'sites', 'tools', 'steps', 'lint')
+  mkdirSync(site, { recursive: true })
+  mkdirSync(join(base, 'steps'))
+  const content = await api.getDefinitionTemplate('step')
+  writeFileSync(join(site, 'STEP.md'), content)
+  symlinkSync(site, join(base, 'steps', 'lint'), 'junction')
+  const linked = { ...step, source: { kind: 'site', siteId: 'tools' } } as const
+  expect((await api.listDefinitions('step'))[0]).toMatchObject({
+    key: linked,
+    readOnly: true,
+  })
+  expect(
+    (await api.duplicateDefinition({ source: linked, destination: step }))
+      .content,
+  ).toBe(content)
+  expect((await api.getDefinition(linked)).readOnly).toBe(true)
+})
+
+test('requires ordered modifiers and connects readers to the final writer', async () => {
+  const drafts = [
+    { key: step, content: markdown('modifies: [rtl]') },
+    { key: { ...step, id: 'read' }, content: markdown('inputs: [rtl]') },
+    { key: stage, content: markdown('steps: [lint]') },
+    { key: { ...stage, id: 'inspect' }, content: markdown('steps: [read]') },
+  ]
+  const preview = (after: string) =>
+    api.previewFlow({
+      flow: key,
+      drafts: [
+        ...drafts,
+        {
+          key: flow,
+          content: markdown(`sources:
+  rtl: {paths: [src/core.sv], writable: true}
+stages:
+  - verify
+  - verify:
+      as: fix
+      ${after}
+  - inspect`),
+        },
+      ],
+    })
+  expect((await preview('')).diagnostics[0]?.message).toContain(
+    'Unordered modifiers',
+  )
+  const result = await preview('overrides: {lint: {run_after: [verify.lint]}}')
+  expect(result.resolved?.artifacts[0]?.modifiers).toEqual([
+    'verify.lint',
+    'fix.lint',
+  ])
+  expect(result.resolved?.dependencies).toContainEqual({
+    from: 'fix.lint',
+    to: 'inspect.read',
+    reason: 'artifact',
+    artifactId: 'rtl',
+  })
+})
+
+test('site ignore rules preserve unrelated files and user rules', () => {
+  const file = join(root, '.gitignore')
+  writeFileSync(file, 'custom/\n')
+  const links = [{ kind: 'step', name: 'x', alias: 'tools-x' }] as const
+  updateSiteIgnores(root, [{ links: [...links] }])
+  expect(readFileSync(file, 'utf8')).toContain('/steps/tools-x\n')
+  updateSiteIgnores(root, [])
+  expect(readFileSync(file, 'utf8')).toBe('custom/\n')
+})
+
+test('catalog refreshes labels after an external same-length edit', async () => {
+  await create()
+  const { path } = await api.getDefinition(flow)
+  for (const name of ['Alpha', 'Bravo', 'Alpha']) {
+    writeFileSync(path, `---\ndisplay_name: ${name}\n---\n`)
+    expect((await api.listFlows())[0]?.displayName).toBe(name)
+  }
+})
