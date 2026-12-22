@@ -1676,6 +1676,7 @@ const codes = new Set<ApiErrorCode>([
 ])
 
 class SessionMismatch extends ApiError {}
+class ClientDetached extends ApiError {}
 
 async function request(socket: string, path: string, init: RequestInit) {
   const response = await Bun.fetch(`http://localhost/${path}`, {
@@ -1691,6 +1692,15 @@ async function request(socket: string, path: string, init: RequestInit) {
   const error: unknown = await response.json().catch(() => null)
   init.signal?.throwIfAborted()
   const details = errorDetails(record(error) ? error.details : undefined)
+  if (
+    path === 'close' &&
+    init.method === 'POST' &&
+    response.status === 401 &&
+    record(error) &&
+    error.code === 'PERMISSION_DENIED' &&
+    error.message === 'Client disconnected'
+  )
+    throw new ClientDetached('PERMISSION_DENIED', error.message, details)
   if (path === 'events' && response.status === 409) {
     throw new SessionMismatch(
       'CONFLICT',
@@ -1843,6 +1853,7 @@ export async function connectProject(socket: string): Promise<Client> {
   let connection = await open(socket, lifetime.signal)
   const { project, session } = connection.hello
   let state: ConnectionState = 'connected'
+  let explicitlyClosed = false
   let revision = 0
   let summaryRevision = 0
   let refresh: Promise<ProjectSnapshot> | undefined
@@ -1855,6 +1866,8 @@ export async function connectProject(socket: string): Promise<Client> {
     listener: (event: ClientEvent) => void,
     event: ClientEvent,
   ) {
+    // A listener can close the client during either live or buffered replay.
+    if (explicitlyClosed) return
     try {
       await listener(event)
     } catch {
@@ -1863,6 +1876,7 @@ export async function connectProject(socket: string): Promise<Client> {
   }
 
   function emit(event: ClientEvent) {
+    if (explicitlyClosed) return
     if (!listeners.size) buffered.push(event)
     for (const listener of listeners) void deliver(listener, event)
   }
@@ -1873,7 +1887,7 @@ export async function connectProject(socket: string): Promise<Client> {
   }
 
   function ended(position = revision + 1) {
-    if (lifetime.signal.aborted) return
+    if (explicitlyClosed || lifetime.signal.aborted) return
     connection.pending.abort(unavailable())
     lifetime.abort()
     emit({ type: 'session.ended', sessionId: session.id, revision: position })
@@ -1885,7 +1899,10 @@ export async function connectProject(socket: string): Promise<Client> {
       let streamRevision = -1
       try {
         for await (const event of connection.stream) {
-          if (state === 'disconnected' || lifetime.signal.aborted) return
+          if (lifetime.signal.aborted) return
+          // Explicit close disables commands immediately, but must not cancel
+          // the SSE reader before POST /close can reach the attached peer.
+          if (explicitlyClosed) continue
           if (!isUpdate(event)) throw unavailable()
           if (event.type === 'session.ended') {
             if (event.sessionId === session.id) return ended(event.revision)
@@ -2730,21 +2747,25 @@ export async function connectProject(socket: string): Promise<Client> {
     },
     getSnapshot,
     subscribe(listener) {
+      if (explicitlyClosed) return () => {}
       listeners.add(listener)
       for (const event of buffered.splice(0)) void deliver(listener, event)
       return () => listeners.delete(listener)
     },
     async close() {
       if (lifetime.signal.aborted || state === 'disconnected') return
+      explicitlyClosed = true
       const closing = state === 'connected' ? post('close') : undefined
       state = 'disconnected'
+      listeners.clear()
+      buffered.length = 0
       connection.pending.abort(unavailable())
       try {
-        await closing
+        if (closing) await closing
+      } catch (error) {
+        if (!(error instanceof ClientDetached)) throw error
       } finally {
         lifetime.abort()
-        listeners.clear()
-        buffered.length = 0
       }
     },
   }

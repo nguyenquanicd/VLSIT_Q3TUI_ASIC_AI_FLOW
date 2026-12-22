@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -64,10 +64,14 @@ async function until(ready: () => boolean) {
 const target = { kind: 'result', id: 'run', revision: 'shown' }
 const conflict = { target, currentRevision: 'latest' }
 
-async function socket() {
+async function socket(
+  onClose?: (disconnect: () => void) => Response | Promise<Response>,
+  onEnd?: () => Response | Promise<Response>,
+) {
   const root = await mkdtemp(join(tmpdir(), 'q3-sub-'))
   const unix = join(root, 's')
   let opens = 0
+  let endRequests = 0
   let stream: ReadableStreamDefaultController<Uint8Array>
   let revision = 0
   const session = { id: 'session', startedAt: new Date().toISOString() }
@@ -99,7 +103,14 @@ async function socket() {
       }
       if (request.headers.get('authorization') !== 'Bearer local')
         return new Response(null, { status: 401 })
-      if (url.pathname === '/close') return new Response(null, { status: 204 })
+      if (request.method === 'POST' && url.pathname === '/close')
+        return (
+          onClose?.(() => stream.close()) ?? new Response(null, { status: 204 })
+        )
+      if (request.method === 'POST' && url.pathname === '/end-session') {
+        endRequests++
+        if (onEnd) return onEnd()
+      }
       if (url.pathname === '/review/getResult') {
         const input = JSON.parse(url.searchParams.get('input') ?? 'null')
         const details =
@@ -123,6 +134,7 @@ async function socket() {
   return {
     unix,
     opens: () => opens,
+    endRequests: () => endRequests,
     update: () =>
       send({
         type: 'project.changed',
@@ -140,6 +152,265 @@ async function socket() {
       await rm(root, { recursive: true, force: true })
     },
   }
+}
+
+function bounded<T>(promise: Promise<T>, description: string) {
+  const timeout = Promise.withResolvers<never>()
+  const timer = setTimeout(() => timeout.reject(Error(description)), 2000)
+  return Promise.race([promise, timeout.promise]).finally(() =>
+    clearTimeout(timer),
+  )
+}
+
+function gatedResponse() {
+  const requested = Promise.withResolvers<void>()
+  const acknowledge = Promise.withResolvers<void>()
+  return {
+    requested: () =>
+      bounded(requested.promise, 'Timed out waiting for the request.'),
+    acknowledge: () => acknowledge.resolve(),
+    async respond() {
+      requested.resolve()
+      await acknowledge.promise
+      return new Response(null, { status: 204 })
+    },
+  }
+}
+
+function observeStream(unix: string) {
+  let pending:
+    | { resolve: (outcome: 'drained' | 'cancelled') => void; frame: string }
+    | undefined
+  const fetch = Bun.fetch
+  async function observeFetch(...args: Parameters<typeof fetch>) {
+    const [input, init] = args
+    const response = await fetch(...args)
+    if (
+      input !== 'http://localhost/events' ||
+      !init ||
+      !('unix' in init) ||
+      init.unix !== unix ||
+      !response.body
+    )
+      return response
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    return new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            // With no read-ahead, the next pull proves the client handled the
+            // complete event and asked to drain another one before the ACK.
+            if (pending?.frame.includes('\n\n')) {
+              pending.resolve('drained')
+              pending = undefined
+            }
+            const { done, value } = await reader.read()
+            if (done) controller.close()
+            else {
+              if (pending) {
+                pending.frame += decoder.decode(value, { stream: true })
+              }
+              controller.enqueue(value)
+            }
+          },
+          cancel() {
+            pending?.resolve('cancelled')
+            pending = undefined
+            return reader.cancel()
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      { status: response.status, headers: response.headers },
+    )
+  }
+  const watch = spyOn(Bun, 'fetch').mockImplementation(
+    Object.assign(observeFetch, { preconnect: fetch.preconnect }),
+  )
+  return {
+    async update(send: () => void) {
+      const observed = Promise.withResolvers<'drained' | 'cancelled'>()
+      pending = { resolve: observed.resolve, frame: '' }
+      send()
+      expect(
+        await bounded(observed.promise, 'Timed out observing the SSE reader.'),
+      ).toBe('drained')
+    },
+    restore: () => watch.mockRestore(),
+  }
+}
+
+test('explicit close drains SSE and does not deliver an in-flight End Session acknowledgement', async () => {
+  const closeReply = gatedResponse()
+  const endReply = gatedResponse()
+  const peer = await socket(closeReply.respond, endReply.respond)
+  const stream = observeStream(peer.unix)
+  let closing: Promise<void> | undefined
+  let ending: Promise<void> | undefined
+  try {
+    const client = await connectProject(peer.unix)
+    const seen: ClientEvent[] = []
+    client.subscribe((event) => seen.push(event))
+    ending = client.project.endSession({ sessionId: client.project.session.id })
+    await endReply.requested()
+    closing = client.close()
+    await closeReply.requested()
+    expect(client.connectionState).toBe('disconnected')
+    await expect(client.getSnapshot()).rejects.toMatchObject({
+      code: 'UNAVAILABLE',
+    })
+    await expect(
+      client.project.endSession({ sessionId: client.project.session.id }),
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+    expect(peer.endRequests()).toBe(1)
+    endReply.acknowledge()
+    await ending
+    await stream.update(peer.update)
+    await stream.update(peer.end)
+    expect(seen).toEqual([])
+    expect(peer.opens()).toBe(1)
+    closeReply.acknowledge()
+    await closing
+    await client.close()
+    expect(client.connectionState).toBe('disconnected')
+    expect(seen).toEqual([])
+    expect(peer.opens()).toBe(1)
+  } finally {
+    closeReply.acknowledge()
+    endReply.acknowledge()
+    await Promise.allSettled([closing, ending])
+    stream.restore()
+    await peer.close()
+  }
+})
+
+for (const [mode, expected] of [
+  ['after close', []],
+  ['buffered reentrant', ['buffered']],
+  ['live reentrant', ['first']],
+] as const) {
+  test(`explicit close stops listener delivery: ${mode}`, async () => {
+    const closeReply = gatedResponse()
+    const peer = await socket(closeReply.respond)
+    const stream = observeStream(peer.unix)
+    let client: Awaited<ReturnType<typeof connectProject>> | undefined
+    let closing: Promise<void> | undefined
+    const seen: string[] = []
+    try {
+      const connection = await connectProject(peer.unix)
+      client = connection
+      if (mode === 'live reentrant') {
+        connection.subscribe(() => {
+          seen.push('first')
+          closing = connection.close()
+        })
+        connection.subscribe(() => seen.push('second'))
+        await stream.update(peer.update)
+      } else {
+        await stream.update(peer.update)
+        await stream.update(peer.update)
+        if (mode === 'buffered reentrant') {
+          connection.subscribe(() => {
+            seen.push('buffered')
+            closing ??= connection.close()
+          })
+        } else {
+          closing = connection.close()
+        }
+      }
+      await closeReply.requested()
+      connection.subscribe(() => seen.push('late'))
+      expect(seen).toEqual([...expected])
+      expect(connection.connectionState).toBe('disconnected')
+      await stream.update(peer.update)
+      closeReply.acknowledge()
+      await closing
+      expect(seen).toEqual([...expected])
+      expect(peer.opens()).toBe(1)
+    } finally {
+      closeReply.acknowledge()
+      await (closing ?? client?.close())?.catch(() => {})
+      stream.restore()
+      await peer.close()
+    }
+  })
+}
+
+test('normal End Session acknowledgement still replays terminal events to a late listener', async () => {
+  const peer = await socket(
+    undefined,
+    () => new Response(null, { status: 204 }),
+  )
+  try {
+    const client = await connectProject(peer.unix)
+    await client.project.endSession({ sessionId: client.project.session.id })
+    await client.close()
+    const seen: ClientEvent[] = []
+    client.subscribe((event) => seen.push(event))
+    expect(seen).toEqual([
+      {
+        type: 'session.ended',
+        sessionId: client.project.session.id,
+        revision: 1,
+      },
+      { type: 'connection.changed', state: 'disconnected' },
+    ])
+    expect(peer.endRequests()).toBe(1)
+    expect(peer.opens()).toBe(1)
+  } finally {
+    await peer.close()
+  }
+})
+
+for (const { status, code, message, detached } of [
+  {
+    status: 401,
+    code: 'PERMISSION_DENIED',
+    message: 'Client disconnected',
+    detached: true,
+  },
+  {
+    status: 401,
+    code: 'PERMISSION_DENIED',
+    message: 'Invalid credentials',
+    detached: false,
+  },
+  {
+    status: 401,
+    code: 'CONFLICT',
+    message: 'Client disconnected',
+    detached: false,
+  },
+  {
+    status: 403,
+    code: 'PERMISSION_DENIED',
+    message: 'Client disconnected',
+    detached: false,
+  },
+]) {
+  test(`explicit close ${detached ? 'accepts' : 'rejects'} ${status} ${code}: ${message}`, async () => {
+    let requests = 0
+    const peer = await socket((disconnect) => {
+      requests++
+      disconnect()
+      return Response.json({ code, message }, { status })
+    })
+    try {
+      const client = await connectProject(peer.unix)
+      if (detached) await client.close()
+      else await expect(client.close()).rejects.toMatchObject({ code, message })
+      expect(client.connectionState).toBe('disconnected')
+      await expect(client.getSnapshot()).rejects.toMatchObject({
+        code: 'UNAVAILABLE',
+      })
+      await client.close()
+      expect(requests).toBe(1)
+      expect(peer.opens()).toBe(1)
+    } finally {
+      await peer.close()
+    }
+  })
 }
 
 test('live listener failures leave peers, unsubscribe and the original stream intact', async () => {
