@@ -235,6 +235,135 @@ steps:
   expect(invalid.diagnostics[0]?.message).toContain('Invalid parameter')
 })
 
+test('resolves conditional invocation sequences and loops from effective values per step instance', async () => {
+  const drafts = [
+    {
+      key: step,
+      content: `${markdown(`params:
+  mode: {type: string, default: plain}
+tasks:
+  - lint: {type: tool, tool: lint}
+  - assess: {type: llm, output_format: text}
+run:
+  - lint: {as: start}
+  - inactive: {when: 'mode == "never"', next: absent}
+  - lint: {as: route, when: 'mode == "plain"'}
+  - assess: {as: route, when: 'mode == "review"', next: [repair, done]}
+  - lint: {as: repair, when: 'mode == "review"', next: start}
+  - lint: {as: done, when: 'mode != "skip"'}`)}
+<!-- assess -->
+Review the lint findings.
+<!-- /assess -->`,
+    },
+    {
+      key: stage,
+      content: `${markdown(`params:
+  selection: {type: string}
+steps:
+  - lint: {with: {mode: "{{selection}}"}}`)}
+<!-- SYSTEM PROMPT -->
+Review the design.
+<!-- /SYSTEM PROMPT -->`,
+    },
+    {
+      key: flow,
+      content: markdown(`stages:
+  - verify
+  - verify: {as: review, with: {selection: review}}
+  - verify:
+      as: skip
+      with: {selection: review}
+      overrides:
+        lint: {with: {mode: skip}}`),
+    },
+  ]
+  for (const draft of drafts) await api.createDefinition(draft)
+  const result = await api.resolveFlow(key)
+  expect(result.stages.map((s) => s.steps[0]?.taskFlow)).toEqual([
+    {
+      runner: 'builtin',
+      invocations: [
+        { id: 'start', taskId: 'lint', next: 'route', arguments: {} },
+        { id: 'route', taskId: 'lint', next: 'done', arguments: {} },
+        { id: 'done', taskId: 'lint', next: null, arguments: {} },
+      ],
+    },
+    {
+      runner: 'builtin',
+      invocations: [
+        { id: 'start', taskId: 'lint', next: 'route', arguments: {} },
+        {
+          id: 'route',
+          taskId: 'assess',
+          next: ['repair', 'done'],
+          arguments: {},
+        },
+        { id: 'repair', taskId: 'lint', next: 'start', arguments: {} },
+        { id: 'done', taskId: 'lint', next: null, arguments: {} },
+      ],
+    },
+    {
+      runner: 'builtin',
+      invocations: [{ id: 'start', taskId: 'lint', next: null, arguments: {} }],
+    },
+  ])
+})
+
+test('rejects invalid active invocation graphs and locates the run declaration', async () => {
+  const prefix = `params:
+  enabled: {type: boolean, default: false}
+  unset: {type: boolean}
+tasks:
+  - lint: {type: tool, tool: lint}
+  - assess: {type: llm, output_format: text}
+run:`
+  for (const [entries, error] of [
+    ['- lint: {when: "unknown == true"}', 'Missing parameter unknown'],
+    ['- lint: {when: "unset == true"}', 'Missing parameter unset'],
+    [`- lint: {when: 'enabled == "yes"'}`, 'Incompatible operands for enabled'],
+    [
+      '- lint\n  - lint: {as: lint, when: "enabled == false"}',
+      'Duplicate run ID: lint.',
+    ],
+    [
+      '- lint: {next: assess}\n  - assess: {when: "enabled == true"}',
+      'Unknown successor: assess.',
+    ],
+    [
+      '- assess: {next: [assess, lint]}\n  - lint: {when: "enabled == true"}',
+      'Unknown successor: lint.',
+    ],
+    [
+      '- lint: {next: [lint], when: "enabled == false"}',
+      'Only an LLM task may declare a successor list.',
+    ],
+    ['- missing: {when: "enabled == false"}', 'Unknown task: missing.'],
+  ]) {
+    const content = `${markdown(`${prefix}\n  ${entries}`)}
+<!-- assess -->
+Review the lint findings.
+<!-- /assess -->`
+    const result = await api.previewFlow({
+      flow: key,
+      drafts: [
+        { key: step, content },
+        { key: stage, content: markdown('steps: [{lint: {as: analysis}}]') },
+        { key: flow, content: markdown('stages: [{verify: {as: design}}]') },
+      ],
+    })
+    expect(result.resolved).toBeNull()
+    expect(result.diagnostics).toHaveLength(1)
+    const diagnostic = result.diagnostics[0]
+    expect(diagnostic?.message).toContain('design.analysis run.')
+    expect(diagnostic?.message).toContain(error)
+    expect(diagnostic?.location).toEqual({
+      path: join(home, 'steps', 'lint', 'STEP.md'),
+      line: content.split('\n').indexOf('run:') + 1,
+      column: 1,
+    })
+  }
+})
+
 test('linked site definitions are read-only and can be duplicated into user storage', async () => {
   const base = join(root, '.q3studio')
   const site = join(base, 'sites', 'tools', 'steps', 'lint')

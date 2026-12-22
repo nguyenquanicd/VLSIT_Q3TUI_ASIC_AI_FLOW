@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { RGBA } from '@opentui/core'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
@@ -327,10 +327,15 @@ async function renderExecution(
     })
   await frame()
   const screen = () => ui.captureCharFrame()
-  async function waitFor(label: string, present = true) {
+  async function waitFor(label: string | RegExp, present = true) {
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
-        if (screen().includes(label) === present) return
+        const frameText = screen()
+        const matches =
+          typeof label === 'string'
+            ? frameText.includes(label)
+            : label.test(frameText)
+        if (matches === present) return
       } catch (error) {
         if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
           throw error
@@ -924,14 +929,16 @@ export default {
       const [check] = await client.tools.check()
       if (check?.status !== 'untrusted')
         throw Error('Expected a readiness diagnostic')
-      const file = check.source.split('/').at(-1) ?? check.source
-      await s.click(file)
+      // The list can elide the basename under a longer temporary root.
+      const sourceRow = `${cod.error} ${join(project.root, '.q3studio')}/`
+      await s.click(sourceRow)
       await s.waitFor(check.revision)
+      expect(s.screen()).toContain(basename(check.source))
       expect(s.screen()).toContain('chip.chip')
       await s.click('Deny')
       await s.waitFor(check.revision, false)
       expect((await client.tools.check())[0]?.status).not.toBe('ready')
-      await s.click(file)
+      await s.click(sourceRow)
       await s.waitFor(check.revision)
       await s.click('Trust  ')
       await s.waitFor(check.revision, false)
@@ -987,8 +994,10 @@ linux(
         s = await renderExecution(client, 40, 140)
         await s.waitFor('By Flow')
         await s.click('Problems')
-        await s.click('env.sh')
+        const sourceRow = `${cod.error} ${join(project.root, '.q3studio')}/`
+        await s.click(sourceRow)
         await s.waitFor(check.revision)
+        expect(s.screen()).toContain('env.sh')
         if (!observer) {
           await act(async () => {
             await Bun.write(project.script, '# Updated setup\n')
@@ -1015,7 +1024,8 @@ linux(
         }
         expect(s.screen()).not.toMatch(/Close\s+Trust|Close\s+Deny/)
         await s.key('ESCAPE')
-        await s.waitFor('env.sh')
+        await s.waitFor('Affected steps:', false)
+        await s.waitFor(sourceRow)
       } finally {
         await s?.close()
         await project.close()
@@ -1122,7 +1132,9 @@ linux(
     }
     const s = await renderExecution(client, 24, 80)
     try {
-      await s.waitFor('Worktree')
+      // The header can render at minimum widths before the worktree and step
+      // columns expand beyond the single inter-column gap.
+      await s.waitFor(/Time +Worktree {2,}Step {2,}Message/)
       const header = () =>
         s
           .screen()
@@ -1324,16 +1336,24 @@ linux(
       const first = top.findIndex((line) => line.includes(up)) + 2
       expect(top[first]).toContain('UART loopback frame 441 passed')
       await s.click(up)
-      await s.frame()
+      // Prepending moves the paging control out of view while retaining the
+      // current page's position. Let that layout settle before pressing Home.
+      await s.waitFor(up, false)
       expect(s.screen().split('\n')[first]).toContain(
         'UART loopback frame 441 passed',
       )
       await s.key('HOME')
+      expect(s.screen().split('\n')[first]).toContain(
+        'UART loopback frame 241 passed',
+      )
       await s.click(up)
-      await s.frame()
+      await s.waitFor(up, false)
       await s.key('HOME')
+      expect(s.screen().split('\n')[first]).toContain(
+        'UART loopback frame 41 passed',
+      )
       await s.click(up)
-      await s.frame()
+      await s.waitFor(up, false)
       await s.key('HOME')
       await s.waitFor('Starting sim')
       expect(s.screen()).not.toContain(up)
@@ -1348,7 +1368,7 @@ linux(
       expect(bottom[more - 2]).toContain('UART loopback frame 240 passed')
       expect(bottom[more + 1]).toContain('Go to latest')
       await s.click(down)
-      await s.frame()
+      await s.waitFor(down, false)
       await s.key('END')
       expect(s.screen()).toContain('UART loopback frame 440 passed')
       await s.click('Go to latest')

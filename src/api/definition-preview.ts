@@ -78,7 +78,7 @@ function problem(message: string): never {
 function text(v: unknown, label: string) {
   return typeof v === 'string' && v.trim() ? v : problem(`Expected ${label}.`)
 }
-function entries(value: unknown, label: string) {
+function entries(value: unknown, label: string, checkDuplicates = true) {
   if (!Array.isArray(value)) problem(`Expected a ${label} list.`)
   const seen = new Set<string>()
   return value.map((v: unknown) => {
@@ -93,8 +93,10 @@ function entries(value: unknown, label: string) {
     if (!record(fields)) problem(`Invalid settings for ${name}.`)
     const id =
       fields.as === undefined ? name : text(fields.as, 'an instance ID')
-    if (seen.has(id)) problem(`Duplicate ${label} ID: ${id}.`)
-    seen.add(id)
+    if (checkDuplicates) {
+      if (seen.has(id)) problem(`Duplicate ${label} ID: ${id}.`)
+      seen.add(id)
+    }
     return { id, name, fields }
   })
 }
@@ -167,7 +169,12 @@ function stage(fields: Fields): StageDeclaration {
     }),
   }
 }
-function step(fields: Fields, base?: StepDeclaration): StepDeclaration {
+function step(
+  fields: Fields,
+  doc: DefinitionDocument,
+  base?: StepDeclaration,
+  context?: { stepId: StepInstanceId; values: Map<string, ParameterValue> },
+): StepDeclaration {
   const tasks = entries(fields.tasks ?? [], 'tasks').map(
     ({ name: id, fields: f }): ResolvedTask => {
       const prev = base?.tasks.find((t) => t.id === id)
@@ -206,19 +213,56 @@ function step(fields: Fields, base?: StepDeclaration): StepDeclaration {
   )
   if (fields.runner === 'extension')
     return { tasks, taskFlow: { runner: 'extension' } }
-  const run = entries(
+  const declared = entries(
     fields.run === undefined ? tasks.map((t) => t.id) : fields.run,
     'run',
+    false,
   )
+  const runProblem = (id: string, message: string): never =>
+    fieldProblem(
+      `${context ? `${context.stepId} ` : ''}run.${id}: ${message}`,
+      doc,
+      'run',
+    )
+  const run = context
+    ? declared.filter(({ id, fields }) => {
+        try {
+          return stageSelected(
+            typeof fields.when === 'string' ? fields.when : undefined,
+            context.values,
+          )
+        } catch (error) {
+          return runProblem(
+            id,
+            error instanceof Error ? error.message : 'Invalid condition.',
+          )
+        }
+      })
+    : declared
+  // A standalone preview shows declarations, not a parameterized execution.
+  // Only flow resolution knows which conditional entries to validate together.
+  const needsValidation = (fields: Fields) =>
+    context !== undefined || fields.when === undefined
+  const seen = new Set<string>()
+  for (const { id, fields } of run) {
+    if (!needsValidation(fields)) continue
+    if (seen.has(id)) runProblem(id, `Duplicate run ID: ${id}.`)
+    seen.add(id)
+  }
+  const targets = new Set(run.map(({ id }) => id))
   const invocations = run.map(
     ({ id, name, fields: f }, i): ResolvedInvocation => {
-      if (!tasks.some((t) => t.id === name)) problem(`Unknown task: ${name}.`)
       const next = f.next === undefined ? (run[i + 1]?.id ?? null) : f.next
-      const targets = Array.isArray(next) ? next : next === null ? [] : [next]
-      if (Array.isArray(next) && !next.length) problem('Empty successor list.')
-      for (const to of targets)
-        if (!run.some((r) => r.id === to))
-          problem(`Unknown successor: ${String(to)}.`)
+      if (needsValidation(f)) {
+        const task = tasks.find((t) => t.id === name)
+        if (!task) runProblem(id, `Unknown task: ${name}.`)
+        else if (Array.isArray(next) && task.type !== 'llm')
+          runProblem(id, 'Only an LLM task may declare a successor list.')
+        if (f.next !== undefined)
+          for (const to of Array.isArray(f.next) ? f.next : [f.next])
+            if (typeof to !== 'string' || !targets.has(to))
+              runProblem(id, `Unknown successor: ${String(to)}.`)
+      }
       return {
         id,
         taskId: name,
@@ -313,7 +357,7 @@ export function previewStage(doc: DefinitionDocument, ids: Set<string>) {
   })
 }
 export function previewStep(doc: DefinitionDocument, base?: StepDeclaration) {
-  return inspect(doc, (data) => step(data, base))
+  return inspect(doc, (data) => step(data, doc, base))
 }
 function lookup(
   files: DefinitionDocument[],
@@ -457,6 +501,7 @@ export function previewFlow(
                 `artifact parameter ${name} in ${stepId}`,
               )
             }
+            const declaration = step(data, draft, item, { stepId, values })
             const generated = new Map<string, Fields>()
             if (record(data.outputs)) {
               for (const [key, output] of Object.entries(data.outputs)) {
@@ -471,7 +516,6 @@ export function previewFlow(
               }
               outputs.set(stepId, Object.fromEntries(generated))
             }
-            const declaration = step(data, item)
             for (const task of declaration.tasks) {
               task.read = task.read.map(artifact)
               task.write = task.write.map((write) => ({

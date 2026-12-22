@@ -65,6 +65,9 @@ test('Step preview follows declared task transitions and rejects malformed edits
   )
   for (const bad of [
     content.replace('design, check', 'design, missing'),
+    content.replace('design, check', 'design, {check: {next: [design]}}'),
+    content.replace('design, check', '{design: {next: [check, check]}}, check'),
+    content.replace('design, check', '{design: {next: []}}, check'),
     '---\nname: [\n---',
     'missing',
   ]) {
@@ -76,6 +79,34 @@ test('Step preview follows declared task transitions and rejects malformed edits
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
     expect((await workflow.getDefinition(step)).content).toBe(doc.content)
   }
+})
+
+test('Standalone step preview does not choose conditional invocations using defaults', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  const draft = {
+    key: step,
+    content: definition(`params:
+  full: {type: boolean, default: false}
+  enabled: {type: boolean, required: true}
+tasks:
+  - lint: {type: tool, tool: lint}
+run:
+  - lint: {as: start, next: finish}
+  - lint: {as: finish, when: 'enabled == true and full == true'}
+  - lint: {as: finish, when: 'enabled == true and full == false'}`),
+  }
+  const view = await workflow.previewStep({ step, drafts: [draft] })
+  expect(view.diagnostics).toEqual([])
+  expect(view.resolved?.taskFlow).toMatchObject({
+    runner: 'builtin',
+    invocations: [
+      { id: 'start', next: 'finish' },
+      { id: 'finish' },
+      { id: 'finish' },
+    ],
+  })
+  expect((await workflow.validateDefinition(draft)).valid).toBe(true)
 })
 
 test('Flow preview updates aliases, dropped steps and explicit prerequisites', async () => {

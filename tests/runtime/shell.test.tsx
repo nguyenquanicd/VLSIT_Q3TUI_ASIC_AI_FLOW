@@ -527,6 +527,8 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
     expect(
       messages.items.filter((m) => m.role === 'user').map((m) => m.text),
     ).toEqual(['uart\na'])
+    // Prompt focus can precede the conversation history on the new route.
+    await s.waitFor(/^ {2,}uart\b/m)
     expect(s.screen()).toContain('  uart')
     expect(s.screen()).toContain('SidePanel › Assistant › Prompt')
     const reply = await stream.next()
@@ -628,6 +630,8 @@ test('Home restores a running turn and SidePanel steers, queues and stops it', a
     ])
     expect(s.screen()).toContain('Steer')
     await s.click('Stop ')
+    // Wait for the composer button, not the Send hint in the status bar.
+    await s.waitFor(/^ {2,}Send\b/m)
     expect(s.screen()).toContain('Send')
     expect(s.screen()).not.toContain('Steer')
     expect(s.screen()).toContain('Stopped')
