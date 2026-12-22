@@ -126,6 +126,7 @@ export function readySteps(
   plan: ExecutionPreview,
   states: ReadonlyMap<string, StepStatus>,
   slots: number,
+  reusedPrerequisites: ReadonlySet<string> = new Set(),
 ) {
   if (slots <= 0 || plan.blockers.some((b) => b.severity === 'error')) return []
   const satisfied = new Set(
@@ -135,9 +136,14 @@ export function readySteps(
       )
       .map((s) => s.stepId),
   )
+  const planned = new Set(plan.steps.map(({ stepId }) => stepId))
   const blocked = new Set(
     flow.dependencies
-      .filter((edge) => !satisfied.has(edge.from))
+      .filter(
+        ({ from }) =>
+          !satisfied.has(from) &&
+          (planned.has(from) || !reusedPrerequisites.has(from)),
+      )
       .map((edge) => edge.to),
   )
   return plan.steps

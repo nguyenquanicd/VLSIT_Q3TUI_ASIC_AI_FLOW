@@ -8,6 +8,7 @@ import type {
   StepStatus,
   TaskInvocation,
 } from '../../api/execution'
+import type { ResultRef } from '../../api/review'
 import type { SettingsApi, SettingsView } from '../../api/settings'
 import {
   changedSettings,
@@ -161,11 +162,75 @@ export function competingWork(
   })
 }
 
+function recheckReusedReaders(
+  state: ProjectState,
+  record: ExecutionRecord,
+  ref: ResultRef,
+) {
+  // The accepted result describes the published bytes even when the primary
+  // checkout is on another branch.
+  const published = new Map(
+    state.results
+      .get(ref.stepRunId, ref.revision)
+      .result.outputs.map(({ artifactId, revision }) => [artifactId, revision]),
+  )
+  if (!published.size) return
+  const planned = new Set(record.preview.steps.map(({ stepId }) => stepId))
+  const definitions = new Map(
+    record.flow.stages.flatMap(({ steps }) =>
+      steps.map((s) => [s.id, s] as const),
+    ),
+  )
+  for (const row of record.preview.steps) {
+    const reader = record.state.steps[row.stepId]
+    if (
+      row.action !== 'reuse' ||
+      reader?.status !== 'skipped' ||
+      !reader.reused ||
+      !reader.currentRunId
+    )
+      continue
+    const definition = definitions.get(row.stepId)
+    if (!definition) continue
+    const watched = definition.inputs.filter(
+      ({ id, invalidateOnChange }) =>
+        invalidateOnChange &&
+        published.has(id) &&
+        !definition.modifies.includes(id),
+    )
+    if (!watched.length) continue
+    const { inputs } = state.results.get(reader.currentRunId)
+    if (
+      !watched.some(
+        ({ id }) =>
+          Object.hasOwn(inputs, id) && inputs[id] !== published.get(id),
+      )
+    )
+      continue
+    const missing = record.flow.dependencies.find(
+      ({ from, to }) =>
+        to === row.stepId &&
+        !planned.has(from) &&
+        !Object.hasOwn(record.reusedPrerequisites ?? {}, from),
+    )
+    row.action = 'run'
+    reader.currentRunId = null
+    reader.reused = false
+    reader.freshness = 'stale'
+    reader.status = missing ? 'blocked' : 'pending'
+    if (missing)
+      reader.reason = `Required prerequisite outside the execution plan: ${missing.from}.`
+    else delete reader.reason
+  }
+}
+
 export function checkpointApproval(
-  store: ExecutionStore,
-  runId: string,
+  project: ProjectState,
+  ref: ResultRef,
   commit: string,
 ) {
+  const store = project.executions
+  const runId = ref.stepRunId
   const record = store.latest()
   const run = record?.runs.find((r) => r.id === runId)
   const step = run && record?.state.steps[run.stepId]
@@ -185,6 +250,7 @@ export function checkpointApproval(
   run.freshness = step.freshness = 'fresh'
   delete step.reason
   log(record, 'Step approved.', run)
+  recheckReusedReaders(project, record, ref)
   // Stopped calls retain their evidence. Replacements start at the accepted revision.
   for (const id of record.repairs?.[run.id]?.stopped ?? []) {
     const old = record.runs.find((r) => r.id === id)
@@ -260,6 +326,13 @@ function executionRecord({
       reused,
     }
   }
+  const reusedPrerequisites = Object.fromEntries(
+    flow.dependencies.flatMap(({ from, to }) => {
+      if (Object.hasOwn(steps, from) || !steps[to]?.reused) return []
+      const runId = previous?.get(from)
+      return runId ? [[from, runId] as const] : []
+    }),
+  )
   const state: ExecutionState = {
     execution: {
       id,
@@ -292,6 +365,7 @@ function executionRecord({
     flow,
     target,
     preview,
+    ...(Object.keys(reusedPrerequisites).length ? { reusedPrerequisites } : {}),
     toolResources,
     toolFields: config.fields
       .filter((f) => f.path[0] === 'tools')
@@ -670,7 +744,13 @@ export function scheduler(
     const ready = [
       ...new Set([
         ...priority.filter((id) => !held.has(id)),
-        ...readySteps(record.flow, preview, statuses, available),
+        ...readySteps(
+          record.flow,
+          preview,
+          statuses,
+          available,
+          new Set(Object.keys(record.reusedPrerequisites ?? {})),
+        ),
       ]),
     ].slice(0, Math.max(0, available))
     const reserved: StepRun[] = []

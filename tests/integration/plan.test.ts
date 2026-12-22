@@ -126,6 +126,23 @@ test('from adds only necessary upstream work and never extends delegation', () =
   ).toBe(true)
   expect(plan({ scope }, ['check.cover', 'check.done']).steps).toHaveLength(2)
 })
+
+test('confirmed omitted prerequisites satisfy only their own dependencies', () => {
+  const p = plan({ scope: { type: 'from', from: 'check.cover' } }, [
+    'check.cover',
+    'check.done',
+    'check.lint',
+  ])
+  const reader = p.steps.find((row) => row.stepId === 'check.done')
+  if (!reader) throw Error('Missing reused reader.')
+  reader.action = 'run'
+  const proof = new Set(['check.cover', 'check.lint'])
+  expect(readySteps(flow, p, new Map(), 1, proof)).toEqual(['check.done'])
+  const full = plan()
+  expect(readySteps(flow, full, new Map(), 5, proof)).toEqual(['prep.rtl'])
+  expect(readySteps(flow, p, new Map(), 1, new Set(['prep.rtl']))).toEqual([])
+})
+
 test('rejects unknown, ambiguous and unreachable endpoints', () => {
   for (const to of ['bad.missing', 'check.lint'] as const)
     expect(() =>

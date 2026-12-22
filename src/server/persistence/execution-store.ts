@@ -47,6 +47,8 @@ export type ExecutionRecord = {
   flow: ResolvedFlow
   target: { branch: string; commit: string }
   preview: ExecutionPreview
+  /** Confirmed reusable parents omitted from executable rows in a scoped plan. */
+  reusedPrerequisites?: Record<string, string>
   toolFields?: SettingField[]
   /** Expected entry files by step, and observed revisions by run. */
   toolResources?: Record<string, Source[]>

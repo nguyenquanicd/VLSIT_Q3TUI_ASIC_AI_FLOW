@@ -6,6 +6,7 @@ import { ProjectState } from '../../src/server/persistence/project-state'
 import type { ModelSend } from '../../src/server/runtime/models/types'
 import { reportToolTicket } from '../../src/server/runtime/tools/runner'
 import { askQuestion } from '../../src/server/tickets/questions'
+import { acceptChanges } from '../../src/server/workspace/acceptance'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -725,6 +726,381 @@ linux(
   },
   45000,
 )
+
+for (const publication of ['normal', 'recovered'] as const) {
+  linux(
+    `${publication} publication reruns only the reused reader with changed tracked inputs`,
+    async () => {
+      const producer = reviewedStep
+        .replace('paths: [report.md]', "paths: ['report*.md']")
+        .replace('    view: {kind: sections, review: true}\n', '')
+        .replace('      write:', '      with: {text: first}\n      write:')
+      const reader = `---
+schema_version: 1
+version: "1.0.0"
+description: Read the published report
+gate: manual
+inputs: [report]
+tasks:
+  - inspect: {type: tool, tool: read, read: [report]}
+---
+`
+      const t = await setup(
+        `/bin/sh -c 'if test "$1" = extra; then echo first > report.md; cp report.md report-extra.md; else echo "$1" > report.md; fi' shell {text}`,
+        '    cwd: .\n  read:\n    cwd: .\n    cmd: /bin/cat report.md\n',
+        producer,
+        reader,
+      )
+      const { c, state } = t
+      const current = (id: string) => state.executions.get(id)
+      const makeKey = <K extends 'stage' | 'step'>(kind: K, id: string) => ({
+        ...flow,
+        id,
+        kind,
+      })
+      const writer = 'chip.chip'
+      const tracked = 'verify.verify'
+      const untracked = 'verify.keep'
+      async function trust() {
+        for (const check of await c.tools.check()) {
+          if (
+            check.status === 'untrusted' &&
+            (check.source === 'tool:lint' || check.source === 'tool:read')
+          )
+            await c.workspace.trustExternalSource(check.source, check.revision)
+        }
+      }
+      async function waiting(id: string, stepId: string) {
+        await until(() =>
+          current(id).runs.some(
+            (run) => run.stepId === stepId && run.status === 'waiting',
+          ),
+        )
+        const run = current(id).runs.find(
+          (run) => run.stepId === stepId && run.status === 'waiting',
+        )
+        if (!run) throw Error('Expected a waiting run.')
+        return run
+      }
+      async function startReuse() {
+        const preview = await c.execution.preview({ flow })
+        expect(
+          preview.steps.map(({ stepId, action }) => [stepId, action]),
+        ).toEqual([
+          [writer, 'run'],
+          [tracked, 'reuse'],
+          [untracked, 'reuse'],
+        ])
+        return (await c.execution.execute({ previewId: preview.id }))
+          .executionId
+      }
+      async function saveProducer(content: string) {
+        const key = makeKey('step', 'chip')
+        const { revision } = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({ key, revision, content })
+        await trust()
+      }
+      try {
+        await c.workflow.createDefinition({
+          key: makeKey('step', 'keep'),
+          content: reader.replace(
+            'inputs: [report]',
+            'inputs: [{report: {invalidate_on_change: false}}]',
+          ),
+        })
+        const key = makeKey('stage', 'verify')
+        const stage = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: stage.revision,
+          content: stage.content.replace('\n---\n', '\n  - keep\n---\n'),
+        })
+        const resolved = await c.workflow.resolveFlow(flow)
+        expect(resolved.dependencies).toContainEqual({
+          from: writer,
+          to: untracked,
+          reason: 'artifact',
+          artifactId: 'report',
+        })
+        await trust()
+        const initial = await t.start()
+        const history = new Map<string, string>()
+        for (const stepId of [writer, tracked, untracked]) {
+          const run = await waiting(initial, stepId)
+          await c.review.approve(state.results.get(run.id).result.ref)
+          history.set(stepId, run.id)
+        }
+        const trackedId = history.get(tracked)
+        const untrackedId = history.get(untracked)
+        if (!trackedId || !untrackedId) throw Error('Missing reader history.')
+        const previous = state.results.get(trackedId)
+        const previousKeep = state.results.get(untrackedId)
+        const changed = producer.replace(
+          '{text: first}',
+          publication === 'normal' ? '{text: second}' : '{text: extra}',
+        )
+        await saveProducer(changed)
+        const id = await startReuse()
+        const next = await waiting(id, writer)
+        const result = state.results.get(next.id)
+        const { ref } = result.result
+        if (publication === 'recovered') {
+          await c.execution.pause(id)
+          t.git('switch', '-c', 'other')
+          const record = current(id)
+          const files = new Map(
+            result.evidence.flatMap(({ hashes }) => Object.entries(hashes)),
+          )
+          await acceptChanges(
+            t.root,
+            next,
+            record,
+            files,
+            () => {},
+            (base, commit) => {
+              state.integration.begin({
+                ref,
+                base,
+                next: commit,
+                executionId: id,
+                branch: record.target.branch,
+              })
+            },
+          )
+          expect(recoverIntegration(t.root, state)).toBe(true)
+          expect(recoverIntegration(t.root, state)).toBe(true)
+          expect(current(id).state.execution.status).toBe('paused')
+          expect(current(id).state.steps[tracked]).toMatchObject({
+            status: 'pending',
+            currentRunId: null,
+            reused: false,
+          })
+          expect(current(id).runs).toHaveLength(1)
+          expect(existsSync(join(t.root, 'report-extra.md'))).toBe(false)
+          await c.execution.resume(id)
+        } else {
+          await c.review.approve(ref)
+        }
+        expect(current(id).state.execution.status).not.toBe('completed')
+        const replacement = await waiting(id, tracked)
+        const commit = t.git('rev-parse', 'main').toString().trim()
+        expect(replacement.revision).toBe(commit)
+        expect(replacement.id).not.toBe(trackedId)
+        expect(current(id).state.steps[writer]).toMatchObject({
+          currentRunId: next.id,
+          status: 'completed',
+          freshness: 'fresh',
+        })
+        expect(current(id).state.steps[untracked]).toMatchObject({
+          currentRunId: untrackedId,
+          status: 'skipped',
+          reused: true,
+        })
+        const rerun = state.results.get(replacement.id)
+        expect(rerun.inputs.report).not.toBe(previous.inputs.report)
+        expect(rerun.inputs.report).toBe(result.result.outputs[0]?.revision)
+        expect(rerun.result.gate).toBe('manual')
+        expect(rerun.result.approval).toBeNull()
+        await c.review.approve(rerun.result.ref)
+        expect(current(id).state.execution.status).toBe('completed')
+        expect(
+          current(id)
+            .runs.map(({ stepId }) => stepId)
+            .sort(),
+        ).toEqual([writer, tracked])
+        expect(state.results.get(trackedId)).toEqual(previous)
+        expect(state.results.get(untrackedId)).toEqual(previousKeep)
+        if (publication === 'recovered') t.git('switch', 'main')
+        await saveProducer(changed.replace('  - verify:', '  - publish:'))
+        const same = await startReuse()
+        const unchanged = await waiting(same, writer)
+        const unchangedResult = state.results.get(unchanged.id).result
+        expect(unchangedResult.outputs[0]?.revision).toBe(rerun.inputs.report)
+        await c.review.approve(unchangedResult.ref)
+        expect(current(same).state.execution.status).toBe('completed')
+        expect(current(same).runs).toHaveLength(1)
+        expect(current(same).state.steps[tracked]?.currentRunId).toBe(
+          replacement.id,
+        )
+        expect(current(same).state.steps[untracked]?.currentRunId).toBe(
+          untrackedId,
+        )
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+
+for (const reusable of [true, false]) {
+  linux(
+    `scoped publication ${reusable ? 'reuses' : 'blocks on'} an omitted fan-in prerequisite`,
+    async () => {
+      const a = reviewedStep
+        .replace('    view: {kind: sections, review: true}\n', '')
+        .replace('      write:', '      with: {text: first}\n      write:')
+      const b = a
+        .replaceAll('report', 'reference')
+        .replace('tool: lint', 'tool: reference')
+        .replace('      with: {text: first}\n', '')
+      const t = await setup(
+        `/bin/sh -c 'echo "$1" > report.md' shell {text}`,
+        `    cwd: .
+  reference:
+    cwd: .
+    cmd: "/bin/sh -c 'echo approved > reference.md'"
+  read:
+    cwd: .
+    cmd: /bin/cat report.md reference.md
+`,
+        a,
+        b,
+      )
+      const { c, state } = t
+      const writer = 'chip.chip'
+      const other = 'verify.verify'
+      const reader = 'read.read'
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Fan-in'
+      const current = (id: string) => state.executions.get(id)
+      async function trust() {
+        for (const check of await c.tools.check())
+          if (
+            check.status === 'untrusted' &&
+            ['tool:lint', 'tool:reference', 'tool:read'].includes(check.source)
+          )
+            await c.workspace.trustExternalSource(check.source, check.revision)
+      }
+      async function waiting(id: string, stepId: string) {
+        const ready = () =>
+          current(id).runs.find(
+            (run) => run.stepId === stepId && run.status === 'waiting',
+          )
+        await until(() => !!ready())
+        const run = ready()
+        if (!run) throw Error('Missing waiting run.')
+        return state.results.get(run.id)
+      }
+      async function editStep(id: string, content: string) {
+        const key = { ...flow, kind: 'step', id } as const
+        const { revision } = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({ key, revision, content })
+      }
+      try {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'read' },
+          content: `${header}
+gate: manual
+inputs: [report, reference]
+tasks:
+  - inspect: {type: tool, tool: read, read: [report, reference]}
+---
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'read' },
+          content: `${header}\nsteps: [read]\n---\n`,
+        })
+        const key = { ...flow, kind: 'flow' } as const
+        const original = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: original.revision,
+          content: original.content.replace('\n---\n', '\n  - read\n---\n'),
+        })
+        await trust()
+        const initial = await t.start()
+        const first = await waiting(initial, writer)
+        await c.review.approve(first.result.ref)
+        const second = await waiting(initial, other)
+        await c.review.approve(second.result.ref)
+        const consumed = await waiting(initial, reader)
+        await c.review.approve(consumed.result.ref)
+        const otherRun = second.result.ref.stepRunId
+        const oldReader = consumed.result.ref.stepRunId
+        const storedB = state.results.get(otherRun)
+        const storedReader = state.results.get(oldReader)
+
+        await editStep('chip', a.replace('{text: first}', '{text: second}'))
+        // B's previous bytes remain, but only an unchanged definition is reusable.
+        if (!reusable)
+          await editStep('verify', b.replace('  - verify:', '  - publish:'))
+        await trust()
+        const preview = await c.execution.preview({
+          flow,
+          scope: { type: 'from', from: writer },
+        })
+        expect(
+          preview.steps.map(({ stepId, action }) => [stepId, action]),
+        ).toEqual([
+          [writer, 'run'],
+          [reader, 'reuse'],
+        ])
+        const { executionId: id } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        const updated = await waiting(id, writer)
+        await c.execution.pause(id)
+        const reopened = ProjectState.open(t.root)
+        try {
+          const record = reopened.executions.get(id)
+          expect(record.state.execution.status).toBe('paused')
+          expect(record.reusedPrerequisites).toEqual(
+            reusable ? { [other]: otherRun } : undefined,
+          )
+          expect(record.state.delegation.map(({ stepId }) => stepId)).toEqual([
+            writer,
+            reader,
+          ])
+        } finally {
+          reopened.close()
+        }
+        await c.execution.resume(id)
+        await c.review.approve(updated.result.ref)
+        expect(current(id).state.execution.status).not.toBe('completed')
+        if (reusable) {
+          const replacement = await waiting(id, reader)
+          const run = state.executions.run(replacement.result.ref.stepRunId)
+          expect(run.revision).toBe(
+            t.git('rev-parse', 'main').toString().trim(),
+          )
+          expect(replacement.result.ref.stepRunId).not.toBe(oldReader)
+          expect(replacement.inputs.reference).toBe(
+            storedReader.inputs.reference,
+          )
+          expect(replacement.inputs.report).toBe(
+            updated.result.outputs[0]?.revision,
+          )
+          expect(replacement.result.gate).toBe('manual')
+          await c.review.approve(replacement.result.ref)
+          expect(current(id).state.execution.status).toBe('completed')
+          expect(
+            current(id).runs.filter((run) => run.stepId === reader),
+          ).toHaveLength(1)
+        } else {
+          expect(current(id).state.execution.status).toBe('blocked')
+          expect(current(id).state.steps[reader]).toMatchObject({
+            status: 'blocked',
+            reason: `Required prerequisite outside the execution plan: ${other}.`,
+            currentRunId: null,
+            reused: false,
+          })
+          expect(current(id).runs.map(({ stepId }) => stepId)).toEqual([writer])
+        }
+        expect(current(id).runs.some((run) => run.stepId === other)).toBe(false)
+        expect(
+          current(id).preview.steps.some(({ stepId }) => stepId === other),
+        ).toBe(false)
+        expect(state.results.get(otherRun)).toEqual(storedB)
+        expect(state.results.get(oldReader)).toEqual(storedReader)
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
 
 linux(
   'an extra target file matching the output glob prevents partial approval',

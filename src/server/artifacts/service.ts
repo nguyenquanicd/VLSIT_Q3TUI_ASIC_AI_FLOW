@@ -126,7 +126,7 @@ function complete(
 ) {
   return state.integration.atomic(() => {
     const approval = state.results.approve(ref, commit, party)
-    checkpointApproval(state.executions, ref.stepRunId, commit)
+    checkpointApproval(state, ref, commit)
     return approval
   })
 }
