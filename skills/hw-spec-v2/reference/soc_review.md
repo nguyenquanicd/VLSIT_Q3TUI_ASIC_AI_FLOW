@@ -10,7 +10,7 @@ consistency of the set — what two documents must agree on and do not — not t
 2. Two HDDs agree with each other at every connection: widths, directions, handshake / protocol assumptions, reset
    values of valids, what one waits for that the other provides (isolation request/ack, idle, drain).
 3. The HAS agrees with itself: the same quantity with two values, a lifecycle / FSM state with no way out, a
-   requirement or feature mapped to the wrong id, a module in a diagram or table that has no HDD (the top's standard cells have none: the HAS specifies them).
+   requirement or feature mapped to the wrong id, a module in a diagram or table that has no HDD (the top's glue modules have none: the HAS specifies them).
 4. Claims of consistency or of decisions that the documents do not support (revision notes, signoff marks).
 5. The field table. Write it first, as a table in your answer, and then judge it: one row for every ro or w1c field,
    every field with a hardware side effect, every reset value that a parameter, a pin or a software reset sets, and

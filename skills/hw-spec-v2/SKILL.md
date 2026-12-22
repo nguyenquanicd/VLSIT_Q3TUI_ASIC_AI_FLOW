@@ -70,14 +70,17 @@ Read `reference/has_template.md`, `reference/diagrams.md` before writing anythin
    HDDs refer to that HAS part and add only what is particular to the IP). Cite a primary source only when it is in
    HAS Table HAS-0-2.
 
-1. **HAS** — write `spec/has.md` from the intent, every section of `reference/has_template.md`. In §2, the field
-   "IPs with their own HDD" names every module with state the top instantiates (each gets an HDD) except the top's standard cells: a reset
-   synchronizer, a plain multi-flop synchronizer, an interrupt OR / combiner, an address decoder / response mux /
-   default slave. A standard cell is never in the list, even with flip-flops, and gets no HDD and no register map. The
-   HAS specifies it fully (ports, exact behaviour, latency) in the section that owns its topic — reset §4.2, interrupt
-   combining §5.4, decode and the unmapped-address answer §3.2 — with its requirements in §8.2 owned by `SoC`; it is
-   named by role, not by an `m_` name, in the §2.2 block table and the §3.5 table (code takes each `m_` name there
-   for an IP). The field "On-chip bus standard" fixes once the protocol, revision and signal list
+1. **HAS** — write `spec/has.md` from the intent, every section of `reference/has_template.md`. In §2, the field "IPs
+   with their own HDD" names every module with state the top instantiates (each gets an HDD) except the top's glue
+   modules: a reset synchronizer, a plain multi-flop synchronizer, an interrupt OR / combiner, an address decoder /
+   response mux / default slave. A glue module is a real module with an `m_` name like every other module
+   (`m_rst_sync`, `m_apb_decoder`, `m_irq_or`; one module, instantiated once per use, named in the text by instance
+   when needed). It is never in that list, even with flip-flops, and gets no HDD and no register map; the next field,
+   "Glue modules without an HDD", names it (only the comma-separated module names, or `none`; a module is in exactly
+   one of the two fields). The HAS specifies it fully (ports, exact behaviour, latency) in the section that owns its
+   topic — reset §4.2, interrupt combining §5.4, decode and the unmapped-address answer §3.2 — with its requirements
+   in §8.2 owned by `SoC`; it appears under its `m_` name, like any IP, in the §2.2 block table and the §3.5 table. The field
+   "On-chip bus standard" fixes once the protocol, revision and signal list
    every IP's slave / register port follows (APB4 with PSTRB and PPROT when the registers come from the generator; then §3.2
    contains the block CSR-BUS of `reference/csr_generator.md` verbatim, only its tie-off values filled in, and the
    decoder and default slave answer with its timing; §4.2 contains the block RST-BUS of

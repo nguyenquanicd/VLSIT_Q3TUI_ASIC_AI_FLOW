@@ -13,7 +13,7 @@ Rules:
   record a deviation (§0) with its reason and impact. A gap or a contradiction in the HAS is an open question of kind
   spec_gap (the HAS decides it), with a sound default used meanwhile.
 - Describe only this IP. Another IP is a black box seen through its interface; refer to its HDD (spec/hdd_<ip>.md).
-  The top's standard cells (reset synchronizer, interrupt OR, decoder) have no HDD: the HAS specifies them. The
+  The top's glue modules (reset synchronizer, interrupt OR, decoder) have no HDD: the HAS specifies them. The
   register block's bus behaviour is the HAS block CSR-BUS and its answer in and across reset the HAS block
   RST-BUS: cite their labels, never restate them, draw other timing or describe an in-reset bus answer of the IP's own.
 - Decide: pick concrete, conventional micro-architecture choices, quantified (widths, depths, cycles, encodings), and
