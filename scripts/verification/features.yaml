@@ -1,0 +1,262 @@
+# Paths are repository-relative Bun globs. Suites are exact test files.
+docs:
+  paths: ["*.md", "docs/**", "spec/**/*.md", scripts/check-docs.ts]
+  suites: []
+automation:
+  paths:
+    [
+      "scripts/verification/**",
+      ".opencode/agents/*.md",
+      opencode.json,
+      .githooks/pre-commit,
+    ]
+  suites: [scripts/verification/verification.test.ts]
+shell:
+  paths: [src/tui/features/shell/**, src/tui/app/**, src/tui/start.tsx]
+  suites:
+    - tests/runtime/shell.test.tsx
+    - tests/runtime/home.test.tsx
+project:
+  paths:
+    [
+      src/api/project.ts,
+      src/server/workspace/project.ts,
+      src/tui/features/project/**,
+    ]
+  suites:
+    - tests/integration/project.test.ts
+    - tests/integration/project-state.test.ts
+    - tests/runtime/home.test.tsx
+    - tests/runtime/shell.test.tsx
+server:
+  paths:
+    [src/cli/**, src/server/main.ts, src/server/ipc/**, src/api/transport/**]
+  suites:
+    - tests/integration/server.test.ts
+    - tests/integration/listeners.test.ts
+    - tests/integration/acceptance.test.ts
+    - tests/integration/phase-exit.test.ts
+connections:
+  paths: [src/server/runtime/opencode/**]
+  suites:
+    - tests/integration/connections.test.ts
+    - tests/integration/opencode-hosts.test.ts
+    - tests/integration/subscriptions.test.ts
+    - tests/runtime/connection.test.tsx
+settings:
+  paths:
+    [
+      src/api/settings*.ts,
+      src/server/workspace/settings.ts,
+      src/tui/features/settings/**,
+      spec/schemas/config.schema.json,
+    ]
+  suites:
+    - tests/integration/settings.test.ts
+    - tests/runtime/connection.test.tsx
+    - tests/runtime/shell.test.tsx
+sites:
+  paths:
+    [
+      src/server/definitions/sites.ts,
+      src/tui/features/workflow/components/sites-dialog.tsx,
+    ]
+  suites:
+    - tests/integration/sites.test.ts
+    - tests/tui/sites.test.tsx
+workflow:
+  paths:
+    [
+      src/api/workflow.ts,
+      src/api/definition*.ts,
+      src/api/stage-condition.ts,
+      src/server/definitions/workflow.ts,
+      src/tui/features/workflow/**,
+      spec/schemas/flow.schema.json,
+      spec/schemas/stage.schema.json,
+      spec/schemas/step.schema.json,
+    ]
+  suites:
+    - tests/integration/workflow.test.ts
+    - tests/integration/edit-errors.test.ts
+    - tests/integration/definition-resources.test.ts
+    - tests/api/definition-preview.test.ts
+    - tests/api/definition-completions.test.ts
+    - tests/runtime/shell.test.tsx
+execution:
+  paths:
+    [
+      src/api/execution.ts,
+      src/server/engine/**,
+      src/server/persistence/execution-store.ts,
+      src/tui/features/execution/**,
+    ]
+  suites:
+    - tests/integration/execution-store.test.ts
+    - tests/integration/definition-update.test.ts
+    - tests/integration/scheduler.test.ts
+    - tests/integration/plan.test.ts
+    - tests/integration/previews.test.ts
+    - tests/integration/loop-limit.test.ts
+    - tests/integration/step-queue.test.ts
+    - tests/integration/background.test.ts
+    - tests/integration/fixture-flow.test.ts
+    - tests/runtime/execution.test.tsx
+artifacts:
+  paths:
+    [
+      src/api/artifact*.ts,
+      src/api/review.ts,
+      src/server/artifacts/**,
+      src/server/application/result-requests.ts,
+      src/server/persistence/result-store.ts,
+    ]
+  suites:
+    - tests/integration/artifact-claims.test.ts
+    - tests/integration/artifact-views.test.ts
+    - tests/integration/evidence.test.ts
+    - tests/integration/manual.test.ts
+    - tests/integration/manual-transport.test.ts
+    - tests/integration/result-store.test.ts
+    - tests/integration/merge-flow.test.ts
+    - tests/integration/merge-state.test.ts
+    - tests/integration/merge-ticket.test.ts
+    - tests/runtime/execution.test.tsx
+workspace:
+  paths:
+    [
+      src/server/workspace/**,
+      src/server/persistence/project-state.ts,
+      src/server/persistence/integration-store.ts,
+    ]
+  suites:
+    - tests/integration/cleanup.test.ts
+    - tests/integration/worktrees.test.ts
+    - tests/integration/git-target.test.ts
+    - tests/integration/integration-store.test.ts
+    - tests/integration/project-state.test.ts
+    - tests/integration/acceptance.test.ts
+assistant:
+  paths:
+    [
+      src/api/assistant.ts,
+      src/server/assistant/**,
+      src/server/application/assistant-requests.ts,
+      src/server/persistence/assistant-store.ts,
+      src/tui/features/assistant/**,
+    ]
+  suites:
+    - tests/integration/assistant-actor.test.ts
+    - tests/integration/assistant-context.test.ts
+    - tests/integration/assistant-delegation.test.ts
+    - tests/integration/assistant-runtime.test.ts
+    - tests/integration/assistant-store.test.ts
+    - tests/integration/assistant-transport.test.ts
+    - tests/runtime/shell.test.tsx
+models:
+  paths:
+    [
+      src/server/runtime/models/**,
+      src/server/persistence/model-store.ts,
+      src/server/runtime/opencode/inference.ts,
+    ]
+  suites:
+    - tests/integration/model-context.test.ts
+    - tests/integration/model-requests.test.ts
+    - tests/integration/model-runtime.test.ts
+    - tests/integration/opencode-model.test.ts
+tickets:
+  paths:
+    [
+      src/api/tickets.ts,
+      src/server/tickets/**,
+      src/server/application/ticket-requests.ts,
+      src/server/persistence/ticket-store.ts,
+      src/tui/features/tickets/**,
+      src/server/engine/repair-run.ts,
+    ]
+  suites:
+    - tests/integration/ticket-discussion.test.ts
+    - tests/integration/ticket-service.test.ts
+    - tests/integration/ticket-store.test.ts
+    - tests/integration/ticket-transport.test.ts
+    - tests/integration/questions.test.ts
+    - tests/integration/repair.test.ts
+    - tests/runtime/shell.test.tsx
+problems:
+  paths:
+    [
+      src/api/problems.ts,
+      src/server/application/problem*.ts,
+      src/tui/features/problems/**,
+    ]
+  suites:
+    - tests/integration/problem-transport.test.ts
+    - tests/integration/problems.test.ts
+    - tests/runtime/problems.test.tsx
+usage:
+  paths:
+    [
+      src/api/usage.ts,
+      src/server/application/usage-requests.ts,
+      src/server/runtime/usage.ts,
+      src/server/persistence/usage-store.ts,
+      src/tui/features/cost/**,
+    ]
+  suites:
+    - tests/integration/usage.test.ts
+    - tests/integration/usage-transport.test.ts
+    - tests/runtime/shell.test.tsx
+extensions:
+  paths: [src/sdk/**, src/server/runtime/extensions/**]
+  suites:
+    - tests/integration/extension-access.test.ts
+    - tests/integration/extension-checks.test.ts
+    - tests/integration/extension-host.test.ts
+    - tests/integration/extension-runtime.test.ts
+    - tests/integration/extension-source.test.ts
+    - tests/integration/sdk.test.ts
+tools:
+  paths:
+    [
+      src/api/tools.ts,
+      src/server/runtime/tools/**,
+      src/server/engine/tool-resources.ts,
+      src/server/persistence/tool-store.ts,
+      src/server/definitions/resources.ts,
+      src/tui/features/tools/**,
+    ]
+  suites:
+    - tests/integration/tool-command.test.ts
+    - tests/integration/tool-log.test.ts
+    - tests/integration/tool-process.test.ts
+    - tests/integration/tool-recovery.test.ts
+    - tests/integration/tool-resources.test.ts
+    - tests/integration/tool-runtime.test.ts
+    - tests/integration/tool-source.test.ts
+    - tests/integration/tool-store.test.ts
+    - tests/runtime/shell.test.tsx
+api:
+  paths:
+    [
+      src/api/error.ts,
+      src/api/common.ts,
+      src/api/client.ts,
+      src/api/command.ts,
+      src/api/sync.ts,
+      src/server/application/operations.ts,
+    ]
+  suites:
+    - src/api/error.test.ts
+    - tests/integration/server.test.ts
+    - tests/integration/phase-exit.test.ts
+viewers:
+  paths:
+    [
+      src/tui/features/execution/utils/block.ts,
+      src/tui/features/execution/utils/waveform.ts,
+      benchmarks/viewers/**,
+    ]
+  suites:
+    - benchmarks/viewers/mermaid/block.test.ts
+    - benchmarks/viewers/waveform/wave.test.ts

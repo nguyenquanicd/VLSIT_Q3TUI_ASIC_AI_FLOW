@@ -14,11 +14,17 @@ validate untrusted inputs at boundaries and avoid `any`.
 | Exports | Named exports by default. Follow framework conventions for routes. |
 | Formatting | Biome, two spaces and single quotes. |
 
-Keep business rules with their owning module. Follow [feature ownership](tui.md#feature-ownership).
+Keep business rules with their owning module. Follow [feature ownership](../architecture/tui.md#feature-ownership).
 Prefer existing components and direct calls. Introduce new dependencies or abstractions
 only for an identified need. Discuss new product features and changes to the spec
 before implementing them. Keep TCN-managed source intact and raise missing general
 capabilities upstream. Preserve generated files through their generators.
+
+## Project commands
+
+Reuse existing tools for deterministic work. Add a command only for a distinct,
+recurring purpose. Document its scope in the [command list](../../CONTRIBUTING.md#verification-and-review).
+Keep one-time migration steps out of package scripts.
 
 ## Delivery and review
 
@@ -45,6 +51,7 @@ refactors and preserve existing changes.
 The developer cannot self-accept. Return corrections to In Progress and resubmit
 for review. Start dependent tasks only after prerequisites are accepted.
 
-Use Conventional Commits in the form `type(scope): description`. Commit only with
-explicit authorization and include only the authorized unit. Push and release each
-require separate authorization.
+Use Conventional Commits in the form `type(scope): description`. Follow the
+[delivery gates](workflow.md#review-and-delivery). LEAD may commit only the
+QC-accepted candidate after staged regression passes. Push and release each
+require separate owner approval.

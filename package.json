@@ -13,7 +13,9 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "tcn typegen && bun test",
-    "check": "tcn typegen && tsc --noEmit && biome check . && bun test",
+    "check:docs": "bun scripts/check-docs.ts",
+    "verify": "bun scripts/verification/verify.ts",
+    "check": "bun run check:docs && tcn typegen && tsc --noEmit && biome check . && bun test",
     "check:release": "bun run build && bash scripts/check-release.sh && bun scripts/check-server.ts"
   },
   "dependencies": {

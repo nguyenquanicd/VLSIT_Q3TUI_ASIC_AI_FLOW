@@ -20,11 +20,11 @@ F1, E1, E2 and both predecessor states for E3. All nine tests failed on the
 original candidate and passed after correction. The public API is unchanged.
 
 The current checks for these behaviors run against the
-[socket server](../../tests/integration/server.test.ts),
-[scheduler](../../tests/integration/scheduler.test.ts),
-[definition updates](../../tests/integration/definition-update.test.ts),
-[execution planning](../../tests/integration/plan.test.ts) and
-[saved execution history](../../tests/integration/phase-exit.test.ts).
+[socket server](../../../tests/integration/server.test.ts),
+[scheduler](../../../tests/integration/scheduler.test.ts),
+[definition updates](../../../tests/integration/definition-update.test.ts),
+[execution planning](../../../tests/integration/plan.test.ts) and
+[saved execution history](../../../tests/integration/phase-exit.test.ts).
 
 - Session closure excludes concurrent writes. Disconnected clients retain the
   terminal event until reconnect. Old buffered updates are discarded and an
@@ -61,15 +61,15 @@ The lead repeated them on WSL2.
 | E2 | Pause UART, preview Execute, apply project execution.max_step_loops = 9 and execute the old preview. It starts. | Reject the obsolete preview with CONFLICT and request a fresh preview. |
 | E3 | Pause UART and start another confirmed execution. Read the old execution by ID. It still says paused. The same check on stale work returns stale. | Record superseded in both cases and retain history. |
 
-Check [session ownership](../../spec/application.md#project-session),
-[reconnect](../implementation/client-server.md#opening-and-reconnecting),
-[flow identity](../../spec/workspace.md#flow-identity-and-history) and
-[execution scope](../../spec/engine.md#execute-and-scope). Add public-client
+Check [session ownership](../../../spec/application.md#project-session),
+[reconnect](../../architecture/client-server.md#opening-and-reconnecting),
+[flow identity](../../../spec/workspace.md#flow-identity-and-history) and
+[execution scope](../../../spec/engine.md#execute-and-scope). Add public-client
 regression tests for these cases and repeat the review after corrections.
 
 ## Interaction map
 
-The [examples](../../tests/api/) exercise types. The [original mock tests](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/mock.test.ts)
+The [examples](../../../tests/api) exercise types. The [original mock tests](https://github.com/nguyenquanicd/VLSIT_Q3TUI_ASIC_AI_FLOW/blob/54fdc8c5553ce564c2a59ef09b7fc18f15b84577/src/api/mock/mock.test.ts)
 and review probes exercise behavior. A mapped operation alone is not a passing test.
 
 | Surface | Public operations and examples | Evidence |

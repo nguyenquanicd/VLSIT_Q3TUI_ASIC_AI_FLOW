@@ -1,6 +1,6 @@
 # Terminal interface architecture
 
-Follow the [UI guidelines](../ui-guidelines.md) for visual and interaction design.
+Follow the [UI guidelines](../guidelines/ui.md) for visual and interaction design.
 
 Use [TCN 0.4.0](../../tcn.json) under `src/tui` with alias `@tui` and preset
 `b4P8FAFKC`. Use `tcn-router` for route generation, navigation and layout boundaries.
@@ -104,7 +104,7 @@ menus, dialogs or status bar hints. Create files only when needed.
   editing StatusBar or MenuBar.
 
 See the [global shortcuts](../../spec/tui.md#global-keyboard-shortcuts) and
-[review checklist](testing.md#keyboard-and-focus-review).
+[review checklist](../guidelines/testing.md#keyboard-and-focus-review).
 
 ## Settings
 

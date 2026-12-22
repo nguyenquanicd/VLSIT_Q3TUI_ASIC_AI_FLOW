@@ -3,7 +3,7 @@
 Q3 Studio is a local terminal application for authoring and running integrated
 circuit design workflows. The [v2.0.0 specification](SPEC.md) describes the target
 product. The development build connects the terminal interface to a local
-project server on Linux and WSL 2. See [backend verification](docs/implementation/backend.md)
+project server on Linux and WSL 2. See [backend verification](docs/verification/backend.md)
 for known gaps.
 
 ## Try Q3 Studio

@@ -16,7 +16,7 @@ and failures keep the release candidate from meeting the coverage requirement.
 Coverage includes the observable success, rejection, and recovery outcomes defined
 by each applicable contract.
 
-The verification plan in `docs/implementation/` defines the acceptance cases and
+The verification plan in [the verification inventory](../docs/verification/conformance.md) defines the acceptance cases and
 their fixtures. For workflow execution, the plan MUST include conforming fixture flows
 that the release candidate executes to completion. Verify each successful run against
 the outputs, checks, and completion criteria of its fixture flow. Identify the fixtures

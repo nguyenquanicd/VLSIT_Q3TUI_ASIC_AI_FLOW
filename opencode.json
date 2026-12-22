@@ -1,0 +1,6 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "lead",
+  "plugins": ["@hueyexe/opencode-ensemble@0.23.0"],
+  "compaction": { "auto": true }
+}

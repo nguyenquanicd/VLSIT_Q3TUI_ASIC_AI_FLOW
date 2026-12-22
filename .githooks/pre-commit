@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Q3 Studio | staged regression, versioned hook
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+tree=$(git write-tree)
+if [[ ! -d node_modules ]]; then
+  echo 'Q3: install the dependencies for this checkout before committing.' >&2
+  exit 1
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/q3-staged.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+git checkout-index --all --ignore-skip-worktree-bits --prefix="$tmp/"
+if [[ ! -f "$tmp/package.json" || -L "$tmp/package.json" || -e "$tmp/node_modules" || -L "$tmp/node_modules" ]]; then
+  echo 'Q3: invalid staged package.json or tracked node_modules. Commit blocked.' >&2
+  exit 1
+fi
+ln -s -- "$root/node_modules" "$tmp/node_modules"
+echo "Q3: docs, typecheck, lint and full tests on staged tree $tree" >&2
+local_vars=$(git rev-parse --local-env-vars)
+(
+  for v in $local_vars; do unset "$v"; done
+  cd "$tmp" || exit 1
+  export GIT_CEILING_DIRECTORIES="${tmp%/*}"
+  bun run check
+) || { echo 'Q3: bun run check failed. Commit blocked.' >&2; exit 1; }
+after=$(git write-tree)
+[[ "$after" == "$tree" ]] || { echo 'Q3: index changed during regression. Review and retry.' >&2; exit 1; }
+echo 'Q3: staged regression passed.' >&2

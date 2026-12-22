@@ -4,11 +4,17 @@ Q3 Studio is a local terminal application for authoring and running integrated
 circuit design workflows. Reply in the user's preferred language. Write repository
 content in English, preserving localization and external contracts.
 
+Resume from [project state](docs/STATE.md) and follow the [team workflow](docs/guidelines/workflow.md).
+
+For OpenCode, use the [Ensemble role and recovery guide](docs/guidelines/ensemble.md).
+After compaction or session replacement, recover the task checkpoint and check
+the current diff before resuming. Keep verification evidence bound to the candidate.
+
 ## Before editing
 
 1. Confirm the requested scope. Discussion and review do not authorize edits.
    Preserve user changes and inspect the working tree when Git is available.
-2. Read the relevant [spec chapters](SPEC.md), [implementation decisions](docs/implementation/README.md)
+2. Read the relevant [spec chapters](SPEC.md), [implementation decisions](docs/architecture/README.md)
    and assigned task, if present. The spec defines observable behavior. Discuss
    conflicts before changing requirements. Always keep the spec and implementation
    consistent. Verify behavior against the spec and include approved changes to
@@ -19,27 +25,28 @@ content in English, preserving localization and external contracts.
    and impact analysis. Fall back to ordinary tools if unavailable.
 4. Work on one independently verifiable outcome at a time. Keep implementation,
    relevant tests and documentation together. Avoid unrelated refactors.
-5. Before implementation, present a file-by-file plan covering additions, edits,
-   deletions, the purpose of each change and verification. Wait for explicit
-   approval. Reuse an approved plan and discuss scope changes before proceeding.
+5. The owner approves product scope. Within it, LEAD approves the file-by-file
+   plan, verification and role assignments. Reuse an approved plan. Refer product
+   changes or decisions beyond delegation to the owner. Only LEAD delegates work.
+   Use one writer per file in the shared workspace.
 
 ## Implementation boundaries
 
-- Follow the [module boundaries](docs/implementation/architecture.md#module-ownership)
-  and [coding conventions](docs/implementation/conventions.md). Use strict TypeScript,
+- Follow the [module boundaries](docs/architecture/architecture.md#module-ownership)
+  and [coding conventions](docs/guidelines/conventions.md). Use strict TypeScript,
   Biome and the project-local tooling with compatible installed Bun and Node versions.
-- Agree on the [client contract](docs/implementation/client-server.md) before
+- Agree on the [client contract](docs/architecture/client-server.md) before
   implementing a screen. Use fixtures behind the same interface as the server.
   Keep server imports, persistence and authorization decisions out of the TUI.
-- The product owner and lead develop the TUI together. Backend developers implement
-  the agreed contract and submit verification evidence for independent review.
-- For TUI work, read and follow the [UI guidelines](docs/ui-guidelines.md).
+- The owner sets UX direction. LEAD settles the technical contract. DEV_UI
+  implements the TUI and fixtures. DEV_BE implements the server contract.
+- For TUI work, read and follow the [UI guidelines](docs/guidelines/ui.md).
   Consult the [TCN skill](.agents/skills/tcn/SKILL.md) and
-  [feature ownership guide](docs/implementation/tui.md). Discuss new product
+  [feature ownership guide](docs/architecture/tui.md). Discuss new product
   features before adding them.
-- For keyboard or focus changes, follow the [keymap and focus rules](docs/implementation/tui.md#keymaps-and-focus-info)
-  and verify the [interaction checklist](docs/implementation/testing.md#keyboard-and-focus-review).
-- Compose [panel layouts](docs/implementation/tui.md#panel-layout) directly in
+- For keyboard or focus changes, follow the [keymap and focus rules](docs/architecture/tui.md#keymaps-and-focus-info)
+  and verify the [interaction checklist](docs/guidelines/testing.md#keyboard-and-focus-review).
+- Compose [panel layouts](docs/architecture/tui.md#panel-layout) directly in
   each route's `page.tsx`. Keep controls in the feature that owns their
   behavior. Import named components directly across features when necessary.
   Avoid cycles. Shared UI must remain independent of features and routes.
@@ -55,11 +62,12 @@ uncertain library behavior. Use Playwright for browser work. Invoke Chrome DevTo
 MCP only on explicit request. Use OpenTUI tests and a terminal for native UI work.
 
 Follow the [check commands](CONTRIBUTING.md#verification-and-review) and
-[acceptance rules](docs/implementation/testing.md). Review the diff and report
+[acceptance rules](docs/guidelines/testing.md). Review the diff and report
 what changed, checks actually run, failures and limitations. Distinguish fixture
 results from live integration and headless tests from terminal observations.
 
 Developers submit work as Ready for Review. Only the independent reviewer marks
-it Accepted. Follow the [delivery rules](docs/implementation/conventions.md#delivery-and-review).
-Never discard, stash or commit unrelated work. Require explicit authorization
-for commits, pushes and releases separately.
+it Accepted. Follow the [delivery rules](docs/guidelines/conventions.md#delivery-and-review).
+QC reviews evidence without editing the candidate or running tests. Never discard,
+stash or commit unrelated work. Only LEAD may commit after independent acceptance
+and successful staged regression. Push and release each need separate owner approval.

@@ -52,8 +52,8 @@ sharing a component, copying its structure or introducing a wrapper.
 | Forms | Label controls by purpose. Show the current value separately. Keep validation near the affected field and preserve input after errors. |
 | Feedback | Distinguish loading, empty, unavailable and failed states. Explain why an action is unavailable and give a recovery action when possible. |
 
-For example, [Definition Update](../src/tui/features/execution/components/definition-update-dialog.tsx)
-and [Execute](../src/tui/features/execution/components/execute-dialog.tsx)
+For example, [Definition Update](../../src/tui/features/execution/components/definition-update-dialog.tsx)
+and [Execute](../../src/tui/features/execution/components/execute-dialog.tsx)
 form a sequence. With the same terminal size and no extra warnings, the title,
 summary, table header and footer stay in place while the columns and actions
 change. Let a short confirmation fit its title, message and actions. Render
@@ -82,5 +82,5 @@ start the operation.
   columns. Capture color SVGs for visual review. For important alignment
   rules, compare rendered cell positions in a headless test.
 
-See [TUI architecture](implementation/tui.md) for implementation boundaries
-and [testing](implementation/testing.md) for the interaction checklist.
+See [TUI architecture](../architecture/tui.md) for implementation boundaries
+and [testing](testing.md) for the interaction checklist.

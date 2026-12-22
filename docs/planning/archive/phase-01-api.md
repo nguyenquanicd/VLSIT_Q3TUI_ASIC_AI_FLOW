@@ -1,8 +1,8 @@
 # Phase 01 · Complete client API contract
 
-[Roadmap](roadmap.md) · [Application contract](../../spec/application.md) · [Communication design](../implementation/client-server.md)
+[Roadmap](../../ROADMAP.md) · [Application contract](../../../spec/application.md) · [Communication design](../../architecture/client-server.md)
 
-**Status:** Accepted. The [phase exit review](phase-01-review.md) records the independent verification and limits of the mock client handoff.
+**Status:** Accepted. The [phase exit review](../../verification/reviews/phase-01.md) records the independent verification and limits of the mock client handoff.
 The product owner and technical lead review the full client surface before implementing product screens.
 
 ## Deliverables and boundaries
@@ -48,14 +48,14 @@ into one synchronization contract. API-13 exercises the complete interface.
 
 ### API-01 · Foundation
 
-**Accepted.** See [API conventions](../implementation/api.md) and
-[error tests](../../src/api/error.test.ts). On Windows with Bun 1.4.4,
+**Accepted.** See [API conventions](../../architecture/api.md) and
+[error tests](../../../src/api/error.test.ts). On Windows with Bun 1.4.4,
 `bun run check` passed typecheck, lint and five tests (four API tests and one
 Home smoke test). `bun run build` passed for the terminal preview. The shared
 types describe identities. Verifying runtime ID assignment requires later work.
 
 Define identifiers, revisions, source locations, detail references, paging and
-[operation outcomes](../../spec/application.md#shared-operations). Identify project,
+[operation outcomes](../../../spec/application.md#shared-operations). Identify project,
 session, client, flow, execution, work, step run, invocation and call independently.
 
 **Check:** A repeated task has distinct invocations. A stale action identifies its
@@ -64,34 +64,34 @@ blocker can each be presented without parsing an error string.
 
 ### API-02 · Projects and sessions
 
-**Accepted.** See the [project contract](../implementation/api.md#projects-and-sessions)
-and [compile-only checks](../../tests/api/project.types.ts). On Windows with Bun 1.4.4,
+**Accepted.** See the [project contract](../../architecture/api.md#projects-and-sessions)
+and [compile-only checks](../../../tests/api/project.types.ts). On Windows with Bun 1.4.4,
 `bun run check` passed typecheck, lint and the five existing tests. `bun run build`
 passed for the terminal preview. Session ownership, pause failure and exit notifications
 still require mock scenarios and live integration checks.
 
-Cover [initialization and discovery](../../spec/cli.md), open, switch, attach, detach,
+Cover [initialization and discovery](../../../spec/cli.md), open, switch, attach, detach,
 access mode, session identity and End Session. Separate launch operations available
 before attachment from operations that require a project.
 
 **Check:** An explicit initialization target differs from discovery in a subdirectory.
 A second client can observe but cannot write. Closing the manager leaves work running.
 A subsequent open can manage the project. End Session handles active work under the
-[session rules](../../spec/application.md#project-session).
+[session rules](../../../spec/application.md#project-session).
 
 ### API-03 · Workflow definitions
 
-**Accepted.** See the [workflow contract](../implementation/api.md#workflow-definitions)
-and [compile-only examples](../../tests/api/workflow.types.ts). On Windows with Bun 1.4.4,
+**Accepted.** See the [workflow contract](../../architecture/api.md#workflow-definitions)
+and [compile-only examples](../../../tests/api/workflow.types.ts). On Windows with Bun 1.4.4,
 `bun run check` passed typecheck, lint and five existing tests. `bun run build` passed.
 Mock and integration checks for selection, resolution and filesystem effects remain pending.
 
 Cover source-aware listing, browsing, selection, creation, duplication, editing,
 validation, explicit save and dependency-aware deletion. Describe site references,
 resolved instances, parameters, effective configuration, artifact edges and task
-branches for all four [Flow Manager views](../../spec/tui.md#flow-manager-workbench).
-Use the [flow](../../spec/flow.md), [stage](../../spec/stage.md) and
-[step](../../spec/step.md) schemas and resolution rules.
+branches for all four [Flow Manager views](../../../spec/tui.md#flow-manager-workbench).
+Use the [flow](../../../spec/flow.md), [stage](../../../spec/stage.md) and
+[step](../../../spec/step.md) schemas and resolution rules.
 
 **Check:** Previewing another flow preserves execution selection. An invalid draft
 retains its contents and points to the relevant declaration. A site copy can be saved
@@ -100,15 +100,15 @@ is surfaced to an existing execution.
 
 ### API-04 · Execution and activities
 
-**Accepted.** See the [execution contract](../implementation/api.md#execution-and-activities)
-and [compile-only examples](../../tests/api/execution.types.ts). On Windows with Bun 1.4.4,
+**Accepted.** See the [execution contract](../../architecture/api.md#execution-and-activities)
+and [compile-only examples](../../../tests/api/execution.types.ts). On Windows with Bun 1.4.4,
 `bun run check` passed typecheck, lint and five existing tests. `bun run build` passed.
 Preview revalidation, concurrent requests, recovery and live state transitions
 remain pending for mock and integration verification.
 
-Describe [scope and execution identity](../../spec/engine.md), gate and delegation
+Describe [scope and execution identity](../../../spec/engine.md), gate and delegation
 preview, Execute, Pause, Resume, execution history, ordered flow tree, step details,
-task invocations, activities and [definition update decisions](../../spec/workspace.md#definition-updates).
+task invocations, activities and [definition update decisions](../../../spec/workspace.md#definition-updates).
 
 **Check:** Cover full and bounded scopes, a competing Execute, parallel step updates,
 an accepted run that later fails, a paused run that resumes and a stale run that
@@ -116,14 +116,14 @@ explains why Resume is unavailable. Preserve the identity of a selected step acr
 
 ### API-05 · Artifacts and review
 
-**Accepted.** See the [contract](../implementation/api.md#artifacts-and-review)
-and [compile-only examples](../../tests/api/artifacts-review.types.ts). On Windows with
+**Accepted.** See the [contract](../../architecture/api.md#artifacts-and-review)
+and [compile-only examples](../../../tests/api/artifacts-review.types.ts). On Windows with
 Bun 1.4.4, `bun run check` passed typecheck, lint and five existing tests.
 `bun run build` passed. Mock and integration checks for file changes, revision
 conflicts, approval and downstream repair decisions remain pending.
 
-Expose [artifact](../../spec/artifacts.md) provenance, freshness, revisions, result
-views, diffs, manual edit confirmation, checks, evidence and [review actions](../../spec/interactions.md).
+Expose [artifact](../../../spec/artifacts.md) provenance, freshness, revisions, result
+views, diffs, manual edit confirmation, checks, evidence and [review actions](../../../spec/interactions.md).
 Bind item confirmation, approval and request changes to the correct target revision.
 
 **Check:** A replacement result rejects an earlier approval. Show an edit's affected
@@ -132,13 +132,13 @@ A change request links the original result to the repair.
 
 ### API-06 · Tickets and Group Chat
 
-**Accepted.** See the [ticket contract](../implementation/api.md#tickets-and-group-chat)
-and [compile-only examples](../../tests/api/tickets.types.ts). On Windows with Bun 1.4.4,
+**Accepted.** See the [ticket contract](../../architecture/api.md#tickets-and-group-chat)
+and [compile-only examples](../../../tests/api/tickets.types.ts). On Windows with Bun 1.4.4,
 `bun run check` passed typecheck, lint and five existing tests. `bun run build` passed.
 Thread routing, late replies, shared decisions and repair verification still need
 mock and integration checks.
 
-Describe [ticket lifecycle](../../spec/tickets.md), queues, routing, conversation
+Describe [ticket lifecycle](../../../spec/tickets.md), queues, routing, conversation
 history, replies, mentions, questions, answers, decisions, handback and escalation.
 Represent sender, decision author and delegated authority separately.
 
@@ -148,10 +148,10 @@ through repair, verification and reopening or completion.
 
 ### API-07 · Tools and logs
 
-**Accepted.** See the [contract](../implementation/api.md#tools-and-logs) and [examples](../../tests/api/tools.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#tools-and-logs) and [examples](../../../tests/api/tools.types.ts).
 
-Cover Check tools, environment blockers, [external source trust](../../spec/configuration.md#extension-code),
-process summaries, [tool call details](../../spec/tools.md), interrupt, retry and
+Cover Check tools, environment blockers, [external source trust](../../../spec/configuration.md#extension-code),
+process summaries, [tool call details](../../../spec/tools.md), interrupt, retry and
 bounded log reads. Bind trust to project, source and revision.
 
 **Check:** Concurrent calls to the same tool have separate IDs and log positions.
@@ -161,9 +161,9 @@ Show blocked retries when termination cannot be confirmed.
 
 ### API-08 · Assistant
 
-**Accepted.** See the [contract](../implementation/api.md#assistant) and [examples](../../tests/api/assistant.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#assistant) and [examples](../../../tests/api/assistant.types.ts).
 
-Define [Assistant](../../spec/assistant.md) session and history, Home draft persistence,
+Define [Assistant](../../../spec/assistant.md) session and history, Home draft persistence,
 submission, streaming, retry, `/new`, workbench context,
 operation confirmations and delegated decisions. Include held model request identities.
 
@@ -174,10 +174,10 @@ operation. Keep restricted STEP context out of public responses.
 
 ### API-09 · Settings and connections
 
-**Accepted.** See the [contract](../implementation/api.md#settings-and-connections)
-and [examples](../../tests/api/settings.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#settings-and-connections)
+and [examples](../../../tests/api/settings.types.ts).
 
-Cover [configuration layers](../../spec/configuration.md), inherited and effective
+Cover [configuration layers](../../../spec/configuration.md), inherited and effective
 values, override removal, validation, Apply, tools, model assignments, provider and
 gateway connections, authentication status and reconnect.
 
@@ -188,10 +188,10 @@ states without returning credentials in snapshots, fixtures or events.
 
 ### API-10 · Usage, cost and budgets
 
-**Accepted.** See the [contract](../implementation/api.md#usage-cost-and-budgets)
-and [examples](../../tests/api/usage.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#usage-cost-and-budgets)
+and [examples](../../../tests/api/usage.types.ts).
 
-Define call usage, [cost attribution](../../spec/llm.md#usage-and-cost), session totals,
+Define call usage, [cost attribution](../../../spec/llm.md#usage-and-cost), session totals,
 execution and Assistant budgets, threshold holds, increases and provider quota status.
 
 **Check:** Distinguish reported charges, API-rate estimates for subscriptions and unknown
@@ -201,10 +201,10 @@ available. Separate provider limits from budget decisions.
 
 ### API-11 · Problems
 
-**Accepted.** See the [contract](../implementation/api.md#problems)
-and [examples](../../tests/api/problems.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#problems)
+and [examples](../../../tests/api/problems.types.ts).
 
-Unify [diagnostic summaries and navigation](../../spec/tui.md#activities-and-problems)
+Unify [diagnostic summaries and navigation](../../../spec/tui.md#activities-and-problems)
 across definitions, settings, tools and connections. Describe severity,
 affected scope, detail references, source location when available and permitted remedies.
 
@@ -214,10 +214,10 @@ a resolved problem without losing unrelated issues.
 
 ### API-12 · Synchronization
 
-**Accepted.** See the [contract](../implementation/api.md#synchronization)
-and [examples](../../tests/api/sync.types.ts).
+**Accepted.** See the [contract](../../architecture/api.md#synchronization)
+and [examples](../../../tests/api/sync.types.ts).
 
-Assemble the [snapshot and update contract](../../spec/application.md#project-snapshot).
+Assemble the [snapshot and update contract](../../../spec/application.md#project-snapshot).
 Include access, session, flow selection and validation, execution history indicator,
 active execution, step summaries, pending decisions and tool activity. Link to details
 on demand. Define how the client subscribes, reconciles changes and reconnects.
@@ -243,13 +243,13 @@ operations a screen will use. No fixture-only methods should be required by a sc
 
 ## Phase exit review
 
-- Map every [shared operation](../../spec/application.md#shared-operations), CLI entry,
+- Map every [shared operation](../../../spec/application.md#shared-operations), CLI entry,
   Home action and workbench interaction to its contract and an example or fixture.
   Identify purely local UI actions explicitly so they do not become server calls.
 - Walk through opening a project, authoring a flow, executing it, resolving a blocker,
   reviewing a revision and reconnecting. Repeat relevant actions as an observer.
 - Record the reviewed revision, scenario results and outstanding gaps using the
-  [verification rules](../implementation/testing.md). Resolve missing operations and
+  [verification rules](../../guidelines/testing.md). Resolve missing operations and
   inconsistent identities before accepting the phase.
 - Hand the reviewed types, scenario inventory and mock client to Phase 02.
   Real transport, runtime and release evidence remain separate acceptance work.

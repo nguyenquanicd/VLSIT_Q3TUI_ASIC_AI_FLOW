@@ -24,7 +24,7 @@ const snapshot = await client.getSnapshot()
 ```
 
 Use [`openTestProject`](../../tests/fixtures/project.ts) for temporary server
-sessions and the [UART fixtures](../../tests/fixtures/flows/uart/) for Git
+sessions and the [UART fixtures](../../tests/fixtures/flows/uart) for Git
 worktrees, tools and artifact data. Inject individual client events, delayed
 responses or errors for UI timing and failure cases. Supply controlled model
 replies at the provider boundary so tests do not require external credentials.
@@ -46,7 +46,7 @@ also uses a disposable Git project and a real server.
 
 ## Keyboard and focus review
 
-For affected interactions, check the [keymap and focus rules](tui.md#keymaps-and-focus-info)
+For affected interactions, check the [keymap and focus rules](../architecture/tui.md#keymaps-and-focus-info)
 before marking the work Ready for Review.
 
 - Trace each binding and its displayed hints to the same keymap entry. Check
@@ -63,7 +63,10 @@ before marking the work Ready for Review.
 
 The developer records the candidate, environment, exact commands or steps, expected
 outcomes, observed results and limitations. The reviewer inspects the diff, checks
-architecture and regression risk, and independently repeats relevant checks.
+architecture and regression risk, and independently evaluates the test design
+and evidence. QC does not rerun tests. Return missing or stale evidence to the
+developer. Developers run the affected feature suites during implementation.
+Reserve full regression for the staged candidate before commit.
 Include typecheck, lint, tests and build as applicable. Report failures and skipped
 checks separately. Keep secrets out of records.
 
@@ -74,9 +77,47 @@ Follow the [release contract](../../spec/conformance.md). Map every independentl
 verifiable requirement to cases, fixtures and candidate results. Release acceptance
 requires every applicable case to pass. No arbitrary line coverage percentage applies.
 
+## Feature verification
+
+Each feature ships with tests. Select suites from the changed behavior and
+direct consumers of shared code. Record the selection and ask LEAD to resolve
+unclear impact. Use `bun run check:docs` for documentation changes.
+
+Maintain [feature paths and suites](../../scripts/verification/features.yaml)
+with the feature. Assign each new test file to at least one group. The unit of
+selection is a test file. A shared file can exercise several behaviors.
+
+| Developer command | Purpose |
+| --- | --- |
+| `bun run verify --plan shell execution` | Preview the deduplicated command list without running tests |
+| `bun run verify shell execution` | Test the named groups and write evidence |
+| `bun run verify --plan --affected` | Inspect all workspace changes against HEAD, including untracked files |
+| `bun run verify --affected` | Run mapped suites when the entire workspace belongs to the task |
+| `bun run verify automation docs` | Check tooling and documentation without product suites |
+| `bun run verify --check UUID` | Compare an existing report with current files and commands without rerunning tests |
+
+Use explicit groups in concurrent sessions. Unknown paths, including shared
+controls without a mapping, require LEAD to choose the relevant groups.
+Automatic selection stops on unmapped input. It cannot infer every dependency.
+Never substitute a full run for missing scope. Serialize route generation and
+pause writers while collecting evidence.
+
+Reports in `.runtime/reports/UUID.json` contain the Git base, a SHA-256 digest
+of non-ignored workspace files including tracked changes and untracked additions,
+the selection, command results, test counts when applicable and environment.
+Changing the base or any included file invalidates freshness. An in-flight
+change detected at completion also fails verification. Ignored files and
+external services are outside the digest. Report matching detects drift and
+does not authenticate authorship. Review skipped tests and manual checks
+separately. LEAD supplies QC the report and freshness result. Bind final review
+to the proposed staged diff as well, since the workspace may include other edits.
+
 ## Cross-feature verification
 
-Use the [acceptance inventory](conformance.md) to identify the assertions and
+Developers apply the following checks to affected journeys and release candidates.
+QC reviews their evidence. Release acceptance still requires full coverage.
+
+Use the [acceptance inventory](../verification/conformance.md) to identify the assertions and
 manual checks for each change. Run the [chip flow](../../tests/fixtures/flows/chip/README.md)
 through the source server and the compiled executable. Run
 `bun run test tests/integration/fixture-flow.test.ts` for the source server and

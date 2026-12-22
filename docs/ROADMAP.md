@@ -1,22 +1,19 @@
 # Q3 Studio v2.0.0 roadmap
 
-**Current position:** [Phase 01 is accepted](phase-01-review.md). The TUI and
-the Shell and Execution suites use the real project server. Continue
-[backend delivery](../implementation/backend.md) and verify the real workbench
-journeys against the [product specification](../../SPEC.md).
+See [project state](STATE.md) for active work.
 The table records the original delivery order.
 
 | Phase | Lead and collaborators | Deliverable | Exit criteria |
 | --- | --- | --- | --- |
-| 01 · [API contract](phase-01-api.md) | Product owner and technical lead | Complete TypeScript client contract, fixtures and mock client | Review every product operation and state transition exposed to the client. Accept API-01 through API-13 before starting product screens. |
+| 01 · [API contract](planning/archive/phase-01-api.md) | Product owner and technical lead | Complete TypeScript client contract, fixtures and mock client | Review every product operation and state transition exposed to the client. Accept API-01 through API-13 before starting product screens. |
 | 02 · Terminal interface | Product owner and technical lead, working together | Interactive workbenches backed by the mock client | Walk through the agreed user journeys in a terminal, including failures and read-only access. Record any agreed contract corrections in types and fixtures. |
 | 03 · Backend | Technical lead assigns and reviews developer work | Project server implementing the reviewed contract | Verify real operations, persistence, process supervision and recovery independently of the TUI. Run applicable contract scenarios against the real client. |
 | 04 · Integration | Technical lead and developer | One executable with a connected TUI | Replace mock bindings by capability. Verify end-to-end workflows, disconnects, reconnects and failure paths through the executable. |
-| 05 · Release acceptance | Technical lead verifies, product owner makes the release decision | Candidate and evidence for the full release scope | Meet the [conformance requirements](../../spec/conformance.md). Record unresolved or unverified cases explicitly. |
+| 05 · Release acceptance | Technical lead verifies, product owner makes the release decision | Candidate and evidence for the full release scope | Meet the [conformance requirements](../spec/conformance.md). Record unresolved or unverified cases explicitly. |
 
 ## Phase 02 working order
 
-Use the [ten feature owners](../implementation/tui.md#feature-ownership) across screens.
+Use the [ten feature owners](architecture/tui.md#feature-ownership) across screens.
 The order below groups user journeys for review. It does not define new feature directories.
 
 | Milestone | Terminal walkthrough |
@@ -40,8 +37,8 @@ screens against a real project server with representative fixture data.
 Detail later phases when their inputs are available. For each backend assignment,
 provide the relevant spec sections, contract, fixture scenarios, bounded scope,
 acceptance criteria and verification instructions. The developer submits evidence.
-The technical lead independently reviews it under the [delivery rules](../implementation/conventions.md#delivery-and-review).
+QC independently reviews it under the [delivery rules](guidelines/conventions.md#delivery-and-review).
 
 Start implementation and verification on Linux and WSL 2. Track native Windows and
-macOS separately under the [platform commitment](../../spec/scope.md#supported-platforms-and-prerequisites).
+macOS separately under the [platform commitment](../spec/scope.md#supported-platforms-and-prerequisites).
 Record actual outcomes per platform and live provider. An unrun check remains open.
