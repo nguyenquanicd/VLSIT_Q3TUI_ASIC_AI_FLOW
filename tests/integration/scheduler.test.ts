@@ -1,6 +1,13 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { StepRun } from '../../src/api/execution'
@@ -248,10 +255,21 @@ linux(
         steps: stale.steps,
       })
       await api.pause(second)
-      appendFileSync(step.path, '\nNew task directions.\n')
+      appendFileSync(step.path, '\n# Notes for human readers\n')
+      expect((await api.getState(second)).execution.status).toBe('paused')
+      await api.resume(second)
+      await api.pause(second)
+      writeFileSync(
+        step.path,
+        readFileSync(step.path, 'utf8').replace(
+          'Draft the requested result.',
+          'Draft the revised result.',
+        ),
+      )
       await expect(api.resume(second)).rejects.toMatchObject({
         code: 'CONFLICT',
       })
+      expect((await api.getState(second)).execution.status).toBe('stale')
       const third = (await api.execute(await preview())).executionId
       expect(
         (await api.listExecutions({ flow })).items.map((e) => e.id),

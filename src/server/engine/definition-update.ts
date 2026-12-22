@@ -16,7 +16,7 @@ function prompt(doc: CapturedDocument | undefined, id: string) {
   const body = instructions(doc)
   const parts = body?.split(`<!-- ${id} -->`)
   const block = parts?.[1]?.split(`<!-- /${id} -->`)
-  return parts?.length === 2 && block?.length === 2 ? block[0]?.trim() : body
+  return parts?.length === 2 && block?.length === 2 ? block[0]?.trim() : null
 }
 export function signature(
   flow: ResolvedFlow,
@@ -63,7 +63,7 @@ export function signature(
           { ...stage?.parameters, ...step.parameters },
           prompts,
         ]
-      : instructions(doc),
+      : null,
     bindings,
     declarations,
     flow.dependencies.filter((e) => e.to === id),

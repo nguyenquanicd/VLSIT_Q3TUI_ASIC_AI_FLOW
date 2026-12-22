@@ -60,16 +60,19 @@ function capture(config: SettingsView) {
     throw new ApiError('CONFLICT', 'User settings unavailable.')
   return effectiveSettings(config.fields, config.connections)
 }
-function definitionHash(flow: ResolvedFlow, documents: DefinitionDocument[]) {
+function definitionStructure(flow: ResolvedFlow) {
   const steps = flow.stages.flatMap((s) =>
     s.steps.map(({ displayName, description, ...step }) => step),
   )
+  return [steps, flow.dependencies, flow.artifacts]
+}
+function definitionHash(flow: ResolvedFlow, documents: DefinitionDocument[]) {
   const bodies = documents
     .filter((d) => d.key.kind === 'step')
     .map((d) =>
       d.content.replace(/^---\s*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, ''),
     )
-  return hash([steps, flow.dependencies, flow.artifacts, bodies])
+  return hash([...definitionStructure(flow), bodies])
 }
 function progress(state: ExecutionState) {
   const result = {
@@ -414,7 +417,10 @@ export function scheduler(
         record.state.execution.flow,
       )
       if (
-        definitionHash(flow, documents) !== record.definitionsHash ||
+        // Keep the persisted capture hash for repair identity. Resume compares
+        // the effective structure and instructions on each side instead.
+        hash(definitionStructure(flow)) !==
+          hash(definitionStructure(record.flow)) ||
         flow.stages.some((stage) =>
           stage.steps.some(
             (step) =>

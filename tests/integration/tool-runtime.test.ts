@@ -712,11 +712,28 @@ linux(
         kind: 'step',
         id: 'verify',
       })
-      await c.workflow.saveDefinition({
+      const documented = await c.workflow.saveDefinition({
         key: { ...flow, kind: 'step', id: 'verify' },
         revision: consumer.revision,
-        content: `${consumer.content}Changed instructions.\n`,
+        content: `${consumer.content}\n# Notes for human readers\n`,
       })
+      expect(await c.execution.getDefinitionUpdate(flow)).toBeNull()
+      expect(
+        (await c.execution.preview({ flow })).steps.map((s) => s.action),
+      ).toEqual(['reuse', 'reuse'])
+      const documentedRepeat = await t.start()
+      const documentedState = state.executions.get(documentedRepeat).state
+      expect(documentedState.execution.status).toBe('completed')
+      expect(documentedState.steps[first.stepId]?.currentRunId).toBe(first.id)
+      expect(documentedState.steps[second.stepId]?.currentRunId).toBe(second.id)
+      await c.workflow.saveDefinition({
+        key: { ...flow, kind: 'step', id: 'verify' },
+        revision: documented.revision,
+        content: documented.content.replace('  - read:', '  - inspect:'),
+      })
+      expect(
+        (await c.execution.getDefinitionUpdate(flow))?.affectedSteps,
+      ).toEqual([second.stepId])
       expect(
         (await c.execution.preview({ flow })).steps.map((s) => s.action),
       ).toEqual(['reuse', 'run'])
