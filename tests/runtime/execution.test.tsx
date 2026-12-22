@@ -2553,7 +2553,9 @@ linux(
     const s = await renderExecution(client, 24, 80)
     try {
       await s.waitFor('Flow definition changed')
-      expect(s.screen()).toContain('Simulation')
+      // The dialog opens with IDs while it resolves the affected step labels.
+      const affected = /Stage +Step *\n +─+ *\n +\S[^\n]* +Simulation *$/m
+      await s.waitFor(affected)
       const prompt = s.screen().split('\n')
       const stage = prompt.findIndex(
         (line) => line.includes('Stage') && line.includes('Step'),
@@ -2563,6 +2565,7 @@ linux(
       )
       // Both one-row tables fit without a scrollbar.
       expect(prompt[stage + 1]).toContain('\u2500'.repeat(72))
+      expect(prompt[stage + 2]).toContain('Simulation')
       const actions: string[] = []
       const resolve = client.execution.resolveDefinitionUpdate
       s.client.execution.resolveDefinitionUpdate = async (request) => {

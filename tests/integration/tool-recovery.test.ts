@@ -8,8 +8,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { StepRun, TaskInvocation } from '../../src/api/execution'
+import type { ToolCallDetails } from '../../src/api/tools'
 import { connectProject } from '../../src/api/transport/project-client'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -181,48 +183,219 @@ linux(
 )
 
 linux(
-  'reopen after SIGKILL recovers a running call without replaying a completed task',
+  'reopen after SIGKILL recovers two worktrees without replaying a completed task',
   async () => {
     const dir = mkdtempSync(join(tmpdir(), 'q3-restart-'))
     const fixture = new URL('./runtime-fixture.ts', import.meta.url).href
+    const marker = join(dir, 'project')
+    const statusPath = join(dir, 'status')
+    const lint = `/bin/sh -c 'echo running; exec /bin/sleep 60'`
+    const prepare = `/bin/sh -c 'echo prepared >> prepared.txt'`
+    const config = `    cwd: .
+  prepare:
+    cwd: .
+    cmd: ${JSON.stringify(prepare)}
+execution:
+  max_parallel_worktrees: 2
+`
+    const header = '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test'
+    const primary = `${header}
+outputs:
+  prepared: {paths: [prepared.txt]}
+tasks:
+  - prepare: {type: tool, tool: prepare, write: [prepared]}
+  - hold: {type: tool, tool: lint}
+---
+`
+    const independent = `${header}
+tasks:
+  - hold: {type: tool, tool: lint}
+---
+`
     const script = `
-    import {setup,until} from ${JSON.stringify(fixture)}
-    const t=await setup("/bin/sh -c 'if test -e marker; then echo second; sleep 60; else touch marker; echo first; fi'",'    cwd: .\\n', ['---','schema_version: 1','version: "1.0.0"','description: Test','tasks:',
-      '  - first:', '      type: tool','      tool: lint',
-      '  - second:', '      type: tool','      tool: lint','---',''].join('\\n'))
-    await t.trust()
-    const id=await t.start()
-    await until(()=>t.state.tools.calls().length===2 && !!t.state.tools.live()[0]?.lastLogAt)
-    await Bun.write(process.env.TMPDIR+'/project',JSON.stringify({root:t.root,id,call:t.state.tools.live()[0].id}))
+    import { renameSync, writeFileSync } from 'node:fs'
+    import { setup, until } from ${JSON.stringify(fixture)}
+    function publish(path, json) {
+      writeFileSync(path + '.pending', json)
+      renameSync(path + '.pending', path)
+    }
+    const statusPath = ${JSON.stringify(statusPath)}
+    let lastStatus
+    function report(status) {
+      const json = JSON.stringify(status)
+      if (json !== lastStatus) {
+        publish(statusPath, json)
+        lastStatus = json
+      }
+    }
+    report({ phase: 'setup' })
+    const t = await setup(${JSON.stringify(lint)}, ${JSON.stringify(config)},
+      ${JSON.stringify(primary)}, ${JSON.stringify(independent)})
+    for (const tool of ['lint', 'prepare']) {
+      const source = 'tool:' + tool
+      const check = (await t.c.tools.check()).find((c) => c.tool === tool)
+      report({ phase: 'trust', tool, status: check?.status ?? 'missing' })
+      if (check?.status !== 'untrusted' || check.source !== source) process.exit(1)
+      const denied = await t.observer.workspace
+        .trustExternalSource(source, check.revision)
+        .then(() => false, (error) => error?.code === 'PERMISSION_DENIED')
+      report({ phase: 'observer-refusal', tool, denied })
+      if (!denied) process.exit(1)
+      await t.c.workspace.trustExternalSource(source, check.revision)
+    }
+    report({ phase: 'start' })
+    const id = await t.start()
+    const { tools, executions } = t.state
+    await until(() => {
+      const live = tools.live()
+      const { state } = executions.get(id)
+      report({
+        phase: 'readiness',
+        execution: state.execution.status,
+        steps: Object.values(state.steps).map((step) => step.status),
+        calls: tools.calls().slice(0, 5).map((call) => ({
+          tool: call.tool, status: call.status, logged: !!call.lastLogAt,
+        })),
+      })
+      return live.length === 2
+        && new Set(live.map((c) => c.stepId)).size === 2
+        && live.every((c) => c.status === 'running' && c.lastLogAt)
+    })
+    const live = tools.live()
+    const prepared = tools.calls().find((c) => c.tool === 'prepare')
+    if (prepared?.status !== 'completed') throw Error('No completed preparation.')
+    const completed = tools.invocation(prepared.taskInvocationId)
+    if (completed.status !== 'completed') throw Error('Preparation not checkpointed.')
+    const record = executions.get(id)
+    const runs = record.runs.map(({ id, stepId, workId, revision, worktree }) => ({
+      id, stepId, workId, revision, worktree,
+      head: t.git('-C', worktree, 'rev-parse', 'HEAD').toString().trim(),
+    }))
+    const marker = ${JSON.stringify(marker)}
+    publish(marker, JSON.stringify({
+      root: t.root, id, revision: record.target.commit, runs, live, prepared, completed,
+    }))
     await Bun.sleep(60000)
   `
     const child = Bun.spawn([process.execPath, '-e', script], {
       env: { ...process.env, TMPDIR: dir },
-      stderr: 'inherit',
+      stderr: 'ignore',
       stdout: 'ignore',
     })
     const old = process.env.Q3STUDIO_HOME
     try {
-      const marker = join(dir, 'project')
-      await until(() => existsSync(marker) || child.exitCode !== null)
-      const { root, id, call } = JSON.parse(readFileSync(marker, 'utf8'))
+      await until(() => existsSync(marker) || child.exitCode !== null).catch(
+        () => false,
+      )
+      if (!existsSync(marker))
+        throw Error(
+          `Child did not publish crash readiness: ${
+            existsSync(statusPath)
+              ? readFileSync(statusPath, 'utf8')
+              : 'no status reported'
+          }`,
+        )
+      const { root, id, revision, runs, live, prepared, completed } =
+        JSON.parse(readFileSync(marker, 'utf8')) as {
+          root: string
+          id: string
+          revision: string
+          runs: (Pick<
+            StepRun,
+            'id' | 'stepId' | 'workId' | 'revision' | 'worktree'
+          > & {
+            head: string
+          })[]
+          live: ToolCallDetails[]
+          prepared: ToolCallDetails
+          completed: TaskInvocation
+        }
       child.kill('SIGKILL')
       await child.exited
+      const signal = child.signalCode
+      if (signal === null) throw Error('Crash fixture exited without a signal.')
+      expect(['SIGKILL', constants.signals.SIGKILL]).toContain(signal)
       process.env.Q3STUDIO_HOME = join(root, 'user')
       const project = await discoverProject(root)
       const state = ProjectState.open(root)
       const socket = join(dir, 'reopen.sock')
       const server = serveProject(socket, project, state, () => {}, 15000)
+      function confirmIdentities() {
+        const record = state.executions.get(id)
+        expect(record.target.commit).toBe(revision)
+        expect(record.runs).toHaveLength(2)
+        for (const { head, ...run } of runs) {
+          expect(head).toBe(revision)
+          expect(run.revision).toBe(revision)
+          expect(state.executions.run(run.id)).toMatchObject(run)
+          expect(record.state.steps[run.stepId]?.currentRunId).toBe(run.id)
+          expect(existsSync(join(run.worktree, '.git'))).toBe(true)
+        }
+      }
+      function confirmPreparation() {
+        expect(state.tools.invocation(completed.id)).toEqual(completed)
+        expect(completed.toolCallIds).toEqual([prepared.id])
+        expect(state.tools.call(prepared.id)).toEqual(prepared)
+        expect(prepared.exitCode).toBe(0)
+        expect(
+          readFileSync(join(prepared.worktree, 'prepared.txt'), 'utf8'),
+        ).toBe('prepared\n')
+      }
       try {
         const c = await connectProject(socket)
         try {
           await c.getSnapshot()
+          expect(runs.map((r) => r.stepId).sort()).toEqual([
+            'chip.chip',
+            'verify.verify',
+          ])
+          for (const key of ['id', 'workId', 'worktree'] as const)
+            expect(new Set(runs.map((r) => r[key])).size).toBe(2)
+          confirmIdentities()
+          confirmPreparation()
           expect(state.executions.get(id).state.execution.status).toBe('paused')
-          expect(state.tools.call(call).status).toBe('interrupted')
+          expect(live).toHaveLength(2)
+          for (const original of live) {
+            expect(state.tools.call(original.id).status).toBe('interrupted')
+            const run = runs.find((r) => r.stepId === original.stepId)
+            if (!run) throw Error('Missing step run for the interrupted call.')
+            expect(original.worktree).toBe(run.worktree)
+            expect(
+              state.tools.invocation(original.taskInvocationId),
+            ).toMatchObject({
+              stepRunId: run.id,
+              status: 'paused',
+              toolCallIds: [original.id],
+            })
+            const directory = join(
+              root,
+              '.q3studio',
+              'state',
+              'executions',
+              id,
+              'tools',
+              original.id,
+            )
+            // Verify the server already obtained proof, without requesting a stop.
+            expect(existsSync(join(directory, 'stopped.json'))).toBe(true)
+            expect(
+              await ensureStopped({
+                directory,
+                executionId: id,
+                callId: original.id,
+                worktree: run.worktree,
+              }),
+            ).toBe(true)
+          }
           const observer = await connectProject(socket)
           try {
             await observer.getSnapshot()
-            expect(state.tools.calls()).toHaveLength(2)
+            expect(
+              state.tools
+                .calls()
+                .map((c) => c.id)
+                .sort(),
+            ).toEqual([prepared.id, ...live.map((c) => c.id)].sort())
             expect(state.executions.get(id).state.execution.status).toBe(
               'paused',
             )
@@ -233,11 +406,35 @@ linux(
           await expect(c.execution.resume(id)).rejects.toMatchObject({
             code: 'CONFLICT',
           })
-          await until(() => state.tools.calls().length === 3)
-          expect(state.tools.live()[0]?.retryOf).toBe(call)
+          await until(() =>
+            live.every((original) =>
+              state.tools
+                .live()
+                .some((c) => c.retryOf === original.id && c.lastLogAt),
+            ),
+          )
+          const calls = state.tools.calls()
+          expect(calls).toHaveLength(5)
+          for (const original of live) {
+            const replacements = calls.filter((c) => c.retryOf === original.id)
+            expect(replacements).toHaveLength(1)
+            const [replacement] = replacements
+            if (!replacement) throw Error('Missing replacement call.')
+            expect(replacement).toMatchObject({
+              executionId: id,
+              stepId: original.stepId,
+              taskInvocationId: original.taskInvocationId,
+              worktree: original.worktree,
+            })
+            expect(
+              state.tools.invocation(original.taskInvocationId).toolCallIds,
+            ).toEqual([original.id, replacement.id])
+          }
+          confirmIdentities()
+          confirmPreparation()
           expect(
-            state.tools.calls().filter((c) => c.status === 'completed'),
-          ).toHaveLength(1)
+            calls.filter((c) => c.status === 'completed').map((c) => c.id),
+          ).toEqual([prepared.id])
         } finally {
           await c.close()
         }
