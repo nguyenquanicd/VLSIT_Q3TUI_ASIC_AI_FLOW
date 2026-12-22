@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from q3tui.pipeline.engine import Engine, EngineError
-from q3tui.steps.spec import document
+from q3tui.steps.spec import document, files
 from q3tui.steps.spec.document import FieldValue
 from q3tui.steps.spec.template import (
     SpecTemplate,
@@ -163,11 +163,11 @@ class Ops:
     # -- spec content -----------------------------------------------------------------------
 
     def write_section(self, ref: str, content: str, fields: dict[str, str] | None = None, title: str | None = None) -> str:
-        """Write one section of spec.md directly (create it if missing). Counts as an edit of the spec."""
-        spec = self.project.spec_dir / "spec.md"
-        if not spec.is_file():
-            raise EngineError("spec/spec.md does not exist yet; run the spec step first (or write an intent)")
+        """Write one section of the spec directly (create it if missing). Counts as an edit of the spec."""
         t = self.template()
+        text = files.read(self.project.spec_dir, t)
+        if text is None:
+            raise EngineError("the spec does not exist yet; run the spec step first (or write an intent)")
         try:
             ts = self._find(t, ref)
             sid, sec_title = ts.id, title or ts.title
@@ -178,19 +178,22 @@ class Ops:
         extra = [k for k in given if k not in names]
         field_values = [FieldValue(name=n, value=given[n]) for n in names if n in given] + [FieldValue(name=k, value=given[k]) for k in extra]
         body = document.section_body(field_values, content)
-        self.project.backup([spec])
-        spec.write_text(document.upsert_section(spec.read_text(), sid, sec_title, body, [s.id for s in t.sections]))
+        self._write_spec(t, document.upsert_section(text, sid, sec_title, body, [s.id for s in t.sections]))
         from q3tui.steps.spec.sections import current_sections
 
         assert sid in current_sections(self.engine)
-        return self._log("spec", f"wrote section '{sec_title}' in spec/spec.md (the steps after it are now out of date)")
+        return self._log("spec", f"wrote section '{sec_title}' in the spec (the steps after it are now out of date)")
+
+    def _write_spec(self, t, text: str) -> None:
+        self.project.backup(files.paths(self.project.spec_dir, t))
+        files.write(self.project.spec_dir, t, text)
 
     def set_section_body(self, ref: str, body: str, title: str | None = None) -> str:
-        """Replace one section's Markdown body (fields table included) in spec.md as the user typed it."""
-        spec = self.project.spec_dir / "spec.md"
-        if not spec.is_file():
-            raise EngineError("spec/spec.md does not exist yet")
+        """Replace one section's Markdown body (fields table included) in the spec as the user typed it."""
         t = self.template()
+        text = files.read(self.project.spec_dir, t)
+        if text is None:
+            raise EngineError("the spec does not exist yet")
         from q3tui.steps.spec.sections import current_sections
 
         written = current_sections(self.engine)
@@ -201,8 +204,7 @@ class Ops:
             except EngineError:
                 sid = self.section_id(title or ref)
         sec_title = title or written.get(sid, (None,))[0] or (t.by_id()[sid].title if sid in t.by_id() else ref)
-        self.project.backup([spec])
-        spec.write_text(document.upsert_section(spec.read_text(), sid, sec_title, body, [s.id for s in t.sections]))
+        self._write_spec(t, document.upsert_section(text, sid, sec_title, body, [s.id for s in t.sections]))
         return self._log("spec", f"edited section '{sec_title}' (the steps after it are now out of date)")
 
     def mark_reviewed(self, ref: str | None = None, reviewed: bool = True) -> str:
@@ -215,7 +217,7 @@ class Ops:
             written = current_sections(self.engine)
             sid = ref if ref in written else next((k for k, (title, _) in written.items() if title.lower() == ref.lower()), None)
             if sid is None:
-                raise EngineError(f"section '{ref}' is not in spec/spec.md")
+                raise EngineError(f"section '{ref}' is not in the spec")
         mark_reviewed(self.engine, sid, reviewed)
         what = f"section '{ref}'" if ref else "all sections"
         return self._log("spec", f"marked {what} {'reviewed' if reviewed else 'not reviewed'}")

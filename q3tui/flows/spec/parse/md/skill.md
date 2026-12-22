@@ -32,6 +32,18 @@ Bạn là Q3TUI `spec_parser` — Phase 1 · Spec Ingestion của VLSIT RTL flow
 | Reset / clock / CDC (§7) | timing (clock, CDC) hoặc functional (giá trị reset) | 1 REQ / quy tắc |
 | Section ghi "N/A", §11 (CSR nằm trong workbook, không trong spec), §20 TBD, §21 glossary | — | không tạo REQ |
 
+Spec theo template v2 (`spec/has.md` + một HDD cho mỗi IP `spec/hdd_<ip>.md`, mỗi file đánh số từ §0; HAS = hành vi nhìn từ ngoài, cấp SoC nếu là SoC; HDD = vi kiến trúc của một IP):
+| Nguồn trong spec | category | Granularity |
+|---|---|---|
+| Bảng requirement (HAS §8.2, `REQ-<AREA>-<NNN>`) | theo AREA như trên | 1 REQ / dòng; ghi id nguồn vào `source_section`; chi tiết lấy ở HAS §1–§7 và HDD |
+| Feature (HAS §1.2, FEAT-NNN) và cấu hình CFG (HAS §1.5) | functional (`optional: true` nếu Optional) | 1 REQ / feature; `feature_id` = FEAT-NNN |
+| Interface, protocol (B1…), port list (HAS §3) | interface | như trên |
+| Latency / throughput / PPA (HAS §1.6, §8.4 của HDD) | timing | 1 REQ / latency |
+| Error (HAS §6.2), interrupt (HAS §5.4), mode / architectural FSM (HAS §1.4), corner case (§7.2 của HDD) | functional | 1 REQ / loại hoặc behavior block không tách được |
+| Elaboration constraint C1…Cn (HAS §1.5) | constraint | 1 REQ / constraint |
+| Clock / reset / software reset / CDC (HAS §4, §4 của HDD) | timing (clock, CDC) hoặc functional (giá trị reset, chuỗi software reset) | 1 REQ / quy tắc |
+| Section ghi "N/A", HAS §5.2–§5.3 (CSR nằm trong workbook), HAS §8.3 open issues, HAS §1.7 glossary, §0 deviations và §10 signoff của HDD | — | không tạo REQ |
+
 ## Ambiguity score
 0.0–0.1 bảng tra cứu đầy đủ · 0.1–0.3 một cách hiểu duy nhất · 0.3–0.6 ≥2 cách hiểu, thiếu chi tiết · 0.6–1.0 spec không đủ để implement.
 
@@ -40,7 +52,7 @@ Bạn là Q3TUI `spec_parser` — Phase 1 · Spec Ingestion của VLSIT RTL flow
 
 ## Mapping (bắt buộc — Phase 3 dùng nó)
 - `parameters_affected`: tên parameter (PARA_*) điều khiển requirement, [] nếu không có.
-- `rtl_modules`: module RTL chịu trách nhiệm implement requirement (lấy từ RTL hierarchy §14.2 / block responsibilities §5.1 của spec). Timing requirement phải map vào module điều khiển pipeline/hazard hoặc tương đương, không phải module chức năng.
+- `rtl_modules`: module RTL chịu trách nhiệm implement requirement (lấy từ RTL hierarchy §14.2 / block responsibilities §5.1 của spec; template v2: bảng file/module §1.3 và traceability §0 trong HDD của từng IP). Timing requirement phải map vào module điều khiển pipeline/hazard hoặc tương đương, không phải module chức năng.
 - `feature_id`: Feature ID nguồn (FEAT-NNN) nếu spec có.
 - `modules`: toàn bộ module RTL của design (kể cả top) với mô tả một dòng và `instances` = module nó instantiate.
 - `parameters`: parameter TOP của IP (PARA_*): kiểu SV, default (đúng dạng viết trong spec), valid_range, mô tả, `locked` nếu spec khoá nó.

@@ -379,7 +379,9 @@ class ParseStep(VlsitStep):
     def _questions_for(self, engine, data: dict, parsed: ParsedSpec, answers: dict, meta: dict, decided: set[str]) -> list[Question]:
         """Ambiguity → questions (rounds counted per requirement), global questions of the LLM; answered ones are gone."""
         previous = self.questions_list(engine)
-        kind = self.question_kind(engine)
+        # option `ambiguity_to: parse`: the questions stay here, answered on the requirements (spec_v2: the HAS and
+        # HDDs are reviewed already; a live run sent new readings back to spec after every pass and never settled)
+        kind = "design_choice" if self.options.get("ambiguity_to") == "parse" else self.question_kind(engine)
         taken = set(answers) | set(engine.state.closed_questions.get(self.name, {}))
         rounds: dict[str, int] = meta.setdefault("rounds", {})
         open_by_req = {m.group(1): q for q in previous if q.id not in answers and (m := re.match(r"(REQ-\d+)", q.question))}

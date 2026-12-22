@@ -496,3 +496,26 @@ def test_the_generator_is_found_through_the_csr_gen_role_env(tmp_path, monkeypat
     assert csr.find_tool(tmp_path) is None
     assert csr.find_tool(tmp_path, None, str(tool)) == tool
     assert csr.find_tool(tmp_path, str(tmp_path / "nope"), str(tool)) == tool  # (an option that points nowhere is skipped)
+
+
+def test_the_spec_flow_s_register_maps_are_generated_one_block_each_without_the_llm(csr_proj):
+    """spec_v2 wrote spec/csr/<ip>.json: the rtl csr step drafts nothing and makes one register block per map."""
+    from q3tui.core.ops import Ops
+
+    root, eng, fake = csr_proj
+    (root / "spec" / "csr").mkdir()
+    for ip in ("m_npu", "m_uart"):
+        (root / "spec" / "csr" / f"{ip}.json").write_text(_map(module_name=f"{ip}_csr", parent=ip).model_dump_json())
+    (root / "spec" / "csr" / "m_plic.json").write_text(json.dumps({"has_registers": False, "module_name": "m_plic_csr"}))
+    run_csr(eng)
+    assert fake.names() == []
+    for ip in ("m_npu", "m_uart"):
+        text = (root / "src" / "rtl" / f"{ip}_csr.sv").read_text()
+        assert f"from spec/csr/{ip}.json" in text and (root / "src" / "rtl" / "csr" / f"{ip}_csr.xlsx").is_file()
+    assert not (root / "src" / "rtl" / "m_plic_csr.sv").exists()
+    prov = csr.read_provided(root / "src" / "rtl")
+    assert prov["m_npu_csr"]["parent"] == "m_npu" and prov["m_uart_csr"]["parent"] == "m_uart"
+    rep = json.loads((root / "src" / "rtl" / "csr" / "csr_report.json").read_text())
+    assert [m["module"] for m in rep["modules"]] == ["m_npu_csr", "m_uart_csr"]
+    shown = Ops(eng).run_action("csr_show")
+    assert "m_npu_csr (parent m_npu)" in shown and "m_uart_csr (parent m_uart)" in shown and "i_stat_busy" in shown

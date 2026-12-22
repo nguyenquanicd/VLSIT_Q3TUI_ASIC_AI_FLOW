@@ -11,5 +11,6 @@ steps:
 - spec
 - parse
 - config
+- pdf
 ---
-From an idea (or your own spec) to the requirements (`REQ-NNN`, `schemas/structured_spec.json`) and the locked configuration (`schemas/final_config.json`). Human gate: 1 (parse). Gate 2 (config) signs itself when its checks pass. The RTL, testbench and verification flows start from these artifacts; the `rtl` flow reuses these three steps.
+From an idea (or your own spec) to the requirements (`REQ-NNN`, `schemas/structured_spec.json`) and the locked configuration (`schemas/final_config.json`). Human gate: 1 (parse). Gate 2 (config) signs itself when its checks pass. Last, `pdf` writes the spec as PDF to `docs/` (code only; needs Node.js). The RTL, testbench and verification flows start from these artifacts; the `rtl` flow reuses these three steps.

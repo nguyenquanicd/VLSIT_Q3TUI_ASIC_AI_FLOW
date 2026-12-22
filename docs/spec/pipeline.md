@@ -33,8 +33,8 @@ How every step follows it:
    spec file changed outside its sections). It sets `ctx.unchanged`, reports
    *unchanged*, and **your approval is kept**.
 4. **Otherwise a patch.** The LLM gets the current artifact plus exactly what changed,
-   and returns only the parts that change (`spec_update`: sections; rtl: the affected
-   modules). Code applies it.
+   and returns only the parts that change (`spec_update` / `hdd_update`: exact edits inside
+   sections, `old_text` → `new_text`; rtl: the affected modules). Code applies it.
 5. **Decisions stay decisions.** Answers and accepted defaults of earlier steps are
    passed down as *settled decisions* (`engine.settled_questions`); later steps never ask
    them again (repeats are dropped by code, `drop_settled`). Only to steps allowed to see
@@ -94,7 +94,7 @@ Runs only when there is no spec document.
 |---|---|
 | Input | `spec/intent.md` (free text, or the skeleton from `q3tui init`) or `q3tui run --intent "..."`; the **spec template** |
 | Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off; file tools only when `spec/` has reference documents) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
-| Output | `spec/spec.md` (the specification), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
+| Output | `spec/spec.md` (the specification; `spec/has.md` with the v2 template, then one `spec/hdd_<ip>.md` per IP from step `hdd`), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
 | Gate | **spec review**: the user edits `spec.md` or answers the questions, then approves |
 
 **Spec template** defines the document: an ordered list of sections, each with an `id`,
@@ -108,11 +108,31 @@ Specification — purpose and scope, references, requirements, features and conf
 architecture, interfaces and ports, clock/reset/power, parameters, data representation,
 functional behavior, registers (a pointer to the CSR workbook), errors, PPA, RTL contract,
 verification, DFT, physical design, security/safety, traceability, assumptions, glossary;
-a section that does not apply is written "N/A — reason") or the built-in default (Overview, Features, Parameters, Clocks and
+a section that does not apply is written "N/A — reason"; or `template: v2`, below) or the built-in default (Overview, Features, Parameters, Clocks and
 Resets, Interfaces, Functional Behaviour, Registers, Corner Cases, Performance,
 Implementation Constraints, Verification Notes, …). Users add, remove, reorder and toggle
 sections by editing the template, from the TUI's Sections view or with `q3tui init
 --template`. The template is an input of the step, so changing it makes the spec stale.
+
+**A spec in several documents.** A template may list `documents` (`id`, `file` in `spec/`, `title`, `number_from`)
+and give a section a `document` (a section without one is in the document of the section before it; sections are
+listed document by document; one document is numbered from its `number_from` and named by its `file`). The built-in
+`v2` template (`flows/spec/spec/v2_template.yaml`, from hw_spec_template_v2; the flow `spec_v2`, or
+`options: {template: v2}` in a flow of yours) writes the HAS (Hardware Architecture Specification, §0 Document
+Control … §8 Integration, verification intent with the requirement table REQ-<AREA>-<NNN>, open issues; at SoC level
+for a SoC; the IP-to-IP connections §3.5, the integration conventions §2.5, the address map and the register needs §5)
+to `spec/has.md`, numbered from 0, with the VLSIT naming and RTL rules. Its field "IPs with their own HDD" (§2) names
+every module instantiated in the top module: the `spec_v2` flow's next step `hdd` (kind `spec_hdd`) writes one HDD (Hardware Detailed Design, §0 Traceability and HAS deviations … §4 software reset and
+CDC/RDC … §10 Signoff checklist; `v2_hdd_template.yaml`, `spec/hdd_template.yaml` overrides it) per IP to
+`spec/hdd_<ip>.md` — one LLM task per IP (option `parallel`), the HAS as its parent; afterwards each IP's HDD is
+patched only for the HAS sections that changed, its answers and its change requests (`[hdd:<ip>] …`), and an IP the
+HAS drops loses its HDD (`flows/spec_v2/hdd/step.py`; gate auto; without the field: nothing to do); each new or
+changed HDD is checked by code and by a fresh reviewer and fixed in one patch. Then `csr` drafts one register map per
+IP (`spec/csr/<ip>.json`) and `soc_review` checks that the set agrees, handing blocker / major findings back to their
+owner (docs/spec/spec-flow.md). With several documents the writer still replies with one;
+everything that reads or edits the spec's sections (the step's updates, `Ops.write_section`, the TUI) works on the files
+joined into one text (`steps/spec/files.py`: `read` joins them, `write` puts each section back into its file). Later
+steps read both files like any spec document.
 
 The writer returns structured sections, not free Markdown. Deterministic checks enforce
 the template: every required section is present and non-empty, and every required field
@@ -137,6 +157,12 @@ exactly which sections changed. The full draft + self-review (`spec_write` +
 `spec_review`, no cap on the number of questions) runs only for the first draft or with
 `--regenerate spec`. An intent change is an update too: the old and new intent go to
 `spec_update`, which revises only the sections the change affects.
+
+A step whose flow options set `decisions_later: true` (spec_v2: `hdd`, `csr`) does not send its decisions for earlier
+steps back at once: they wait for the next step without the option (spec_v2: `soc_review`), so the earlier step is
+updated once with all of them. The restarts of one run are bounded by the number of steps (what is still going
+upstream after that is left for the next run). spec_v2's `parse` has `ambiguity_to: parse`: an ambiguous requirement
+is a question answered on the requirements, not sent back to `spec` (the HAS and HDDs are reviewed already).
 
 The agent describes observable behaviour and does **not** decide microarchitecture here.
 

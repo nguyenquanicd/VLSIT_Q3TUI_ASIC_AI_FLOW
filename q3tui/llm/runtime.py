@@ -350,7 +350,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
 
 
 async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, emit: StepEmitter
-                      ) -> tuple[ResultMessage | None, list[str], str | None]:
+                      ) -> tuple[ResultMessage | None, list[str], str | None, str | None]:
     """One query, streamed as events. Like Claude Code: the model decides how long it thinks and the effort stays what
     was configured — no thinking limit, no watchdog, no lowered effort (only llm.timeout_s bounds a stage)."""
     from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock, UserMessage
@@ -359,6 +359,8 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
     texts: list[str] = []
     last_progress = 0.0
     last_uuid: str | None = None
+    cut = False  # the answer hit the output token limit and went on in a new response
+    answer: list[str] = []  # the text since the last tool call: the answer, when it was cut
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
             emit("log", message=f"{stage.name}: the session's context was compacted")
@@ -373,17 +375,20 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
         emit("sdk", stage=stage.name, message=_jsonable(message))
         if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
             emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
+            cut = True
         if isinstance(message, AssistantMessage):
             last_uuid = getattr(message, "uuid", None) or last_uuid
             for block in message.content:
                 if isinstance(block, TextBlock) and block.text.strip():
                     texts.append(block.text)
+                    answer.append(block.text)
                     emit("llm_text", stage=stage.name, text=block.text.strip())
                 elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
+                    answer.clear()
                     emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
         elif isinstance(message, ResultMessage):
             result = message
-    return result, texts, last_uuid
+    return result, texts, last_uuid, ("".join(answer) if cut and answer else None)
 
 
 # A resumed (or forked) session reports the session's running totals, not this query's: every result is recorded
@@ -511,7 +516,7 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
     with anyio.fail_after(stage.timeout_s or cfg.llm.timeout_s):
         for attempt in range(OUTPUT_RETRIES + 1):
             try:
-                result, texts, last_uuid = await _query_once(prompt, options, stage, emit)
+                result, texts, last_uuid, whole = await _query_once(prompt, options, stage, emit)
             except ClaudeSDKError as exc:  # e.g. max turns reached, CLI process failure
                 raise StageError(f"{stage.name}: {str(exc).splitlines()[0]}", total_cost) from exc
             if result is None:
@@ -536,7 +541,8 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
             if result.is_error:
                 raise StageError(f"{stage.name}: {result.subtype} — {result.result or result.errors}", total_cost)
             if stage.output_model is None or stage.submit_tool:  # (text_json: validated below from the text)
-                return StageResult(result.result or "\n".join(texts), None, total_cost, turns, result.session_id, options.effort,
+                # an answer cut by the output token limit: result.result is only its last part (an HDD lost its title)
+                return StageResult(whole or result.result or "\n".join(texts), None, total_cost, turns, result.session_id, options.effort,
                                    context, last_uuid)
             output, error = _validate(stage, result, texts)
             if output is not None:

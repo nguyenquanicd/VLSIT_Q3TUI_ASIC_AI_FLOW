@@ -7,7 +7,10 @@ filler for uncovered bits, the Excel workbook in the layout the tool reads, runn
 (`<rtl>/<module>.sv`, the CDC synchronizer when asynchronous) and declaring those files as *provided* (`src/rtl/csr/provided.json`): the `rtl` step
 instantiates them, never writes or rule-checks them, but fixes their lint findings in place; a file changed so is kept while the tool makes the same
 module (`step_meta.csr.generated`), and the changes are a patch (`src/rtl/csr/patches/<module>.patch`, why: `.md`; flows/rtl/lib/patches.py) applied
-again by code when the tool makes the module again; `format` and `style_lint` leave them alone."""
+again by code when the tool makes the module again; `format` and `style_lint` leave them alone.
+
+When the spec flow made the register maps (spec_v2: `spec/csr/<ip>.json`, one per IP, the single source of truth),
+this step drafts nothing: it generates one register block per map that has registers, each instantiated by its IP."""
 
 from __future__ import annotations
 
@@ -53,11 +56,27 @@ class Step(RtlFlowStep):
         rtl = self.rtl_dir(engine)
         return [rtl / f"{n}.sv" for n in csr.read_provided(rtl) if (rtl / f"{n}.sv").is_file()]
 
+    def _spec_map_files(self, engine) -> list[Path]:
+        d = engine.project.spec_dir / "csr"
+        return sorted(d.glob("*.json")) if d.is_dir() else []
+
+    def _spec_maps(self, engine) -> list[tuple[Path, CsrMap]]:
+        """The register maps the spec flow made (spec/csr/<ip>.json) that have registers."""
+        out = []
+        for f in self._spec_map_files(engine):
+            try:
+                m = CsrMap.model_validate(read_json(f, {}))
+            except Exception as exc:  # noqa: BLE001
+                raise StepFailed(f"{engine.project.rel(f)} is not a register map ({str(exc).splitlines()[0]})") from exc
+            if m.has_registers and m.registers:
+                out.append((f, m))
+        return out
+
     def inputs(self, engine) -> list[Path]:
         p = engine.project
         f = self._files(engine)["map"]
         return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), *([f] if f.is_file() else []),
-                self._q_paths(engine)[1]]
+                *self._spec_map_files(engine), self._q_paths(engine)[1]]
 
     def outputs(self, engine) -> list[Path]:
         return [*self._generated(engine), *[f for k, f in self._files(engine).items() if f.is_file()]]
@@ -74,6 +93,9 @@ class Step(RtlFlowStep):
         return csr.find_tool(engine.project.root, self.options.get("tool_dir"), (role.env or {}).get("CSR_GEN_HOME") if role else None)
 
     def _wants_tool(self, engine) -> bool:
+        if self._spec_map_files(engine):
+            return self.mode() == "on" or any(read_json(f, {}).get("has_registers", True) and read_json(f, {}).get("registers")
+                                              for f in self._spec_map_files(engine))
         m = read_json(self._files(engine)["map"], None)
         return self.mode() == "on" or bool(m and m.get("has_registers", True) and m.get("registers"))
 
@@ -157,6 +179,17 @@ class Step(RtlFlowStep):
         if self.mode() == "off":
             self._none(ctx, "mode: off")
             return
+        if self._spec_map_files(engine):  # the spec flow made the maps: generate from them, draft nothing
+            maps = self._spec_maps(engine)
+            if not maps:
+                self._none(ctx, "the spec's register maps have no register")
+                return
+            for path, m in maps:
+                csr.complete(m)
+                if problems := csr.validate(m):
+                    raise StepFailed(f"{project.rel(path)}: " + "; ".join(problems[:8]) + " (fix the map, or the spec flow's csr step)")
+            await self._generate(ctx, [m for _, m in maps], snap)
+            return
         if self.mode() == "auto" and current is None and not csr.mentions_registers(text):
             write_json(f["map"], CsrMap(has_registers=False, summary="the spec names no register").model_dump(exclude={"questions"}))
             self._none(ctx, "the spec names no register")
@@ -179,7 +212,7 @@ class Step(RtlFlowStep):
         problems = csr.validate(current)
         if problems:  # (your edit of the map, or an old one): the tool would produce broken RTL silently
             raise StepFailed(f"{project.rel(f['map'])}: " + "; ".join(problems[:8]))
-        await self._generate(ctx, current, snap)
+        await self._generate(ctx, [current], snap)
 
     def _none(self, ctx: StepContext, why: str) -> None:
         """No registers: nothing provided (a module the tool made before goes, backed up)."""
@@ -194,31 +227,40 @@ class Step(RtlFlowStep):
             f["provided"].unlink()
         ctx.emit("log", message=f"csr: nothing to generate ({why})")
 
-    async def _generate(self, ctx: StepContext, m: CsrMap, snap: dict) -> None:
+    async def _generate(self, ctx: StepContext, maps: list[CsrMap], snap: dict) -> None:
+        """Run the tool once per map (one map: the design's own src/rtl/csr/csr_map.json; several: the spec flow's, one per
+        IP) and install what it made."""
         engine, project = ctx.engine, ctx.project
         f, rtl = self._files(engine), self.rtl_dir(engine)
+        self._spec_dir_maps = engine.project.spec_dir / "csr"
         tool = self.tool(engine)
         if tool is None:
             raise StepFailed(self.missing_input(engine) or "the APB-CSR-Generator is not installed")
-        ts, work = self.tools(engine), self.workdir(engine) / "gen"
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True)
-        wb = csr.write_workbook(m, work / "csr.xlsx")
-        res = await anyio.to_thread.run_sync(lambda: csr.run_tool(ts, tool, wb, work))
-        sv = work / "RTL" / f"{m.module_name}.sv"
-        if not res.ok or not sv.is_file():
-            tail = Path(res.log_path).read_text(errors="replace")[-1200:] if res.log_path else res.summary
-            raise StepFailed(f"the APB-CSR-Generator did not produce {m.module_name}.sv (see {project.rel(Path(res.log_path)) if res.log_path else 'its log'}):\n{tail}")
-        top = m.parent or snap["top"] or ""
-        sync = csr.sync_model(work / "RTL") if m.asynchronous else None  # (its name depends on the tool's version)
-        if m.asynchronous and sync is None:
-            raise StepFailed(f"the APB-CSR-Generator made no synchronizer model for the asynchronous {m.module_name} (no {project.rel(work / 'RTL' / 'models')}/"
-                             + " or ".join(f"{s}.sv" for s in csr.SYNC_MODELS) + ")")
-        files: dict[str, str] = {m.module_name: self._with_header(sv.read_text(), m)}
-        provided = {m.module_name: {"kind": "csr", "parent": top, "req_ids": m.req_ids, "instances": [sync] if sync else []}}
-        if sync:
-            files[sync] = (work / "RTL" / "models" / f"{sync}.sv").read_text()
-            provided[sync] = {"kind": "model", "parent": m.module_name, "req_ids": [], "instances": []}
+        ts, base = self.tools(engine), self.workdir(engine) / "gen"
+        shutil.rmtree(base, ignore_errors=True)
+        files: dict[str, str] = {}
+        provided: dict[str, dict] = {}
+        made_by: list[tuple[CsrMap, Path, str]] = []  # (map, workbook, top)
+        for m in maps:
+            work = base if len(maps) == 1 else base / m.module_name
+            work.mkdir(parents=True)
+            wb = csr.write_workbook(m, work / "csr.xlsx")
+            res = await anyio.to_thread.run_sync(lambda: csr.run_tool(ts, tool, wb, work))
+            sv = work / "RTL" / f"{m.module_name}.sv"
+            if not res.ok or not sv.is_file():
+                tail = Path(res.log_path).read_text(errors="replace")[-1200:] if res.log_path else res.summary
+                raise StepFailed(f"the APB-CSR-Generator did not produce {m.module_name}.sv (see {project.rel(Path(res.log_path)) if res.log_path else 'its log'}):\n{tail}")
+            top = m.parent or snap["top"] or ""
+            sync = csr.sync_model(work / "RTL") if m.asynchronous else None  # (its name depends on the tool's version)
+            if m.asynchronous and sync is None:
+                raise StepFailed(f"the APB-CSR-Generator made no synchronizer model for the asynchronous {m.module_name} (no {project.rel(work / 'RTL' / 'models')}/"
+                                 + " or ".join(f"{s}.sv" for s in csr.SYNC_MODELS) + ")")
+            files[m.module_name] = self._with_header(sv.read_text(), m)
+            provided[m.module_name] = {"kind": "csr", "parent": top, "req_ids": m.req_ids, "instances": [sync] if sync else []}
+            if sync:
+                files[sync] = (work / "RTL" / "models" / f"{sync}.sv").read_text()
+                provided[sync] = {"kind": "model", "parent": m.module_name, "req_ids": [], "instances": []}
+            made_by.append((m, wb, top))
         rtl.mkdir(parents=True, exist_ok=True)
         written, dropped, refixed, reapplied = [], [], [], []
         # what the tool made last time, per module: the file may have been changed since (the rtl step's lint fixes and change requests, edits by
@@ -263,14 +305,17 @@ class Step(RtlFlowStep):
                 x.unlink()
                 dropped.append(x.name)
         write_json(f["provided"], provided)
-        shutil.copy2(wb, f["workbook"])
-        if (work / "Debug" / "debug.json").is_file():
-            shutil.copy2(work / "Debug" / "debug.json", f["debug"])
-        write_json(f["report"], {"module": m.module_name, "parent": top, "asynchronous": m.asynchronous, "registers": [r.name for r in m.registers],
-                                 "fields": sum(len(r.fields) for r in m.registers), "files": sorted(files), "tool": str(tool),
-                                 "ports": csr.port_summary(files[m.module_name], m.module_name), "req_ids": m.req_ids})
-        ctx.emit("log", message=f"csr: {m.module_name} generated from {len(m.registers)} register(s)" + (f" ({', '.join(written)} written)" if written else " (unchanged)")
-                                + (f"; removed {', '.join(dropped)}" if dropped else ""))
+        reports = []
+        for m, wb, top in made_by:
+            shutil.copy2(wb, f["workbook"] if len(maps) == 1 else f["workbook"].with_name(f"{m.module_name}.xlsx"))
+            reports.append({"module": m.module_name, "parent": top, "asynchronous": m.asynchronous, "registers": [r.name for r in m.registers],
+                            "fields": sum(len(r.fields) for r in m.registers), "files": sorted(n for n in files if n == m.module_name or provided[n]["parent"] == m.module_name),
+                            "tool": str(tool), "ports": csr.port_summary(files[m.module_name], m.module_name), "req_ids": m.req_ids})
+        if len(maps) == 1 and (base / "Debug" / "debug.json").is_file():
+            shutil.copy2(base / "Debug" / "debug.json", f["debug"])
+        write_json(f["report"], reports[0] if len(reports) == 1 else {"modules": reports, "files": sorted(files)})
+        ctx.emit("log", message=f"csr: {', '.join(m.module_name for m in maps)} generated from {sum(len(m.registers) for m in maps)} register(s)"
+                                + (f" ({', '.join(written)} written)" if written else " (unchanged)") + (f"; removed {', '.join(dropped)}" if dropped else ""))
         if refixed:
             ctx.emit("warning", message=f"csr: {', '.join(refixed)} had changes since it was generated and no patch of them (made before patches were kept); "
                                         "the new module replaces it (the old one is backed up): the rtl step fixes its lint again, other changes are lost")
@@ -286,6 +331,7 @@ class Step(RtlFlowStep):
         ctx.unchanged = not written and not dropped
 
     def _with_header(self, text: str, m: CsrMap) -> str:
-        lines = ["// Generated by the APB-CSR-Generator from src/rtl/csr/csr_map.json (Q3TUI step csr): do not edit; change the map or the spec.",
+        src = f"spec/csr/{m.parent}.json" if m.parent and (self._spec_dir_maps / f"{m.parent}.json").is_file() else "src/rtl/csr/csr_map.json"
+        lines = [f"// Generated by the APB-CSR-Generator from {src} (Q3TUI step csr): do not edit; change the map or the spec.",
                  *([f"// REQ-IDs: {', '.join(m.req_ids)}"] if m.req_ids else [])]
         return "\n".join(lines) + "\n" + text + ("" if text.endswith("\n") else "\n")  # (the tool ends without a newline: EOFNEWLINE)

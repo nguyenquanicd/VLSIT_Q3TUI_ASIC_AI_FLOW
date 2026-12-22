@@ -250,6 +250,24 @@ def test_hitting_the_output_limit_just_continues_at_the_same_effort(monkeypatch,
     assert res.output == Out(title="x", n=1) and seen == ["high"]
 
 
+def test_a_text_answer_cut_by_the_output_limit_is_the_whole_answer_not_its_last_part(monkeypatch, tmp_path):
+    """Live run: an HDD over the output limit came back as its second half (no title line)."""
+    from claude_agent_sdk import AssistantMessage, TextBlock, UserMessage
+
+    async def query(prompt, options):
+        yield AssistantMessage(content=[TextBlock(text="# m_cpu — HDD\n\nfirst ha")], model="m")
+        yield UserMessage(content=[{"type": "text", "text": "Output token limit hit. Resume directly"}])
+        yield AssistantMessage(content=[TextBlock(text="lf, second half")], model="m")
+        r = result(None)
+        r.result = "lf, second half"
+        yield r
+
+    monkeypatch.setattr(runtime, "query", query)
+    st = Stage(name="hdd_write", system_prompt="s", prompt="go", cwd=tmp_path)
+    res = anyio.run(lambda: runtime.run_stage(st, Config(), EventBus().scoped("t")))
+    assert res.text == "# m_cpu — HDD\n\nfirst half, second half"
+
+
 def test_a_text_answer_is_the_summary_when_nothing_else_is_required(monkeypatch, tmp_path):
     class ModuleResult(BaseModel):
         summary: str

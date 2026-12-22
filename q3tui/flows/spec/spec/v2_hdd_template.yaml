@@ -1,0 +1,205 @@
+# Spec layout "v2", Part B: the HDD — Hardware Detailed Design of ONE IP / subsystem (hw_spec_template_v2), written by
+# the spec flow's step `hdd` once per IP the HAS names (its field "IPs with their own HDD"): spec/hdd_<ip>.md, numbered
+# from 0. HOW the IP is built, white box, detailed enough to write its RTL. Readers: RTL, DV, PD, DFT.
+# <project>/spec/hdd_template.yaml wins over this file.
+#
+# Every section is required: a section or item that does not apply is written "N/A — <reason>".
+
+allow_extra_sections: false
+diagrams: elk
+
+documents:
+  - {id: hdd, file: hdd.md, title: Hardware Detailed Design (HDD), number_from: 0}  # (file: hdd_<ip>.md, set per IP)
+
+instructions: >
+  This is the HDD of exactly one IP or subsystem (named in the request) of the design whose HAS is given: how that IP
+  is built, white box, detailed enough to write its RTL. It never repeats the HAS: it refers to it ("HAS §3.3") and
+  records every difference as a deviation (§0); it never describes the internals of another IP (refer to that IP's
+  HDD, spec/hdd_<ip>.md). Register details — offsets, bit positions, field widths, access types, reset values,
+  side effects of an access — are written only in §6 (and the software-reset register in §4.3): every other section
+  names a register or field (`UART_CTRL.TX_EN`, see §6) and never tabulates it again. The title line is "# <ip module> — <what it is>". Rules: (1) "shall" = mandatory and
+  testable; every behavior traces to a requirement REQ-<AREA>-<NNN> of HAS §8.2 (§0 lists the ones this IP
+  implements); quantify every adjective. (2) Replace every placeholder; a section that does not apply is "N/A — <reason>" on
+  one line. A subsection or item inside a section that does not apply gets no heading: one line "Not applicable: 3.1.3 control (no FSM), 3.1.4 buffers, …" at the start of its parent lists them all. Concise: never copy a HAS table, a requirement's text or a rule another section of this HDD already gives
+  — refer to it ("HAS Table HAS-2-4", "§4.3"); a section with nothing beyond the HAS for this IP says so in one line.
+  Length follows the IP: a purely combinational or few-flop IP (a decoder, an OR, a synchronizer) fits in about 1,500
+  words, the largest IP of a small SoC in about 6,000. A bit vector built from a register's fields (an interrupt
+  vector, a status word) lists them MSB first in the register map's order. The IP's slave / register port has exactly
+  the signals of the HAS field "On-chip bus standard" (same protocol and revision, every signal it lists); the
+  registers come from the APB-CSR-Generator: use its ports and behavior as the generator facts below give them. TBD
+  only with its impact and the decision needed, plus an open question (kind spec_gap when the HAS must decide it). (3)
+  Name things the VLSIT way (the VLSIT RTL Design Rules v2 are the RTL authority): modules m_<function>, one per file,
+  parameters PARA_<NAME> / LPARA_<NAME>, clocks i_clk_<domain>, resets i_rst_n_<domain>, inputs i_*, outputs o_*,
+  active-low non-reset signals end in _n; no SV interfaces, structs, packages or `define macros; follow the HAS's IP
+  integration conventions (§2.5: reset style, r_/w_ names, LPARA_ for IP-local constants, the I/O budget split — the HAS timing-budget table, referred to by its label, never other percentages; a latency from an asynchronous event as a min–max range, ID
+  widths). (4) The IP's own port list is in §2.1 and must match the HAS's IP-to-IP connection table (§3.5: names,
+  directions, widths) and its top-level ports (§3.3); parameters are the HAS's PARA_ (§1.5) — an IP-local constant is
+  an LPARA_, never a new PARA_. Registers: use the register names of HAS §5.2; their exact maps are generated into
+  spec/csr/<ip>.json — never write offset or bit-position tables. (5) Use ### for subsections numbered like the
+  template (1.1, 1.2, …; §3 repeats 3.x per sub-module, each 3.x.y its own ### heading) and Markdown tables (the column
+  lists given below); block diagrams ```blocks netlists, FSMs below their transition table, timing diagrams WaveDrom, per the diagram
+  rules. (6) Caption every table and every diagram with an italic line directly below it: *Table HDD-<section>-<n>: …* /
+  *Figure HDD-<section>-<n>: …*. (7) Do not claim timing closure from RTL synthesis alone. (8) Never refer to question
+  ids (Q1, Q-H3 …) or to "the open questions below": open points of this IP are its OI rows in §0. (9) Every handshake,
+  wait and FSM state has a bounded way out (timeout / abort) or says why it is bounded; show the formula with every
+  cycle budget, latency and utilization number, keep one value per quantity, and check that the sums add up.
+
+sections:
+  - id: hdd_control
+    title: Document Control, Traceability and HAS Deviations
+    guidance: >
+      Revision history (Version | Date | Description). The requirement traceability table Req ID → sub-module
+      (m_<function>) → HDD section, one row per REQ-<AREA>-<NNN> of HAS §8.2 whose Owner is this IP (all of them for a
+      single-IP design), only ids that exist there. In every section, cite the HAS in place for what is taken from it
+      (`(HAS §2.5)`, `Table HAS-2-4`, a REQ id): code builds the HAS → HDD dependencies from these citations (no
+      mapping table) and updates only the HDD sections a HAS change touches; every HAS subsection that names this IP
+      is cited somewhere. The HDD of a top module that holds SoC glue refers to the HAS for the top-level ports,
+      figures and connections (`HAS §3.3`, `Figure HAS-2-2`) and never draws or tabulates them again: it describes
+      only the glue it adds.
+      Deviations from the HAS, a table: Dev ID | HAS section | Deviation in
+      the HDD | Technical reason | Impact (SW / DV / SoC) | Approval status ("None" if there are none). Open issues of
+      this IP, a table: ID (OI-<IP>-NN) | Item | Impact | Decision needed ("None" if there are none), plus a row naming
+      every open HAS §8.3 issue (OI-NNN) that names this IP or a requirement it owns — code checks this. RTL naming
+      conventions: the VLSIT RTL Design Rules v2 and the HAS §2.5 conventions, plus the FSM-state conventions used.
+    fields:
+      - {name: Document ID, guidance: 'HDD-<MODULE IN CAPITALS>-001'}
+      - {name: IP name, guidance: "the module and what it is, short"}
+      - {name: Version, guidance: 'document version, e.g. "0.1"'}
+      - {name: Status, guidance: "Draft | D1 | D2 | D2S | D3"}
+      - {name: Owner, guidance: "role or team"}
+      - {name: Reviewers, guidance: "architect, RTL lead, DV lead"}
+      - {name: Parent HAS version, guidance: "set by code from the HAS"}
+      - {name: Sequential logic, guidance: "True when the IP holds any flip-flop, latch or memory; False when it is purely combinational — such a block is not an IP but a sub-module of the module that instantiates it"}
+
+  - id: rtl_hierarchy
+    title: RTL Hierarchy and Microarchitecture Overview
+    guidance: >
+      1.1 Functional summary: short, no repetition of the HAS. 1.2 Detailed microarchitecture block diagrams at
+      sub-module level, as views of at most 10 blocks each: the data path (sub-modules, datapaths, FIFOs, SRAM macros,
+      the IP's ports grouped per interface), the control / sideband path, and the clock & reset view (clock branches,
+      ICGs, reset synchronizers, hardware-reset vs software-reset regions); a big IP gets one data-path view per
+      cluster. 1.3 RTL file and sub-module hierarchy, a table: File |
+      Module (m_<function>) | Main function | Parent / instance | Clock domain | Reset domain (HW/SW); the structural top
+      first, functional logic in child modules, reset synchronizers and CDC cells as their own modules. 1.4 Synthesis
+      parameters and compile-time choices: how each PARA_/LPARA_ sets datapath widths, FIFO depths, pipeline stages and
+      the logic generated (no `define macros).
+
+  - id: internal_interfaces
+    title: Detailed Interfaces and Internal Handshaking
+    guidance: >
+      2.1 Port list and external interface implementation: the IP's complete port list, a table with exactly these
+      columns: Port | Direction | Width | Clock domain | Reset value | Description — one row per signal (every bus
+      signal), matching HAS §3.5 / §3.3 (names, directions, widths); then the boundary front-end structures (skid buffer,
+      register slice, gasket). 2.2 Internal sub-module interfaces: the signal groups between sub-modules and their
+      conventions, as plain ports (no SV interfaces or structs). 2.3 Operations and timing diagrams:
+      first a table of EVERY operation of the IP (Operation | Trigger | Figure): each bus transaction type (write, read,
+      error response, wait states / backpressure), each function (e.g. a frame sent, a frame received, a FIFO full / empty,
+      an interrupt raised and cleared, a counter wrap, a job start / finish) and the software-reset quiesce / drain
+      sequence; then one WaveDrom waveform per row (one operation per figure, its label in the Figure column). Code
+      checks that every row names a timing diagram of the HDD. 2.4 I/O boundary timing rules: which ports are registered at the
+      boundary and which have combinational paths, with the reason and the STA budget taken from HAS §2.5.
+
+  - id: submodules
+    title: Detailed Sub-Module Microarchitecture
+    guidance: >
+      One subsection 3.x per main sub-module of HDD §1.3 (controller, datapath, arbiter, DMA engine, cache …), each
+      with (each its own #### heading): 3.x.1 sub-block diagram and responsibility; 3.x.2 datapath and pipeline (stages,
+      bit widths, operations, forwarding/bypass, stall and hazard handling; a pipeline as a Cycle × Stage table whose
+      caption says "pipeline"; the timing budget of the longest stage at the target frequency); 3.x.3 control logic and
+      FSMs — a transition table, one row per transition (State | Encoding | Transition condition | Next state | Outputs),
+      with its stateDiagram-v2 drawing exactly those transitions, the encoding choice (one-hot / binary / gray /
+      hamming-safe) and illegal-state recovery; every bus handshake as the protocol allows it (APB back-to-back
+      transfers, valid held until ready, no valid dropped without a handshake); 3.x.4 local buffers and FIFOs (sync/async, FWFT/standard, the
+      depth-sizing formula from bandwidth / latency / round trip, almost_full/almost_empty thresholds, overflow and
+      underflow protection); 3.x.5 arbitration, scheduling and flow control (round-robin, weighted RR, fixed priority,
+      credit-based, with the argument that no starvation or deadlock occurs); 3.x.6 internal error handling. Items that
+      do not apply to a sub-module get no heading: one line "Not applicable: 3.x.3 (no FSM), 3.x.4, …" after 3.x.2.
+
+  - id: hdd_clock_reset
+    title: Clocking, Reset, Software Reset and CDC/RDC Implementation
+    guidance: >
+      4.1 Clock tree and clock gating: internal clock branches, ICG placement, auto on/off conditions — the enable of an
+      ICG covers EVERY writer of the flops behind it (DMA writes, commits, resets) —, ICG override in reset/DFT
+      (TE = scan enable). 4.2 Hardware reset and non-reset registers: synchronous vs asynchronous-assert / synchronous-deassert
+      (reset synchronizer modules); the registers deliberately not reset (datapath/payload) with the argument that no X
+      reaches a system port or a status register. 4.3 Software reset analysis and design (required for an IP): 4.3.1 a
+      scenario table (Scenario | Software reset needed? | Proposed scope | Reason and impact) covering hang/error
+      recovery, job abort/context switch, security zeroization, reconfiguration, FIFO-only flush, system-level faults
+      (escalate to SoC reset), stateless IPs (no software reset); 4.3.2 the reset boundary: region 1 immune to software
+      reset (CSR bus front end and its responses, the software-reset control/status registers, sticky registers), region
+      2 cleared by the core software reset (FSMs, datapath, counters, FIFO pointers, soft-resettable configuration;
+      ONE reset style for region 2, stated once), region 3 the system boundary (bus master, data slave, interrupt, DMA request, sideband) reached only through
+      quiesce/drain and output isolation; 4.3.3 the software control contract — model A self-clearing trigger with
+      busy/done/timeout status, or model B explicit quiesce-request/ack then assert/deassert — and the rule for CSR
+      accesses while busy (never hang the bus) — the model HAS §4.2 gives this IP, never another one; 4.3.4 the four-phase system-safe sequence as an FSM and a WaveDrom
+      waveform: quiesce and output masking, graceful drain of in-flight transactions (complete every W beat — dummy
+      beats with zero strobes —, collect every B/R response, answer accepted slave requests; drain timeout), glitch-free
+      multi-clock synchronized reset assertion (from a flop, synchronous reset or a reset synchronizer per domain, ICGs
+      forced on, pulse ≥ 4 cycles of the slowest clock, SRAM pointer/valid reset or zeroize), ordered release and
+      busy/done handshake; 4.3.5 RDC clamping from region 2 to region 1, DFT bypass in scan_mode, and the software-reset
+      verification checklist for DV. If the IP has no software reset, 4.3 is the scenario table and the reason. 4.4 CDC
+      and RDC table: Signal / bus | Source clock / reset | Destination clock / reset | Crossing type (CDC/RDC) |
+      Synchronizer (2-FF / async FIFO / handshake / clamp) | Constraint (false_path / max_delay) and latency.
+
+  - id: memories
+    title: Memory Subsystem and Macros
+    guidance: >
+      N/A with a reason if there are no memories. A table of every RAM/ROM macro for PD: Macro instance | Sub-module |
+      Type (1P/2P/ROM) | Size (words × bits) | Clock domain | Protection (parity / ECC / scrambling) | Behavior on
+      software reset; per macro the banking and whether a single-cycle access at the target frequency is realistic
+      for that size and port count. Then the ECC/parity policy (SECDED, error injection for test), scrambling, and the
+      initialization/zeroization time.
+
+  - id: csr_impl
+    title: CSR Implementation and SW-HW Interaction
+    guidance: >
+      N/A with a reason if there are no registers. 6.1 Register file architecture: address decode, accesses to unmapped
+      addresses (RAZ/WI vs SLVERR), wrong-width / byte-enable accesses, the split into hardware-reset, software-reset and
+      sticky registers. 6.2 Shadow / double-buffered registers and SW-HW conflicts: dynamic configuration latching,
+      arbitration when software and hardware update the same register in the same cycle (e.g. W1C against a hardware
+      set), CDC of configuration signals. 6.3 Generated collateral: the register block is generated from the IP's
+      register map (spec/csr/<ip>.json, made from HAS §5.2) by the APB-CSR-Generator; which registers it cannot express
+      (read side effects, 64-bit atomics) and how the IP implements those. Do not restate offsets or bit positions.
+
+  - id: scenarios
+    title: Operational Scenarios, Corner Cases and Hazard Matrix
+    guidance: >
+      7.1 End-to-end operational flows: sequence diagrams or waveforms from software configuration through start, data
+      transfer, completion / interrupt. 7.2 Corner cases and hazard matrix, a table: Case ID (CC-01 …) | Corner case |
+      Expected hardware behavior | Recovery / interrupt — e.g. software reset with outstanding bursts and backpressure,
+      back-to-back bursts with a full FIFO on simultaneous read/write, a bus error in the middle of a transfer, CSR
+      accesses while a software reset is busy.
+
+  - id: physical
+    title: "Physical Implementation: Power, Timing (SDC), DFT and PPA"
+    guidance: >
+      8.1 Low-power / UPF implementation: power domains, isolation cells, retention flops, level shifters, sleep /
+      retention entry and exit handshakes (N/A when single-domain). 8.2 Timing and synthesis constraints: clocks and
+      generated clocks, false paths, multicycle paths, max_delay for CDC, the expected critical paths and the
+      pipeline/retiming plan. 8.3 DFT implementation: clock/reset bypass muxes (software reset included) in scan_mode,
+      scan chains, MBIST interface per RAM macro, test points, ATPG coverage targets (e.g. stuck-at ≥ 99 %, transition ≥
+      92 %). 8.4 PPA estimation and tracking: area (kGE, SRAM KB), dynamic / leakage power (typical and worst case),
+      target vs achieved frequency after synthesis / P&R (never claim closure from synthesis alone).
+
+  - id: verification_support
+    title: Verification Support, Assertions (SVA) and Coverage Hints
+    guidance: >
+      9.1 DV collateral: the DV plan and testplan are written by the dv flow from the requirements of HAS §8.2
+      (schemas/test_plan.json): reference it. 9.2 Embedded assertions (SVA plan): the invariants to check (FIFO no overflow/underflow, FSM legal states /
+      one-hot, bus protocol compliance, software-reset quiesce/drain invariants, no X propagation), each with the
+      requirement it checks; SVA lives outside the synthesizable RTL. 9.3 Suggested functional coverage points: FSM
+      states and transitions, crosses of operating modes with corner cases (software reset in every state included).
+
+  - id: signoff
+    title: Signoff Checklist
+    guidance: >
+      A table: Milestone | Mandatory criteria | Status ([ ] / [x]). D1: HAS ≥ 90 % complete, features and non-goals
+      settled, ports, parameters and main CSRs defined (the CSR workbook), software-reset scenarios and scope agreed.
+      D2: ports, parameters, CSRs and architectural state (RAMs, architectural FSM) frozen; block diagram, interface
+      tables, programmer's guide and integration guidelines consistent. D2S (if security applies): every security
+      countermeasure (zeroization on software reset included) implemented, documented and reviewed. D3: HDD complete
+      (deviations, CDC/RDC, the four-phase software reset, memory table, SDC/UPF/DFT); RTL clean of lint / CDC / RDC;
+      timing / area / ATPG targets met. V1: DV plan and testplan (corner cases and software reset included) reviewed by
+      RTL, DV and architect. V2: DV complete, functional / code / assertion coverage targets met, zero protocol-checker
+      errors in every scenario (software reset included). Mark the status this spec has reached ([x] only for what is
+      true now; N/A milestones say "N/A"), consistent with the open issues of §0.

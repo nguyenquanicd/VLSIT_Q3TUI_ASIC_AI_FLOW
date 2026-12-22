@@ -1174,7 +1174,8 @@ class Q3TUIApp(App):
         panel = self.current_panel()
         target = panel.current_file()
         if isinstance(panel, SpecPanel) and panel.query_one("TabbedContent").active == "spec-sections":
-            target = self.project.spec_dir / "spec.md"
+            sections = panel.query_one(SectionsPanel)
+            target = sections.spec_file(sections._selected())
         if target is None or not target.is_file():
             self.notify("nothing to edit here yet (Files tab lists this step's files)")
             return

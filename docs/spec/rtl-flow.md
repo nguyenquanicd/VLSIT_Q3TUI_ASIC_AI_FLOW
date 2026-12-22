@@ -14,7 +14,7 @@ spec ─► rules ─► parse ─► config ─► csr ─► rtl ─► format
 |---|---|---|
 | spec, parse, config | `spec`, `vlsit_parse`, `vlsit_config` | The spec flow's steps as they are (`rules` is setup: it needs none of their results, so it runs right after `spec` and fails fast on contradicting rules) ([spec-flow.md](spec-flow.md)): requirements `REQ-NNN`, parameters, module map, questions |
 | rules | `rtl.rules` | Reads the rule stack, checks it for contradictions **before any RTL is written**, writes the Verible flags (`src/rtl/style_lint/verible.flags`, `format.flags`) |
-| csr | `rtl.csr` | The software-visible registers from the APB-CSR-Generator (see "CSR"): register map drafted from the spec, checked, generated, provided to `rtl` |
+| csr | `rtl.csr` | The software-visible registers from the APB-CSR-Generator (see "CSR"): register map drafted from the spec, checked, generated, provided to `rtl`; when the spec_v2 flow made the maps (`spec/csr/<ip>.json`, one per IP) nothing is drafted: one register block per map with registers, each instantiated by its IP (`<module>.xlsx` per block, `csr_report.json` lists them under `modules`) |
 | rtl | `rtl.rtl` (generator base in `flows/rtl/rtl/gen.py`, rule files in `flows/rtl/rtl/rules/`: `rtl_rule.md`, `rtl_rule_default.md`) | RTL per module into `src/rtl/` (`project.rtl_dir`, `options.rtl_dir`), rule check by code, lint (role `lint`), synthesis, update-not-re-run. Follows the rule stack |
 | format | `rtl.format` | `verible-verilog-format` with `format.flags`. Code only |
 | style_lint | `rtl.style_lint` | Verible lint with `verible.flags`, judged by an LLM; fixes go back to their owners |
