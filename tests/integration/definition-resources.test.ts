@@ -46,17 +46,30 @@ beforeEach(() => {
   definitions = workflow(root, home)
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
-async function setup(body: string, stage = 'steps: [review]') {
-  for (const [kind, id, fields] of [
-    ['step', 'review', body],
-    ['stage', 'verify', stage],
-    ['flow', 'chip', 'stages: [verify]'],
+async function setup(
+  body: string,
+  stage = 'steps: [review]',
+  tasks: string[] = [],
+) {
+  const prompts = tasks
+    .map((id) => `<!-- ${id} -->\nReview the resource.\n<!-- /${id} -->\n`)
+    .join('\n')
+  const system = tasks.length
+    ? '<!-- SYSTEM PROMPT -->\nReview the design resources.\n<!-- /SYSTEM PROMPT -->\n'
+    : ''
+  for (const [kind, id, fields, markdown] of [
+    ['step', 'review', body, prompts],
+    ['stage', 'verify', stage, system],
+    ['flow', 'chip', 'stages: [verify]', ''],
   ] as const) {
     await definitions.createDefinition({
       key: { ...key, kind, id },
-      content: `---\nschema_version: 1\nversion: "1.0.0"\ndescription: Fixture\n${fields}\n---\n`,
+      content: `---\nschema_version: 1\nversion: "1.0.0"\ndescription: Fixture\n${fields}\n---\n${markdown}`,
     })
   }
+}
+function setupModel(body = model, tasks = ['assess']) {
+  return setup(body, 'steps: [review]', tasks)
 }
 function capture() {
   const documents = definitions.captureFlow(key).documents
@@ -65,7 +78,7 @@ function capture() {
   return doc
 }
 test('captures only selected resources in lookup order and retains no raw contents', async () => {
-  await setup(model)
+  await setupModel()
   const missing = capture()
   expect(missing.resourceHash).toMatch(/^[a-f0-9]{64}$/)
   put(home, 'assets/rules.md', 'user rules')
@@ -125,7 +138,7 @@ test('extension checks hash the addon without executing it', async () => {
   expect(capture().resourceHash).not.toBe(missing.resourceHash)
 })
 test('rejects traversal and hard links and compares large resources by content', async () => {
-  await setup(model.replace('response.json', '../outside.json'))
+  await setupModel(model.replace('response.json', '../outside.json'))
   const outside = put(project, 'steps/outside.json', 'outside')
   mkdirSync(join(project, 'assets'), { recursive: true })
   linkSync(outside, join(project, 'assets/rules.md'))
@@ -145,7 +158,7 @@ test('rejects traversal and hard links and compares large resources by content',
 test.skipIf(process.platform === 'win32')(
   'unsafe project overrides cannot fall through to user resources',
   async () => {
-    await setup(model)
+    await setupModel()
     const outside = put(root, 'outside/rules.md', 'external')
     symlinkSync(dirname(outside), join(project, 'assets'), 'dir')
     const before = capture()
@@ -156,7 +169,7 @@ test.skipIf(process.platform === 'win32')(
 )
 
 test('site assets and skills follow the scope of the resolved step', async () => {
-  await setup(model)
+  await setupModel()
   const { flow } = definitions.captureFlow(key)
   const doc = capture()
   const source = { kind: 'site', siteId: 'user:tools' } as const
@@ -184,11 +197,12 @@ test('site assets and skills follow the scope of the resolved step', async () =>
 })
 
 test('only invoked tasks contribute resources unless an extension selects the task', async () => {
-  await setup(
+  await setupModel(
     model.replace(
       'tasks:',
       'run: [assess]\ntasks:\n  - unused:\n      type: llm\n      assets: [unused]\n      output_format: text',
     ),
+    ['assess', 'unused'],
   )
   const before = capture()
   put(project, 'assets/unused.md', 'unused')
@@ -205,7 +219,7 @@ test('only invoked tasks contribute resources unless an extension selects the ta
 })
 
 test('legacy links fingerprint only their supplying site after project and user overrides', async () => {
-  await setup(model)
+  await setupModel()
   const doc = capture()
   const { flow } = definitions.captureFlow(key)
   const instance = flow.stages[0]?.steps[0]

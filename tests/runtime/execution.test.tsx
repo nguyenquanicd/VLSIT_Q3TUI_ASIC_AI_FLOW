@@ -1048,10 +1048,47 @@ linux(
           failedProject.state.executions.get(id).state.execution.status ===
           'failed',
       )
-      const s = await renderExecution(failedProject.c, 40, 140)
+      const client = failedProject.c
+      const calls = await client.tools.listHistory()
+      const call = calls.items.find(
+        (call) => call.executionId === id && call.status === 'failed',
+      )
+      if (!call) throw Error('Missing failed tool call')
+      const { items } = await client.execution.listActivities({
+        executionId: id,
+      })
+      const activity = items.find(
+        (entry) =>
+          entry.toolCallId === call.id && entry.message === 'lint failed 1',
+      )
+      if (!activity?.stepRunId) throw Error('Missing failed call activity')
+      const s = await renderExecution(client, 40, 140)
       try {
-        await s.click('lint failed 1')
-        await s.waitFor('Failure before publication')
+        // Wait for the measured table and its worktree/step cells before
+        // targeting the tool-call row by screen coordinates.
+        await s.waitFor(/Time +Worktree {2,}Step +Message/)
+        await s.waitFor(/\d{2}:\d{2}:\d{2} +\S+ +\S+ +chip +lint failed 1\b/)
+        const inspected: string[] = []
+        const reads: string[] = []
+        const getCall = client.tools.getCall
+        const readLog = client.tools.readLog
+        client.tools.getCall = (...args) => {
+          inspected.push(args[0])
+          return getCall(...args)
+        }
+        client.tools.readLog = (...args) => {
+          reads.push(args[0])
+          return readLog(...args)
+        }
+        await s.click(activity.message)
+        await s.waitFor('Failure before publication').catch((cause) => {
+          throw Error(
+            `Expected log for ${call.id}; getCall: ${JSON.stringify(inspected)}, readLog: ${JSON.stringify(reads)}`,
+            { cause },
+          )
+        })
+        expect([...new Set(inspected)]).toEqual([call.id])
+        expect([...new Set(reads)]).toEqual([call.id])
         expect(s.screen()).not.toContain('Approved')
       } finally {
         await s.close()

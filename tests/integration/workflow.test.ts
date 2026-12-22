@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { WorkflowApi } from '../../src/api/workflow'
+import type { DefinitionDraft, WorkflowApi } from '../../src/api/workflow'
 import { selectedFlow, workflow } from '../../src/server/definitions/workflow'
 import { updateSiteIgnores } from '../../src/server/workspace/project'
 
@@ -118,7 +118,12 @@ function markdown(body: string) {
 test('overlays new definitions together and diagnoses cycles without creating files', async () => {
   const drafts = [
     { key: step, content: await api.getDefinitionTemplate('step') },
-    { key: stage, content: markdown('steps: [lint, {lint: {as: second}}]') },
+    {
+      key: stage,
+      content: `${markdown('steps: [lint, {lint: {as: second}}]')}<!-- SYSTEM PROMPT -->
+Review the lint results.
+<!-- /SYSTEM PROMPT -->`,
+    },
     { key: flow, content: markdown('stages: [verify]') },
   ]
   const preview = await api.previewFlow({ flow: key, drafts })
@@ -362,6 +367,192 @@ Review the lint findings.
       column: 1,
     })
   }
+})
+
+test('requires a unique stage system prompt only when an effective task uses an LLM', async () => {
+  const review = { ...step, id: 'review' }
+  const reviewContent = `${markdown(`params:
+  enabled: {type: boolean, default: false}
+tasks:
+  - summarize: {type: llm, output_format: text}
+run:
+  - summarize: {as: report, when: 'enabled == true'}`)}
+<!-- summarize -->Summarize the lint results.<!-- /summarize -->`
+  await api.createDefinition({
+    key: step,
+    content: markdown('tasks: [{lint: {type: tool, tool: lint}}]'),
+  })
+  await api.createDefinition({ key: review, content: reviewContent })
+  const stageContent = markdown(`params:
+  enabled: {type: boolean, default: false}
+steps:
+  - lint
+  - review:
+      as: summary
+      with: {enabled: "{{enabled}}"}
+      when: 'enabled == true'
+  - review: {as: optional}`)
+  const doc = await api.createDefinition({ key: stage, content: stageContent })
+  const preview = (
+    options: string,
+    body = '',
+    drafts: DefinitionDraft[] = [],
+  ) =>
+    api.previewFlow({
+      flow: key,
+      drafts: [
+        { key: flow, content: markdown(`stages: [{verify: ${options}}]`) },
+        { key: stage, content: stageContent + body },
+        ...drafts,
+      ],
+    })
+  expect(
+    (await preview('{}')).resolved?.stages[0]?.steps.map((s) => s.id),
+  ).toEqual(['verify.lint', 'verify.optional'])
+  expect(
+    (await preview('{with: {enabled: true}, drop: [summary]}')).diagnostics,
+  ).toEqual([])
+  const enabled = '{as: signoff, with: {enabled: true}}'
+  const system =
+    '<!-- SYSTEM PROMPT -->Review the design.<!-- /SYSTEM PROMPT -->'
+  expect((await preview(enabled, system)).resolved?.stages[0]?.id).toBe(
+    'signoff',
+  )
+  for (const [body, error] of [
+    ['', 'Missing'],
+    ['<!-- SYSTEM PROMPT --> \n<!-- /SYSTEM PROMPT -->', 'Empty'],
+    [system + system, 'Duplicate'],
+  ]) {
+    const result = await preview(enabled, body)
+    expect(result.resolved).toBeNull()
+    expect(result.diagnostics).toMatchObject([
+      {
+        message: `Stage signoff: ${error} prompt block for SYSTEM PROMPT.`,
+        location: { path: doc.path },
+      },
+    ])
+  }
+  const extension = reviewContent.replace(
+    "run:\n  - summarize: {as: report, when: 'enabled == true'}",
+    'runner: extension',
+  )
+  const result = await preview('{}', '', [{ key: review, content: extension }])
+  expect(result.diagnostics[0]?.message).toBe(
+    'Stage verify: Missing prompt block for SYSTEM PROMPT.',
+  )
+})
+
+test('resolves task artifact grants per step after condition and parameter resolution', async () => {
+  const producer = { ...step, id: 'produce' }
+  const definition = `params:
+  source: {type: string, required: true}
+  result: {type: string, default: report}
+  enabled: {type: boolean, default: true}
+inputs:
+  - "{{source}}": {when: 'enabled == true'}
+outputs:
+  "{{result}}":
+    paths: [report.md]
+modifies: [notes]
+tasks:
+  - generate:
+      type: tool
+      tool: lint
+      read: ["{{source}}", notes]
+      write: ["{{result}}", notes]
+  - inspect:
+      type: tool
+      tool: lint
+      read: ["{{result}}"]
+run:
+  - generate: {as: emit}
+  - inspect`
+  const doc = await api.createDefinition({
+    key: step,
+    content: markdown(definition),
+  })
+  await api.createDefinition({
+    key: producer,
+    content: markdown('outputs:\n  upstream: {paths: [source.md]}'),
+  })
+  await api.createDefinition({
+    key: stage,
+    content: markdown(`steps:
+  - produce
+  - lint: {as: analysis, with: {source: upstream}}`),
+  })
+  await api.createDefinition({
+    key: flow,
+    content: markdown(`stages:
+  - verify:
+      overrides:
+        analysis: {with: {result: final}}
+sources:
+  notes: {paths: [notes.md], writable: true}`),
+  })
+  const result = await api.resolveFlow(key)
+  expect(result.stages[0]?.steps[1]).toMatchObject({
+    id: 'verify.analysis',
+    tasks: [
+      {
+        id: 'generate',
+        read: ['upstream', 'notes'],
+        write: [
+          { artifactId: 'final', from: 'direct' },
+          { artifactId: 'notes', from: 'direct' },
+        ],
+      },
+      { id: 'inspect', read: ['final'] },
+    ],
+  })
+  const noInput = definition.replace('default: true', 'default: false')
+  const excludedOutput = definition.replace(
+    'paths: [report.md]',
+    "paths: [report.md]\n    when: 'enabled == false'",
+  )
+  for (const [draft, taskField, artifact] of [
+    [noInput, 'generate.read', 'upstream'],
+    [excludedOutput, 'generate.write', 'final'],
+    [
+      definition.replace(
+        'write: ["{{result}}", notes]',
+        'write: ["{{source}}"]',
+      ),
+      'generate.write',
+      'upstream',
+    ],
+  ] as const) {
+    const content = markdown(draft)
+    const invalid = await api.previewFlow({
+      flow: key,
+      drafts: [{ key: step, content }],
+    })
+    expect(invalid.resolved).toBeNull()
+    expect(invalid.diagnostics).toMatchObject([
+      {
+        message: expect.stringContaining(
+          `verify.analysis tasks.${taskField}: Artifact ${artifact}`,
+        ),
+        location: {
+          path: doc.path,
+          line: content.split('\n').indexOf('tasks:') + 1,
+          column: 1,
+        },
+      },
+    ])
+  }
+  const inactive = noInput.replace(
+    '  - generate: {as: emit}',
+    "  - generate: {as: emit, when: 'enabled == true'}",
+  )
+  const skipped = await api.previewFlow({
+    flow: key,
+    drafts: [{ key: step, content: markdown(inactive) }],
+  })
+  expect(skipped.diagnostics).toEqual([])
+  expect(skipped.resolved?.stages[0]?.steps[1]?.taskFlow).toMatchObject({
+    invocations: [{ id: 'inspect', next: null }],
+  })
 })
 
 test('linked site definitions are read-only and can be duplicated into user storage', async () => {

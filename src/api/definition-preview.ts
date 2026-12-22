@@ -72,6 +72,54 @@ function fieldProblem(
   })
 }
 
+function validatePrompts(
+  doc: DefinitionDocument,
+  ids: string[],
+  owner: string,
+) {
+  if (!ids.length) return
+  const rows = doc.content.split(/\r?\n/)
+  const bodyStart = rows.findIndex((s, i) => i > 0 && s.trimEnd() === '---') + 1
+  const body = rows.slice(bodyStart).join('\n')
+  const fail = (id: string, reason: string, offset: number): never => {
+    const message = `${owner}: ${reason} prompt block for ${id}.`
+    if (offset < 0)
+      fieldProblem(message, doc, doc.key.kind === 'stage' ? 'steps' : 'tasks')
+    const lines = body.slice(0, offset).split('\n')
+    throw new DefinitionProblem(message, doc.key, {
+      path: doc.path,
+      line: bodyStart + lines.length,
+      column: (lines.at(-1)?.length ?? 0) + 1,
+    })
+  }
+  const blocks = ids.map((id) => {
+    // Use the exact delimiters recognized by the model runner.
+    const start = `<!-- ${id} -->`
+    const end = `<!-- /${id} -->`
+    const open = body.indexOf(start)
+    const close = body.indexOf(end)
+    if (open < 0 || close < 0)
+      fail(
+        id,
+        open < 0 && close < 0 ? 'Missing' : 'Unpaired',
+        Math.max(open, close),
+      )
+    const duplicateOpen = body.indexOf(start, open + start.length)
+    const duplicateClose = body.indexOf(end, close + end.length)
+    if (duplicateOpen >= 0 || duplicateClose >= 0)
+      fail(id, 'Duplicate', duplicateOpen >= 0 ? duplicateOpen : duplicateClose)
+    if (close < open) fail(id, 'Misordered', close)
+    if (!body.slice(open + start.length, close).trim()) fail(id, 'Empty', open)
+    return { id, open, end: close + end.length }
+  })
+  blocks.sort((a, b) => a.open - b.open)
+  let previousEnd = 0
+  for (const { id, open, end } of blocks) {
+    if (open < previousEnd) fail(id, 'Overlapping', open)
+    previousEnd = end
+  }
+}
+
 function problem(message: string): never {
   throw Error(message)
 }
@@ -211,6 +259,11 @@ function step(
       }
     },
   )
+  validatePrompts(
+    doc,
+    tasks.filter((task) => task.type === 'llm').map((task) => task.id),
+    `Step ${context?.stepId ?? doc.key.id}`,
+  )
   if (fields.runner === 'extension')
     return { tasks, taskFlow: { runner: 'extension' } }
   const declared = entries(
@@ -273,6 +326,13 @@ function step(
   )
   return { tasks, taskFlow: { runner: 'builtin', invocations } }
 }
+
+function activeTasks({ tasks, taskFlow }: StepDeclaration) {
+  if (taskFlow.runner === 'extension') return tasks
+  const active = new Set(taskFlow.invocations.map(({ taskId }) => taskId))
+  return tasks.filter((task) => active.has(task.id))
+}
+
 export function inspect<T>(
   doc: DefinitionDraft & { path?: string },
   read: (fields: Fields) => T,
@@ -516,11 +576,56 @@ export function previewFlow(
               }
               outputs.set(stepId, Object.fromEntries(generated))
             }
-            for (const task of declaration.tasks) {
-              task.read = task.read.map(artifact)
+            const inputs =
+              data.inputs === undefined
+                ? item.inputs
+                : entries(data.inputs, 'inputs')
+                    .filter((e) => active(e.fields))
+                    .map(({ name, fields }) => ({
+                      id: artifact(name),
+                      required: fields.required !== false,
+                      invalidateOnChange: fields.invalidate_on_change !== false,
+                    }))
+            const outputIds = record(data.outputs)
+              ? [...generated.keys()]
+              : item.outputs
+            const modifies =
+              data.modifies === undefined
+                ? item.modifies
+                : entries(data.modifies, 'modifies')
+                    .filter((e) => active(e.fields))
+                    .map((e) => artifact(e.name))
+            const writable = new Set([...outputIds, ...modifies])
+            const readable = new Set([
+              ...writable,
+              ...inputs.map((input) => input.id),
+            ])
+            for (const task of activeTasks(declaration)) {
+              const resolveAccess = (name: string, field: 'read' | 'write') => {
+                const label = `${stepId} tasks.${task.id}.${field}`
+                let id: string
+                try {
+                  id = artifact(name)
+                } catch (error) {
+                  fieldProblem(
+                    `${label}: ${error instanceof Error ? error.message : 'Invalid artifact parameter.'}`,
+                    draft,
+                    'tasks',
+                  )
+                }
+                const scope = field === 'read' ? readable : writable
+                if (!scope.has(id))
+                  fieldProblem(
+                    `${label}: Artifact ${id} is outside the step's ${field} scope.`,
+                    draft,
+                    'tasks',
+                  )
+                return id
+              }
+              task.read = task.read.map((name) => resolveAccess(name, 'read'))
               task.write = task.write.map((write) => ({
                 ...write,
-                artifactId: artifact(write.artifactId),
+                artifactId: resolveAccess(write.artifactId, 'write'),
               }))
             }
             if (data.inputs !== undefined) declaredInputs.add(stepId)
@@ -545,26 +650,9 @@ export function previewFlow(
                 : item.checks,
               gate: (data.gate ?? item.gate) as ResolvedStep['gate'],
               model: typeof data.model === 'string' ? data.model : item.model,
-              inputs:
-                data.inputs === undefined
-                  ? item.inputs
-                  : entries(data.inputs, 'inputs')
-                      .filter((e) => active(e.fields))
-                      .map(({ name, fields }) => ({
-                        id: artifact(name),
-                        required: fields.required !== false,
-                        invalidateOnChange:
-                          fields.invalidate_on_change !== false,
-                      })),
-              outputs: record(data.outputs)
-                ? [...generated.keys()]
-                : item.outputs,
-              modifies:
-                data.modifies === undefined
-                  ? item.modifies
-                  : entries(data.modifies, 'modifies')
-                      .filter((e) => active(e.fields))
-                      .map((e) => artifact(e.name)),
+              inputs,
+              outputs: outputIds,
+              modifies,
             }
           })
           if (!info.resolved)
@@ -597,6 +685,12 @@ export function previewFlow(
                 : info.resolved.model,
           }
         })
+        if (
+          steps.some((step) =>
+            activeTasks(step).some((task) => task.type === 'llm'),
+          )
+        )
+          validatePrompts(stageDoc, ['SYSTEM PROMPT'], `Stage ${id}`)
         // Retain the parallel lanes of a seeded stage. Authored sequences
         // and edits to the order use the surviving adjacent instances.
         const declaredOrder =

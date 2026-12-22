@@ -54,7 +54,7 @@ test('Step preview follows declared task transitions and rejects malformed edits
   const { workflow } = project.client
   await seedAuthoringFlow(workflow)
   const content =
-    '---\nschema_version: 1\nversion: 1.0.0\ndescription: Example\ndisplay_name: Generate\ntasks:\n  - design: { type: llm, output_format: markdown }\n  - check: { type: tool, tool: lint }\nrun: [design, check]\n---'
+    '---\nschema_version: 1\nversion: 1.0.0\ndescription: Example\ndisplay_name: Generate\ntasks:\n  - design: { type: llm, output_format: markdown }\n  - check: { type: tool, tool: lint }\nrun: [design, check]\n---\n<!-- design -->\nReview the design.\n<!-- /design -->'
   const result = await workflow.previewStep({
     step,
     drafts: [{ key: step, content }],
@@ -107,6 +107,73 @@ run:
     ],
   })
   expect((await workflow.validateDefinition(draft)).valid).toBe(true)
+})
+
+test('Step prompts are nonempty Markdown body blocks named for the task, not its alias', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  const head = definition(`params:
+  report: {type: string, required: true}
+outputs:
+  "{{report}}": {paths: [report.md]}
+tasks:
+  - review: {type: llm, output_format: text, write: ["{{report}}"]}
+run: [{review: {as: assess}}]`).replace(
+    'description: Example',
+    "description: '<!-- review --> Example <!-- /review -->'",
+  )
+  const body = '<!-- review -->\nReview {{report}}.\n<!-- /review -->'
+  const { path } = await workflow.createDefinition({
+    key: step,
+    content: head + body,
+  })
+  const tasksLine = head.split('\n').indexOf('tasks:') + 1
+  const bodyLine = head.split('\n').length
+  for (const [suffix, message, line] of [
+    ['', 'Missing', tasksLine],
+    [body.replaceAll('review', 'assess'), 'Missing', tasksLine],
+    ['<!-- review -->\n\n<!-- /review -->', 'Empty', bodyLine],
+    ['<!-- review -->\nRead this.', 'Unpaired', bodyLine],
+    ['<!-- /review -->\nRead this.\n<!-- review -->', 'Misordered', bodyLine],
+    [`${body}\n${body}`, 'Duplicate', bodyLine + 3],
+    [`<!-- /review -->\n${body}`, 'Duplicate', bodyLine + 3],
+  ] as const) {
+    const result = await workflow.previewStep({
+      step,
+      drafts: [{ key: step, content: head + suffix }],
+    })
+    expect(result.resolved).toBeNull()
+    expect(result.diagnostics).toMatchObject([
+      {
+        message: `Step generate: ${message} prompt block for review.`,
+        location: { path, line, column: 1 },
+      },
+    ])
+    expect((await workflow.getDefinition(step)).content).toBe(head + body)
+  }
+  const twoTasks = head.replace(
+    'run:',
+    '  - inspect: {type: llm, output_format: text}\nrun:',
+  )
+  const uninvoked = await workflow.previewStep({
+    step,
+    drafts: [{ key: step, content: twoTasks + body }],
+  })
+  expect(uninvoked.diagnostics[0]?.message).toBe(
+    'Step generate: Missing prompt block for inspect.',
+  )
+  const nested = await workflow.previewStep({
+    step,
+    drafts: [
+      {
+        key: step,
+        content: `${twoTasks}<!-- review -->\n<!-- inspect -->Read.<!-- /inspect -->\n<!-- /review -->`,
+      },
+    ],
+  })
+  expect(nested.diagnostics[0]?.message).toBe(
+    'Step generate: Overlapping prompt block for inspect.',
+  )
 })
 
 test('Flow preview updates aliases, dropped steps and explicit prerequisites', async () => {
