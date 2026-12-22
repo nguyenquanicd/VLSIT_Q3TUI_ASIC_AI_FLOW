@@ -1113,6 +1113,10 @@ def test_an_unreadable_ip_list_or_bus_field_says_where_it_looked_what_it_found_a
     assert "found 'TBD'" in ip and "found 'APB'" in bus
     assert any("have no HDD" in p for p in checks.soc_problems(has, ["m_other"]))
     assert any("without an HDD" in p for p in checks.soc_problems(has, ["m_other"]))
+    # glue the HAS itself specifies (a reset synchronizer, the interrupt OR) is named in its own field: no HDD asked of it
+    glue = tbd.replace("| TBD |", "| m_other |\n| **Glue modules without an HDD** | m_dma, m_sram |")
+    assert not any("no HDD" in p for p in checks.soc_problems(glue, ["m_other"]))
+    assert any("in both fields" in p for p in checks.soc_problems(glue, ["m_other", "m_dma"]))
 
 
 def test_an_open_has_issue_about_an_ip_appears_in_its_hdd():
@@ -1136,3 +1140,20 @@ def test_na_subsections_get_no_heading():
     assert "3.1.3, 3.1.4" in p and "5." not in p                   # a whole ## section may stay one N/A line
     fixed = "## 3. Sub-modules\n\nNot applicable: 3.1.3 (no FSM), 3.1.4.\n\n### 3.1 Rx\n\n#### 3.1.1 Role\n\nSamples.\n"
     assert checks.na_heading_problems(fixed) == []
+
+
+def test_hdds_maps_and_a_review_written_outside_q3tui_are_kept_as_yours(tmp_path, llm):
+    engine = _soc(tmp_path, llm)
+    status = lambda: {v.name: v.status for v in engine.status()}  # noqa: E731
+    assert status()["hdd"] == status()["csr"] == status()["soc_review"] == "pending"
+    spec = engine.project.spec_dir
+    (spec / "csr").mkdir()
+    for u in ("m_cpu", "m_npu"):
+        (spec / f"hdd_{u}.md").write_text(f"# {u}\n")
+        (spec / "csr" / f"{u}.json").write_text('{"has_registers": false}')
+    assert status()["hdd"] == status()["csr"] == "user" and status()["soc_review"] == "pending"
+    (spec / "hdd_m_npu.md").unlink()  # one IP without its HDD: the step still has work
+    assert status()["hdd"] == "pending"
+    engine.project.reports_dir.mkdir(parents=True, exist_ok=True)
+    (engine.project.reports_dir / "review.md").write_text("reviewed\n")
+    assert status()["soc_review"] == "user"

@@ -47,6 +47,10 @@ class Step(StepDef):
     def outputs(self, engine) -> list[Path]:
         return [self._report(engine)]
 
+    def existing_user_outputs(self, engine) -> bool:
+        """The review was done outside Q3TUI (the hw-spec-v2 skill writes reports/review.md): not run again."""
+        return (engine.project.reports_dir / "review.md").is_file()
+
     def max_rounds(self, cfg) -> int:
         return int(self.options.get("max_rounds") or 2)
 

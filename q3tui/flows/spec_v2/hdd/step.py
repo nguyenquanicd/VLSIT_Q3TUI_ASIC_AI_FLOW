@@ -107,6 +107,11 @@ class Step(StepQuestions, StepDef):
         qs = [p for p in (self._q_paths(engine)[0], self._q_paths(engine)[2]) if p.is_file()]
         return [*(self.path(engine, u) for u in self.units(engine)), *qs]
 
+    def existing_user_outputs(self, engine) -> bool:
+        """Written outside Q3TUI (the hw-spec-v2 skill): every IP of the HAS has its file, so the step keeps them as yours."""
+        units = self.units(engine)
+        return bool(units) and all(self.path(engine, u).is_file() for u in units)
+
     def reset_files(self, engine) -> list[Path]:
         return [p for p in self._q_paths(engine) if p.is_file()]
 

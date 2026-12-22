@@ -380,6 +380,7 @@ def unit_problems(unit: str, hdd: str, has: str) -> list[str]:
 
 IP_FIELD = "IPs with their own HDD"
 BUS_FIELD = "On-chip bus standard"
+GLUE_FIELD = "Glue modules without an HDD"  # reset synchronizers, the interrupt OR, an APB decoder: specified in the HAS
 SEQ_FIELD = "Sequential logic"
 
 
@@ -572,14 +573,20 @@ def soc_problems(has: str, units: list[str]) -> list[str]:
     top = document.spec_top_module(has)
     blocks = find_table(section(has, "system_context"), "Block")
     named = {m for r in blocks for m in _MOD.findall(r["Block"])} - {top}
-    missing = sorted(named - set(units))
+    glue = set(_MOD.findall(field(has, "system_context", GLUE_FIELD)))
+    missing = sorted(named - set(units) - glue)
+    both = sorted(glue & set(units))
+    if both:
+        out.append(f"HAS §2: {', '.join(both)} is in both fields '{IP_FIELD}' and '{GLUE_FIELD}' — a module is in one of them: "
+                   "with an HDD, or specified in the HAS")
     if not units:  # (the IP list cannot be read: that is the problem; what only follows from it is left out)
         out.append(f"HAS §2: the field '{IP_FIELD}' names no IP — looked in the field table of §2, found "
                    f"{_found(has, 'system_context', IP_FIELD)}; write the row `| **{IP_FIELD}** | {', '.join(sorted(named)) or 'm_<function>, …'} |` "
                    "(every module with state instantiated in the top module) in that table")
     elif missing:
-        out.append(f"block(s) of the HAS §2 block table have no HDD (field 'IPs with their own HDD'): {', '.join(missing)} — every "
-                   "module instantiated in the top module gets one")
+        out.append(f"block(s) of the HAS §2 block table have no HDD (field '{IP_FIELD}'): {', '.join(missing)} — a module "
+                   f"instantiated in the top module is named in that field (it gets an HDD) or, for glue the HAS itself specifies, in "
+                   f"the row `| **{GLUE_FIELD}** | {', '.join(missing)} |` of the §2 field table")
     reqs = has_reqs(has)
     orphans = sorted(r for r, o in reqs.items() if units and o and o.lower() != "soc" and o not in units)
     if orphans:
@@ -588,7 +595,8 @@ def soc_problems(has: str, units: list[str]) -> list[str]:
     if reqs and unowned and len(unowned) < len(reqs):
         out.append(f"requirement(s) of HAS §8.2 without an Owner: {', '.join(unowned[:8])}")
     ends = {m for c in has_connections(has) for k in ("From IP", "To IP") for m in _MOD.findall(c[k])} - {top}
-    stray = sorted(ends - set(units)) if units else []
+    stray = sorted(ends - set(units) - glue) if units else []
     if stray:
-        out.append(f"HAS §3.5 connects module(s) that have no HDD: {', '.join(stray)}")
+        out.append(f"HAS §3.5 connects module(s) that have no HDD: {', '.join(stray)} — name each in the §2 field '{IP_FIELD}' "
+                   f"or '{GLUE_FIELD}'")
     return out + operation_problems(has, has=True) + soc_bus_problems(has)
