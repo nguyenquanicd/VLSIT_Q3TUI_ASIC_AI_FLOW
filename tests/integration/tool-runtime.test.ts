@@ -2355,6 +2355,237 @@ tasks:
   45000,
 )
 
+for (const match of [true, false]) {
+  linux(
+    `interrupted synthesis retries in the same worktree with a ${match ? 'matching' : 'mismatched'} report`,
+    async () => {
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+      const partial = 'module partial; endmodule\n'
+      const revised = 'module revised; endmodule\n'
+      const report = `netlist: ${match ? revised : partial}`
+      const synthesis = [
+        'set -e',
+        'if [ ! -f netlist.sv ]; then ' +
+          'echo "module partial; endmodule" > netlist.sv; ' +
+          'printf "synthesis-entered\\npartial-ready\\n"; ' +
+          'exec /bin/sleep infinity; fi',
+        'echo synthesis-entered',
+        'test "$(cat netlist.sv)" = "module partial; endmodule"',
+        'echo retained-partial-verified',
+        'echo "module revised; endmodule" > netlist.sv',
+        match
+          ? '(printf "netlist: "; cat netlist.sv) > report.txt'
+          : 'echo "netlist: module partial; endmodule" > report.txt',
+      ].join('; ')
+      // Encode JSON braces so the command parser does not interpret them as placeholders.
+      const compare = String.raw`/bin/sh -c 'if [ "$(cat report.txt)" = "netlist: $(cat netlist.sv)" ]; then matches=true; else matches=false; fi; printf "\173\"matches\": %s\175\n" "$matches" > comparison.json'`
+      const t = await setup(
+        `/bin/sh -c '${synthesis}'`,
+        `    cwd: .
+  compare:
+    cmd: ${JSON.stringify(compare)}
+    cwd: .
+  read:
+    cmd: /bin/cat netlist.sv
+    cwd: .
+`,
+        `${header}gate: manual
+outputs:
+  netlist: {paths: [netlist.sv]}
+  report: {paths: [report.txt]}
+  comparison: {paths: [comparison.json]}
+tasks:
+  - synthesize: {type: tool, tool: lint, write: [netlist, report]}
+  - compare: {type: tool, tool: compare, read: [netlist, report], write: [comparison]}
+run: [synthesize, compare]
+pass:
+  - {kind: exists, artifact: netlist}
+  - {kind: exists, artifact: report}
+  - {kind: tool, call: synthesize, select: $.exit_code, operator: eq, value: 0}
+  - {kind: json, artifact: comparison, select: $.matches, operator: eq, value: true}
+---
+`,
+        `${header}gate: manual
+inputs: [netlist]
+tasks:
+  - inspect: {type: tool, tool: read, read: [netlist]}
+---
+`,
+      )
+      const { c, git, root, state } = t
+      const synthesize = 'chip.chip'
+      const inspect = 'verify.verify'
+      const head = () => git('rev-parse', 'HEAD').toString().trim()
+      try {
+        for (const check of await c.tools.check())
+          if (check.status === 'untrusted')
+            await c.workspace.trustExternalSource(check.source, check.revision)
+        const base = head()
+        const id = await t.start()
+        const initialCall = () =>
+          state.tools.live().find((call) => call.executionId === id)
+        await until(() => !!initialCall()?.lastLogAt)
+        const first = initialCall()
+        if (!first) throw Error('Missing live synthesis call.')
+        const file = (path: string) => join(first.worktree, path)
+        const netlist = file('netlist.sv')
+        expect(readFileSync(netlist, 'utf8')).toBe(partial)
+        const interrupted = await c.tools.interrupt(first.id)
+        expect(interrupted.status).toBe('interrupted')
+        await until(
+          () =>
+            state.executions.get(id).state.steps[synthesize]?.status ===
+            'waiting',
+        )
+        const firstLog = 'synthesis-entered\npartial-ready\n'
+        expect((await c.tools.readLog(first.id)).text).toBe(firstLog)
+        expect(readFileSync(netlist, 'utf8')).toBe(partial)
+        expect(existsSync(file('report.txt'))).toBe(false)
+        expect(existsSync(file('comparison.json'))).toBe(false)
+        const { items: reserved } = await c.execution.listStepRuns({
+          executionId: id,
+        })
+        const [run] = reserved
+        if (!run) throw Error('Missing interrupted synthesis work.')
+        expect(reserved).toHaveLength(1)
+        expect(run).toMatchObject({
+          status: 'waiting',
+          stepId: synthesize,
+          worktree: first.worktree,
+        })
+        const invocations = () =>
+          c.execution.listInvocations({ stepRunId: run.id })
+        expect((await invocations()).items).toMatchObject([
+          {
+            id: first.taskInvocationId,
+            status: 'interrupted',
+            toolCallIds: [first.id],
+          },
+        ])
+
+        async function expectWithheld(tools: string[]) {
+          const { steps } = await c.execution.getState(id)
+          expect(steps[inspect]?.currentRunId).toBeNull()
+          const { items } = await c.execution.listStepRuns({
+            executionId: id,
+            stepId: inspect,
+          })
+          expect(items).toEqual([])
+          expect(
+            (await c.tools.listHistory()).items
+              .filter((call) => call.executionId === id)
+              .map(({ tool }) => tool)
+              .sort(),
+          ).toEqual(tools)
+          expect(head()).toBe(base)
+          for (const path of ['netlist.sv', 'report.txt', 'comparison.json'])
+            expect(existsSync(join(root, path))).toBe(false)
+        }
+        await expectWithheld(['lint'])
+
+        const retry = await c.tools.retry(first.id)
+        expect(retry.id).not.toBe(first.id)
+        expect(retry).toMatchObject({
+          retryOf: first.id,
+          taskInvocationId: first.taskInvocationId,
+          worktree: first.worktree,
+          executionId: id,
+        })
+        await until(
+          () =>
+            state.executions.get(id).state.steps[synthesize]?.status ===
+              (match ? 'waiting' : 'failed') &&
+            state.tools.calls().some((call) => call.tool === 'compare'),
+        )
+        expect(await c.tools.getCall(retry.id)).toMatchObject({
+          status: 'completed',
+          exitCode: 0,
+        })
+        expect((await c.tools.readLog(first.id)).text).toBe(firstLog)
+        expect((await c.tools.readLog(retry.id)).text).toBe(
+          'synthesis-entered\nretained-partial-verified\n',
+        )
+        expect(
+          (await c.execution.getState(id)).steps[synthesize]?.currentRunId,
+        ).toBe(run.id)
+        const same = (await invocations()).items.find(
+          ({ id }) => id === first.taskInvocationId,
+        )
+        expect(same).toMatchObject({
+          status: 'completed',
+          toolCallIds: [first.id, retry.id],
+        })
+        expect(readFileSync(netlist, 'utf8')).toBe(revised)
+        expect(readFileSync(file('report.txt'), 'utf8')).toBe(report)
+        const result = await c.review.getResult({ stepRunId: run.id })
+        expect(result).toMatchObject({
+          gate: 'manual',
+          approval: null,
+          canApprove: match,
+        })
+        const output = result.outputs.find(
+          ({ artifactId }) => artifactId === 'netlist',
+        )
+        if (!output) throw Error('Missing replacement netlist evidence.')
+        expect(await c.review.getChecks(result.ref)).toMatchObject([
+          { check: { kind: 'exists', artifact: 'netlist' }, status: 'passed' },
+          { check: { kind: 'exists', artifact: 'report' }, status: 'passed' },
+          {
+            check: { kind: 'tool', call: 'synthesize' },
+            status: 'passed',
+            evidence: [{ kind: 'tool_call', id: retry.id }],
+          },
+          {
+            check: { kind: 'json', artifact: 'comparison' },
+            ...(match
+              ? { status: 'passed' }
+              : { status: 'failed', reason: 'Comparison failed.' }),
+          },
+        ])
+        await expectWithheld(['compare', 'lint', 'lint'])
+        if (!match) {
+          expect((await c.execution.getState(id)).execution.status).toBe(
+            'failed',
+          )
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+          })
+          await expectWithheld(['compare', 'lint', 'lint'])
+          return
+        }
+
+        expect((await c.review.approve(result.ref)).actor).toBe('user')
+        const reader = () =>
+          state.executions.get(id).runs.find((row) => row.stepId === inspect)
+        await until(() => reader()?.status === 'waiting')
+        const readRun = reader()
+        const read = (await c.tools.listHistory()).items.find(
+          (call) => call.executionId === id && call.stepId === inspect,
+        )
+        if (!readRun || !read) throw Error('Missing netlist reader.')
+        expect(head()).not.toBe(base)
+        expect(readRun.revision).toBe(head())
+        expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(revised)
+        expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
+        expect((await c.tools.readLog(read.id)).text).toBe(revised)
+        expect((await c.tools.getCall(read.id)).inputRevisions).toEqual({
+          netlist: output.revision,
+        })
+        const readResult = await c.review.getResult({ stepRunId: readRun.id })
+        await c.review.approve(readResult.ref)
+        expect((await c.execution.getState(id)).execution.status).toBe(
+          'completed',
+        )
+        expect((await c.tools.readLog(first.id)).text).toBe(firstLog)
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+
 linux(
   'a dependent step reads the approved commit, then becomes stale after its input changes',
   async () => {
