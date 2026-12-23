@@ -10,6 +10,8 @@ import {
 } from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient, ProjectLauncher } from '../../src/api/client'
+import type { FlowKey } from '../../src/api/common'
+import type { ExecutionSummary } from '../../src/api/execution'
 import type { AgentActivity } from '../../src/api/tickets'
 import {
   askQuestion,
@@ -2006,6 +2008,160 @@ test.skipIf(process.platform !== 'linux')(
     }
   },
 )
+
+test('Status bar only shows history for the selected flow source while lookups settle', async () => {
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
+  const initial = await client.getSnapshot()
+  const execution = initial.execution
+  if (!initial.selectedFlow || !execution) throw Error('Missing UART execution')
+  await client.execution.pause(execution.execution.id)
+  const projectFlow = initial.selectedFlow.flow.key
+  const userFlow = { id: projectFlow.id, source: { kind: 'user' } } as const
+  await client.workflow.createDefinition({
+    key: { ...userFlow, kind: 'flow' },
+    content: definition('stages: [checks]').replace(
+      '---\n',
+      '---\ndisplay_name: Local UART\n',
+    ),
+  })
+  const projectRun: ExecutionSummary = {
+    ...execution.execution,
+    status: 'completed',
+    finishedAt: initial.session.startedAt,
+    progress: {
+      ...execution.execution.progress,
+      completed: 7,
+      pending: 0,
+      waiting: 0,
+    },
+  }
+  const userRun: ExecutionSummary = {
+    ...projectRun,
+    id: 'fixture-local-execution',
+    flow: userFlow,
+    mode: 'manual',
+    scope: { type: 'to', to: 'checks.syntax' },
+    status: 'failed',
+    reason: 'Fixture step failed.',
+    progress: {
+      ...projectRun.progress,
+      total: 3,
+      completed: 1,
+      failed: 1,
+      skipped: 1,
+    },
+  }
+  type History = Awaited<
+    ReturnType<ProjectClient['execution']['listExecutions']>
+  >
+  const history = () => Promise.withResolvers<History>()
+  const initialRead = Promise.withResolvers<void>()
+  let next = history()
+  const list = mock(() => next.promise)
+  const uiClient: ProjectClient = {
+    ...client,
+    async getSnapshot(options) {
+      await initialRead.promise
+      const snapshot = await client.getSnapshot(options)
+      return { ...snapshot, execution: { ...execution, execution: projectRun } }
+    },
+    execution: { ...client.execution, listExecutions: list },
+  }
+  const s = await renderShell(projectRoutes(uiClient), 120, 32)
+  const bar = () => s.screen().split('\n')[31]
+  async function select(flow: FlowKey) {
+    await act(async () => {
+      await client.workflow.selectFlow(flow)
+    })
+  }
+  async function loadLocal() {
+    await select(userFlow)
+    await s.waitFor(/^ Q3Studio .*Local UART/)
+    await s.waitFor(/^ ● Loading…/m)
+    expect(bar()).toContain('Loading…')
+    expect(bar()).not.toContain('Completed')
+    expect(bar()).not.toContain('Ready')
+    expect(s.screen()).not.toMatch(/Status +Completed/)
+    expect(list).toHaveBeenLastCalledWith({
+      flow: expect.objectContaining(userFlow),
+      limit: 1,
+    })
+  }
+  try {
+    expect(bar()).toContain('Loading…')
+    expect(bar()).not.toContain('Ready')
+    await act(async () => initialRead.resolve())
+    await s.waitFor('Completed 7/7')
+    await act(async () => {
+      await s.ui.mockMouse.moveTo(4, 31)
+    })
+    await s.waitFor(/Status +Completed/)
+    for (const outcome of ['success', 'failure'] as const) {
+      const obsolete = next
+      await loadLocal()
+      await select(projectFlow)
+      await s.waitFor('Completed 7/7')
+      await act(async () => {
+        if (outcome === 'success') obsolete.resolve({ items: [userRun] })
+        else obsolete.reject(Error('Obsolete history failure'))
+      })
+      await s.frame()
+      expect(bar()).toContain('Completed 7/7')
+      next = history()
+    }
+    await loadLocal()
+    await act(async () => next.reject(Error('History unavailable')))
+    await s.waitFor('Unavailable')
+    expect(bar()).toContain('Unavailable')
+    await select(projectFlow)
+    await s.waitFor('Completed 7/7')
+
+    next = history()
+    await loadLocal()
+    await act(async () => next.resolve({ items: [] }))
+    await s.waitFor('● Ready')
+    await select(projectFlow)
+    await s.waitFor('Completed 7/7')
+
+    next = history()
+    await loadLocal()
+    await act(async () => next.resolve({ items: [userRun] }))
+    await s.waitFor('Failed 1/3')
+    await s.key('F7')
+    await s.key('TAB')
+    await s.waitFor('Statusbar › Execution status')
+    await s.waitFor('Fixture step failed.')
+    for (const detail of [
+      /Mode +Manual/,
+      /Scope +To checks\.syntax/,
+      /Completed +1/,
+      /Failed +1/,
+      /Skipped +1/,
+      /Total +3/,
+    ])
+      expect(s.screen()).toMatch(detail)
+    expect(s.screen()).not.toMatch(/Pending +0/)
+    await s.key('TAB', false, true)
+    await s.waitFor('Fixture step failed.', false)
+    next = history()
+    await s.click('View')
+    await s.click('Task Manager')
+    expect(bar()).toContain('Failed 1/3')
+    await act(async () => next.resolve({ items: [userRun] }))
+  } finally {
+    initialRead.resolve()
+    next.resolve({ items: [] })
+    s.close()
+  }
+  const reopened = await renderShell(projectRoutes(uiClient), 120, 32)
+  try {
+    await reopened.waitFor('Failed 1/3')
+  } finally {
+    reopened.close()
+  }
+})
+
 test('Status bar shows recorded progress and tooltip to observers', async () => {
   await using project = await openUartAuthoringProject(true)
   const client = await project.connect()
@@ -3610,7 +3766,7 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
   }
   const history = mock(client.tools.listHistory)
   const log = mock(client.tools.readLog)
-  let context: unknown
+  const send = mock(client.assistant.send)
   const c: ProjectClient = {
     ...client,
     tools: {
@@ -3646,10 +3802,7 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
     },
     assistant: {
       ...client.assistant,
-      send(req) {
-        context = req.context
-        return client.assistant.send(req)
-      },
+      send,
     },
   }
   const s = await renderShell(projectManifest(c), 146, 40)
@@ -3677,18 +3830,26 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
     await s.click('Details')
     await s.waitFor('/work/second')
     expect(s.screen()).toContain('warning: alu.sv: 5: Unused input')
+    await act(async () => client.assistant.saveDraft('Inspect call'))
     await s.key('F7')
     await s.waitFor('Log time')
-    await act(async () => {
-      await client.assistant.getSession()
-    })
+    await s.waitFor('Inspect call')
+    const editor = () => s.ui.renderer.currentFocusedEditor
+    expect(editor()?.id).toBe('assistant-prompt')
+    expect(editor()?.plainText).toBe('Inspect call')
+    await s.key('END')
     await s.key('x')
+    expect(editor()?.plainText).toBe('Inspect callx')
     await s.key('RETURN')
-    await act(async () => {
-      for (let attempt = 0; !context && attempt < 50; attempt++)
-        await Bun.sleep(10)
+    // The fixture-only call is visible in the TUI but absent from the server.
+    await s.waitFor('Tool call not found.')
+    expect(send).toHaveBeenCalledTimes(1)
+    const request = send.mock.calls[0]?.[0]
+    expect(request?.message).toBe('Inspect callx')
+    expect(request?.context).toEqual({
+      workbench: 'task_manager',
+      toolCallId: 'other',
     })
-    expect(context).toEqual({ workbench: 'task_manager', toolCallId: 'other' })
     await s.click('History')
     await s.frame()
     expect(history).toHaveBeenCalledTimes(1)

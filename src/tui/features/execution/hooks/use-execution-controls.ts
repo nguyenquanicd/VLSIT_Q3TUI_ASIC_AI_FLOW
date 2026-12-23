@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { usePathname, useRouter } from 'tcn-router/navigation'
 import { createStrictContext } from '@tui/lib/ui/create-context'
 import type { ProjectClient } from '../../../../api/client'
+import type { FlowKey } from '../../../../api/common'
 import type {
   DefinitionUpdate,
   ExecutionMode,
@@ -12,7 +13,8 @@ import type { ProjectSnapshot } from '../../../../api/sync'
 import { latestExecution, sameFlow } from '../utils/flow-tree'
 
 type FlowStatus =
-  { name: string; summary: ExecutionSummary } | null | 'unavailable'
+  { name: string; summary: ExecutionSummary } | null | 'loading' | 'unavailable'
+type SelectedStatus = { key?: FlowKey; value: FlowStatus }
 type ExecutionCommand = {
   label: 'Execute' | 'Pause' | 'Resume'
   run: () => void
@@ -34,7 +36,7 @@ export function useExecutionControls(client: ProjectClient) {
   const path = usePathname()
   const [mode, setMode] = useState<ExecutionMode>('default')
   const [snapshot, setSnapshot] = useState<ProjectSnapshot>()
-  const [status, setStatus] = useState<FlowStatus>(null)
+  const [status, setStatus] = useState<SelectedStatus>({ value: 'loading' })
   const [target, setTarget] = useState<ProjectSnapshot>()
   const [update, setUpdate] = useState<DefinitionUpdate>()
   const [rerun, setRerun] = useState<ExecutionPreview>()
@@ -46,11 +48,19 @@ export function useExecutionControls(client: ProjectClient) {
     let updateRequest = 0
     async function load() {
       const request = ++generation
+      let key: FlowKey | undefined
       try {
         const current = await client.getSnapshot()
         if (request !== generation) return
         setSnapshot(current)
         const selected = current.selectedFlow
+        key = selected?.flow.key
+        const selectedKey = key
+        setStatus((previous) =>
+          sameFlow(previous.key, selectedKey)
+            ? previous
+            : { key: selectedKey, value: selectedKey ? 'loading' : null },
+        )
         const eligible =
           path === '/execution' &&
           current.access === 'manager' &&
@@ -84,18 +94,20 @@ export function useExecutionControls(client: ProjectClient) {
         }
         const summary = await latestExecution(client, current)
         if (request === generation)
-          setStatus(
-            summary && current.selectedFlow
-              ? { name: current.selectedFlow.flow.displayName, summary }
-              : null,
-          )
+          setStatus({
+            key,
+            value:
+              summary && selected
+                ? { name: selected.flow.displayName, summary }
+                : null,
+          })
       } catch {
         if (request === generation) {
           updateRequest++
           checkUpdate = true
           setUpdate(undefined)
           setSnapshot(undefined)
-          setStatus('unavailable')
+          setStatus({ key, value: 'unavailable' })
         }
       }
     }
@@ -207,7 +219,7 @@ export function useExecutionControls(client: ProjectClient) {
   }
   return {
     commands,
-    status,
+    status: status.value,
     mode,
     setMode,
     update:

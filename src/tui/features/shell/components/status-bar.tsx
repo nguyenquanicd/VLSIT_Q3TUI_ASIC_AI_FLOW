@@ -71,7 +71,7 @@ export function StatusBar() {
   const { width } = useTerminalDimensions()
   const { path, hints } = useFocusInfo()
   const { status } = useExecutionContext()
-  const flow = status && status !== 'unavailable' ? status : null
+  const flow = typeof status === 'object' ? status : null
   const id = flow?.summary.id
   useEffect(() => {
     if (!id) setStatusTipOpen(false)
@@ -83,7 +83,9 @@ export function StatusBar() {
       ? `${mark.label} ${progress.completed}/${progress.total}`
       : status === 'unavailable'
         ? 'Unavailable'
-        : 'Ready'
+        : status === 'loading'
+          ? 'Loading…'
+          : 'Ready'
   const icon = mark?.icon ?? (status === 'unavailable' ? '!' : '●')
   const statusWidth = 1 + Bun.stringWidth(`${icon} ${label}`) + (flow ? 1 : 0)
   // TooltipTrigger already supplies the trailing cell before Problems.

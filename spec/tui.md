@@ -105,8 +105,8 @@ panel or switches the visible tab. Unchecking the visible tab closes its panel.
 Across all workbenches, show the latest execution of the selected flow by ID
 and source. Show its status icon, state and completed step count over the total
 in its scope. Keep completed and failed results visible across navigation and
-reopening. Never reset them on a timer. Show Ready when no flow is selected or
-the selection has no execution. Show Unavailable when the status cannot be read.
+reopening. Never reset them on a timer. Show Loading… until the first status for the
+current selection is known. Show Ready for no selection or no execution, and Unavailable on read failure.
 On hover or focus show the flow name, recorded mode, scope, state, any reason,
 nonzero counts by step status and the total. Count skipped steps separately.
 
