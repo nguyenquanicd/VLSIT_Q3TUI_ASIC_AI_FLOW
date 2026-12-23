@@ -1904,6 +1904,24 @@ def test_an_empty_later_field_leaves_a_test_hash_unchanged():
     assert strip(new) == old
 
 
+def test_the_matrix_has_one_order_whatever_the_hash_seed():
+    """rv32iv: the groups that share a resource came in a set's order: answering a question rewrote test_plan.json and tb, prepare and signoff went stale."""
+    import os
+    import subprocess
+    import sys
+
+    code = ("import json; from q3tui.flows.dv.plain import plan; gs = [{'name': n, 'req_ids': [], 'shares': ['bus']} for n in "
+            "('uart', 'csr', 'dma', 'irq', 'mem', 'alu')]; print(json.dumps(plan.matrix([], gs, [], set())))")
+    outs = [subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": s}, capture_output=True, text=True, check=True).stdout
+            for s in ("1", "2", "3")]
+    assert len(set(outs)) == 1
+    a = json.loads(outs[0])
+    b = [{**g, "cells": g["cells"][::-1]} for g in a]
+    assert a != b and tb_plan.same_matrix(a, b)
+    b[0]["cells"][0] = {**b[0]["cells"][0], "status": "covered"}
+    assert not tb_plan.same_matrix(a, b)
+
+
 def test_a_new_plan_is_a_matrix_then_one_batch_per_group_and_missing_cells_go_back_to_their_group(tmp_path, tools_dir, llm):
     llm.vlsit_tb_groups = [{"name": "regs", "title": "the registers", "req_ids": ["REQ-001", "REQ-002", "REQ-003"], "controls": ["reg_en"],
                             "not_applicable": [{"function": "", "kind": k, "reason": "fake"} for k in ("reset", "stress")]}]

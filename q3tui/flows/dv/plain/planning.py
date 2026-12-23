@@ -923,6 +923,8 @@ class PlainPlan(SpecReview, VlsitStep):
         pm = engine.state.step_meta.get(self.name, {}).get("plan") or {}
         kinds = {k: sum((c.get("test_type") or "directed") == k for c in sel) for k in tb_plan.TEST_TYPES}
         mat = tb_plan.matrix(sel, pm.get("groups") or [], pm.get("inventory") or [], {e["req_id"] for e in excluded})
+        if tb_plan.same_matrix(mat, old.get("matrix") or []):
+            mat = old["matrix"]  # (only the order differs, a file written before the order was fixed: unchanged, the later steps stay done)
         artifacts.write(project, PLAN, {"metadata": md, "test_cases": [{**c, "selected": tb_plan.applies(c, params)} for c in cases], "excluded": excluded, "coverage": cov,
                                             "test_types": kinds, "warnings": tb_plan.plan_warnings(sel, {}, {e["req_id"] for e in excluded}) + pm.get("warnings", []), "params": params,
                                             "inventory": pm.get("inventory") or [], "function_gaps": pm.get("function_gaps") or {}, "review": pm.get("review") or [],

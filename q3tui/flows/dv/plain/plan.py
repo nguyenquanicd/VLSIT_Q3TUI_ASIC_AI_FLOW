@@ -439,8 +439,8 @@ def matrix(cases: list[dict], groups: list[dict], inventory: list[dict], exclude
             share.setdefault(fn_key(s), set()).add(g["name"])
     pairs: dict[str, dict[str, str]] = {}
     for res, gs in share.items():
-        for a in gs:
-            for b in gs:
+        for a in sorted(gs):  # (sorted: a set's order differs per run — the plan's file changed and every later step went stale for nothing)
+            for b in sorted(gs):
                 if a < b:
                     pairs.setdefault(a, {}).setdefault(b, res)
     out = []
@@ -480,6 +480,13 @@ def matrix(cases: list[dict], groups: list[dict], inventory: list[dict], exclude
             cells[-1]["shared"] = res
         out.append({"group": name, "title": g.get("title", ""), "req_ids": g["req_ids"], "cells": cells})
     return out
+
+
+def same_matrix(a: list[dict], b: list[dict]) -> bool:
+    """Whether two matrices have the same cells, in whatever order."""
+    def flat(m: list[dict]) -> list:
+        return [(g.get("group"), g.get("title"), g.get("req_ids"), sorted(repr(sorted(c.items())) for c in g.get("cells") or [])) for g in m]
+    return flat(a) == flat(b)
 
 
 def matrix_gaps(mat: list[dict]) -> dict[str, list[str]]:
