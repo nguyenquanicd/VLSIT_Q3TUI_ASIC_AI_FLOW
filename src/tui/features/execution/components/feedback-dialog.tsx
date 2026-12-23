@@ -13,19 +13,14 @@ import { Textarea } from '@tui/components/ui/textarea'
 import { useProject } from '@tui/features/project/lib/client'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type { CreateFeedbackRequest } from '../../../../api/tickets'
+import type { FeedbackDraft } from '../hooks/use-feedback'
 
 export function FeedbackDialog({
   draft,
-  binary,
-  name,
-  itemLabel,
   onClose,
   onCreated,
 }: {
-  draft: Omit<CreateFeedbackRequest, 'content'>
-  binary: boolean
-  name: string
-  itemLabel?: string
+  draft: FeedbackDraft
   onClose: () => void
   onCreated: (id: string) => void
 }) {
@@ -35,7 +30,7 @@ export function FeedbackDialog({
   const [blocking, setBlocking] = useState(draft.intent === 'request_changes')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const { selection, target } = draft
+  const { selection, target, context, intent, binary, name, itemLabel } = draft
   const [range, setRange] = useState(
     selection?.kind === 'lines' ? `${selection.first}-${selection.last}` : '',
   )
@@ -62,7 +57,9 @@ export function FeedbackDialog({
     setBusy(true)
     try {
       const t = await client.tickets.createFeedback({
-        ...draft,
+        context,
+        target,
+        intent,
         selection: selected,
         blocking,
         content: content.trim(),
@@ -95,11 +92,14 @@ export function FeedbackDialog({
             target.kind === 'output' && target.item
               ? (itemLabel ?? target.item.itemId)
               : null,
-            draft.context.revision,
           ]
             .filter(Boolean)
             .join(' · ')}
         </text>
+        <text>{`Git revision: ${context.revision}`}</text>
+        {target.kind === 'output' && (
+          <text>{`Artifact revision: ${target.artifactRevision}`}</text>
+        )}
         {selection?.kind === 'text' ? (
           <text maxHeight={3} fg={theme.mutedForeground}>
             {selection.text}

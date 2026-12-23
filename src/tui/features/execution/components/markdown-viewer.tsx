@@ -1,3 +1,4 @@
+import type { Renderable } from '@opentui/core'
 import {
   type RefObject,
   useEffect,
@@ -35,12 +36,14 @@ export function MarkdownViewer({
   review,
   inspectRef,
   width,
+  bindSection,
 }: {
   sections: MarkdownSection[]
   source: string
   review: ViewerReview
   width: number
   inspectRef: RefObject<ScrollAreaHandle | null>
+  bindSection?: (node: Renderable, section: MarkdownSection) => void
 }) {
   const theme = useTheme()
   const { setFocusInfo } = useFocusInfo()
@@ -149,7 +152,13 @@ export function MarkdownViewer({
   const body = (
     <ScrollArea label="Outputs" ref={inspectRef} focusRing={false} flexGrow={1}>
       {selected ? (
-        <box gap={1} flexShrink={0}>
+        <box
+          gap={1}
+          flexShrink={0}
+          ref={(node) => {
+            if (node && selected.content) bindSection?.(node, selected)
+          }}
+        >
           {selected.title && (
             <text>
               <strong>{selected.title}</strong>

@@ -143,16 +143,25 @@ export function StepInspect({
     if (bulkChanged && bulk && !bulk.invalidated)
       setBulk({ ...bulk, invalidated: true })
   }, [bulk, bulkChanged])
-  const { draft, created, log, setLog, feedback, close, createdTicket } =
-    useFeedback(
-      displayed,
-      tab,
-      group,
-      file,
-      review.viewer,
-      inspectTarget?.invocationId,
-      call,
-    )
+  const {
+    draft,
+    created,
+    log,
+    setLog,
+    feedback,
+    close,
+    createdTicket,
+    bindSection,
+  } = useFeedback(
+    displayed,
+    tab,
+    group,
+    file,
+    review.viewer,
+    step.displayName,
+    inspectTarget?.invocationId,
+    call,
+  )
   useOverlayFocus(
     bulk ? executionFocus.bulk : draft ? executionFocus.feedback : null,
   )
@@ -508,6 +517,7 @@ export function StepInspect({
                       file={file}
                       stepRunId={run.id}
                       focusContent={focusContent}
+                      bindSection={bindSection}
                     />
                   ) : (
                     <ScrollArea
@@ -710,10 +720,7 @@ export function StepInspect({
       )}
       {draft && (
         <FeedbackDialog
-          binary={!!file?.binary}
           draft={draft}
-          itemLabel={review.current?.label}
-          name={step.displayName}
           onClose={close}
           onCreated={createdTicket}
         />

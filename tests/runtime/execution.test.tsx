@@ -364,9 +364,30 @@ async function renderExecution(
     })
     await frame()
   }
-  async function click(label: string, footer = false, dropdown = false) {
+  async function click(
+    label: string,
+    footer = false,
+    dropdown = false,
+    leftmost = false,
+  ) {
     await waitFor(label)
     const lines = screen().split('\n')
+    if (leftmost) {
+      let point: { x: number; y: number } | undefined
+      for (const [y, line] of lines.entries()) {
+        const index = line.indexOf(label)
+        if (index < 0) continue
+        const x = Bun.stringWidth(line.slice(0, index))
+        if (!point || x < point.x) point = { x, y }
+      }
+      if (!point) throw Error(screen())
+      const { x, y } = point
+      await act(async () => {
+        await ui.mockMouse.click(x + Math.floor(Bun.stringWidth(label) / 2), y)
+      })
+      await frame()
+      return
+    }
     const y = footer
       ? lines.findIndex(
           (line) => line.includes(label) && line.includes('Request Changes'),
@@ -410,6 +431,7 @@ async function renderExecution(
       await frame()
     },
     click,
+    clickLeftmost: (label: string) => click(label, false, false, true),
     drag: async (from: string, to: string) => {
       const lines = screen().split('\n')
       const xy = (label: string): [number, number] => {
@@ -972,6 +994,411 @@ linux(
         kind: 'text',
         text: expect.stringContaining('8N1'),
       })
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'A source selection stays on its original revision across live output refreshes',
+  async () => {
+    let emit!: ReturnType<typeof withClientEvents>
+    const s = await renderGeneration(48, 135, {
+      openOutputs: true,
+      prepare: async (client) => {
+        emit = withClientEvents(client)
+      },
+    })
+    try {
+      await s.waitFor('assign tx')
+      const { review, artifacts, tickets } = s.client
+      const { outputs } = await review.getResult({ stepRunId: s.run.id })
+      const original = outputs.find(
+        (output) => output.artifactId === 'generate',
+      )
+      if (!original) throw Error('Missing source output')
+      const getResult = review.getResult
+      const getRevision = artifacts.getRevision
+      const getFileContent = artifacts.getFileContent
+      const create = tickets.createFeedback
+      const requests: Parameters<typeof create>[0][] = []
+      const readC = Promise.withResolvers<void>()
+      let revision = original.revision
+      let ticketId: string | undefined
+      review.getResult = async (request) => {
+        const result = await getResult(request)
+        return {
+          ...result,
+          outputs: result.outputs.map((output) =>
+            output.artifactId === 'generate' ? { ...output, revision } : output,
+          ),
+        }
+      }
+      artifacts.getRevision = async (request) => {
+        if (request.artifactId !== 'generate') return getRevision(request)
+        const data = await getRevision({
+          ...request,
+          revision: original.revision,
+        })
+        return { ...data, revision: request.revision }
+      }
+      artifacts.getFileContent = async (request) => {
+        if (
+          request.artifactId !== 'generate' ||
+          request.revision === original.revision
+        )
+          return getFileContent(request)
+        if (request.revision === 'source_c') readC.resolve()
+        return {
+          encoding: 'utf8',
+          content: `module ${request.revision};\nassign tx = 1;\nendmodule\n`,
+        }
+      }
+      tickets.createFeedback = async (request) => {
+        requests.push(request)
+        const ticket = await create(request)
+        ticketId = ticket.id
+        return ticket
+      }
+      const refresh = (next: string) =>
+        act(async () => {
+          revision = next
+          emit({ type: 'connection.changed', state: 'connected' })
+        })
+      await s.drag('module uart', 'assign tx')
+      await refresh('source_b')
+      await s.waitFor('module source_b')
+      await s.click('Request Changes', true)
+      const wrapped = original.revision.split('').join('(?:[ \\t]*\\n[ \\t]*)?')
+      const originalLabel = new RegExp(
+        `^[ \\t]*Artifact revision:[ \\t]*(?:\\n[ \\t]*)?${wrapped}(?=[ \\t\\n]|$)`,
+        'm',
+      )
+      await s.waitFor(originalLabel)
+      await s.waitFor('1-2')
+      await refresh('source_c')
+      await readC.promise
+      await s.frame()
+      expect(s.screen()).toMatch(originalLabel)
+      expect(s.screen()).toContain('1-2')
+      await s.click('Your feedback')
+      await s.type('Review the original source range')
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      if (!ticketId) throw Error('Missing original feedback ticket')
+      await s.waitFor(ticketId)
+      await s.waitFor('module source_c')
+      expect(requests).toEqual([
+        {
+          intent: 'request_changes',
+          blocking: true,
+          content: 'Review the original source range',
+          context: {
+            stepRunId: s.run.id,
+            workId: s.run.workId,
+            revision: s.run.revision,
+          },
+          target: {
+            kind: 'output',
+            artifactId: 'generate',
+            artifactRevision: original.revision,
+            path: 'rtl/uart.sv',
+          },
+          selection: { kind: 'lines', first: 1, last: 2 },
+        },
+      ])
+
+      await s.drag('module source_c', 'assign tx = 1')
+      await s.click('Discuss', true)
+      await s.waitFor('Artifact revision: source_c')
+      await s.click('Your feedback')
+      await s.type('Do not retarget this draft')
+      await s.click('Create ticket')
+      await s.waitFor('Unable to create ticket')
+      expect(requests).toHaveLength(2)
+      expect(requests[1]).toMatchObject({
+        blocking: false,
+        target: { artifactRevision: 'source_c', path: 'rtl/uart.sv' },
+        selection: { kind: 'lines', first: 1, last: 2 },
+      })
+      expect(s.screen()).toContain('Do not retarget this draft')
+      expect(s.screen()).toContain('Artifact revision: source_c')
+      expect(s.screen()).toContain('1-2')
+      await s.key('ESCAPE')
+      await s.waitFor('Create ticket', false)
+      await s.click('rtl/uart.sv')
+      await s.click('reports/report.md')
+      await s.waitFor('8N1')
+      await s.click('reports/report.md')
+      await s.click('rtl/uart.sv')
+      await s.waitFor('module source_c')
+      await s.drag('assign tx = 1', 'endmodule')
+      await s.click('Discuss', true)
+      await s.waitFor('Artifact revision: source_c')
+      await s.waitFor('2-3')
+      expect(requests).toHaveLength(2)
+      await s.key('ESCAPE')
+      await s.waitFor('Create ticket', false)
+      await s.click(ticketId)
+      await s.waitFor('Review the original source range')
+      expect(s.screen()).toContain('Lines 1-2')
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux.each(['passive', 'reselect', 'direct drag'] as const)(
+  'Feedback keeps the correct rendered section after %s',
+  async (mode) => {
+    let emit!: ReturnType<typeof withClientEvents>
+    const s = await renderSpecification(48, 135, {
+      prepare: async (client) => {
+        emit = withClientEvents(client)
+      },
+    })
+    try {
+      await s.waitFor('1/6')
+      const { review, artifacts, tickets } = s.client
+      const result = await review.getResult({ stepRunId: s.run.id })
+      const original = result.outputs.find(
+        (output) => output.artifactId === 'spec',
+      )
+      const { items } = await review.getReviewItems({ result: result.ref })
+      const item = items.find((row) => row.itemId === 'baud-rate')
+      if (!original || !item) throw Error('Missing baud-rate evidence')
+      const { getResult, getReviewItems } = review
+      const { getRevision, getOutputView } = artifacts
+      const create = tickets.createFeedback
+      const requests: Parameters<typeof create>[0][] = []
+      let replaced = false
+      let originalTicket: Awaited<ReturnType<typeof create>> | undefined
+      const replacement = {
+        revision: 'spec-b',
+        itemRevision: 'baud-item-b',
+        label: 'Baud timing B',
+      }
+      review.getResult = async (request) => {
+        const next = await getResult(request)
+        return replaced
+          ? {
+              ...next,
+              outputs: next.outputs.map((output) =>
+                output.artifactId === original.artifactId
+                  ? { ...output, revision: replacement.revision }
+                  : output,
+              ),
+            }
+          : next
+      }
+      review.getReviewItems = async (request) => {
+        const page = await getReviewItems(request)
+        return replaced
+          ? {
+              ...page,
+              items: page.items.map((row) =>
+                row.artifactId === original.artifactId &&
+                row.itemId === item.itemId
+                  ? {
+                      ...row,
+                      itemRevision: replacement.itemRevision,
+                      label: replacement.label,
+                    }
+                  : row,
+              ),
+            }
+          : page
+      }
+      artifacts.getRevision = async (request) => {
+        if (request.revision !== replacement.revision)
+          return getRevision(request)
+        const data = await getRevision({
+          ...request,
+          revision: original.revision,
+        })
+        return { ...data, revision: request.revision }
+      }
+      artifacts.getOutputView = async (request) => {
+        if (request.revision !== replacement.revision)
+          return getOutputView(request)
+        const view = await getOutputView({
+          ...request,
+          revision: original.revision,
+        })
+        if (view.kind !== 'sections') return view
+        return {
+          ...view,
+          sections: {
+            ...view.sections,
+            items: view.sections.items.map((section) =>
+              section.id === item.itemId
+                ? {
+                    ...section,
+                    revision: replacement.itemRevision,
+                    title: replacement.label,
+                    content:
+                      'Initial timing note.\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nUpdated UART clocks.',
+                  }
+                : section,
+            ),
+          },
+        }
+      }
+      tickets.createFeedback = async (request) => {
+        requests.push(request)
+        if (mode === 'direct drag')
+          return {
+            id: 'replacement-feedback',
+            title: request.content,
+            status: 'open',
+            requester: { type: 'user' },
+            recipient: { type: 'step', stepId: s.run.stepId },
+            blocking: request.blocking ?? false,
+            needsUserReply: false,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+            flow: original.flow,
+            executionId: s.run.executionId,
+            context: request.context,
+            description: request.content,
+            evidence: [],
+            openQuestions: [],
+            queuedAt: null,
+            discussionTurns: 0,
+            repairRounds: 0,
+            escalation: null,
+            feedback: {
+              intent: request.intent,
+              target: request.target,
+              selection: request.selection,
+            },
+          }
+        const ticket = await create(request)
+        originalTicket = ticket
+        return ticket
+      }
+      const refresh = () =>
+        act(async () => {
+          replaced = true
+          emit({ type: 'connection.changed', state: 'connected' })
+        })
+      const context = {
+        stepRunId: s.run.id,
+        workId: s.run.workId,
+        revision: s.run.revision,
+      }
+      const target = {
+        kind: 'output' as const,
+        artifactId: original.artifactId,
+        artifactRevision: original.revision,
+        path: item.path,
+        item: { itemId: item.itemId, itemRevision: item.itemRevision },
+      }
+
+      await s.clickLeftmost('Baud rate')
+      await s.waitFor('115200 baud')
+      if (mode === 'passive') {
+        await refresh()
+        await s.waitFor('Updated UART clocks.')
+        await s.click('Discuss', true)
+        await s.waitFor('Specification · spec.md · Baud rate')
+        const wrapped = original.revision
+          .split('')
+          .join('(?:[ \\t]*\\n[ \\t]*)?')
+        await s.waitFor(
+          new RegExp(
+            `^[ \\t]*Artifact revision:[ \\t]*(?:\\n[ \\t]*)?${wrapped}(?=[ \\t\\n]|$)`,
+            'm',
+          ),
+        )
+        await s.type('Discuss the original section')
+        await s.click('Create ticket')
+        await s.waitFor('Create ticket', false)
+        if (!originalTicket) throw Error('Missing accepted original ticket')
+        await s.waitFor(originalTicket.id)
+        expect(requests).toEqual([
+          {
+            context,
+            target,
+            intent: 'discuss',
+            blocking: false,
+            content: 'Discuss the original section',
+            selection: undefined,
+          },
+        ])
+        await s.click(originalTicket.id)
+        await s.waitFor('Discuss the original section')
+        return
+      }
+
+      if (mode === 'reselect') {
+        await s.drag('Transmit and receive', '115200')
+        await s.click('Discuss', true)
+        await s.waitFor(/^[ \t]+Transmit and receive at 115200/m)
+        await s.key('ESCAPE')
+        await s.waitFor('Create ticket', false)
+        await refresh()
+        await s.waitFor('Updated UART clocks.')
+        await s.clickLeftmost(replacement.label)
+        await s.waitFor('Step Inspect › Outputs › Contents')
+        await s.click('Discuss', true)
+        await s.waitFor(`Specification · spec.md · ${replacement.label}`)
+        await s.waitFor('Artifact revision: spec-b')
+        expect(s.screen()).not.toContain('Transmit and receive')
+        await s.type('Discuss the current section')
+        await s.click('Create ticket')
+        await s.waitFor('Unable to create ticket')
+        expect(requests).toHaveLength(1)
+        expect(requests[0]).toEqual({
+          context,
+          target: {
+            ...target,
+            artifactRevision: replacement.revision,
+            item: {
+              itemId: item.itemId,
+              itemRevision: replacement.itemRevision,
+            },
+          },
+          intent: 'discuss',
+          blocking: false,
+          content: 'Discuss the current section',
+          selection: undefined,
+        })
+        return
+      }
+      await refresh()
+      await s.waitFor('Updated UART clocks.')
+      await s.drag('Updated UART clocks.', 'Updated UART clocks.')
+      await s.click('Discuss', true)
+      await s.waitFor(`Specification · spec.md · ${replacement.label}`)
+      await s.waitFor('Artifact revision: spec-b')
+      await s.waitFor(/^[ \t]+Updated UART clocks\./m)
+      // The replacement exists only in the client fixture; acknowledge it there.
+      await s.type('Discuss the selected replacement text')
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      await s.waitFor('replacement-feedback')
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toEqual({
+        context,
+        target: {
+          ...target,
+          artifactRevision: replacement.revision,
+          item: {
+            itemId: item.itemId,
+            itemRevision: replacement.itemRevision,
+          },
+        },
+        intent: 'discuss',
+        blocking: false,
+        content: 'Discuss the selected replacement text',
+        selection: { kind: 'text', text: 'Updated UART clocks.' },
+      })
+      await s.click('Discuss', true)
+      await s.waitFor(`Specification · spec.md · ${replacement.label}`)
+      await s.waitFor('Artifact revision: spec-b')
+      expect(s.screen()).not.toMatch(/^[ \t]+Updated UART clocks\./m)
     } finally {
       await s.close()
     }

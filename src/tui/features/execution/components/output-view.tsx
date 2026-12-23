@@ -1,3 +1,4 @@
+import type { Renderable } from '@opentui/core'
 import { memo, type RefObject, useEffect, useMemo, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
@@ -8,6 +9,7 @@ import { useProject } from '@tui/features/project/lib/client'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type { OutputView as View } from '../../../../api/artifacts'
 import type { StepRunId } from '../../../../api/common'
+import type { RenderedSection } from '../hooks/use-feedback'
 import type { ViewerReview } from '../hooks/use-output-review'
 import type { OutputGroup } from '../hooks/use-step-inspect'
 import { CodeViewer } from './code-viewer'
@@ -26,6 +28,7 @@ export const OutputView = memo(function OutputView({
   width,
   review,
   scrollTo,
+  bindSection,
 }: {
   width: number
   inspectRef: RefObject<ScrollAreaHandle | null>
@@ -35,6 +38,7 @@ export const OutputView = memo(function OutputView({
   file: OutputGroup['files'][number]
   stepRunId: StepRunId
   focusContent: () => void
+  bindSection: (node: Renderable, section: RenderedSection) => void
 }) {
   const client = useProject()
   const theme = useTheme()
@@ -149,6 +153,24 @@ export const OutputView = memo(function OutputView({
         sections={sections}
         review={review}
         inspectRef={inspectRef}
+        bindSection={
+          group.kind === 'sections'
+            ? (node, section) =>
+                bindSection(node, {
+                  target: {
+                    kind: 'output',
+                    artifactId: group.ref.artifactId,
+                    artifactRevision: group.ref.revision,
+                    path: file.path,
+                    item: {
+                      itemId: section.id,
+                      itemRevision: section.revision,
+                    },
+                  },
+                  label: section.title,
+                })
+            : undefined
+        }
       />
     )
   return (

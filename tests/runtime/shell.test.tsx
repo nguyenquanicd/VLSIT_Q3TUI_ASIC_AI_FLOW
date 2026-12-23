@@ -502,6 +502,7 @@ test('Only an accepted Assistant send clears the matching failed draft', async (
   await using next = await openTestProject()
   await next.client.assistant.saveDraft('Destination draft')
   const { client } = project
+  await client.assistant.saveDraft('Submit this')
   const send = client.assistant.send
   const create = mock(async () => next.client.project.info)
   let reject = true
@@ -521,10 +522,17 @@ test('Only an accepted Assistant send clears the matching failed draft', async (
   )
   const s = await renderProjectSwitch(owner)
   try {
-    await s.waitFor('Ask Assistant…')
+    await s.waitFor('Submit this')
+    const editor = s.ui.renderer.currentFocusedEditor
+    expect(editor?.id).toBe('assistant-prompt')
+    expect(editor?.plainText).toBe('Submit this')
+    await s.key('END')
     await act(async () => {
-      s.ui.renderer.currentFocusedEditor?.insertText('Submit this draft')
+      editor?.insertText(' draft')
     })
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(
+      'Submit this draft',
+    )
     await s.waitFor('Could not save draft.')
     await s.key('RETURN')
     await s.waitFor('Submission rejected.')
