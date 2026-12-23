@@ -6410,6 +6410,9 @@ test('Group Chat filters questions and opens a step ticket using the selected re
     await s.click('Group Chat')
     await s.frame()
     await s.click('Needs your reply')
+    await s.waitFor(
+      new RegExp(`^[^│\\n]* {2}UART parity +(?:${cod.bell_dot} +)?│`, 'm'),
+    )
     expect(s.screen()).toContain('UART parity')
     await s.click('  UART parity', 3)
     await s.waitFor('Should the UART enable parity?')
@@ -7734,6 +7737,7 @@ for (const invalidation of ['reconnect', 'context'] as const) {
 
 test('Group Chat discards a held repair preview and requires a fresh affected choice after reconnect', async () => {
   let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  let forwardEvents = true
   const held = Promise.withResolvers<void>()
   const previewed = Promise.withResolvers<void>()
   const heldRun = Promise.withResolvers<void>()
@@ -7752,7 +7756,9 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
       ...c,
       subscribe(listener) {
         emit = listener
-        return c.subscribe(listener)
+        return c.subscribe((event) => {
+          if (forwardEvents) listener(event)
+        })
       },
       tickets: {
         ...c.tickets,
@@ -7796,21 +7802,28 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     }),
     true,
   )
-  async function reconnect() {
+  const resolutionControl = () =>
+    s.ui.renderer.root.findDescendantById('ticket-resolution')
+  async function reconnect(dismissed: string) {
+    // The live tool still reports metrics while this fixture disconnects the UI.
+    forwardEvents = false
     await act(async () =>
       emit({ type: 'connection.changed', state: 'reconnecting' }),
     )
     await s.waitFor('Reconnecting to project')
+    await s.waitFor(dismissed, false)
     await s.waitFor('Start repair', false)
+    await s.waitFor(() => !!resolutionControl(), false)
     await act(async () =>
       emit({ type: 'connection.changed', state: 'connected' }),
     )
     await s.waitFor('Reconnecting to project', false)
     await s.waitFor('Refreshing project', false)
+    await s.waitFor(() => !!resolutionControl())
+    await s.waitFor('Preview repair')
+    forwardEvents = true
   }
-  const readyToPreview = () =>
-    s.ui.renderer.root.findDescendantById('ticket-resolution')?.focusable ===
-    true
+  const readyToPreview = () => resolutionControl()?.focusable === true
   try {
     await open()
     await s.click('No change')
@@ -7819,7 +7832,8 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     await s.key('x')
     await s.click('Save and preview')
     await previewed.promise
-    await reconnect()
+    await s.waitFor('Loading preview...')
+    await reconnect('Loading preview...')
     await act(async () => held.resolve())
     await s.waitFor('Preview repair')
     await s.waitFor(readyToPreview)
@@ -7846,7 +7860,7 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     holdRun = true
     await s.click('Start repair')
     await runRead.promise
-    await reconnect()
+    await reconnect('Starting repair will stop the listed runs.')
     await act(async () => heldRun.resolve())
     expect(confirmations).toEqual([])
     await s.waitFor('Preview repair')

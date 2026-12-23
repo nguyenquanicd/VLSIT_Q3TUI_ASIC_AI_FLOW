@@ -333,6 +333,93 @@ function activeTasks({ tasks, taskFlow }: StepDeclaration) {
   return tasks.filter((task) => active.has(task.id))
 }
 
+function checkPartialSubstitution(
+  step: ResolvedStep,
+  artifacts: ReadonlyMap<string, ResolvedArtifact>,
+  doc: DefinitionDocument | undefined,
+) {
+  if (step.taskFlow.runner !== 'builtin') return
+  const replaced = new Set(
+    step.outputs.filter((id) => artifacts.get(id)?.source.kind === 'supplied'),
+  )
+  if (replaced.size === 0 || replaced.size === step.outputs.length) return
+  const remaining = new Set(step.outputs.filter((id) => !replaced.has(id)))
+  const { invocations } = step.taskFlow
+  const entry = invocations[0]
+  if (!entry) return
+  const byId = new Map(
+    invocations.map((invocation) => [invocation.id, invocation]),
+  )
+  function canFinish(start: string, omit?: string) {
+    const visited = new Set<string>()
+    const pending = [start]
+    for (const id of pending) {
+      if (id === omit || visited.has(id)) continue
+      visited.add(id)
+      const invocation = byId.get(id)
+      if (!invocation) continue
+      const { next } = invocation
+      if (next === null) return true
+      if (Array.isArray(next)) pending.push(...next)
+      else pending.push(next)
+    }
+    return false
+  }
+  const terminates = canFinish(entry.id)
+  const predecessors = new Map<string, string[]>()
+  const successorCounts = new Map<string, number>()
+  if (!terminates)
+    for (const { id, next } of invocations) {
+      const successors = Array.isArray(next) ? next : next ? [next] : []
+      successorCounts.set(id, successors.length)
+      for (const target of successors) {
+        const incoming = predecessors.get(target)
+        if (incoming) incoming.push(id)
+        else predecessors.set(target, [id])
+      }
+    }
+  // In a nonterminating graph, an invocation is unavoidable only if every
+  // route leads to it. Seed only that writer: bypass cycles and terminals
+  // never enter this set by vacuous propagation.
+  function unavoidable(start: string, writer: string) {
+    const pending = [writer]
+    const seen = new Set(pending)
+    const counts = new Map(successorCounts)
+    for (const id of pending) {
+      if (id === start) return true
+      for (const source of predecessors.get(id) ?? []) {
+        if (seen.has(source)) continue
+        const count = (counts.get(source) ?? 0) - 1
+        counts.set(source, count)
+        if (count === 0) {
+          seen.add(source)
+          pending.push(source)
+        }
+      }
+    }
+    return false
+  }
+  for (const invocation of invocations) {
+    const task = step.tasks.find(({ id }) => id === invocation.taskId)
+    if (!task?.write.some(({ artifactId }) => remaining.has(artifactId)))
+      continue
+    const supplied = task.write.find(({ artifactId }) =>
+      replaced.has(artifactId),
+    )
+    if (
+      supplied &&
+      (terminates
+        ? !canFinish(entry.id, invocation.id)
+        : unavoidable(entry.id, invocation.id))
+    )
+      fieldProblem(
+        `${step.id} run.${invocation.id}: Cannot write supplied artifact ${supplied.artifactId} while generating remaining outputs.`,
+        doc,
+        'run',
+      )
+  }
+}
+
 export function inspect<T>(
   doc: DefinitionDraft & { path?: string },
   read: (fields: Fields) => T,
@@ -786,6 +873,7 @@ export function previewFlow(
     }
     const dependencies: StepDependency[] = []
     for (const step of steps) {
+      checkPartialSubstitution(step, artifacts, stepFiles.get(step.id))
       for (const id of step.modifies) {
         const artifact = artifacts.get(id)
         if (!artifact)

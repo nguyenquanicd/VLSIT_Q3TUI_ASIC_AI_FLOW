@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -10,6 +16,65 @@ import { acceptChanges } from '../../src/server/workspace/acceptance'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
+linux(
+  'a saved partial substitution blocks a required literal command before launch',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'echo generated > chip.sv; echo report > report.md'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Test partial substitution
+outputs:
+  rtl: {paths: [chip.sv]}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl, report]}
+run: [{generate: {as: synthesize}}]
+---
+`,
+    )
+    try {
+      const rtl = join(t.root, 'chip.sv')
+      const original = 'module supplied;\nendmodule\n'
+      writeFileSync(rtl, original)
+      t.git('add', 'chip.sv')
+      t.git('commit', '-qm', 'Supplied RTL')
+      await t.trust()
+      const prior = await t.c.execution.preview({ flow })
+      expect(prior.blockers).toEqual([])
+      expect(prior.steps).toMatchObject([
+        { stepId: 'chip.chip', action: 'run' },
+      ])
+
+      const doc = await t.c.workflow.getDefinition({ ...flow, kind: 'flow' })
+      // A saved definition can change outside the editor while a plan is open.
+      writeFileSync(
+        doc.path,
+        doc.content.replace(
+          '\n---\n',
+          '\nsources:\n  rtl: {paths: [chip.sv]}\n---\n',
+        ),
+      )
+      await expect(t.c.execution.preview({ flow })).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message:
+          'chip.chip run.synthesize: Cannot write supplied artifact rtl while generating remaining outputs.',
+      })
+      await expect(
+        t.c.execution.execute({ previewId: prior.id }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(t.state.executions.list(flow)).toEqual([])
+      expect(t.state.tools.calls()).toEqual([])
+      expect(readFileSync(rtl, 'utf8')).toBe(original)
+      expect(existsSync(join(t.root, 'report.md'))).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+)
+
 linux(
   'Check tools follows inherited commands without launching a task',
   async () => {

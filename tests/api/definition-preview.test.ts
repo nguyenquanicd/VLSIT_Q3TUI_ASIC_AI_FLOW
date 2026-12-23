@@ -462,6 +462,91 @@ test('flow preview checks concrete active write claims against normalized select
     expect(view.resolved).not.toBeNull()
 })
 
+test('partial substitution rejects a required mixed write after resolving artifact and invocation aliases', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  const partial = '  rtl_files: {paths: [top.sv]}'
+  const tasks = `params:
+  rtl: {type: string, required: true}
+  mixed: {type: boolean, default: false}
+outputs:
+  "{{rtl}}": {paths: [top.sv]}
+  report: {paths: [report.md]}
+tasks:
+  - both: {type: tool, tool: lint, write: ["{{rtl}}", report]}
+  - rtl_only: {type: tool, tool: lint, write: ["{{rtl}}"]}
+  - report_only: {type: tool, tool: lint, write: [report]}
+  - choose: {type: llm, output_format: text}
+`
+  const required = 'run: [{both: {as: generate_both}}]'
+  const preview = (run: string, sources = partial) =>
+    workflow.previewFlow({
+      flow,
+      drafts: [
+        {
+          key: flow,
+          content: definition(
+            `stages: [{rtl: {as: design}}]\nsources:\n${sources}`,
+          ),
+        },
+        {
+          key: stage,
+          content:
+            definition('steps: [{generate: {with: {rtl: rtl_files}}}]') +
+            '<!-- SYSTEM PROMPT -->\nSelect a generation path.\n<!-- /SYSTEM PROMPT -->\n',
+        },
+        {
+          key: step,
+          content:
+            definition(tasks + run) +
+            '<!-- choose -->\nChoose what to generate.\n<!-- /choose -->\n',
+        },
+      ],
+    })
+  for (const run of [
+    required,
+    'run: [{both: {as: generate_both, next: generate_both}}]',
+    `run:
+  - choose: {next: [report_only, generate_both]}
+  - report_only
+  - both: {as: generate_both, next: generate_both}`,
+  ]) {
+    const invalid = await preview(run)
+    expect(invalid.resolved).toBeNull()
+    expect(invalid.diagnostics).toMatchObject([
+      {
+        message:
+          'design.generate run.generate_both: Cannot write supplied artifact rtl_files while generating remaining outputs.',
+      },
+    ])
+  }
+  for (const run of [
+    'run: [rtl_only, report_only]',
+    `run:
+  - both: {as: generate_both, when: 'mixed == true'}
+  - report_only`,
+    'run: [{report_only: {next: end_report}}, both, {report_only: {as: end_report}}]',
+    `run:
+  - choose: {next: [generate_both, end_report]}
+  - both: {as: generate_both}
+  - report_only: {as: end_report}`,
+    `run:
+  - choose: {next: [report_only, generate_both]}
+  - report_only: {next: report_only}
+  - both: {as: generate_both, next: generate_both}`,
+  ]) {
+    const valid = await preview(run)
+    expect(valid.diagnostics).toEqual([])
+    expect(valid.resolved).not.toBeNull()
+  }
+  const fullySupplied = await preview(
+    required,
+    `${partial}\n  report: {paths: [report.md]}`,
+  )
+  expect(fullySupplied.diagnostics).toEqual([])
+  expect(fullySupplied.resolved).not.toBeNull()
+})
+
 test('ordered modifiers of one artifact share its claim and supplied readers are not writers', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client
