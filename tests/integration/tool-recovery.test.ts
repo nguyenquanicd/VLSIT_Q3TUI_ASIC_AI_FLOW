@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
@@ -11,10 +11,13 @@ import {
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { StepRun, TaskInvocation } from '../../src/api/execution'
+import type { ConnectionInfo } from '../../src/api/settings'
 import type { ToolCallDetails } from '../../src/api/tools'
 import { connectProject } from '../../src/api/transport/project-client'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { ModelFailure } from '../../src/server/runtime/models/types'
+import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import {
   runProcess,
   UnresolvedTermination,
@@ -24,6 +27,369 @@ import { discoverProject } from '../../src/server/workspace/project'
 import { setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
+
+const rtlEdit = `/bin/sh -c 'echo "wire ready;" >> design.v'`
+const rtlText = 'wire ready;\n'
+const rtlStep = `---
+schema_version: 1
+version: "1.0.0"
+description: Review a recorded RTL edit
+gate: manual
+model: team/vendor/model
+outputs:
+  rtl: {paths: [design.v]}
+tasks:
+  - edit: {type: tool, tool: lint, write: [rtl]}
+  - inspect: {type: llm, output_format: text, read: [rtl]}
+---
+<!-- inspect -->
+Inspect the edited RTL.
+<!-- /inspect -->
+`
+const rtlReply = { text: 'Checked.', tokens: { input: 2, output: 1 } }
+
+function recordedEdit(state: ProjectState, executionId: string) {
+  const { runs } = state.executions.get(executionId)
+  expect(runs).toHaveLength(1)
+  const [run] = runs
+  if (!run) throw Error('Missing RTL step run.')
+  const invocations = state.tools.invocations(run.id)
+  expect(invocations).toHaveLength(2)
+  const [edit, model] = invocations
+  if (!edit || !model) throw Error('Missing RTL task invocations.')
+  expect(edit).toMatchObject({
+    type: 'tool',
+    status: 'completed',
+    stepRunId: run.id,
+  })
+  expect(model).toMatchObject({ type: 'llm', stepRunId: run.id })
+  const calls = state.tools.calls()
+  expect(calls).toHaveLength(1)
+  const [call] = calls
+  if (!call) throw Error('Missing recorded RTL edit.')
+  expect(edit.toolCallIds).toEqual([call.id])
+  expect(call).toMatchObject({
+    executionId,
+    taskInvocationId: edit.id,
+    worktree: run.worktree,
+    status: 'completed',
+    exitCode: 0,
+  })
+  expect(readFileSync(join(run.worktree, 'design.v'), 'utf8')).toBe(rtlText)
+  return { run, edit, model, call }
+}
+
+function expectRtlPrompt(
+  prompt: string,
+  saved: ReturnType<typeof recordedEdit>,
+) {
+  const { run, edit, model, call } = saved
+  const context = JSON.parse(prompt)
+  expect(context).toMatchObject({
+    kind: 'invocation',
+    work_id: run.workId,
+    step: run.stepId,
+    flow_execution_id: run.executionId,
+    workspace: { worktree_id: run.workId, head_revision: run.revision },
+    access: { read: ['rtl'], write: [] },
+    assignment: {
+      step_run_id: run.id,
+      invocation_id: model.id,
+      task_id: 'inspect',
+    },
+  })
+  expect(context.assignment.inputs).toEqual([
+    { artifact_id: 'rtl', files: [{ path: 'design.v', content: rtlText }] },
+  ])
+  expect(context.evidence).toEqual([
+    {
+      kind: 'tool',
+      flow_execution_id: run.executionId,
+      step_run_id: run.id,
+      invocation_id: edit.id,
+      task_id: 'edit',
+      worktree_id: run.workId,
+      revision: run.revision,
+      tool_call_id: call.id,
+      tool: 'lint',
+      exit_code: 0,
+      errors: call.errors,
+      warnings: call.warnings,
+    },
+  ])
+}
+
+function expectRtlContinuation(
+  state: ProjectState,
+  saved: ReturnType<typeof recordedEdit>,
+  prompts: string[],
+) {
+  const { run, edit, model, call } = saved
+  const after = recordedEdit(state, run.executionId)
+  expect(after.run).toMatchObject({
+    id: run.id,
+    workId: run.workId,
+    revision: run.revision,
+    worktree: run.worktree,
+  })
+  expect(after.edit).toEqual(edit)
+  expect(after.call).toEqual(call)
+  expect(after.model).toMatchObject({ id: model.id, status: 'completed' })
+  expect(prompts).toHaveLength(2)
+  for (const prompt of prompts) expectRtlPrompt(prompt, saved)
+  const attempts = state.usage.executionCalls(run.executionId)
+  const checkpoint = state.models.get(model.id)
+  if (!checkpoint) throw Error('Missing completed model checkpoint.')
+  expect(attempts).toHaveLength(2)
+  expect(new Set(attempts.map((attempt) => attempt.id)).size).toBe(2)
+  for (const attempt of attempts)
+    expect(attempt).toMatchObject({
+      owner: 'step',
+      requestId: checkpoint.requestId,
+      sessionId: state.session.id,
+      executionId: run.executionId,
+      stepRunId: run.id,
+      taskInvocationId: model.id,
+      connectionId: 'team',
+      modelId: 'vendor/model',
+    })
+}
+
+linux(
+  'an interrupted model response retries the active RTL invocation without replaying its edit',
+  async () => {
+    const prompts: string[] = []
+    const t = await setup(
+      rtlEdit,
+      '    cwd: .\n',
+      rtlStep,
+      false,
+      '',
+      async ({ connectionId, modelId, prompt }) => {
+        expect([connectionId, modelId]).toEqual(['team', 'vendor/model'])
+        prompts.push(prompt)
+        if (prompts.length === 1) throw new ModelFailure('interrupted')
+        return rtlReply
+      },
+    )
+    try {
+      await t.trust()
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      await until(() => {
+        const record = current()
+        const run = record.runs[0]
+        return (
+          record.state.steps['chip.chip']?.status === 'waiting' &&
+          !!run &&
+          t.state.tools.invocations(run.id).at(-1)?.status === 'completed'
+        )
+      })
+      const saved = recordedEdit(t.state, id)
+      expect(t.state.models.get(saved.model.id)?.retries).toBe(1)
+      expectRtlContinuation(t.state, saved, prompts)
+      const result = await t.c.review.getResult({ stepRunId: saved.run.id })
+      expect(result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a crash during RTL reconnect restores eligibility but requires Resume to reuse the recorded edit',
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'q3-rtl-restart-'))
+    const marker = join(dir, 'held.json')
+    const fixture = new URL('./runtime-fixture.ts', import.meta.url).href
+    const types = new URL(
+      '../../src/server/runtime/models/types.ts',
+      import.meta.url,
+    ).href
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        '-e',
+        `
+        import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+        import { join } from 'node:path'
+        import { setup, until } from ${JSON.stringify(fixture)}
+        import { ModelFailure } from ${JSON.stringify(types)}
+        const marker = ${JSON.stringify(marker)}
+        const prompts = []
+        const t = await setup(
+          ${JSON.stringify(rtlEdit)}, '    cwd: .\\n',
+          ${JSON.stringify(rtlStep)}, false, '', async ({ connectionId, modelId, prompt }) => {
+            if (connectionId !== 'team' || modelId !== 'vendor/model')
+              throw Error('Unexpected model selection.')
+            prompts.push(prompt)
+            throw new ModelFailure('auth')
+          },
+        )
+        const home = join(t.root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: chatgpt}}}\\n',
+        )
+        await t.trust()
+        const id = await t.start()
+        await until(() => {
+          const record = t.state.executions.get(id)
+          const run = record.runs[0]
+          if (!run || record.state.steps[run.stepId]?.status !== 'waiting')
+            return false
+          const invocation = t.state.tools.invocations(run.id).at(-1)
+          return invocation?.heldRequest?.action === 'reconnect'
+            && t.state.models.get(invocation.id)?.held?.action === 'reconnect'
+        })
+        writeFileSync(marker + '.pending', JSON.stringify({ root: t.root, id, prompts }))
+        renameSync(marker + '.pending', marker)
+        await Bun.sleep(60000)
+        `,
+      ],
+      {
+        env: { ...process.env, TMPDIR: dir },
+        stdout: 'ignore',
+        stderr: 'pipe',
+      },
+    )
+    const stderr = new Response(child.stderr).text()
+    const old = process.env.Q3STUDIO_HOME
+    try {
+      await until(() => existsSync(marker) || child.exitCode !== null)
+      if (!existsSync(marker))
+        throw Error(
+          `Child exited before persisting the RTL hold: ${await stderr}`,
+        )
+      const { root, id, prompts } = JSON.parse(
+        readFileSync(marker, 'utf8'),
+      ) as {
+        root: string
+        id: string
+        prompts: string[]
+      }
+      expect(prompts).toHaveLength(1)
+      child.kill('SIGKILL')
+      await child.exited
+      const signal = child.signalCode
+      if (signal === null) throw Error('RTL child exited without a signal.')
+      expect(['SIGKILL', constants.signals.SIGKILL]).toContain(signal)
+      const home = join(root, 'user')
+      process.env.Q3STUDIO_HOME = home
+      const project = await discoverProject(root)
+      const state = ProjectState.open(root)
+      const info: ConnectionInfo = {
+        id: 'team',
+        provider: 'chatgpt',
+        method: 'chatgpt',
+        status: 'connected',
+      }
+      const session = {
+        info,
+        models: ['vendor/model'],
+        async cancel() {},
+      }
+      let restored = false
+      let complete: ((value: ConnectionInfo) => void) | undefined
+      const worker = spyOn(
+        subscriptions,
+        'subscriptionSessions',
+      ).mockImplementation((_home, settled) => {
+        complete = settled
+        return {
+          async begin() {
+            throw Error('Unexpected subscription sign-in.')
+          },
+          state(candidate) {
+            return restored && candidate.id === info.id ? session : undefined
+          },
+          async cancel() {},
+          async close() {},
+        }
+      })
+      try {
+        const saved = recordedEdit(state, id)
+        expectRtlPrompt(prompts[0] ?? '', saved)
+        const checkpoint = state.models.get(saved.model.id)
+        if (!checkpoint || !saved.model.heldRequest)
+          throw Error('Missing durable reconnect hold.')
+        expect(checkpoint.held).toEqual(saved.model.heldRequest)
+        expect(checkpoint.held).toMatchObject({
+          action: 'reconnect',
+          connectionId: info.id,
+          requestId: checkpoint.requestId,
+        })
+        const before = state.usage.executionCalls(id)
+        expect(before).toHaveLength(1)
+        const [heldAttempt] = before
+        if (!heldAttempt) throw Error('Missing held model attempt.')
+        const socket = join(dir, 'rtl-reopen.sock')
+        const server = serveProject(
+          socket,
+          project,
+          state,
+          () => {},
+          15000,
+          async ({ connectionId, modelId, prompt }) => {
+            expect([connectionId, modelId]).toEqual(['team', 'vendor/model'])
+            prompts.push(prompt)
+            return rtlReply
+          },
+        )
+        try {
+          const c = await connectProject(socket)
+          try {
+            await c.getSnapshot()
+            const current = () => state.executions.get(id).state
+            const recovered = current().execution
+            expect(recovered.status, recovered.reason).toBe('paused')
+            if (!complete) throw Error('Missing synthetic reconnect callback.')
+            restored = true
+            complete(info)
+            await until(
+              () =>
+                current().steps[saved.run.stepId]?.status === 'pending' &&
+                !state.models.get(saved.model.id)?.held &&
+                !state.tools.invocation(saved.model.id).heldRequest,
+            )
+            expect(current().execution.status).toBe('paused')
+            expect(prompts).toHaveLength(1)
+            expect(state.usage.executionCalls(id)).toEqual(before)
+            expect(recordedEdit(state, id).call).toEqual(saved.call)
+            await c.execution.resume(id)
+            await until(
+              () =>
+                current().steps[saved.run.stepId]?.status === 'waiting' &&
+                state.tools.invocation(saved.model.id).status === 'completed',
+            )
+            expect(state.models.get(saved.model.id)?.requestId).toBe(
+              checkpoint.requestId,
+            )
+            expect(state.usage.executionCalls(id)).toContainEqual(heldAttempt)
+            expectRtlContinuation(state, saved, prompts)
+          } finally {
+            await c.close()
+          }
+        } finally {
+          await server.stop(true)
+        }
+      } finally {
+        worker.mockRestore()
+        state.close()
+      }
+    } finally {
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL')
+      await child.exited
+      await stderr
+      if (old === undefined) delete process.env.Q3STUDIO_HOME
+      else process.env.Q3STUDIO_HOME = old
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+  45000,
+)
 
 test('only complete termination evidence for the recorded checkout releases a call', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'q3-evidence-'))
