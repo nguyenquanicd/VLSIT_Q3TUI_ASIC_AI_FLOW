@@ -113,19 +113,16 @@ stages:
 
       - id: sanity
         steps:
-          # CDC and RDC run in parallel, each with its own waiver review
+          # the lanes; each one: env_setup -> run_sanity -> add_waiver -> handoff -> summary (flows/sanity/TASKS.md)
+          - id: lint
+            depends_on: [rtl_gen]
+            loopback: [spec, rtl]
           - id: cdc
             depends_on: [rtl_gen]
             loopback: [spec, rtl]
-          - id: cdc_waivers
-            depends_on: [cdc]
-            loopback: [spec]
           - id: rdc
             depends_on: [rtl_gen]
             loopback: [spec, rtl]
-          - id: rdc_waivers
-            depends_on: [rdc]
-            loopback: [spec]
           # GCA needs the ASIC netlist
           - id: gca
             depends_on: [asic_synth]

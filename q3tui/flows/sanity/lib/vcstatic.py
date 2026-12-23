@@ -1,4 +1,4 @@
-"""Reader of the VC Static violation reports: `report_violations -app CDC -verbose` (blocks of `Tag : …`, `Description : … [Field] …`,
+"""Reader of the VC Static violation reports: `report_violations -app CDC -verbose` and `-app {lint}` (blocks of `Tag : …`, `Description : … [Field] …`,
 `Violation : CDC:3` and the fields the check found) and `report_rdc -list` (numbered lines `1.  text`), both under a header
 `TAG  (1 error/0 waived)`.
 
@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import re
 
-_SECTION = re.compile(r"^\s+(\w+)\s+\((\d+) (fatal|error|warning|info)s?/(\d+) waived(?:/\d+ compressed)?\)\s*$")
+_SECTION = re.compile(r"^\s+([\w-]+)\s+\((\d+) (fatal|error|warning|info)s?/(\d+) waived(?:/\d+ compressed)?\)\s*$")
 _FIELD = re.compile(r"^\s+(\w+)\s*:\s*(.*?)\s*$")
 _ITEM = re.compile(r"^\s+\d+\.\s+(\S.*?)\s*$")
 KEEP = ("fatal", "error", "warning")
-_HEADER = re.compile(r"^\s+\w+\s+\((\d+) (fatal|error|warning)s?/")  # (any header that counts errors, whatever follows the waived count)
+_HEADER = re.compile(r"^\s+[\w-]+\s+\((\d+) (fatal|error|warning)s?/")  # (any header that counts errors, whatever follows the waived count)
 
 
 def declared(text: str) -> int:

@@ -99,7 +99,7 @@ def tool_flows(monkeypatch, project, script: dict[str, list], fix=None):
         if what is True:
             return True, "complete"
         if isinstance(what, str) and what.startswith("tool:"):
-            recorded.append(Failure("rdc_check", name, "tool", datetime.now().isoformat(timespec="milliseconds"), what[5:]))
+            recorded.append(Failure("rdc", name, "tool", datetime.now().isoformat(timespec="milliseconds"), what[5:]))
             return False, "ended 'failed'"
         return False, what
 
@@ -162,11 +162,11 @@ def test_the_tool_fix_stage_may_change_the_tools_role_but_never_its_command(monk
         return StageResult("", chain.ToolFix(summary="raised the timeout", rerun=True), 0.01, 3, "s")
 
     monkeypatch.setattr(runtime, "run_stage", fake)
-    f = Failure("rdc_check", "sanity", "tool", "2026-11-02T09:46:00.000", "the `rdc` tool exited with rc=139 and no error it could read")
+    f = Failure("rdc", "sanity", "tool", "2026-11-02T09:46:00.000", "the `rdc` tool exited with rc=139 and no error it could read")
     out = anyio.run(lambda: chain.fix_tool(project, EventBus(), "sanity", f))
     assert out.rerun and seen["tools"] == ["get_settings", "set_settings", "set_step_option", "set_tool_role"]
     assert seen["deny"] == [project.state_dir]  # (it may read the RTL: which modules are big memories)
-    assert "rdc.blackbox = null" in seen["prompt"] and "not an option offered" in seen["bad_opt"] and "rdc_check.blackbox" not in seen["prompt"]
+    assert "rdc.blackbox = null" in seen["prompt"] and "not an option offered" in seen["bad_opt"]
     assert project.cfg.pipeline.step_options["rdc"]["blackbox"] == ["m_dmem", "m_imem"] and "m_dmem" in (project.root / "q3tui.yaml").read_text()
     assert "rc=139" in seen["prompt"] and "Tool role `rdc`" in seen["prompt"] and "This machine:" in seen["prompt"]
     assert "a new command is the user's" in seen["cmd"]
@@ -185,7 +185,7 @@ def test_the_tool_fix_is_told_the_memory_the_same_tool_needed_before(project):
     log = project.state_dir / "sanity" / "rdc" / "rdc.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("$ vc_static_shell -f x.tcl\nPeak Memory(MB)     :380\nPeak Memory(MB):48846\n")
-    f = Failure("rdc_check", "sanity", "tool", "2026-11-02T09:46:00.000", "the `rdc` tool exited with rc=139")
+    f = Failure("rdc", "sanity", "tool", "2026-11-02T09:46:00.000", "the `rdc` tool exited with rc=139")
     text = failures.facts(project, f)
     assert "Memory the same tool reported" in text and ".q3tui/sanity/rdc/rdc.log" in text and "peak 47.7 GB" in text
 

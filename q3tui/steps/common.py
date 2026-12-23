@@ -324,3 +324,23 @@ class StepQuestions:
         q_md.parent.mkdir(parents=True, exist_ok=True)
         q_md.write_text(render_questions(qs, load_answers(answers), f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {})))
         return q_md
+
+
+class StepTasks:
+    """Tasks of a step (workflow → step → task; flows/eco/TASKS.md, flows/sanity/TASKS.md): mix it into a StepDef, list the step's tasks in
+    `tasks` ((name, what it does), …) and name the flow's record in `tasks_json` (schemas/: {step: {task: {status, note}}})."""
+
+    tasks: tuple = ()
+    tasks_json = ""
+
+    def task(self, ctx, name: str, note: str = "", status: str = "done") -> None:
+        """What task `name` of this step did in this run (done / skipped / waiting / handed / failed): a row of the step's Tasks tab. The
+        first record of a run clears what the step's tasks did in the run before."""
+        from q3tui.core.project import read_json, write_json
+
+        f = ctx.engine.project.schemas_dir / self.tasks_json
+        data = read_json(f, {}) or {}
+        mine = dict(data.get(self.name) or {}) if getattr(ctx, "_tasks_started", False) else {}
+        ctx._tasks_started = True
+        mine[name] = {"status": status, "note": " ".join(str(note).split())[:400]}
+        write_json(f, {**data, self.name: mine})

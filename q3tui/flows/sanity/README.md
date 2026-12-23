@@ -1,9 +1,10 @@
-# Sanity flow (CDC, RDC)
+# Sanity flow (LINT, CDC, RDC)
 
-Runs Synopsys VC Static on the RTL of a project and the **shared SDC**, writes a violation table, lets an LLM review every violation
-(waive it, or hand it back), and checks the waivers with the tool again. GCA is not implemented yet.
+Runs Synopsys VC Static on the RTL of a project (lint) and on the RTL with the **shared SDC** (CDC, RDC). Every lane is the same five tasks:
+set up the environment, run the tool, settle every violation (a waiver with its evidence, a fix to hand off, or a question for you — your own
+mark wins), hand off what cannot be waived, write the summary. GCA is not implemented yet.
 
-Design notes: `docs/spec/sanity-flow.md`. This page is the short guide to use it.
+Design notes: `docs/spec/sanity-flow.md`; workflow → step → task: `TASKS.md`. This page is the short guide to use it.
 
 ## Quick start
 
@@ -16,34 +17,46 @@ Or set `pipeline.flow: sanity` in the project's `q3tui.yaml`. The tool comes fro
 To use a given install, set the role's `cmd` (full path) and `env` (`VC_STATIC_HOME`) there, or under `tools.roles` in `q3tui.yaml`
 (docs/user_guide.md#setting-up-the-eda-tools-for-your-site).
 
-## Steps
+## Steps and tasks
 
-| Step | What it does | LLM |
+| Step | What it is |
+|---|---|
+| `lint` | the lint lane (`check_lint`, role `vc_lint`, `options.goal` default `lint_rtl`): no SDC; **human gate** |
+| `sdc` | the shared SDC: `constraints/sdc/sdc.json` → `constraints/sdc/*.tcl` (same step as the FPGA / ASIC flows). A hand-written `constraints/sdc/sdc.tcl` without `sdc.json` is used as is |
+| `cdc`, `rdc` | the CDC and RDC lanes (`check_cdc`, `check_rdc`); **human gate** each |
+
+| Task (every lane) | What it does | LLM |
 |---|---|---|
-| `sdc` | the shared SDC: `constraints/sdc/sdc.json` → `constraints/sdc/*.tcl` (same step as the FPGA / ASIC flows). A hand-written `constraints/sdc/sdc.tcl` without `sdc.json` is used as is | no |
-| `cdc` | writes `build/sanity/cdc_setup.tcl`, runs `check_cdc`, reads the report into `schemas/cdc_report.json` + the table | no |
-| `cdc_waivers` | reviews each violation against the RTL, SDC, spec and the CDC knowledge; **human gate** | yes (read-only) |
-| `cdc_check` | turns the waivers into `waive_cdc` commands (`build/sanity/cdc_waive.tcl`), runs the tool again, compares what is left open | no |
-| `rdc`, `rdc_waivers`, `rdc_check` | the same for RDC (`check_rdc`, `waive_rdc`) | as above |
+| `env_setup` | CDC / RDC: keeps the analysis environment (`schemas/sanity_setup.json`: resets, black boxes, quasi-static, constants, reset synchronizers) when it fits the design, else decides it again; writes `build/sanity/<lane>_setup.tcl` | only when deciding |
+| `run_sanity` | runs the tool, reads the report into `schemas/<lane>_report.json`; a tool error goes back to `env_setup`; with every violation waived, runs again with `build/sanity/<lane>_waive.tcl` and nothing may be left | no |
+| `add_waiver` | one decision per violation, against the RTL, SDC, spec and the lane's knowledge; your mark wins | yes (read-only) |
+| `handoff` | what cannot be waived, to the owner flow — when you say so | no |
+| `summary` | `reports/<lane>_summary.md` and the table | no |
 
 ## The violation table
 
-`reports/<cdc|rdc>_report.md` (to read) and `.csv` (spreadsheet). Columns: **No., Name, Severity, Description, Waived, Comment**.
-After the analysis nothing is waived; after the review the Comment gives the evidence for a waiver, or says what happens to the violation.
-In the TUI: step `cdc_waivers` / `rdc_waivers` → Files tab.
+`reports/<lint|cdc|rdc>_report.md` (to read) and `.csv` (spreadsheet). Columns: **No., Name, Severity, Description, Waived, Comment**.
+The Comment gives the evidence for a waiver (`designer:` when it is yours), or says what happens to the violation.
+Start from `reports/<lane>_summary.md` (overview → by kind → open issues). In the TUI: the lane's **Summary** and **Waivers** tabs.
 
-## What the review decides
+## Your marks
+
+In the **Waivers** tab: `w` waive (you give the reason: it is the waiver's comment), `n` cannot be waived, `u` clear. Or
+`q3tui act sanity_mark lane=cdc ids=V1,V2 mark=waive reason='…'`. A mark wins over the AI's proposal; then run the flow again. A violation marked
+"cannot be waived" gets a fix proposed, and the gate asks you whether to hand it off.
+
+## What the AI proposes
 
 | Decision | Meaning | Goes to |
 |---|---|---|
-| `waive` | safe, evidence cited (RTL line, SDC, spec, knowledge rule K1–K5) | a `waive_*` command, applied by `*_check` |
+| `waive` | safe, evidence cited (RTL line, SDC, spec, knowledge rule K1–K5) | a `waive_*` command, applied when every violation is waived |
 | `fix_rtl` | the RTL is unprotected | a scoped change request for the owner flow's `rtl` step |
 | `spec` | the spec owner has to decide | a change request for its `spec` step |
 | `sdc` | a constraint is missing or wrong | the SDC command(s) in the request; `sanity_handoff` adds plain constraint commands to `constraints/sdc/extra.tcl` (with `sdc.json`), else it stays yours |
 | `ask` | something cannot be verified | **you**: a question with suggested answers |
 
-- The CDC knowledge is `cdc_waivers/md/knowledge.md` (K1–K5). Add your own rules in the project: `config/sanity/cdc_knowledge.md`,
-  `config/sanity/rdc_knowledge.md`.
+- Knowledge: `cdc/md/knowledge.md` (K1–K5), `lint/md/knowledge.md` (L1–L5). Add your own rules in the project:
+  `config/sanity/<lint|cdc|rdc>_knowledge.md`.
 - A decision stays while the RTL, SDC and knowledge are unchanged. Only new violations and the ones waiting for an answer go to the LLM again.
 - Violations are identified across runs by what they are (tag + objects), not by the tool's per-run number.
 - A waiver the tool cannot express (the report names no objects) becomes a question, never an assumption.
@@ -55,13 +68,15 @@ In the TUI: step `cdc_waivers` / `rdc_waivers` → Files tab.
 - An SDC request is applied by `sanity_handoff` only when it is plain constraint commands and the SDC comes from `sdc.json` (added to `constraints/sdc/extra.tcl`); otherwise it stays yours. Answer the question: "I will update the SDC" (change `constraints/sdc/sdc.json`, the SDC tab, then run again) or
   "No SDC change: decide again".
 
-## Settings (`pipeline.step_options.<cdc|rdc>.…` in `q3tui.yaml`, or the Settings dialog)
+## Settings (`pipeline.step_options.<lint|cdc|rdc>.…` in `q3tui.yaml`, or the Settings dialog)
 
 | Option | Meaning |
 |---|---|
-| `extra_tcl` | Tcl lines added after the SDC (`configure_cdc_*`, `set_input_delay` for resets, …). Set it on `cdc` / `rdc`; the check step runs the same script |
+| `extra_tcl` | Tcl lines added after the SDC (`configure_cdc_*`, `set_input_delay` for resets, …). The run with the waivers is the same script |
 | `resets` | reset ports, when not taken from `sdc.json` or the RTL |
-| `batch` | violations per LLM stage (default 40), on the `*_waivers` step |
+| `batch` | violation groups per LLM stage (default 40) |
+| `goal` | `lint` only: the rule set (default `lint_rtl`) |
+| `max_rounds` | rounds `run_sanity` → `env_setup` when the tool fails (default `pipeline.max_fix_iterations`) |
 | `handoff_flow` | the flow that owns the RTL and spec (default `rtl`) |
 
 The Tcl script is rewritten by code every run (`build/sanity/<role>_setup.tcl`): put your own lines in `extra_tcl`, not in that file.
@@ -70,15 +85,17 @@ Each clock of `sdc.json` is put in its own asynchronous group by the script unle
 ## Rules the flow follows
 
 - The tool failing, or not being installed, is a failed step, never a pass. A report that counts violations the reader cannot parse fails the step.
-- `*_check` fails when the open violations are not exactly the ones the review did not waive (count and which).
+- Once every violation is waived the tool runs again with the waivers: the lane fails when anything is left, or a waiver cannot be written.
+- The tool does not run again for the same design and script: after an answer or a mark only the decisions are updated.
 - The RDC report is read with `-include_compressed`: the tool folds similar violations otherwise.
 
 ## Layout
 
 ```
-FLOW.md  tools.json  addon.py           flow, tool commands, hand-off action + settings
-sdc/ cdc/ rdc/ *_waivers/ *_check/      one folder per step: step.py, md/skill.md
-lib/                                    base, vcstatic (report reader), script, waivers, table, analysis, review, check
+FLOW.md  TASKS.md  addon.py  panels.py  flow, tasks, actions (sanity_mark, sanity_handoff) + settings, TUI tabs
+tasks/<task>/task.py (+ prompt.md)      env_setup, run_sanity, add_waiver, handoff, summary: shared by every lane
+lint/ cdc/ rdc/ sdc/                    one folder per step: step.py, md/skill.md (+ md/knowledge.md)
+lib/                                    lane (the step the lanes share), base, vcstatic (report reader), script, setup, waivers, table, memory
 ```
 
-Tests: `tests/test_sanity.py` (a fake `vc_static_shell` and a fake LLM; real report fixtures in `tests/data/sanity/`).
+Tests: `tests/test_sanity.py` (a fake `vc_static_shell` and a fake LLM).

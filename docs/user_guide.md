@@ -190,7 +190,7 @@ The default is `spec`. All flows work in one project folder and hand work to eac
 | `spec` (default) | spec → parse → config | A reviewed spec, the requirements (`REQ-NNN`), the parameters and the module map. | [spec-flow.md](spec/spec-flow.md) |
 | `rtl` | the three above → rules → csr → rtl → format → style_lint → smoke | Checked RTL in `src/rtl/` (see [§10](#10-the-rtl-flow)). | [rtl-flow.md](spec/rtl-flow.md) |
 | `dv` | the three above → testplan → tb → prepare → simulate | A testbench written from the spec alone (plain SystemVerilog, or UVM from an existing VIP with the RTL as the DUT), the test programs, and simulation results read from the logs. | [dv-flow.md](spec/dv-flow.md) |
-| `sanity` | sdc → setup → CDC / RDC analysis → waiver review → check | Static CDC / RDC results with every violation sorted into a waiver, an RTL fix, a spec question or a question for you. | [sanity-flow.md](spec/sanity-flow.md) |
+| `sanity` | lint → sdc → cdc → rdc; each lane: env_setup → run_sanity → add_waiver → handoff → summary | Static CDC / RDC results with every violation sorted into a waiver, an RTL fix, a spec question or a question for you. | [sanity-flow.md](spec/sanity-flow.md) |
 | `fpga` | port → SDC → synthesis → timing / utilization report → PPA fixes | Area / timing estimates on an FPGA part. | [fpga-flow.md](spec/fpga-flow.md) |
 | `asic` | port → SDC → Design Compiler → logic equivalence check | A standard-cell netlist proved equal to the RTL. | [asic-flow.md](spec/asic-flow.md) |
 | `project` | — | The project, its tools, its standard-cell libraries and its FPGA (settings only). | [project-flow.md](spec/project-flow.md) |

@@ -1,6 +1,6 @@
 """The violation table of a lane: No., Name, Severity, Description, Waived, Comment — `reports/<role>_report.md` (to read) and `.csv`
-(for a spreadsheet). Every step of the lane rewrites it from the report and the review's decisions: after the analysis nothing is waived
-yet; after the review the Comment says why a violation is waived, or what happens to it (RTL fix, spec question, SDC request, your answer)."""
+(for a spreadsheet). The lane's `summary` task (and a hand-off) rewrites it from the report and the decisions: the Comment says why a violation
+is waived (the AI's rule and evidence, or `designer:` your reason), or what happens to it (RTL fix, spec question, SDC request, your answer)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ def comment(d: dict | None) -> str:
     sent = d.get("handed_off")
     where = f" — handed off to {sent['flow']}:{sent['step']}" if sent else " — proposed (hand off with sanity_handoff)"
     answer = f" Your answer: {d['answer']}" if d.get("answer") else ""
+    if d.get("mark") == "no_waive":  # (your mark: said first, then what happens to the violation)
+        return f"Cannot be waived (you{': ' + d['mark_reason'] if d.get('mark_reason') else ''}) — " + comment({**d, "mark": ""})
     match d["action"]:
         case "waive":
             return (f"{d['rule']}: " if d.get("rule") else "") + d["reason"]

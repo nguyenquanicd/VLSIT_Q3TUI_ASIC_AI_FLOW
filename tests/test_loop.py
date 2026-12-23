@@ -48,7 +48,7 @@ OWNER = "name: owner\nsteps:\n  - {id: spec, kind: fixer}\n  - {id: rtl, kind: f
 def loop_proj(proj, monkeypatch):
     (proj.root / "flows").mkdir(exist_ok=True)
     (proj.root / "flows" / "owner.yaml").write_text(OWNER)
-    _tools(proj.root, rdc=[], extra="  gate_modes: {cdc_waivers: auto}\n  step_options:\n    cdc_waivers:\n      handoff_flow: owner\n    rdc_waivers:\n      handoff_flow: owner\n")
+    _tools(proj.root, rdc=[], extra="  gate_modes: {cdc: auto}\n  step_options:\n    cdc:\n      handoff_flow: owner\n    rdc:\n      handoff_flow: owner\n")
     monkeypatch.setattr(runtime, "run_stage", ReviewLLM(_decide))
     FixerStep.reports = []
     return Project.open(proj.root)
