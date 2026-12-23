@@ -6,7 +6,7 @@ import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
-import type { ClientEvent } from '../../src/api/sync'
+import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
 import {
   codeWindow,
   indexCode,
@@ -21,6 +21,10 @@ import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { buttonStyles, themes } from '../../src/tui/lib/ui/styles'
 import { projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
+import {
+  openUartDetachProject,
+  uartDetach,
+} from '../fixtures/flows/uart/detach'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { openUartRepairProject } from '../fixtures/flows/uart/repair'
 import { openTestProject } from '../fixtures/project'
@@ -483,6 +487,216 @@ async function renderExecution(
     },
   }
 }
+
+linux(
+  'An opening observer sees DV complete across an in-flight startup snapshot',
+  async () => {
+    await using project = await openUartDetachProject()
+    const manager = project.client
+    const { dv, lint } = uartDetach
+    async function observe<T>(
+      description: string,
+      read: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
+    ) {
+      const signal = AbortSignal.timeout(8000)
+      while (!signal.aborted) {
+        const value = await read(signal)
+        if (value !== undefined) return value
+        await Bun.sleep(25)
+      }
+      throw Error(`Timed out waiting for ${description}`)
+    }
+    const preview = await manager.execution.preview({ flow: project.flow })
+    const execution = await manager.execution.execute({ previewId: preview.id })
+    expect(execution.outcome).toBe('started')
+    const { executionId } = execution
+    const running = await observe(
+      'parallel DV and Lint work',
+      async (signal) => {
+        const snapshot = await manager.getSnapshot({ signal })
+        return snapshot.execution?.steps[dv]?.status === 'running' &&
+          snapshot.execution.steps[lint]?.status === 'waiting' &&
+          snapshot.pendingTickets.some((ticket) => ticket.needsUserReply) &&
+          snapshot.tools.some((call) => call.stepId === dv && call.lastLogAt)
+          ? snapshot
+          : undefined
+      },
+    )
+    const dvRunId = running.execution?.steps[dv]?.currentRunId
+    const lintRunId = running.execution?.steps[lint]?.currentRunId
+    const [call] = running.tools
+    const [ticket] = running.pendingTickets
+    if (!dvRunId || !lintRunId || !call || !ticket)
+      throw Error('Missing running DV or waiting Lint identities')
+    const pid = await observe(
+      'initial simulator marker',
+      async () => (await project.framePid('initial')) ?? undefined,
+    )
+    expect(pid).toMatch(/^[1-9]\d*$/)
+    for (const name of ['detached', 'following', 'answered'] as const) {
+      await project.requestFrame(name)
+      expect(
+        await observe(
+          `${name} simulator marker`,
+          async () => (await project.framePid(name)) ?? undefined,
+        ),
+      ).toBe(pid)
+    }
+
+    const observer = await project.connect()
+    const releaseResponse = new AbortController()
+    const executionNotices: number[] = []
+    let requested = false
+    let held: ProjectSnapshot | undefined
+    let refreshed: ProjectSnapshot | undefined
+    let s: Awaited<ReturnType<typeof renderExecution>> | undefined
+    const snapshot = observer.getSnapshot
+    const subscribe = observer.subscribe
+    // Gate only the first genuine snapshot at the observer's UI boundary.
+    // The real IPC/SSE client remains active and the manager is not wrapped.
+    observer.getSnapshot = async (options) => {
+      const first = !requested
+      requested = true
+      const value = await snapshot(options)
+      if (first) {
+        held = value
+        const signals = [releaseResponse.signal, AbortSignal.timeout(18000)]
+        if (options?.signal) signals.push(options.signal)
+        const gate = AbortSignal.any(signals)
+        if (!gate.aborted)
+          await new Promise<void>((resolve) => {
+            gate.addEventListener('abort', () => resolve(), { once: true })
+          })
+        options?.signal?.throwIfAborted()
+        if (!releaseResponse.signal.aborted)
+          throw Error('Timed out holding the observer startup response')
+      } else if (
+        releaseResponse.signal.aborted &&
+        value.execution?.steps[dv]?.status === 'completed'
+      ) {
+        refreshed ??= value
+      }
+      return value
+    }
+    observer.subscribe = (listener) =>
+      subscribe((event) => {
+        listener(event)
+        if (
+          !releaseResponse.signal.aborted &&
+          event.type === 'project.changed' &&
+          event.areas.includes('execution')
+        )
+          executionNotices.push(event.revision)
+      })
+    try {
+      expect(observer.info.access).toBe('read_only')
+      s = await renderExecution(observer, 36, 150)
+      const stale = await observe('captured observer startup snapshot', () => {
+        return held
+      })
+      expect(stale.session).toEqual(running.session)
+      expect(stale.access).toBe('read_only')
+      expect(stale.execution).toMatchObject({
+        execution: { id: executionId, status: 'running' },
+        steps: {
+          [dv]: { currentRunId: dvRunId, status: 'running' },
+          [lint]: { currentRunId: lintRunId, status: 'waiting' },
+        },
+      })
+      expect(stale.tools).toMatchObject([{ id: call.id, status: 'running' }])
+      expect(s.screen()).not.toContain('Simulation')
+
+      const approvalFloor = await act(async () => {
+        await project.release()
+        const gated = await observe('DV manual result', async (signal) => {
+          const current = await manager.getSnapshot({ signal })
+          return current.pendingApprovals.some(
+            ({ ref }) => ref.stepRunId === dvRunId,
+          )
+            ? current
+            : undefined
+        })
+        expect(await manager.tools.getCall(call.id)).toMatchObject({
+          status: 'completed',
+          exitCode: 0,
+        })
+        const result = await manager.review.getResult({ stepRunId: dvRunId })
+        expect(result).toMatchObject({
+          stepId: dv,
+          gate: 'manual',
+          canApprove: true,
+          ref: { stepRunId: dvRunId },
+        })
+        expect(
+          gated.pendingApprovals.find(({ stepId }) => stepId === dv)?.ref,
+        ).toEqual(result.ref)
+        const beforeApproval = await manager.getSnapshot()
+        await manager.review.approve(result.ref)
+        return beforeApproval.revision
+      })
+      const current = await manager.execution.getState(executionId)
+      expect(current.steps[dv]).toMatchObject({
+        currentRunId: dvRunId,
+        status: 'completed',
+      })
+      expect(current.steps[lint]).toMatchObject({
+        currentRunId: lintRunId,
+        status: 'waiting',
+      })
+      expect(approvalFloor).toBeGreaterThan(stale.revision)
+      const notice = await observe('execution notice after DV approval', () =>
+        executionNotices.find((revision) => revision > approvalFloor),
+      )
+      expect(s.screen()).not.toContain('Simulation')
+
+      // Nothing triggers another mutation after this ACK. The buffered notice
+      // must be sufficient to render the completed step on the first opening.
+      await act(async () => releaseResponse.abort())
+      await s.waitFor(`${cod.check} Simulation`)
+      const fresh = await observe('fresh observer snapshot', () => refreshed)
+      expect(fresh.revision).toBeGreaterThanOrEqual(notice)
+      expect(fresh.session).toEqual(stale.session)
+      expect(fresh.access).toBe('read_only')
+      expect(fresh.execution).toMatchObject({
+        execution: { id: executionId },
+        steps: {
+          [dv]: { currentRunId: dvRunId, status: 'completed' },
+          [lint]: { currentRunId: lintRunId, status: 'waiting' },
+        },
+      })
+      expect(fresh.pendingTickets).toMatchObject([
+        { id: ticket.id, executionId, needsUserReply: true },
+      ])
+      await s.click(`${cod.check} Simulation`)
+      await s.waitFor(/DV \/ Simulation[^\n]*\n[^\n]*Completed/)
+      expect(await project.starts()).toEqual([pid])
+      expect((await observer.tools.listHistory()).items).toMatchObject([
+        {
+          id: call.id,
+          executionId,
+          taskInvocationId: call.taskInvocationId,
+          status: 'completed',
+          retryOf: null,
+        },
+      ])
+      expect(
+        (await observer.execution.listInvocations({ stepRunId: dvRunId }))
+          .items,
+      ).toMatchObject([{ id: call.taskInvocationId, toolCallIds: [call.id] }])
+    } finally {
+      releaseResponse.abort()
+      try {
+        if (s) await s.close()
+        else await observer.close()
+      } finally {
+        observer.getSnapshot = snapshot
+        observer.subscribe = subscribe
+      }
+    }
+  },
+  45000,
+)
+
 linux(
   'Flow Tree roves across stages, reveals steps and restores the selected run after updates',
   async () => {
