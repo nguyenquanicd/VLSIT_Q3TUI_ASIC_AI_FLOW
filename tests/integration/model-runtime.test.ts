@@ -957,6 +957,201 @@ const dv = step
   .replace('- report: {from:', '- summary: {from:')
   .replace('artifact: report', 'artifact: summary')
 
+for (const outbound of [false, true])
+  linux(
+    `shared supplied ticket evidence uses the reporter checkout (${outbound ? 'outbound' : 'inbound'})`,
+    async () => {
+      const selected = '# Selected RTL report\n'
+      const excluded = 'Excluded report content'
+      const validator = 'chip.chip'
+      const reader = 'verify.verify'
+      const reporter = outbound ? validator : reader
+      const receiver = outbound ? reader : validator
+      const prompts: string[] = []
+      const reports: string[] = []
+      const investigations: string[] = []
+      const validatorStep = step.replace(
+        '      write:\n        - report: {from: response}',
+        '      read: [report]',
+      )
+      const t = await setup(
+        '/bin/true',
+        '',
+        validatorStep,
+        dv,
+        '',
+        async ({ prompt }) => {
+          const request = JSON.parse(prompt)
+          prompts.push(prompt)
+          if (request.kind === 'ticket' && request.step === receiver) {
+            investigations.push(prompt)
+            return {
+              ...reply,
+              text: JSON.stringify({
+                content: 'The selected report is valid.',
+              }),
+            }
+          }
+          if (request.kind !== 'invocation')
+            throw Error('Unexpected discussion for supplied evidence.')
+          if (request.step !== reporter) return reply
+          reports.push(prompt)
+          if (reports.length > 3) throw Error('Unexpected reporter request.')
+          if (reports.length === 3) return reply
+          return {
+            ...reply,
+            text:
+              'Q3_TOOL ' +
+              JSON.stringify({
+                tool: 'create_ticket',
+                recipient: receiver,
+                title: 'Inspect selected report',
+                content: 'Confirm the selected report.',
+                blocking: !outbound || reports.length === 1,
+                artifacts:
+                  !outbound && reports.length === 1 ? ['private'] : ['report'],
+              }),
+          }
+        },
+      )
+      try {
+        const { c, git, root, state } = t
+        const home = join(root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+        )
+        mkdirSync(join(root, 'selected'))
+        writeFileSync(join(root, 'selected', 'report.md'), selected)
+        writeFileSync(join(root, 'selected', 'excluded.md'), excluded)
+        writeFileSync(join(root, 'private.md'), 'Unshared report content')
+        git('add', 'selected', 'private.md')
+        git('commit', '-qm', 'Supply ticket evidence')
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            '\nsources:\n  report: {paths: ["selected/*.md"], excludes: [selected/excluded.md]}\n  private: {paths: [private.md]}\n---\n',
+          ),
+        })
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        await until(() => current().state.execution.status !== 'running')
+        const validatorRun = current().runs.find(
+          (run) => run.stepId === validator,
+        )
+        if (!validatorRun) throw Error('Missing validator run.')
+        const result = await c.review.getResult({ stepRunId: validatorRun.id })
+        expect(validatorRun.status).toBe('waiting')
+        expect(result.canApprove).toBe(true)
+        expect(current().state.steps[reader]?.currentRunId).toBeNull()
+        if (!outbound) await c.review.approve(result.ref)
+
+        await until(() => {
+          const ticket = state.tickets.all()[0]?.ticket
+          return (
+            !!ticket && (ticket.status === 'resolved' || !!ticket.escalation)
+          )
+        })
+        const [thread] = state.tickets.all()
+        if (!thread) throw Error('Missing shared report ticket.')
+        const ticket = await c.tickets.getTicket(thread.ticket.id)
+        expect(ticket.status).toBe('resolved')
+        expect(ticket.proposal).toBeUndefined()
+        expect(thread.resolutions.at(-1)?.repair).toBeNull()
+        expect(thread.questions).toHaveLength(1)
+        expect(state.tickets.all()).toHaveLength(1)
+        await until(() => current().state.execution.status !== 'running')
+        const reportingRun = current().runs.find(
+          (run) => run.stepId === reporter,
+        )
+        if (!reportingRun) throw Error('Missing report origin.')
+        const [invocation] = state.tools.invocations(reportingRun.id)
+        if (!invocation) throw Error('Missing report invocation.')
+        expect(state.tools.invocations(reportingRun.id)).toHaveLength(1)
+        expect(invocation.status).toBe('completed')
+        expect(reportingRun.status).toBe('waiting')
+        const revision = current().inputs?.[reportingRun.id]?.report
+        if (!revision) throw Error('Missing recorded supplied fingerprint.')
+        expect(ticket).toMatchObject({
+          requester: { type: 'step', stepId: reporter },
+          recipient: { type: 'step', stepId: receiver },
+          blocking: !outbound,
+          context: {
+            stepRunId: reportingRun.id,
+            workId: reportingRun.workId,
+            revision: reportingRun.revision,
+          },
+          evidence: [
+            {
+              kind: 'step_ticket',
+              id: invocation.id,
+              revision: reportingRun.revision,
+            },
+            { kind: 'artifact', id: 'report', revision },
+          ],
+        })
+        expect(investigations).toHaveLength(1)
+        const investigation = investigations[0] ?? ''
+        expect(JSON.parse(investigation)).toMatchObject({
+          kind: 'ticket',
+          work_id: reportingRun.workId,
+          workspace: {
+            worktree_id: reportingRun.workId,
+            head_revision: reportingRun.revision,
+            input_fingerprints: { report: revision },
+          },
+          access: { read: ['report'], write: [], tools: ['ask'] },
+          discussion: {
+            investigation: {
+              inputs: [
+                {
+                  artifactId: 'report',
+                  revision,
+                  path: 'selected/report.md',
+                  content: selected,
+                },
+              ],
+            },
+          },
+        })
+        expect(investigation).not.toContain('excluded.md')
+        expect(investigation).not.toContain(excluded)
+        expect(investigation).not.toContain('Unshared report content')
+        expect(reports).toHaveLength(3)
+        expect(JSON.parse(reports[1] ?? '{}').history[0].feedback.error).toBe(
+          outbound
+            ? 'Question would create a wait cycle.'
+            : 'Evidence must be a recorded input shared with the receiving step.',
+        )
+        if (outbound) {
+          expect(current().state.steps[reader]?.currentRunId).toBeNull()
+          expect(current().runs).toHaveLength(1)
+        } else {
+          expect(reportingRun.workId).not.toBe(validatorRun.workId)
+          expect(
+            JSON.parse(reports[2] ?? '{}').history[1].feedback.result,
+          ).toMatchObject({
+            ticketId: ticket.id,
+            answer: 'The selected report is valid.',
+          })
+          expect(current().runs).toHaveLength(2)
+        }
+        expect(prompts).toHaveLength(outbound ? 4 : 5)
+        expect(readFileSync(join(root, 'selected/report.md'), 'utf8')).toBe(
+          selected,
+        )
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+
 linux(
   'DV reports an input finding to its producer and resumes with the investigation in the same checkout',
   async () => {

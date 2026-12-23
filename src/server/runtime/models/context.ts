@@ -11,7 +11,6 @@ import type { TicketContext } from '../../../api/tickets'
 import type {
   DefinitionKey,
   Parameters,
-  ResolvedArtifact,
   ResolvedStep,
 } from '../../../api/workflow'
 import { capture, matchingPaths, readBlob } from '../../artifacts/evidence'
@@ -21,7 +20,7 @@ import {
   siteResourceRoots,
 } from '../../definitions/resources'
 import type { Thread } from '../../persistence/ticket-store'
-import { reportInputs } from '../../tickets/service'
+import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
 import { active, grant, readText, writeResponse } from './plugin'
 import type { ModelContext } from './types'
 
@@ -380,17 +379,6 @@ function history(ctx: ModelContext, scope: Scope) {
   return evidence
 }
 
-function canRead(step: ResolvedStep, artifact: ResolvedArtifact) {
-  return (
-    step.inputs.some((input) => input.id === artifact.id) ||
-    (step.outputs.includes(artifact.id) &&
-      artifact.source.kind === 'output' &&
-      artifact.source.stepId === step.id) ||
-    (step.modifies.includes(artifact.id) &&
-      artifact.modifiers.includes(step.id))
-  )
-}
-
 export function buildTicketContext(
   { state, record }: Pick<ModelContext, 'state' | 'record'>,
   thread: Thread,
@@ -444,8 +432,8 @@ export function buildTicketContext(
     if (
       !artifact ||
       !read.includes(ref.id) ||
-      !canRead(reporter, artifact) ||
-      !canRead(receiver, artifact) ||
+      !canReadTicketArtifact(reporter, artifact) ||
+      !canReadTicketArtifact(receiver, artifact) ||
       !ref.revision ||
       record.inputs?.[run.id]?.[ref.id] !== ref.revision
     )

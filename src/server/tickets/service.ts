@@ -12,7 +12,11 @@ import type {
   TicketContext,
   TicketSummary,
 } from '../../api/tickets'
-import type { ResolvedStep, StepInstanceId } from '../../api/workflow'
+import type {
+  ResolvedArtifact,
+  ResolvedStep,
+  StepInstanceId,
+} from '../../api/workflow'
 import { readBlob } from '../artifacts/evidence'
 import { buildView } from '../artifacts/views'
 import type { ProjectState } from '../persistence/project-state'
@@ -233,6 +237,20 @@ export function reportInputs(step: ResolvedStep, invocation: TaskInvocation) {
   return task?.type === invocation.type ? task.read : undefined
 }
 
+// A STEP read grant does not authorize a task, a write, or a repair.
+export function canReadTicketArtifact(
+  step: ResolvedStep,
+  artifact: ResolvedArtifact,
+) {
+  const { id, source } = artifact
+  return (
+    step.inputs.some((input) => input.id === id) ||
+    (step.outputs.includes(id) &&
+      (source.kind === 'supplied' || source.stepId === step.id)) ||
+    (step.modifies.includes(id) && artifact.modifiers.includes(step.id))
+  )
+}
+
 // The reporting invocation supplies the issue, never the checkout or revisions.
 export function createStepTicket(
   state: ProjectState,
@@ -253,6 +271,7 @@ export function createStepTicket(
       current?.currentRunId !== run.id ||
       current.status !== 'running' ||
       invocation?.status !== 'running' ||
+      !reporter ||
       !read
     )
       conflict('Reporting invocation is not active.')
@@ -268,15 +287,14 @@ export function createStepTicket(
       { kind: 'step_ticket', id: invocationId, revision: run.revision },
     ]
     for (const id of report.artifacts) {
+      const artifact = record.flow.artifacts.find((item) => item.id === id)
       const revision = record.inputs?.[run.id]?.[id]
       if (
+        !artifact ||
         !read.includes(id) ||
         typeof revision !== 'string' ||
-        !(
-          receiver.inputs.some((input) => input.id === id) ||
-          receiver.outputs.includes(id) ||
-          receiver.modifies.includes(id)
-        )
+        !canReadTicketArtifact(reporter, artifact) ||
+        !canReadTicketArtifact(receiver, artifact)
       )
         invalid(
           'Evidence must be a recorded input shared with the receiving step.',

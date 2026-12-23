@@ -399,6 +399,70 @@ test('ticket dispatch rechecks receiver ownership, reporting grants and working 
   expect(build).toThrow('Reported input changed')
 })
 
+test.each(['reporter', 'receiver'] as const)(
+  'recorded supplied evidence uses the active %s output grant',
+  (role) => {
+    const { build, receiver, reports, revision, thread } = ticketPass()
+    reports.source = { kind: 'supplied', writable: false }
+    const validator = role === 'reporter' ? ctx.step : receiver
+    if (role === 'reporter') {
+      ctx.step.inputs = ctx.step.inputs.filter(({ id }) => id !== 'reports')
+      ctx.step.outputs.push('reports')
+      receiver.outputs = []
+      receiver.inputs = [
+        { id: 'reports', required: true, invalidateOnChange: true },
+      ]
+    }
+    const pass = build()
+    expect(pass.workspace).toMatchObject({
+      worktree_id: ctx.run.workId,
+      head_revision: ctx.run.revision,
+      input_fingerprints: { reports: revision },
+    })
+    expect(pass.access).toMatchObject({
+      read: ['reports'],
+      write: [],
+      tools: ['ask'],
+    })
+    expect(pass.discussion.investigation.inputs).toEqual([
+      {
+        artifactId: 'reports',
+        revision,
+        path: input,
+        content: 'lint: warning',
+      },
+    ])
+    expect(JSON.stringify(pass)).not.toContain('reports/excluded.txt')
+    expect(JSON.stringify(pass)).not.toContain('Hidden')
+
+    const outputs = validator.outputs
+    validator.outputs = outputs.filter((id) => id !== 'reports')
+    expect(build).toThrow('Ticket evidence is no longer authorized.')
+    validator.outputs = outputs
+    ctx.task.read = []
+    expect(build).toThrow('Ticket evidence is no longer authorized.')
+    ctx.task.read = ['reports']
+
+    const context = thread.ticket.context
+    for (const [assignment, actor] of [
+      [{ ...context, workId: 'other-work' }, receiver.id],
+      [{ ...context, revision: 'other-revision' }, receiver.id],
+      [context, ctx.step.id],
+    ] as const)
+      expect(() =>
+        buildTicketContext(ctx, thread, assignment, actor, 'issue'),
+      ).toThrow('Invalid ticket assignment.')
+
+    ctx.record.inputs = { [ctx.run.id]: {} }
+    expect(build).toThrow('Ticket evidence is no longer authorized.')
+    ctx.record.inputs = { [ctx.run.id]: { reports: 'unrelated-snapshot' } }
+    expect(build).toThrow('Ticket evidence is no longer authorized.')
+    ctx.record.inputs = { [ctx.run.id]: { reports: revision } }
+    writeFileSync(join(work, 'reports/new.txt'), 'New member of selection')
+    expect(build).toThrow('Reported input changed.')
+  },
+)
+
 test('ticket continuation separates earlier answers and omits unrelated work', () => {
   const { build, thread } = ticketPass()
   const { ticket } = thread
