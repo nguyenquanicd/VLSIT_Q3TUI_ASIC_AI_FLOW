@@ -394,7 +394,8 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   or dodge the tests would measure nothing; the playbook skill `bug-injection`) proposes `tb.mutants` requirement-matched bugs as data: a file, an exact `find` text, its
   `replace`, the requirements it breaks, what a test would see. Code checks each (an RTL file, `find` occurs once, not a duplicate; a rejected one is asked for again
   while too few are valid), copies the RTL to `build/sim/mutate/<id>/rtl` with the bug (**never `src/rtl`**, nor `src/tb/filelist.f`), compiles the testbench with
-  it (role `sim`) and runs the tests that passed (role `run`, `tb.sim_parallel` mutants at once): the tests of its requirements first, then the others, until one
+  it (role `sim`) and runs the tests that passed (role `run`, `tb.sim_parallel` simulators at once: one per mutant, and a mutant runs its next tests on the slots no mutant uses —
+  a survivor runs every test, one at a time before: 70 min for two survivors on rv32iv beside 17 idle slots): the tests of its requirements first, then the others, until one
   fails. **Caught**: a test failed or timed out (the test and its failed check are recorded). **Not compiled**: never counted as caught. **Survived**: every test
   passed; a fresh reviewer (`dv_mutant_review`, advisory; it sees the RTL, the mutant and the testbench) says **equivalent** (no behaviour the spec defines differs:
   left out of the score), **missed** (a change request `[tb:<tc>] From mutation testing (M-002, REQ-…): …` in spec terms — the testbench's writers never see the RTL —

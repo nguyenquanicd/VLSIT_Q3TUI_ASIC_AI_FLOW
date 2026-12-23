@@ -1635,6 +1635,42 @@ def test_signoff_mutation_catches_survives_and_hands_back(tmp_path, tools_dir, l
     assert llm.vlsit_mutant_calls == n and len(llm.calls) == n_llm and not eng.state.feedback.get("tb")
 
 
+def test_a_mutants_tests_run_on_the_simulator_slots_no_mutant_uses(tmp_path, tools_dir, llm, monkeypatch):
+    """rv32iv: 18 of 20 mutants were caught in 90 s; the two survivors then ran their 358 tests one at a time for 70 min beside 17 idle
+    slots. A mutant runs its next tests on the free slots; its answer stays the first test in the order that fails."""
+    import threading
+    import time
+
+    from q3tui.eda import tools as eda_tools
+
+    llm.vlsit_mutants = MUTANTS
+    llm.vlsit_survivors = [{"mutant_id": "M-002", "verdict": "equivalent", "reason": "the same logic"}]
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 2, sim_parallel: 4}\n")
+    real, lock, now, peak, most = eda_tools.run_role, threading.Lock(), {}, {}, [0]
+
+    def run_role(tools, name, workdir, *a, **k):
+        if name != "run" or "mutate" not in str(workdir):
+            return real(tools, name, workdir, *a, **k)
+        key = Path(workdir).name
+        with lock:
+            now[key] = now.get(key, 0) + 1
+            peak[key] = max(peak.get(key, 0), now[key])
+            most[0] = max(most[0], sum(now.values()))
+        try:
+            time.sleep(0.3)
+            return real(tools, name, workdir, *a, **k)
+        finally:
+            with lock:
+                now[key] -= 1
+
+    monkeypatch.setattr(eda_tools, "run_role", run_role)
+    run_step(eng, "signoff")
+    m = json.loads((tmp_path / "schemas/dv_mutation.json").read_text())
+    assert m["results"]["M-001"]["status"] == "caught" and m["results"]["M-001"]["by"] == "TC-001"
+    assert m["results"]["M-002"]["status"] == "survived" and m["results"]["M-002"]["ran"] == ["TC-002", "TC-001"]  # (its requirement's test first)
+    assert peak["M-002"] == 2 and most[0] <= 4  # (the survivor's two tests at once; never more simulators than tb.sim_parallel)
+
+
 def test_signoff_waits_for_passing_tests_and_reports_failures(tmp_path, tools_dir, llm):
     eng = make_engine(tmp_path, tools_dir, run_mode="failtc2")
     (tmp_path / "flows" / "t.yaml").write_text(SIGNOFF_FLOW)

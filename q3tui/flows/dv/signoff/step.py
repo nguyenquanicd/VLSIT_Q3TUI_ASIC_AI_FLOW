@@ -187,12 +187,22 @@ class SignoffStep(VlsitStep):
                 todo.append(m)
         if todo:
             ctx.emit("log", message=f"signoff: running {len(todo)} mutant(s) ({len(passing)} passing test(s), {cfg.tb.sim_jobs()} at once) …")
-        limiter = anyio.CapacityLimiter(cfg.tb.sim_jobs())
+        jobs = cfg.tb.sim_jobs()
+        limiter = anyio.CapacityLimiter(jobs)
         abort = threading.Event()
+        # the simulator slots no mutant uses: a mutant runs its next tests on them (the survivors run every test — one at a time before)
+        spare = threading.Semaphore(max(0, jobs - len(todo)))
+        queued = len(todo)
 
         async def one(m: dict) -> None:
+            nonlocal queued
             async with limiter:
-                r = await anyio.to_thread.run_sync(lambda: M.run_mutant(tools, project, lay, m, passing, rtl, stop=abort))
+                queued -= 1
+                try:
+                    r = await anyio.to_thread.run_sync(lambda: M.run_mutant(tools, project, lay, m, passing, rtl, stop=abort, spare=spare))
+                finally:
+                    if queued <= 0:
+                        spare.release()  # (no mutant waits for this slot: the ones still running use it)
             res[m["id"]] = r
             ctx.emit("log", message=f"mutant {m['id']} ({', '.join(m.get('req_ids') or []) or '–'}): {r['status']}"
                                     + (f" by {r['by']}" if r.get("by") else "") + f" [{len(res)}/{len(keep)}]")
