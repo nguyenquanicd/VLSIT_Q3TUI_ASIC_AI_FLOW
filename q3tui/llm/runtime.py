@@ -251,9 +251,24 @@ def check_read_again(stage: Stage, tool_input: dict[str, Any]) -> str | None:
 READ_TOOLS = {"Read", "Grep", "Glob", "mcp__q3tui__glob"}
 
 
-def check_budget(stage: Stage, name: str | None, tool_input: dict[str, Any], used: dict, count: bool) -> str | None:
+_RESPONSE: dict[str, str] = {}  # tool call id -> the id of the model response it came in (`_query_once` records it; the newest calls only)
+
+
+async def _response_of(tool_use_id: str | None) -> str | None:
+    """The response a tool call came in — the SDK hands the response over before it asks the hook, but to another task: wait a moment for
+    it. None when it is not known (the call then counts as a response of its own)."""
+    for _ in range(40):
+        if tool_use_id in _RESPONSE:
+            return _RESPONSE[tool_use_id]
+        await anyio.sleep(0.025)
+    return None
+
+
+def check_budget(stage: Stage, name: str | None, tool_input: dict[str, Any], used: dict, count: bool, response: str | None = None) -> str | None:
     """The soft limits of a stage (`read_budget`, `edit_budget`): the reason to refuse this call, or None; `count`: count it (a call let
-    through)."""
+    through). The edit budget counts the responses that edited a file, not the Edit calls: several Edits in one response cost one turn
+    (rv32iv: test updates sent ten Edits in one response, seven were refused and the file was written whole again — 52 refused Edits in
+    one day's run)."""
     if name in READ_TOOLS and stage.read_budget is not None:
         if used.get("reads", 0) >= stage.read_budget:
             return (f"this task's {stage.read_budget} lookups are used: what you need is in the prompt and in what you read — write the "
@@ -262,11 +277,13 @@ def check_budget(stage: Stage, name: str | None, tool_input: dict[str, Any], use
             used["reads"] = used.get("reads", 0) + 1
     if name == "Edit" and stage.edit_budget is not None and isinstance(tool_input.get("file_path"), str):
         key = ("edit", str(Path(tool_input["file_path"]).name))
-        if used.get(key, 0) >= stage.edit_budget:
-            return (f"{stage.edit_budget} Edits of {Path(tool_input['file_path']).name} already: write the whole file again with ONE Write "
-                    "(every Edit is a turn that re-sends the whole conversation)")
-        if count:
-            used[key] = used.get(key, 0) + 1
+        turns = used.setdefault(key, [])
+        if response is None or response not in turns:
+            if len(turns) >= stage.edit_budget:
+                return (f"{stage.edit_budget} rounds of Edits of {Path(tool_input['file_path']).name} already: write the whole file again "
+                        "with ONE Write (every further round re-sends the whole conversation; several Edits sent in one response are one round)")
+            if count:
+                turns.append(response or f"?{len(turns)}")
     return None
 
 
@@ -298,12 +315,13 @@ def _path_guard(stage: Stage, emit: StepEmitter | None):
         else:
             reason = check_tool_paths(stage, hook_input.get("tool_input") or {}, name)
             ti = hook_input.get("tool_input") or {}
+            response = await _response_of(tool_use_id) if reason is None and name == "Edit" and stage.edit_budget is not None else None
             if reason is None:
-                reason = check_budget(stage, name, ti, used, count=False)
+                reason = check_budget(stage, name, ti, used, count=False, response=response)
             if reason is None and name == "Read":
                 reason = check_read_again(stage, ti)  # (a Read of what it has is refused, not counted)
             if reason is None:
-                check_budget(stage, name, ti, used, count=True)
+                check_budget(stage, name, ti, used, count=True, response=response)
         if reason is None:
             return {}
         if emit is not None:
@@ -497,6 +515,10 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
                         texts.append(block.text)
                         emit("llm_text", stage=stage.name, text=block.text.strip())
                     elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
+                        if getattr(message, "message_id", None) and getattr(block, "id", None):
+                            _RESPONSE[block.id] = message.message_id  # (for the edit budget: the Edits of one response are one round)
+                            while len(_RESPONSE) > 2000:
+                                _RESPONSE.pop(next(iter(_RESPONSE)))
                         emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
             elif isinstance(message, ResultMessage):
                 result = message

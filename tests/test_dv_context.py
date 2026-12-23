@@ -116,3 +116,23 @@ def test_a_writers_lookups_and_edits_have_a_soft_limit_and_writing_never_does(tm
     assert call("Edit", file_path=str(out), old_string="x", new_string="y") is None
     assert "ONE Write" in call("Edit", file_path=str(out), old_string="y", new_string="z")
     assert call("Write", file_path=str(out), content="z") is None
+
+
+def test_the_edits_of_one_response_count_once_for_the_edit_limit(tmp_path, monkeypatch):
+    """rv32iv: a test update sent ten Edits of one file in ONE response (one turn); the limit counted the calls, refused seven, and the file
+    was written whole again. The limit is on the responses that edit a file: another round after the limit is what re-sends the
+    conversation."""
+    from q3tui.llm import runtime
+
+    out = tmp_path / "tc_001_x.sv"
+    stage = Stage(name="tb_upd_g1", system_prompt="", prompt="", cwd=tmp_path, context_lines={}, edit_budget=1, write_files=[out])
+    hook = _path_guard(stage, None)
+    monkeypatch.setattr(runtime, "_RESPONSE", {"t1": "msg_A", "t2": "msg_A", "t3": "msg_A", "t4": "msg_B"})
+
+    def call(tool_id: str) -> str | None:
+        out_ = anyio.run(hook, {"tool_name": "Edit", "tool_input": {"file_path": str(out), "old_string": "x", "new_string": "y"}}, tool_id, None)
+        return (out_.get("hookSpecificOutput") or {}).get("permissionDecisionReason") if out_ else None
+
+    assert call("t1") is None and call("t2") is None and call("t3") is None  # (one response: one round)
+    assert "ONE Write" in call("t4") and "one round" in call("t4")           # (the next response's Edit is a second round)
+    assert call("t3") is None
