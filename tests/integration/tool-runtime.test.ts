@@ -2101,6 +2101,261 @@ linux(
 )
 
 linux(
+  'synthesis without a report retains failed evidence; a fresh Execute releases only validated netlist bytes',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const synthesis = [
+      'set -e',
+      'if grep -qx complete synthesis-mode.txt; then ' +
+        'echo "module recovered; endmodule" > netlist.sv; ' +
+        '(printf "netlist: "; cat netlist.sv) > report.txt; ' +
+        'test "$(cat report.txt)" = "netlist: $(cat netlist.sv)"; ' +
+        'echo report-matches-netlist; ' +
+        'else echo "module partial; endmodule" > netlist.sv; fi',
+      'echo synthesis-finished',
+    ].join('; ')
+    const step = (withMode: boolean) => `${header}gate: manual
+${withMode ? 'inputs: [mode]\n' : ''}outputs:
+  netlist: {paths: [netlist.sv]}
+  report: {paths: [report.txt]}
+tasks:
+  - synthesize: {type: tool, tool: lint, ${withMode ? 'read: [mode], ' : ''}write: [netlist, report]}
+run: [synthesize]
+pass:
+  - {kind: exists, artifact: netlist}
+  - {kind: exists, artifact: report}
+  - {kind: tool, call: synthesize, select: $.exit_code, operator: eq, value: 0}
+---
+`
+    const t = await setup(
+      `/bin/sh -c '${synthesis}'`,
+      `    cwd: .
+  read:
+    cmd: /bin/cat netlist.sv
+    cwd: .
+`,
+      step(false),
+      `${header}gate: manual
+inputs: [netlist]
+tasks:
+  - inspect: {type: tool, tool: read, read: [netlist]}
+---
+`,
+    )
+    const { c, git, root, state } = t
+    const synthesize = 'chip.chip'
+    const inspect = 'verify.verify'
+    const partial = 'module partial; endmodule\n'
+    const recovered = 'module recovered; endmodule\n'
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    function commitMode(mode: 'partial' | 'complete') {
+      writeFileSync(join(root, 'synthesis-mode.txt'), `${mode}\n`)
+      git('add', 'synthesis-mode.txt')
+      git('commit', '-qm', `test: use ${mode} synthesis input`)
+      return head()
+    }
+    async function runAt(
+      id: string,
+      stepId: StepInstanceId,
+      status: 'failed' | 'waiting',
+    ) {
+      const find = () =>
+        state.executions.get(id).runs.find((run) => run.stepId === stepId)
+      await until(() => find()?.status === status)
+      const run = find()
+      if (!run) throw Error(`Missing ${status} run for ${stepId}.`)
+      return run
+    }
+    async function callsFor(executionId: string) {
+      const { items } = await c.tools.listHistory()
+      return items.filter((call) => call.executionId === executionId)
+    }
+    async function expectReaderWithheld(id: string, target: string) {
+      const { steps } = await c.execution.getState(id)
+      expect(steps[inspect]?.currentRunId).toBeNull()
+      const { items } = await c.execution.listStepRuns({
+        executionId: id,
+        stepId: inspect,
+      })
+      expect(items).toEqual([])
+      expect((await callsFor(id)).map(({ stepId }) => stepId)).toEqual([
+        synthesize,
+      ])
+      expect(head()).toBe(target)
+      expect(existsSync(join(root, 'netlist.sv'))).toBe(false)
+      expect(existsSync(join(root, 'report.txt'))).toBe(false)
+    }
+    try {
+      const initial = commitMode('partial')
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          '\nsources: {mode: {paths: [synthesis-mode.txt]}}\n---\n',
+        ),
+      })
+      const stepKey = { ...flow, kind: 'step' } as const
+      const { revision } = await c.workflow.getDefinition(stepKey)
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision,
+        content: step(true),
+      })
+      const graph = await c.workflow.resolveFlow(flow)
+      const readerDefinition = graph.stages
+        .flatMap(({ steps }) => steps)
+        .find(({ id }) => id === inspect)
+      expect(readerDefinition?.inputs).toMatchObject([
+        { id: 'netlist', required: true },
+      ])
+      expect(graph.dependencies).toContainEqual({
+        from: synthesize,
+        to: inspect,
+        reason: 'artifact',
+        artifactId: 'netlist',
+      })
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+
+      const failedId = await t.start()
+      const failed = await runAt(failedId, synthesize, 'failed')
+      const failedState = await c.execution.getState(failedId)
+      expect(failedState.execution.status).toBe('failed')
+      expect(failedState.steps[synthesize]).toMatchObject({
+        status: 'failed',
+        reason: 'Missing output: report',
+        currentRunId: failed.id,
+      })
+      const [failedCall] = await callsFor(failedId)
+      if (!failedCall) throw Error('Missing failed attempt tool call.')
+      expect(await c.tools.getCall(failedCall.id)).toMatchObject({
+        exitCode: 0,
+        status: 'completed',
+        worktree: failed.worktree,
+      })
+      expect((await c.tools.readLog(failedCall.id)).text).toBe(
+        'synthesis-finished\n',
+      )
+      expect(readFileSync(join(failed.worktree, 'netlist.sv'), 'utf8')).toBe(
+        partial,
+      )
+      expect(existsSync(join(failed.worktree, 'report.txt'))).toBe(false)
+      const rejected = await c.review.getResult({ stepRunId: failed.id })
+      expect(rejected).toMatchObject({ approval: null, canApprove: false })
+      const failedOutput = rejected.outputs.find(
+        ({ artifactId }) => artifactId === 'netlist',
+      )
+      if (!failedOutput) throw Error('Missing failed netlist evidence.')
+      const failedContext = { kind: 'worktree', workId: failed.workId } as const
+      const failedRevision = await c.artifacts.getRevision({
+        ...failedOutput,
+        context: failedContext,
+      })
+      expect(failedRevision).toMatchObject({
+        origin: 'failed_attempt',
+        usable: false,
+        stepRunId: failed.id,
+        workId: failed.workId,
+        files: [{ path: 'netlist.sv', size: partial.length, binary: false }],
+      })
+      const failedBytes = () =>
+        c.artifacts.getFileContent({ ...failedOutput, path: 'netlist.sv' })
+      expect((await failedBytes()).content).toBe(partial)
+      await expect(c.review.approve(rejected.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await expectReaderWithheld(failedId, initial)
+
+      // Recover with a new Execute from a new input commit, not a tool retry.
+      const fixed = commitMode('complete')
+      const nextId = await t.start()
+      expect(nextId).not.toBe(failedId)
+      const next = await runAt(nextId, synthesize, 'waiting')
+      expect(next.revision).toBe(fixed)
+      expect(next.id).not.toBe(failed.id)
+      expect(next.workId).not.toBe(failed.workId)
+      expect(next.worktree).not.toBe(failed.worktree)
+      const result = await c.review.getResult({ stepRunId: next.id })
+      expect(result).toMatchObject({
+        gate: 'manual',
+        approval: null,
+        canApprove: true,
+      })
+      const netlist = result.outputs.find(
+        ({ artifactId }) => artifactId === 'netlist',
+      )
+      if (!netlist) throw Error('Missing recovered netlist evidence.')
+      expect(netlist.revision).not.toBe(failedOutput.revision)
+      const [nextCall] = await callsFor(nextId)
+      if (!nextCall) throw Error('Missing fresh synthesis call.')
+      expect(nextCall.retryOf).toBeNull()
+      expect((await c.tools.readLog(nextCall.id)).text).toBe(
+        'report-matches-netlist\nsynthesis-finished\n',
+      )
+      expect(await c.review.getChecks(result.ref)).toMatchObject([
+        { check: { kind: 'exists', artifact: 'netlist' }, status: 'passed' },
+        { check: { kind: 'exists', artifact: 'report' }, status: 'passed' },
+        {
+          check: { kind: 'tool', call: 'synthesize' },
+          evidence: [{ kind: 'tool_call', id: nextCall.id }],
+          status: 'passed',
+        },
+      ])
+      const report = `netlist: ${recovered}`
+      expect(readFileSync(join(next.worktree, 'netlist.sv'), 'utf8')).toBe(
+        recovered,
+      )
+      expect(readFileSync(join(next.worktree, 'report.txt'), 'utf8')).toBe(
+        report,
+      )
+      await expectReaderWithheld(nextId, fixed)
+      expect((await c.review.approve(result.ref)).actor).toBe('user')
+
+      const reader = await runAt(nextId, inspect, 'waiting')
+      expect(head()).not.toBe(fixed)
+      expect(reader.revision).toBe(head())
+      expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(recovered)
+      expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
+      const read = (await callsFor(nextId)).find(
+        ({ stepId }) => stepId === inspect,
+      )
+      if (!read) throw Error('Missing reader of the approved netlist.')
+      expect((await c.tools.readLog(read.id)).text).toBe(recovered)
+      expect((await c.tools.getCall(read.id)).inputRevisions).toEqual({
+        netlist: netlist.revision,
+      })
+      const readerResult = await c.review.getResult({ stepRunId: reader.id })
+      await c.review.approve(readerResult.ref)
+      expect((await c.execution.getState(nextId)).execution.status).toBe(
+        'completed',
+      )
+
+      expect(await c.execution.getStepRun(failed.id)).toMatchObject({
+        status: 'failed',
+      })
+      expect(
+        await c.artifacts.getRevision({
+          ...failedOutput,
+          context: failedContext,
+        }),
+      ).toEqual(failedRevision)
+      expect((await failedBytes()).content).toBe(partial)
+      expect((await c.tools.readLog(failedCall.id)).text).toBe(
+        'synthesis-finished\n',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'a dependent step reads the approved commit, then becomes stale after its input changes',
   async () => {
     const t = await setup(
