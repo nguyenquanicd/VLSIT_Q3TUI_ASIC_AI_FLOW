@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ScrollArea,
   type ScrollAreaHandle,
@@ -22,11 +22,13 @@ import type { TreeData } from '../utils/flow-tree'
 export function ActivityList({
   executionId,
   data,
+  unavailable,
   onInspect,
 }: {
   executionId: string
   data: TreeData
-  onInspect: (activity: Activity) => Promise<void>
+  unavailable: boolean
+  onInspect: (activity: Activity, signal: AbortSignal) => Promise<void>
 }) {
   const client = useProject()
   const theme = useTheme()
@@ -40,11 +42,14 @@ export function ActivityList({
     return () => clearTimeout(timer)
   }, [hover])
   const [items, setItems] = useState<Activity[]>([])
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState(false)
   const [cursor, setCursor] = useState<string>()
   const handles = useRef(new Map<string, PressableHandle>())
   const scroll = useRef<ScrollAreaHandle>(null)
+  const detail = useRef<AbortController>(null)
   const { setFocusInfo } = useFocusInfo()
+  useLayoutEffect(() => () => detail.current?.abort(), [])
   useEffect(() => {
     let generation = 0
     async function refresh() {
@@ -62,6 +67,7 @@ export function ActivityList({
           cursor = page.nextCursor
         } while (cursor)
         setItems(records)
+        setLoaded(true)
         setError(false)
       } catch {
         if (request === generation) setError(true)
@@ -139,12 +145,12 @@ export function ActivityList({
     warning: stepStatus.waiting.color,
     error: stepStatus.failed.color,
   }
-  const [unavailable, setUnavailable] = useState(false)
   function inspect(activity: Activity) {
     setHover(undefined)
     setTip(undefined)
-    setUnavailable(false)
-    void onInspect(activity).catch(() => setUnavailable(true))
+    detail.current?.abort()
+    detail.current = new AbortController()
+    void onInspect(activity, detail.current.signal)
   }
   return (
     <box
@@ -160,7 +166,7 @@ export function ActivityList({
         <text fg={theme.destructive}>Unable to refresh activities.</text>
       )}
       {!items.length && !error ? (
-        <text>No activities yet.</text>
+        <text>{loaded ? 'No activities yet.' : 'Loading activities…'}</text>
       ) : (
         <>
           <box flexDirection="row" gap={1} height={1} flexShrink={0}>

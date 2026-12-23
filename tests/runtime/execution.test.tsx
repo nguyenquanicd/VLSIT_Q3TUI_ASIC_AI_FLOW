@@ -1700,6 +1700,269 @@ linux(
   },
 )
 linux(
+  'Activities shows only the selected flow source and ignores superseded details',
+  async () => {
+    async function failedRun(label: string) {
+      const project = await setup(
+        `/bin/sh -c 'echo "${label} log"; exit 1'`,
+        '    cwd: .\n',
+      )
+      try {
+        await project.trust()
+        const id = await project.start()
+        await until(
+          () =>
+            project.state.executions.get(id).state.execution.status ===
+            'failed',
+        )
+        const client = project.c
+        const snapshot = await client.getSnapshot()
+        const { execution: state } = snapshot
+        const runs = await client.execution.listStepRuns({ executionId: id })
+        const { items } = await client.execution.listActivities({
+          executionId: id,
+        })
+        const entry = items.find((item) => item.message === 'lint failed 1')
+        const callId = entry?.toolCallId
+        if (!state || !snapshot.selectedFlow || !entry?.stepRunId || !callId)
+          throw Error('Missing failed execution evidence')
+        const activity = { ...entry, message: `${label} failure` }
+        return {
+          client,
+          close: project.close,
+          snapshot,
+          selected: snapshot.selectedFlow,
+          state,
+          id,
+          runs,
+          activity,
+          callId,
+        }
+      } catch (error) {
+        await project.close()
+        throw error
+      }
+    }
+    const a = await failedRun('Project source')
+    try {
+      const b = await failedRun('User source')
+      try {
+        const key = {
+          ...a.selected.flow.key,
+          source: { kind: 'user' },
+        } as const
+        const summary = { ...b.state.execution, flow: key }
+        const snapshotB = {
+          ...a.snapshot,
+          hasExecutionHistory: true,
+          selectedFlow: {
+            ...b.selected,
+            flow: { ...b.selected.flow, key },
+          },
+        }
+        type History = Awaited<
+          ReturnType<ProjectClient['execution']['listExecutions']>
+        >
+        const bySource = Promise.withResolvers<History>()
+        const reconnect = Promise.withResolvers<History>()
+        const oldSnapshot = Promise.withResolvers<typeof a.snapshot>()
+        const oldCall =
+          Promise.withResolvers<
+            Awaited<ReturnType<ProjectClient['tools']['getCall']>>
+          >()
+        const oldInvocations =
+          Promise.withResolvers<
+            Awaited<ReturnType<ProjectClient['execution']['listInvocations']>>
+          >()
+        let selected = a.snapshot
+        let holdSnapshot = false
+        let snapshotHeld = false
+        let holdCall = false
+        let callHeld = false
+        let holdInvocations = false
+        let invocationsHeld = false
+        let failCurrent = false
+        let historyPage = bySource.promise
+        const historyRequests: Parameters<
+          ProjectClient['execution']['listExecutions']
+        >[0][] = []
+        const rejectedCalls: string[] = []
+        const reads: string[] = []
+        const client: ProjectClient = {
+          ...a.client,
+          async getSnapshot() {
+            if (holdSnapshot) {
+              snapshotHeld = true
+              return oldSnapshot.promise
+            }
+            return selected
+          },
+          execution: {
+            ...a.client.execution,
+            async listExecutions(request) {
+              if (request.flow.source.kind !== 'user')
+                return a.client.execution.listExecutions(request)
+              historyRequests.push(request)
+              return historyPage
+            },
+            async getState(id) {
+              return id === b.id
+                ? { ...b.state, execution: summary }
+                : a.client.execution.getState(id)
+            },
+            async getResolvedFlow(id) {
+              if (id !== b.id) return a.client.execution.getResolvedFlow(id)
+              return { ...(await b.client.execution.getResolvedFlow(id)), key }
+            },
+            async listStepRuns(request) {
+              return request.executionId === b.id
+                ? b.runs
+                : a.client.execution.listStepRuns(request)
+            },
+            async listActivities(request) {
+              return {
+                items:
+                  request.executionId === a.id
+                    ? [a.activity]
+                    : request.executionId === b.id
+                      ? [
+                          {
+                            ...b.activity,
+                            id: `${b.activity.id}-lookup`,
+                            stepRunId: undefined,
+                            message: 'User invocation lookup',
+                          },
+                          b.activity,
+                        ]
+                      : [],
+              }
+            },
+            async listInvocations(request) {
+              if (request.stepRunId !== b.activity.stepRunId)
+                return a.client.execution.listInvocations(request)
+              if (holdInvocations) {
+                holdInvocations = false
+                invocationsHeld = true
+                return oldInvocations.promise
+              }
+              return b.client.execution.listInvocations(request)
+            },
+          },
+          tools: {
+            ...a.client.tools,
+            async getCall(id) {
+              if (id === a.callId && holdCall) {
+                callHeld = true
+                return oldCall.promise
+              }
+              if (failCurrent) {
+                rejectedCalls.push(id)
+                throw Error('Current call unavailable')
+              }
+              return (id === b.callId ? b.client : a.client).tools.getCall(id)
+            },
+            async readLog(id, request) {
+              reads.push(id)
+              return (id === b.callId ? b.client : a.client).tools.readLog(
+                id,
+                request,
+              )
+            },
+          },
+        }
+        const emit = withClientEvents(client)
+        const s = await renderExecution(client, 58, 160)
+        try {
+          await s.waitFor(/Time +Worktree {2,}Step +Message/)
+          await s.waitFor(
+            /\d{2}:\d{2}:\d{2} +\S+ +\S+ +chip +Project source failure\b/,
+          )
+          holdCall = true
+          await s.click('Project source failure')
+          expect(callHeld, s.screen()).toBe(true)
+          await act(async () => {
+            holdSnapshot = true
+            emit({
+              type: 'project.changed',
+              revision: a.snapshot.revision,
+              areas: ['workflow'],
+            })
+          })
+          expect(snapshotHeld).toBe(true)
+          await act(async () => {
+            selected = snapshotB
+            holdSnapshot = false
+            emit({ type: 'connection.changed', state: 'reconnecting' })
+            emit({ type: 'connection.changed', state: 'connected' })
+          })
+          await s.waitFor('Loading flow…')
+          await s.waitFor('Project source failure', false)
+          expect(historyRequests).toContainEqual({ flow: key, limit: 1 })
+          expect(s.screen()).not.toContain('No activities yet.')
+          await act(async () => {
+            oldSnapshot.resolve(a.snapshot)
+            oldCall.resolve(await a.client.tools.getCall(a.callId))
+          })
+          await s.frame()
+          expect(s.screen()).not.toContain('Project source failure')
+          expect(s.screen()).not.toContain('Activity details unavailable.')
+          expect(reads).toEqual([])
+
+          await act(async () => bySource.resolve({ items: [summary] }))
+          await s.waitFor(/Time +Worktree {2,}Step +Message/)
+          await s.waitFor(
+            /\d{2}:\d{2}:\d{2} +\S+ +\S+ +chip +User source failure\b/,
+          )
+          failCurrent = true
+          await s.click('User source failure')
+          expect(rejectedCalls).toEqual([b.callId])
+          await s.waitFor('Activity details unavailable.')
+          failCurrent = false
+          holdInvocations = true
+          await s.click('User invocation lookup')
+          expect(invocationsHeld).toBe(true)
+          await s.click('User source failure')
+          await s.waitFor('User source log')
+          await act(async () => {
+            oldInvocations.reject(Error('Superseded invocation lookup'))
+          })
+          await s.frame()
+          expect(s.screen()).not.toContain('Activity details unavailable.')
+          expect(s.screen()).not.toContain('Project source log')
+          expect([...new Set(reads)]).toEqual([b.callId])
+
+          const focused = s.focusedControl()
+          expect(focused).toBeTruthy()
+          const requestsBeforeReconnect = historyRequests.length
+          await act(async () => {
+            historyPage = reconnect.promise
+            emit({ type: 'connection.changed', state: 'reconnecting' })
+            emit({ type: 'connection.changed', state: 'connected' })
+          })
+          await s.frame()
+          expect(historyRequests.length).toBeGreaterThan(
+            requestsBeforeReconnect,
+          )
+          expect(s.screen()).toContain('User source failure')
+          expect(s.screen()).toContain('User source log')
+          expect(s.focusedControl()).toBe(focused)
+          await act(async () => reconnect.resolve({ items: [summary] }))
+          await s.frame()
+          expect(s.screen()).toContain('User source log')
+          expect(s.screen()).not.toContain('Project source failure')
+          expect(s.focusedControl()).toBe(focused)
+        } finally {
+          await s.close()
+        }
+      } finally {
+        await b.close()
+      }
+    } finally {
+      await a.close()
+    }
+  },
+)
+linux(
   'Activities keeps column headers visible when navigating a short panel',
   async () => {
     await using project = await openLiveToolProject()
@@ -2331,8 +2594,11 @@ linux(
   async () => {
     const s = await renderGeneration(44, 140)
     try {
-      await s.waitFor('generate · rtl/uart.sv')
+      // The joined declaration is visible before the resolved file controls.
+      await s.waitFor('generate · rtl/uart_rx.sv')
+      await s.waitFor('report · reports/report.md')
       await s.click('reports/report.md')
+      await s.waitFor('Step Inspect › Outputs')
       await s.waitFor('8N1')
       expect(s.screen()).not.toContain('Frame serialization')
       await s.click('Generated modules')

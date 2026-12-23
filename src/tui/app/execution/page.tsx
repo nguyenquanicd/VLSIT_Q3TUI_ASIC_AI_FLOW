@@ -27,6 +27,8 @@ export default function FlowExecutionPage() {
   const tree = useFlowTree()
   const { selected } = tree
   const execution = tree.data?.state?.execution
+  const flowNotice =
+    tree.status === 'pending' || tree.status === 'error' ? tree.message : null
   const inspect = useRef<ScrollAreaHandle>(null)
   const { width } = useTerminalDimensions()
   // Reserve both tab labels, the close button and panel padding.
@@ -104,6 +106,7 @@ export default function FlowExecutionPage() {
               {selected && tree.data ? (
                 <StepInspect
                   key={JSON.stringify([
+                    tree.scope,
                     execution?.id,
                     selected.step.id,
                     selected.run?.id,
@@ -117,7 +120,7 @@ export default function FlowExecutionPage() {
                 />
               ) : (
                 <box alignItems="center">
-                  <text>Select a step to inspect.</text>
+                  <text>{flowNotice ?? 'Select a step to inspect.'}</text>
                 </box>
               )}
             </box>
@@ -163,13 +166,14 @@ export default function FlowExecutionPage() {
                   <TabsContent value="Activities">
                     {tree.data?.state ? (
                       <ActivityList
-                        key={tree.data.state.execution.id}
+                        key={tree.scope}
                         executionId={tree.data.state.execution.id}
                         data={tree.data}
+                        unavailable={tree.activityUnavailable}
                         onInspect={tree.inspectActivity}
                       />
                     ) : (
-                      <text>No activities yet.</text>
+                      <text>{flowNotice ?? 'No activities yet.'}</text>
                     )}
                   </TabsContent>
                   <TabsContent value="Problems">
