@@ -2203,6 +2203,191 @@ linux(
 )
 
 linux(
+  'a missing required input blocks dispatch without removing approved producer history',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const t = await setup(
+      "/bin/sh -c 'echo generated > chip.sv'",
+      `    cwd: .
+  inspect:
+    cmd: "/bin/sh -c 'cat chip.sv > inspected.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+outputs: {rtl: {paths: [chip.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      `${header}gate: manual
+inputs: [rtl]
+outputs: {inspection: {paths: [inspected.txt]}}
+tasks:
+  - inspect: {type: tool, tool: inspect, read: [rtl], write: [inspection]}
+pass: [{kind: exists, artifact: inspection}]
+---
+`,
+    )
+    const { c, git, root, state } = t
+    const generate = 'chip.chip'
+    const inspect = 'verify.verify'
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    async function approve(executionId: string, stepId: StepInstanceId) {
+      const waiting = () =>
+        state.executions
+          .get(executionId)
+          .runs.find((run) => run.stepId === stepId && run.status === 'waiting')
+      await until(() => !!waiting())
+      const run = waiting()
+      if (!run) throw Error(`Missing waiting run for ${stepId}.`)
+      const result = await c.review.getResult({ stepRunId: run.id })
+      expect(result.canApprove).toBe(true)
+      await c.review.approve(result.ref)
+      return run
+    }
+    try {
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const baseline = await t.start()
+      const producer = await approve(baseline, generate)
+      const published = head()
+      const positive = await approve(baseline, inspect)
+      expect(positive.revision).toBe(published)
+      expect((await c.execution.getState(baseline)).execution.status).toBe(
+        'completed',
+      )
+      const bytes = 'generated\n'
+      expect(readFileSync(join(root, 'inspected.txt'), 'utf8')).toBe(bytes)
+      const original = await c.review.getResult({ stepRunId: producer.id })
+      expect(original.approval).toMatchObject({
+        actor: 'user',
+        result: original.ref,
+      })
+      const [output] = original.outputs
+      if (!output) throw Error('Missing approved RTL evidence.')
+      expect(output.artifactId).toBe('rtl')
+
+      // Keep the same consumer and input path, but remove the generator from
+      // the active flow so it cannot recreate or validate the missing file.
+      const key = { ...flow, kind: 'flow' } as const
+      const { revision } = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision,
+        content: `${header}stages: [verify]
+sources: {rtl: {paths: [chip.sv]}}
+---
+`,
+      })
+      git('rm', 'chip.sv')
+      git('commit', '-qm', 'test: remove the required input')
+      const missing = head()
+      const resolved = await c.workflow.resolveFlow(flow)
+      const [reader] = resolved.stages.flatMap(({ steps }) => steps)
+      expect(reader).toEqual(
+        (await c.execution.getResolvedFlow(baseline)).stages
+          .flatMap(({ steps }) => steps)
+          .find(({ id }) => id === inspect),
+      )
+      expect(reader?.inputs).toMatchObject([{ id: 'rtl', required: true }])
+      expect(resolved.dependencies).toEqual([])
+      expect(resolved.artifacts.find(({ id }) => id === 'rtl')).toMatchObject({
+        paths: ['chip.sv'],
+        source: { kind: 'supplied', writable: false },
+        consumers: [inspect],
+      })
+
+      const preview = await c.execution.preview({ flow })
+      expect(
+        preview.steps.map(({ stepId, action }) => [stepId, action]),
+      ).toEqual([[inspect, 'run']])
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      await until(
+        () =>
+          state.executions.get(executionId).state.execution.status ===
+          'blocked',
+      )
+      const { items: runs } = await c.execution.listStepRuns({ executionId })
+      const [blocked] = runs
+      if (!blocked) throw Error('Missing blocked consumer checkout.')
+      expect(runs).toHaveLength(1)
+      expect(blocked).toMatchObject({
+        stepId: inspect,
+        status: 'blocked',
+        revision: missing,
+      })
+      expect(existsSync(blocked.worktree)).toBe(true)
+      expect(existsSync(join(blocked.worktree, 'chip.sv'))).toBe(false)
+      expect(
+        (await c.execution.getState(executionId)).steps[inspect],
+      ).toMatchObject({
+        currentRunId: blocked.id,
+        status: 'blocked',
+        reason: 'Required input is missing: rtl',
+      })
+      const invocations = await c.execution.listInvocations({
+        stepRunId: blocked.id,
+      })
+      expect(invocations.items).toEqual([])
+      const calls = await c.tools.listHistory()
+      expect(calls.items).toContainEqual(
+        expect.objectContaining({
+          executionId: baseline,
+          stepId: inspect,
+          tool: 'inspect',
+        }),
+      )
+      expect(calls.items.some((call) => call.executionId === executionId)).toBe(
+        false,
+      )
+      expect(head()).toBe(missing)
+      expect(existsSync(join(root, 'chip.sv'))).toBe(false)
+      expect(readFileSync(join(root, 'inspected.txt'), 'utf8')).toBe(bytes)
+
+      const history = await c.execution.listStepRuns({
+        executionId: baseline,
+        stepId: generate,
+      })
+      expect(history.items.map(({ id }) => id)).toEqual([producer.id])
+      expect(await c.execution.getStepRun(producer.id)).toMatchObject({
+        id: producer.id,
+        workId: producer.workId,
+        status: 'completed',
+      })
+      const preserved = await c.review.getResult(original.ref)
+      expect(preserved.approval).toEqual(original.approval)
+      expect(preserved.outputs).toEqual(original.outputs)
+      expect(
+        await c.artifacts.getRevision({
+          ...output,
+          context: { kind: 'target' },
+        }),
+      ).toMatchObject({
+        origin: 'step',
+        freshness: 'stale',
+        usable: false,
+        workId: producer.workId,
+        stepRunId: producer.id,
+        revision: output.revision,
+        files: [{ path: 'chip.sv', size: bytes.length, binary: false }],
+      })
+      expect(
+        (await c.artifacts.getFileContent({ ...output, path: 'chip.sv' }))
+          .content,
+      ).toBe(bytes)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'Format keeps itself and the generated RTL creator current but stales the earlier Lint result',
   async () => {
     const before = 'module chip; endmodule\n'
