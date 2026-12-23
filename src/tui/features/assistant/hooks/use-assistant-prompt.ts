@@ -12,6 +12,7 @@ import type { ProjectClient } from '../../../../api/client'
 import type { StepRun } from '../../../../api/execution'
 import type { HeldModelRequest } from '../../../../api/settings'
 import type { ProjectSnapshot } from '../../../../api/sync'
+import { useAssistantSubmissionScope } from './assistant-submission-scope'
 
 type DraftEdit = { text: string }
 const draftSaveError = 'Could not save draft. Edit the prompt to save it again.'
@@ -23,6 +24,7 @@ function createDraftWork() {
     latest: new Map<string, DraftEdit>(),
     failed: new Map<string, DraftEdit>(),
     submitting: new Set<Promise<void>>(),
+    reserved: new Set<string>(),
   }
 }
 
@@ -62,7 +64,7 @@ export async function finishAssistantDrafts(client: ProjectClient) {
 
 function assistantContext(
   path: string,
-  snapshot: ProjectSnapshot,
+  snapshot: ProjectSnapshot | undefined,
   run?: StepRun,
 ): AssistantContext {
   switch (path) {
@@ -73,7 +75,7 @@ function assistantContext(
     case '/flow-manager':
       return { workbench: 'flow_manager' }
     case '/execution':
-      if (snapshot.execution)
+      if (snapshot?.execution)
         return {
           workbench: 'execution',
           executionId: snapshot.execution.execution.id,
@@ -83,7 +85,7 @@ function assistantContext(
         }
   }
   // Before the first execution the session still has only project and flow context.
-  return { workbench: 'home', flow: snapshot.selectedFlow?.flow.key }
+  return { workbench: 'home', flow: snapshot?.selectedFlow?.flow.key }
 }
 
 export function useAssistantPrompt(
@@ -95,6 +97,7 @@ export function useAssistantPrompt(
   const pathname = usePathname()
   const home = pathname === '/'
   const client = useProject()
+  const { reserve, displayedSnapshot } = useAssistantSubmissionScope()
   const [value, setValue] = useState('')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
@@ -327,6 +330,7 @@ export function useAssistantPrompt(
       busy.current ||
       pending ||
       !id ||
+      work.reserved.has(id) ||
       restoring ||
       !ownsSession()
     )
@@ -356,6 +360,7 @@ export function useAssistantPrompt(
       observer ||
       busy.current ||
       !id ||
+      work.reserved.has(id) ||
       restoring ||
       next === id ||
       !ownsSession()
@@ -498,6 +503,7 @@ export function useAssistantPrompt(
       busy.current ||
       !value.trim() ||
       !id ||
+      work.reserved.has(id) ||
       restoring ||
       !ownsSession()
     )
@@ -508,49 +514,79 @@ export function useAssistantPrompt(
       setModelOpen(true)
       return
     }
+    const authorized = reserve(client)
+    if (!authorized) return
+    const sessionId = client.project.session.id
+    const message = value
+    const displayed = displayedSnapshot(client)
+    if (!context && !displayed) {
+      setError(
+        'Workbench context is unavailable. Review the view and send again.',
+      )
+      return
+    }
+    const binding = structuredClone(
+      context ?? assistantContext(pathname, displayed, run),
+    )
+    work.reserved.add(id)
     const finish = submitting(work)
     const edit = work.latest.get(id)
     busy.current = true
     setPending(true)
     setError('')
     try {
+      // Observe a rejected snapshot immediately, even while autosave is held.
+      const before = client.getSnapshot().then(
+        (snapshot) => ({ snapshot }),
+        (error: unknown) => ({ error }),
+      )
       await work.saves
-      if (!ownsSession()) return
+      if (!authorized()) return
+      const observed = await before
+      if (!authorized()) return
+      if ('error' in observed) throw observed.error
+      const { snapshot } = observed
+      if (snapshot.session.id !== sessionId || snapshot.access !== 'manager')
+        return
+      if ((await client.assistant.getSession()).id !== id || !authorized())
+        return
       const failed = work.failed.get(id)
-      if (failed && failed.text === value && work.latest.get(id) === edit) {
+      if (failed && failed.text === message && work.latest.get(id) === edit) {
         try {
           // Let the server clear the matching durable draft on acceptance.
-          await client.assistant.saveDraft(value, id)
+          await client.assistant.saveDraft(message, id)
           if (work.failed.get(id) === failed) work.failed.delete(id)
         } catch {
           // The unsaved text remains recoverable if submission is rejected.
         }
+        if (!authorized()) return
+        if ((await client.assistant.getSession()).id !== id || !authorized())
+          return
       }
-      const snapshot = await client.getSnapshot()
-      if (!ownsSession()) return
       const turn = await client.assistant.send({
         sessionId: id,
-        message: value,
+        message,
         delivery,
-        context: context ?? assistantContext(pathname, snapshot, run),
+        context: binding,
       })
       if (turn.state.status === 'failed' || turn.state.status === 'rejected') {
-        if (ownsSession()) setError(turn.state.reason)
+        if (authorized() && ownsSession()) setError(turn.state.reason)
         return
       }
-      if (failed?.text === value && work.failed.get(id) === failed)
+      if (failed?.text === message && work.failed.get(id) === failed)
         work.failed.delete(id)
       if (work.latest.get(id) === edit) {
         work.latest.delete(id)
-        if (ownsSession()) setValue('')
+        if (authorized() && ownsSession()) setValue('')
       }
-      if (ownsSession()) onAccepted?.()
+      if (authorized() && ownsSession()) onAccepted?.()
     } catch (cause) {
-      if (!ownsSession()) return
+      if (!authorized() || !ownsSession()) return
       setError(
         cause instanceof Error ? cause.message : 'Unable to send message.',
       )
     } finally {
+      work.reserved.delete(id)
       if (ownsClient()) {
         busy.current = false
         setPending(false)

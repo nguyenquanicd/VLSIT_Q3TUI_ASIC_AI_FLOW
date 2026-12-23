@@ -6,6 +6,7 @@ import {
   useState,
 } from 'react'
 import { usePathname } from 'tcn-router/navigation'
+import { AssistantSubmissionScope } from '@tui/features/assistant/hooks/assistant-submission-scope'
 import { DefinitionUpdateDialog } from '@tui/features/execution/components/definition-update-dialog'
 import { ExecuteDialog } from '@tui/features/execution/components/execute-dialog'
 import {
@@ -99,35 +100,40 @@ export function AppShell({
                 flexDirection="column"
                 backgroundColor={theme.background}
               >
-                <AssistantVisibility
-                  value={{
-                    visible:
-                      pathname === '/settings'
-                        ? panels.settingsAssistant
-                        : pathname === '/group-chat'
-                          ? panels.chatTab === 'Assistant'
-                          : pathname === '/task-manager'
-                            ? panels.taskAssistant
-                            : pathname === '/flow-manager'
-                              ? panels.managerTab === 'Assistant'
-                              : pathname === '/execution' &&
-                                panels.sideTab === 'Assistant',
-                    setVisible,
-                  }}
+                <AssistantSubmissionScope
+                  client={client}
+                  connected={phase === 'connected'}
                 >
-                  <CheckToolsLaunch value={check.context}>
-                    <TitleBar projectPath={client.project.info.path} />
-                  </CheckToolsLaunch>
-                </AssistantVisibility>
-                <box
-                  flexGrow={1}
-                  minHeight={0}
-                  paddingY={1}
-                  overflow="hidden"
-                  flexDirection="row"
-                >
-                  {children}
-                </box>
+                  <AssistantVisibility
+                    value={{
+                      visible:
+                        pathname === '/settings'
+                          ? panels.settingsAssistant
+                          : pathname === '/group-chat'
+                            ? panels.chatTab === 'Assistant'
+                            : pathname === '/task-manager'
+                              ? panels.taskAssistant
+                              : pathname === '/flow-manager'
+                                ? panels.managerTab === 'Assistant'
+                                : pathname === '/execution' &&
+                                  panels.sideTab === 'Assistant',
+                      setVisible,
+                    }}
+                  >
+                    <CheckToolsLaunch value={check.context}>
+                      <TitleBar projectPath={client.project.info.path} />
+                    </CheckToolsLaunch>
+                  </AssistantVisibility>
+                  <box
+                    flexGrow={1}
+                    minHeight={0}
+                    paddingY={1}
+                    overflow="hidden"
+                    flexDirection="row"
+                  >
+                    {children}
+                  </box>
+                </AssistantSubmissionScope>
                 <StatusBar />
                 {controls.target || controls.error ? (
                   <ExecuteDialog controls={controls} />

@@ -10,7 +10,10 @@ import {
   RouterView,
 } from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
-import type { AssistantSubmission } from '../../src/api/assistant'
+import type {
+  AssistantMessage,
+  AssistantSubmission,
+} from '../../src/api/assistant'
 import type { ProjectClient, ProjectLauncher } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
@@ -431,6 +434,360 @@ test('File waits for the latest Assistant autosave and never sends the draft', a
     release.resolve()
     await s.close()
     send.mockRestore()
+  }
+})
+
+test('Assistant drains a reserved Enter on the original project after leaving Home', async () => {
+  await using first = await openSettingsProject(false, async () => ({
+    text: 'Acknowledged.',
+    tokens: {},
+  }))
+  await using next = await openTestProject()
+  const { client } = first
+  const sessionId = (await client.assistant.getSession()).id
+  const message = 'Submit from Home'
+  await client.assistant.saveDraft('Submit from', sessionId)
+  await next.client.assistant.saveDraft('Destination draft')
+  const saved = client.assistant.saveDraft
+  const release = Promise.withResolvers<void>()
+  let held = false
+  client.assistant.saveDraft = async (text, id) => {
+    if (text === message) {
+      held = true
+      await release.promise
+    }
+    await saved(text, id)
+  }
+  const send = spyOn(client.assistant, 'send')
+  let originDraft: string | undefined
+  const create = mock(async () => {
+    originDraft = await client.assistant.getDraft()
+    return next.client.project.info
+  })
+  const switcher = createProjectSwitch(
+    client,
+    fixtureLauncher({
+      createProject: create,
+      openProject: async () => next.client,
+    }),
+  )
+  const s = await renderProjectSwitch(switcher)
+  try {
+    await s.waitFor('Submit from')
+    await s.key('END')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(' Home')
+    })
+    await s.waitFor(() => held)
+    await s.key('RETURN')
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.key('F7')
+    await s.key('RETURN')
+    expect(send).not.toHaveBeenCalled()
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Working…')
+    expect(create).not.toHaveBeenCalled()
+    await act(async () => release.resolve())
+    await s.waitFor('Destination draft')
+    expect(send.mock.calls).toEqual([
+      [
+        {
+          sessionId,
+          message,
+          delivery: 'steer',
+          context: { workbench: 'home', flow: undefined },
+        },
+      ],
+    ])
+    expect(originDraft).toBe('')
+    expect(await next.client.assistant.getDraft()).toBe('Destination draft')
+  } finally {
+    release.resolve()
+    await s.close()
+  }
+})
+
+test('Assistant keeps a rejected pre-navigation request and restores its exact draft', async () => {
+  await using project = await openTestProject()
+  const { client } = project
+  const sessionId = (await client.assistant.getSession()).id
+  const message = 'Keep this draft after rejection'
+  await client.assistant.saveDraft(message, sessionId)
+  const snapshot = await client.getSnapshot()
+  const held = Promise.withResolvers<typeof snapshot>()
+  const read = spyOn(client, 'getSnapshot')
+  const send = spyOn(client.assistant, 'send').mockRejectedValue(
+    Error('Controlled send rejection'),
+  )
+  const s = await renderShell(projectManifest(client))
+  try {
+    await s.waitFor((frame) => frame.includes(message))
+    read.mockClear()
+    read.mockImplementationOnce(() => held.promise)
+    await s.key('RETURN')
+    expect(read).toHaveBeenCalledTimes(1)
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.key('F7')
+    await s.key('RETURN')
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => held.resolve(snapshot))
+    await s.waitFor(
+      () => s.ui.renderer.currentFocusedEditor?.plainText === message,
+    )
+    expect(s.store.getState().pathname).toBe('/task-manager')
+    expect(await client.assistant.getDraft()).toBe(message)
+    expect(send.mock.calls).toEqual([
+      [
+        {
+          sessionId,
+          message,
+          delivery: 'steer',
+          context: { workbench: 'home', flow: undefined },
+        },
+      ],
+    ])
+  } finally {
+    held.resolve(snapshot)
+    await s.close()
+  }
+})
+
+test('Assistant keeps the displayed Home flow through workflow notifications before RPC', async () => {
+  for (const switchFlow of [false, true]) {
+    await using project = await openUartAuthoringProject()
+    const { client } = project
+    const sessionId = (await client.assistant.getSession()).id
+    const message = 'Use the displayed flow context'
+    await client.assistant.saveDraft(message, sessionId)
+    const snapshot = await client.getSnapshot()
+    const selected = snapshot.selectedFlow
+    if (!selected) throw Error('Missing fixture flow')
+    const flowA = { ...selected.flow, displayName: 'Flow A' }
+    const flowB = {
+      ...flowA,
+      displayName: 'Flow B',
+      key: { ...flowA.key, source: { kind: 'user' as const } },
+    }
+    let view = { ...snapshot, selectedFlow: { ...selected, flow: flowA } }
+    const held = Promise.withResolvers<typeof view>()
+    let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+    const read = mock(async () => view)
+    const send = mock(async (request: AssistantSubmission) => {
+      await client.assistant.saveDraft('', request.sessionId)
+      return {
+        sessionId: request.sessionId,
+        turnId: 'flow-question',
+        state: { status: 'completed' as const },
+      }
+    })
+    const s = await renderShell(
+      projectManifest({
+        ...client,
+        getSnapshot: read,
+        subscribe(listener) {
+          emit = listener
+          return client.subscribe(listener)
+        },
+        assistant: { ...client.assistant, send },
+      }),
+      135,
+    )
+    try {
+      await s.waitFor('Flow A')
+      await s.waitFor(message)
+      read.mockClear()
+      read.mockImplementationOnce(() => held.promise)
+      await s.key('RETURN')
+      expect(read).toHaveBeenCalledTimes(1)
+      await s.click('View')
+      await s.click('Task Manager')
+      await s.key('F7')
+      await s.key('RETURN')
+      expect(send).not.toHaveBeenCalled()
+      view = {
+        ...view,
+        revision: view.revision + 1,
+        selectedFlow: { ...selected, flow: switchFlow ? flowB : flowA },
+      }
+      await act(async () => {
+        emit({
+          type: 'project.changed',
+          revision: view.revision,
+          areas: ['workflow'],
+        })
+      })
+      expect(send).not.toHaveBeenCalled()
+      await act(async () => held.resolve(view))
+      await s.waitFor(switchFlow ? 'Flow B' : 'Flow A')
+      await s.waitFor(() => send.mock.calls.length === 1)
+      expect(send.mock.calls).toEqual([
+        [
+          {
+            sessionId,
+            message,
+            delivery: 'steer',
+            context: { workbench: 'home', flow: flowA.key },
+          },
+        ],
+      ])
+      expect(s.store.getState().pathname).toBe('/task-manager')
+    } finally {
+      held.resolve(view)
+      await s.close()
+    }
+  }
+})
+
+test('Assistant does not dispatch a held Enter after connection or conversation changes', async () => {
+  for (const change of ['reconnect', 'downgrade', 'conversation'] as const) {
+    await using project = await openTestProject()
+    const { client } = project
+    const sessionId = (await client.assistant.getSession()).id
+    const message = `Pending before ${change}`
+    await client.assistant.saveDraft(message, sessionId)
+    const snapshot = await client.getSnapshot()
+    const held = Promise.withResolvers<typeof snapshot>()
+    const read = spyOn(client, 'getSnapshot')
+    const send = spyOn(client.assistant, 'send')
+    const subscribe = client.subscribe
+    let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+    client.subscribe = (listener) => {
+      emit = listener
+      return subscribe(listener)
+    }
+    const s = await renderShell(projectManifest(client))
+    try {
+      await s.waitFor(message)
+      read.mockClear()
+      read.mockImplementationOnce(() => held.promise)
+      await s.key('RETURN')
+      expect(read).toHaveBeenCalledTimes(1)
+      await s.click('View')
+      await s.click('Task Manager')
+      if (change !== 'conversation') {
+        await act(async () => {
+          emit({ type: 'connection.changed', state: 'reconnecting' })
+        })
+        await s.waitFor('Reconnecting to project')
+        if (change === 'downgrade')
+          read.mockResolvedValue({ ...snapshot, access: 'read_only' })
+        await act(async () => {
+          emit({ type: 'connection.changed', state: 'connected' })
+        })
+        await s.waitFor('Reconnecting to project', false)
+        if (change === 'downgrade') await s.click('Dismiss')
+      } else {
+        await client.assistant.newSession()
+        await client.assistant.saveDraft('Other conversation')
+      }
+      await act(async () => held.resolve(snapshot))
+      await s.key('F7')
+      const restored =
+        change === 'conversation' ? 'Other conversation' : message
+      await s.waitFor(
+        () => s.ui.renderer.currentFocusedEditor?.plainText === restored,
+      )
+      expect(send).not.toHaveBeenCalled()
+      if (change === 'conversation') {
+        expect(await client.assistant.getDraft()).toBe('Other conversation')
+        await client.assistant.switchSession(sessionId)
+      }
+      expect(await client.assistant.getDraft()).toBe(message)
+    } finally {
+      held.resolve(snapshot)
+      await s.close()
+    }
+  }
+})
+
+test('Assistant retains an explicit Settings context and Queue delivery before RPC', async () => {
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
+  const sessionId = (await client.assistant.getSession()).id
+  const message = 'Queue a question about this tool'
+  await client.assistant.saveDraft(message, sessionId)
+  const snapshot = await client.getSnapshot()
+  const held = Promise.withResolvers<typeof snapshot>()
+  const read = spyOn(client, 'getSnapshot')
+  const running: AssistantMessage = {
+    id: 'running-message',
+    turnId: 'running-turn',
+    sessionId,
+    role: 'assistant',
+    text: 'Working on an earlier question.',
+    state: { status: 'running' },
+    createdAt: '2026-12-01T00:00:00.000Z',
+  }
+  const send = mock(async (request: AssistantSubmission) => {
+    await client.assistant.saveDraft('', request.sessionId)
+    return {
+      sessionId: request.sessionId,
+      turnId: 'queued-turn',
+      state: { status: 'queued' as const },
+    }
+  })
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      getSnapshot: read,
+      assistant: {
+        ...client.assistant,
+        async listMessages() {
+          return { items: [running] }
+        },
+        send,
+      },
+    }),
+    145,
+    36,
+  )
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.click(`${cod.chevron_down} User`)
+    await s.click('Project')
+    await s.click('Tools')
+    await s.click('spec')
+    await s.waitFor('Project / Tools / spec')
+    await s.key('F7')
+    await s.waitFor(
+      () => s.ui.renderer.currentFocusedEditor?.plainText === message,
+    )
+    await s.waitFor('Queue')
+    read.mockClear()
+    read.mockImplementationOnce(() => held.promise)
+    await s.key('RETURN', true)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    await s.click('View')
+    await s.click('Task Manager')
+    expect(s.store.getState().pathname).toBe('/task-manager')
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => held.resolve(snapshot))
+    await s.waitFor(() => send.mock.calls.length === 1)
+    expect(send.mock.calls).toEqual([
+      [
+        {
+          sessionId,
+          message,
+          delivery: 'queue',
+          context: {
+            workbench: 'settings',
+            layer: 'project',
+            setting: 'tools.spec',
+          },
+        },
+      ],
+    ])
+    expect(s.store.getState().pathname).toBe('/task-manager')
+  } finally {
+    held.resolve(snapshot)
+    await s.close()
   }
 })
 

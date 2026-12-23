@@ -1,5 +1,5 @@
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { useRouter } from 'tcn-router/navigation'
 import { Button } from '@tui/components/ui/button'
 import {
@@ -14,6 +14,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@tui/components/ui/dropdown-menu'
+import { useAssistantSubmissionScope } from '@tui/features/assistant/hooks/assistant-submission-scope'
 import { sameFlow } from '@tui/features/execution/utils/flow-tree'
 import { useProject } from '@tui/features/project/lib/client'
 import { useCheckToolsLaunch } from '@tui/features/tools/components/check-tools-dialog'
@@ -48,9 +49,19 @@ export function FlowSelector({
 }) {
   const router = useRouter()
   const client = useProject()
+  const sessionId = client.project.session.id
+  const owner = useMemo(() => ({ client, sessionId }), [client, sessionId])
+  const { publishSnapshot } = useAssistantSubmissionScope()
   const { launch: checkTools, setSelectable } = useCheckToolsLaunch()
   const { width } = useTerminalDimensions()
-  const [snapshot, setSnapshot] = useState<ProjectSnapshot>()
+  const [view, setView] = useState<{
+    owner: typeof owner
+    snapshot?: ProjectSnapshot
+  }>()
+  const snapshot = view?.owner === owner ? view.snapshot : undefined
+  useLayoutEffect(() => {
+    publishSnapshot(client, snapshot)
+  }, [client, snapshot, publishSnapshot])
   const [flows, setFlows] = useState<FlowSummary[]>()
   const [listError, setListError] = useState('')
   const [pending, setPending] = useState<Switch>()
@@ -58,15 +69,20 @@ export function FlowSelector({
   const [busy, setBusy] = useState(false)
   useOverlayFocus(open || pending || error ? workflowFocus.selector : null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const { client, sessionId } = owner
     let generation = 0
     async function load() {
       const request = ++generation
       try {
         const next = await client.getSnapshot()
-        if (request === generation) setSnapshot(next)
+        if (request === generation)
+          setView({
+            owner,
+            snapshot: next.session.id === sessionId ? next : undefined,
+          })
       } catch {
-        if (request === generation) setSnapshot(undefined)
+        if (request === generation) setView({ owner })
       }
     }
     const unsubscribe = client.subscribe((event) => {
@@ -81,7 +97,7 @@ export function FlowSelector({
       generation++
       unsubscribe()
     }
-  }, [client])
+  }, [owner])
 
   useEffect(() => {
     if (!open) return
@@ -133,8 +149,12 @@ export function FlowSelector({
       }
       await client.workflow.selectFlow({ source, id })
       const next = await client.getSnapshot()
-      setSnapshot((previous) =>
-        previous && previous.revision > next.revision ? previous : next,
+      setView((previous) =>
+        previous?.owner !== owner ||
+        next.session.id !== sessionId ||
+        (previous.snapshot && previous.snapshot.revision > next.revision)
+          ? previous
+          : { owner, snapshot: next },
       )
       if (
         sameFlow(next.selectedFlow?.flow.key, flow.key) &&
