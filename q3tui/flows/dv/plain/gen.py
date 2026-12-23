@@ -151,6 +151,29 @@ def _without_bodies(text: str) -> str:
     return _BODY.sub(lambda m: f"{m.group(1)}{m.group(2)} end{m.group(1)}", text)
 
 
+_DEFINE_TEXT = re.compile(r"`define\b(?:[^\n]*\\\n)*[^\n]*")
+_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"')
+_BLOCK = re.compile(r"\b(begin|fork|end|join|join_any|join_none)\b")
+
+
+def _without_blocks(text: str) -> str:
+    """The text with what is inside begin … end / fork … join left out: an `always` or `initial` block's local variables are not the environment's
+    interface either. Blocks that do not pair up (a macro's, a file cut short): the text as it is, more names rather than fewer."""
+    text = _STRING.sub('""', _DEFINE_TEXT.sub(" ", text))  # (a message may say "end")
+    out, depth, pos = [], 0, 0
+    for m in _BLOCK.finditer(text):
+        if m.group(1) in ("begin", "fork"):
+            if depth == 0:
+                out.append(text[pos:m.start()])
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return text
+            pos = m.end()
+    return text if depth else " ".join([*out, text[pos:]])
+
+
 def _interface(text: str) -> dict[str, set[str]]:
     """Every declaration of each name (two files may both declare one: a name is changed only when one of its old declarations went)."""
     text = _COMMENT.sub(" ", text)
@@ -162,7 +185,7 @@ def _interface(text: str) -> dict[str, set[str]]:
             out.setdefault(name.group(1), set()).add(head)
     for m in _DEFINE.finditer(text):
         out.setdefault(f"`{m.group(1)}", set()).add(m.group(2) or "")
-    for m in _DECL.finditer(_without_bodies(text)):
+    for m in _DECL.finditer(_without_blocks(_without_bodies(text))):
         decl = " ".join(m.group(0).split())
         for part in re.sub(r"\[[^\]]*\]", " ", m.group(1)).split(","):
             names = re.findall(r"[A-Za-z_]\w*", part.split("=")[0])
@@ -173,7 +196,7 @@ def _interface(text: str) -> dict[str, set[str]]:
 
 def top_interface(text: str) -> dict[str, str]:
     """What the test cases may use of tb_top (they are included into it): its tasks and functions (name → header), macros (`NAME → its parameters)
-    and declarations (name → the declaration; not a task's / function's locals). Read by code, not parsed: enough to tell whether a change touched one."""
+    and declarations (name → the declaration; not the locals of a task, a function or a begin … end block). Read by code, not parsed: enough to tell whether a change touched one."""
     return {n: sorted(v)[0] for n, v in _interface(text).items()}
 
 

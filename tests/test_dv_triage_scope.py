@@ -57,6 +57,19 @@ def test_a_new_component_with_a_local_of_the_same_name_changes_nothing_the_tests
     assert tb_gen.interface_changes(top, top.replace("int i, j;", "int j;") + mon) == {"i", "j"}  # (its declaration did change)
 
 
+def test_the_locals_of_an_always_block_are_not_what_the_tests_use():
+    """rv32iv: the coverage monitor's `always` block got another local `int vd, esb;` — 84 test files have a `vd` of their own, and about 70 of them
+    were sent to a writer (~$5.60) for a change none of them can see."""
+    top = "module tb_top;\n  int cnt;\n  `define DO(x) begin \\\n    x; \\\n  end\n  `define OPEN begin\nendmodule\n"
+    mon = ('int seen = 0;\nalways @(posedge clk) begin : mon\n  int vd, ne;\n  if (a) begin\n    int vd;\n    $display("the end");\n  end\n'
+           "  fork\n    begin int q; end\n  join_none\nend\nint after_it;\n")
+    assert {"cnt", "seen", "after_it", "`DO"} <= set(tb_gen.top_interface(top + mon)) and not {"vd", "ne", "q"} & set(tb_gen.top_interface(top + mon))
+    assert tb_gen.interface_changes(top + mon, top + mon.replace("int vd, ne;", "int vd, esb;")) == set()
+    assert tb_gen.interface_changes(top + mon, top + mon.replace("int after_it;", "bit after_it;")) == {"after_it"}
+    broken = mon.replace("join_none\nend", "join_none")  # (blocks that do not pair up: nothing is left out, a change is never missed)
+    assert {"vd", "after_it"} <= set(tb_gen.top_interface(top + broken))
+
+
 def test_a_change_request_for_tb_top_is_a_small_session_and_the_test_cases_stay_unless_they_use_what_changed(tmp_path, tools_dir, llm, top_change):
     eng = make_engine(tmp_path, tools_dir)
     run_all(eng)
