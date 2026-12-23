@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useMemo, useState } from 'react'
 import { sameFlow } from '@tui/features/execution/utils/flow-tree'
 import { useProject } from '@tui/features/project/lib/client'
 import type { FlowKey } from '../../../../api/common'
@@ -24,36 +24,86 @@ interface Conversation {
 
 export function useGroupChat(initial?: string) {
   const client = useProject()
-  const [id, select] = useState(initial)
+  // Async handlers capture a flow scope and a selection generation. Comparing
+  // IDs alone would let a preflight survive A → B → A.
+  const owner = useMemo(
+    () => ({
+      client,
+      active: false,
+      known: false,
+      scope: {},
+      flow: undefined as FlowKey | undefined,
+      id: initial,
+      selection: 0,
+    }),
+    [client, initial],
+  )
+  const [selection, setSelection] = useState<{
+    initial?: string
+    id?: string
+  }>()
+  const id = selection && selection.initial === initial ? selection.id : initial
   const [needsReply, setNeedsReply] = useState(false)
-  const [data, setData] = useState<Conversation>()
-  const [error, setError] = useState('')
+  const [view, setView] = useState<{
+    owner: typeof owner
+    scope: object
+    data?: Conversation
+    error?: string
+  }>()
+  const currentView =
+    view?.owner === owner && view.scope === owner.scope ? view : undefined
+  const data = currentView?.data
+  const error = currentView?.error ?? ''
   const [refresh, request] = useState(0)
   const reload = () => request((n) => n + 1)
-  useEffect(() => {
-    select(initial)
-  }, [initial])
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Manual reload retries failed requests.
-  useEffect(() => {
-    const controller = new AbortController()
-    const { signal } = controller
-    const options = { signal }
-    let loading = false
+  function select(next?: string) {
+    if (!owner.active || owner.id === next) return
+    owner.id = next
+    owner.selection++
+    setSelection({ initial, id: next })
+  }
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The owner binds client and route; refresh is the explicit retry.
+  useLayoutEffect(() => {
+    const { client } = owner
+    owner.active = true
+    owner.id = id
+    let controller: AbortController | undefined
     let again = false
-    async function load() {
-      if (loading) {
+    async function load(supersede = false) {
+      if (controller && !supersede) {
         again = true
         return
       }
-      loading = true
+      controller?.abort()
+      const read = new AbortController()
+      controller = read
+      const { signal } = read
+      const options = { signal }
+      const current = () => !signal.aborted && controller === read
+      const wanted = owner.id
+      const selection = owner.selection
       try {
         const snapshot = await client.getSnapshot(options)
+        if (!current() || selection !== owner.selection) return
         const flow = snapshot.selectedFlow?.flow.key
-        if (signal.aborted) return
+        if (
+          !owner.known ||
+          ((owner.flow || flow) && !sameFlow(owner.flow, flow))
+        ) {
+          const hadFlow = owner.known
+          owner.known = true
+          owner.flow = flow
+          owner.scope = {}
+          setView({ owner, scope: owner.scope })
+          if (hadFlow && wanted !== undefined) {
+            select(undefined)
+            return
+          }
+        }
+        const scope = owner.scope
         if (!flow) {
-          setData({ tickets: [], messages: [] })
           select(undefined)
-          setError('')
+          setView({ owner, scope, data: { tickets: [], messages: [] } })
           return
         }
         const tickets = await collect(
@@ -61,27 +111,28 @@ export function useGroupChat(initial?: string) {
             client.tickets.listTickets({ flow, cursor, limit: 100 }, options),
           signal,
         )
-        if (signal.aborted) return
-        if (id && !tickets.some((t) => t.id === id)) {
-          setData({ flow, tickets, messages: [] })
+        if (!current() || selection !== owner.selection) return
+        if (wanted && !tickets.some((t) => t.id === wanted)) {
+          setView({ owner, scope, data: { flow, tickets, messages: [] } })
           select(undefined)
           return
         }
         const [ticket, messages] = await Promise.all([
-          id ? client.tickets.getTicket(id, options) : undefined,
+          wanted ? client.tickets.getTicket(wanted, options) : undefined,
           collect(
             (cursor) =>
               client.tickets.listMessages(
-                id
-                  ? { ticketId: id, cursor, limit: 200 }
+                wanted
+                  ? { ticketId: wanted, cursor, limit: 200 }
                   : { flow, cursor, limit: 200 },
                 options,
               ),
             signal,
           ),
         ])
-        if (signal.aborted) return
-        if (ticket && !sameFlow(flow, ticket.flow)) throw Error('Flow changed')
+        if (!current() || selection !== owner.selection) return
+        if (ticket && (ticket.id !== wanted || !sameFlow(flow, ticket.flow)))
+          throw Error('Flow or ticket changed')
         const [participants, resolution, questions] = ticket
           ? await Promise.all([
               client.tickets.listParticipants(ticket.id, options),
@@ -93,55 +144,80 @@ export function useGroupChat(initial?: string) {
               ),
             ])
           : [undefined, undefined, undefined]
-        if (signal.aborted) return
-        setData({
-          flow,
-          tickets,
-          ticket,
-          messages,
-          participants,
-          questions,
-          resolution,
+        if (!current() || selection !== owner.selection) return
+        setView({
+          owner,
+          scope,
+          data: {
+            flow,
+            tickets,
+            ticket,
+            messages,
+            participants,
+            questions,
+            resolution,
+          },
         })
-        setError('')
       } catch {
-        if (!signal.aborted) setError('Unable to refresh Group Chat.')
+        if (current() && selection === owner.selection) {
+          const scope = owner.scope
+          setView((previous) => ({
+            owner,
+            scope,
+            data:
+              previous?.owner === owner && previous.scope === scope
+                ? previous.data
+                : undefined,
+            error: 'Unable to refresh Group Chat.',
+          }))
+        }
       } finally {
-        loading = false
-        if (again && !signal.aborted) {
-          again = false
-          void load()
+        if (current()) {
+          controller = undefined
+          if (again) {
+            again = false
+            void load()
+          }
         }
       }
     }
     const unsubscribe = client.subscribe((event) => {
-      if (
-        (event.type === 'connection.changed' && event.state === 'connected') ||
-        (event.type === 'project.changed' &&
-          event.areas.some(
-            (area) =>
-              area === 'tickets' || area === 'project' || area === 'workflow',
-          ))
-      )
-        void load()
+      if (event.type === 'connection.changed' && event.state === 'connected')
+        void load(true)
+      else if (event.type === 'project.changed') {
+        if (event.areas.includes('workflow') || event.areas.includes('project'))
+          void load(true)
+        else if (event.areas.includes('tickets')) void load()
+      }
     })
     void load()
     return () => {
-      controller.abort()
+      owner.active = false
+      controller?.abort()
       unsubscribe()
     }
-  }, [client, id, refresh])
+  }, [owner, id, refresh])
   const tickets = data?.tickets ?? []
   const visible = data?.ticket?.id === id ? data : undefined
+  const scope = currentView?.scope
+  const selected = owner.selection
   return {
     id,
-    select,
+    select: (next?: string) => {
+      if (scope === owner.scope) select(next)
+    },
     needsReply,
     setNeedsReply,
     flow: data?.flow,
     tickets,
     filtered: needsReply ? tickets.filter((t) => t.needsUserReply) : tickets,
     ticket: visible?.ticket,
+    ownsTicket: (ticketId: string) =>
+      owner.active &&
+      scope === owner.scope &&
+      selected === owner.selection &&
+      ticketId === owner.id &&
+      ticketId === visible?.ticket?.id,
     messages: visible?.messages,
     questions: visible?.questions ?? [],
     participants: visible?.participants ?? [],

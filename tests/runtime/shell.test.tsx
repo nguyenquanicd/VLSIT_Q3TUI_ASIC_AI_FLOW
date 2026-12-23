@@ -5549,6 +5549,170 @@ test('Group Chat preserves the answer when one selected revision changes', async
   }
 })
 
+test('Group Chat fences held replies and ticket pages across flow source changes', async () => {
+  await using project = await openTicketProject('UART parity', true)
+  const { client, state, ticketId, questionId } = project
+  const ticket = await client.tickets.getTicket(ticketId)
+  const question = await client.tickets.getQuestion(questionId)
+  const other = askQuestion(state, ticketId, {
+    asker: ticket.recipient,
+    recipient: ticket.requester,
+    content: 'Confirm baud rate?',
+    blocking: true,
+  })
+  const otherQuestion = await client.tickets.getQuestion(other.id)
+  const initial = await client.getSnapshot()
+  const selected = initial.selectedFlow
+  if (!selected) throw Error('Missing selected flow')
+  const alternate = {
+    ...selected,
+    flow: {
+      ...selected.flow,
+      key: { ...selected.flow.key, source: { kind: 'user' as const } },
+    },
+  }
+  const preflight = Promise.withResolvers<typeof question>()
+  const failedPage = Promise.withResolvers<void>()
+  const stalePage = Promise.withResolvers<void>()
+  const listeners = new Set<Parameters<ProjectClient['subscribe']>[0]>()
+  const submitAnswer = mock(client.tickets.submitAnswer)
+  const sendMessage = mock(client.tickets.sendMessage)
+  let selectedFlow = selected
+  let heldPreflight = false
+  let alternateReads = 0
+  let revision = initial.revision
+  const uiClient: ProjectClient = {
+    ...client,
+    subscribe(listener) {
+      listeners.add(listener)
+      const stop = client.subscribe(listener)
+      return () => {
+        listeners.delete(listener)
+        stop()
+      }
+    },
+    async getSnapshot(options) {
+      const snapshot = await client.getSnapshot(options)
+      revision = Math.max(revision, snapshot.revision)
+      return { ...snapshot, selectedFlow, revision }
+    },
+    tickets: {
+      ...client.tickets,
+      submitAnswer,
+      sendMessage,
+      async listTickets(request, options) {
+        if (request?.flow?.source.kind === 'user') {
+          const read = ++alternateReads
+          await (read === 1 ? failedPage.promise : stalePage.promise)
+          if (read === 1) throw Error('Alternate ticket page unavailable')
+          return { items: [] }
+        }
+        return client.tickets.listTickets(request, options)
+      },
+      async getQuestion(id, options) {
+        if (!options && id === questionId && !heldPreflight) {
+          heldPreflight = true
+          return preflight.promise
+        }
+        return client.tickets.getQuestion(id, options)
+      },
+    },
+  }
+  const changeFlow = (flow: typeof selected) =>
+    act(async () => {
+      selectedFlow = flow
+      revision++
+      for (const listener of listeners)
+        listener({
+          type: 'project.changed',
+          revision,
+          areas: ['workflow'],
+        })
+    })
+  const s = await renderShell(projectManifest(uiClient), 135, 36)
+  try {
+    await s.click('View')
+    await s.click('Group Chat')
+    await s.waitFor('UART parity')
+    await s.click('Needs your reply')
+    await s.click('  UART parity', 3)
+    await s.waitFor(question.content)
+    const questionRow = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => line.includes(question.content))
+    await s.click('Reply', 1, questionRow - 1)
+    await s.click('Add question')
+    await s.click('Confirm baud rate')
+    await s.waitFor('Answering 2 questions')
+    await s.click('Your answer')
+    const text = 'Use even parity and 115200.'
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(text)
+    })
+    await s.waitFor(text)
+    await s.key('RETURN')
+    await s.waitFor(() => heldPreflight)
+
+    await changeFlow(alternate)
+    await s.waitFor(() => alternateReads === 1)
+    await s.waitFor('Loading conversations')
+    expect(s.screen()).not.toContain('UART parity')
+    expect(s.screen()).not.toContain('Answering 2 questions')
+    expect(s.screen()).not.toContain(text)
+    await s.key('RETURN')
+    expect(submitAnswer).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    await act(async () => failedPage.resolve())
+    await s.waitFor('Unable to refresh Group Chat.')
+    expect(s.screen()).not.toContain('UART parity')
+    await s.click('Retry')
+    await s.waitFor(() => alternateReads === 2)
+
+    await changeFlow(selected)
+    await s.waitFor('UART parity')
+    await s.click('  UART parity', 3)
+    await s.waitFor('Answering 2 questions')
+    await act(async () => {
+      stalePage.resolve()
+      preflight.resolve(question)
+    })
+    await s.frame()
+    expect(submitAnswer).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(s.screen()).toContain(question.content)
+    expect(s.screen()).toContain(otherQuestion.content)
+    expect(s.screen()).toContain(text)
+    await s.click(text)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(text)
+    await s.key('RETURN')
+    await s.waitFor('User answered 2 questions ·')
+    const target = (q: typeof question) => ({
+      questionId: q.id,
+      workId: q.context.workId,
+      revision: q.context.revision,
+    })
+    expect(submitAnswer.mock.calls).toEqual([
+      [
+        {
+          content: text,
+          questions: [target(question), target(otherQuestion)],
+        },
+      ],
+    ])
+    expect((await client.tickets.getQuestion(questionId)).status).toBe(
+      'answered',
+    )
+    expect((await client.tickets.getQuestion(other.id)).status).toBe('answered')
+  } finally {
+    preflight.resolve(question)
+    failedPage.resolve()
+    stalePage.resolve()
+    await s.close()
+    await client.close()
+  }
+})
+
 async function resolutionFixture(
   intent: 'discuss' | 'request_changes',
   overrides?: (client: ProjectClient) => ProjectClient,
