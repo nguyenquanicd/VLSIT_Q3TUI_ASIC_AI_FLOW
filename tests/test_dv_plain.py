@@ -2542,6 +2542,32 @@ def test_review_findings_go_to_who_fixes_them_and_the_second_review_only_verifie
     assert ev.status == "stale" and "1 test(s) sent back" in ev.detail
 
 
+def test_the_review_sends_a_test_back_to_the_planner_once_then_it_stays_with_its_findings(tmp_path, tools_dir, llm):
+    """rv32iv: two passing tests were sent back in two runs in a row, each time for a new point; signoff waits for every planned test, so
+    nothing ended it. The count is kept over the approval of the reworked test; you can still send it back yourself."""
+    from q3tui.flows.dv.plain import review as tc_review
+
+    eng = make_engine(tmp_path, tools_dir, extra_cfg="tb: {stream: true}\n")
+    finding = lambda text: {"tc_id": "TC-002", "rule": "Q6", "severity": "must", "problem": text, "owner": "plan"}  # noqa: E731
+    llm.vlsit_review_findings = [[finding("no reserved-field class")]]
+    run_tb(eng)
+    project = Project.open(tmp_path)
+    assert tc_review.load(project)["TC-002"]["decision"] == "sent_back"
+    cases = json.loads((tmp_path / "schemas/test_plan.json").read_text())
+    cases = (cases.get("system_inference") or cases)["test_cases"]
+    tc_review.decide(project, cases, "approved")
+    assert not json.loads(tc_review.rework_path(project).read_text())["tests"]
+    next((tmp_path / "src/tb/tests").glob("tc_002_*.sv")).unlink()  # (written and reviewed again)
+    llm.vlsit_review_findings = [[finding("another point")]]
+    run_tb(Engine(Project.open(tmp_path)))
+    assert tc_review.load(project)["TC-002"]["decision"] == "approved"
+    tcs = {c["tc_id"]: c for c in json.loads((tmp_path / "schemas/selected_testplan.json").read_text())["test_cases"]}
+    assert tcs["TC-002"]["selected"] and [f["problem"] for f in tcs["TC-002"]["quality_findings"]] == ["another point"]
+    tc_review.decide(project, [c for c in cases if c["tc_id"] == "TC-002"], "sent_back", "mine")  # (you: always)
+    e = tc_review.load(project)["TC-002"]
+    assert e["decision"] == "sent_back" and tc_review.review_returns(e) == 1
+
+
 def test_a_test_that_fails_again_after_its_fix_stops_the_others_only_when_that_saves_real_time(tmp_path, tools_dir, llm, monkeypatch):
     """rv32iv: TC-019 failed again after its fix and 136 of 149 one-second tests were left NOT_RUN — to save ~2 minutes, and their results
     lost. The others are stopped only when, by their time in the run before, they would take longer than simulate.STOP_WORTH_S."""

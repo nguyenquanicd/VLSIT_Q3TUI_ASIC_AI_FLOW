@@ -737,17 +737,26 @@ class PlainTb(VlsitStep):
 
     def _hand_to_plan(self, run: _Run, cs: list[dict], to_plan: dict[str, list[dict]]) -> None:
         """Findings about the plan row itself go back to the plan: a streamed plan gets each test sent back with them as its comment (the
-        planner reworks that test only, and you see it again) — never a change request for the whole plan (that replans everything)."""
+        planner reworks that test only, and you see it again) — never a change request for the whole plan (that replans everything). Once per
+        test: a reworked test the review finds something new in stays in, its findings recorded (rv32iv: two passing tests were sent back in
+        two runs in a row, each time for another point, and signoff waits for every planned test)."""
         ctx, project = run.ctx, run.ctx.project
         text = {tc: "From the test review: " + " ".join(f"{f['problem']}" + (f" → {f['fix']}" if f.get("fix") else "") for f in fs)
                 for tc, fs in to_plan.items()}
         if ctx.cfg.tb.stream:
             from q3tui.flows.dv.plain import review as tc_review
 
+            entries = tc_review.load(project)
+            kept = {tc for tc in text if tc_review.review_returns(entries.get(tc))}
+            if kept:
+                ctx.emit("warning", message=f"review: the plan row of {', '.join(sorted(kept))} was already reworked once for the review — kept as "
+                                            "it is, the new finding(s) are in the report (send-back-test sends it to the planner again)")
+            text = {tc: t for tc, t in text.items() if tc not in kept}
             for c in cs:
                 if c["tc_id"] in text:
-                    tc_review.decide(project, [c], "sent_back", text[c["tc_id"]][:2000], by="tb review")
-            ctx.emit("warning", message=f"review: the plan row of {', '.join(sorted(text))} is wrong or short — sent back to the test plan "
+                    tc_review.decide(project, [c], "sent_back", text[c["tc_id"]][:2000], by=tc_review.BY_REVIEW)
+            if text:
+                ctx.emit("warning", message=f"review: the plan row of {', '.join(sorted(text))} is wrong or short — sent back to the test plan "
                                         "(testplan → Tests shows the reason; the planner reworks only those)")
         else:
             ctx.emit("warning", message="review: plan rows to change (not a test-file fix): "

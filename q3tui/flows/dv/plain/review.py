@@ -18,6 +18,7 @@ from q3tui.core.project import read_json, sha256_json, write_json
 
 FILE = "test_review.json"
 DECISIONS = ("approved", "sent_back", "dropped")
+BY_REVIEW = "tb review"  # (who sent it back: the test review of the tb step, not you)
 
 
 def path(project) -> Path:
@@ -60,13 +61,21 @@ def decide(project, cases: list[dict], decision: str, comment: str = "", by: str
         data = read_json(path(project), default={}) or {}
         tests = data.setdefault("tests", {})
         for c in cases:
-            tests[c["tc_id"]] = {"decision": decision, "hash": test_hash(c), "comment": comment.strip(), "by": by, "at": at}
+            back = review_returns(tests.get(c["tc_id"])) + (by == BY_REVIEW and decision == "sent_back")
+            tests[c["tc_id"]] = {"decision": decision, "hash": test_hash(c), "comment": comment.strip(), "by": by, "at": at,
+                                 **({"review_returns": back} if back else {})}
         write_json(path(project), data)
         rework = {t: {k: e.get(k) for k in ("decision", "hash", "comment")} for t, e in tests.items()
                   if isinstance(e, dict) and e.get("decision") in ("sent_back", "dropped")}
         if rework or rework_path(project).is_file():
             write_json(rework_path(project), {"tests": rework})
     return [c["tc_id"] for c in cases]
+
+
+def review_returns(entry: dict | None) -> int:
+    """How often the test review sent this test back to the planner (kept over later decisions: tb does it once per test)."""
+    e = entry if isinstance(entry, dict) else {}
+    return int(e.get("review_returns") or (e.get("by") == BY_REVIEW and e.get("decision") == "sent_back"))
 
 
 def rework_path(project) -> Path:

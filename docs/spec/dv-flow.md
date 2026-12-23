@@ -235,7 +235,8 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   contradicts, a case that cannot catch its failure mode) is not a tb fix that cannot solve it — a streamed plan gets the test sent back with
   the finding as its comment (`test_rework.json`: the planner reworks that test only, never a change request that replans everything; while a
   test sent back is not given to the planner yet the plan step is out of date — `more_to_do` — also when the review ran inside the plan
-  step's own streamed run, which ends with the file already among its inputs), and
+  step's own streamed run, which ends with the file already among its inputs), once per test (`review_returns` in `test_review.json`): what the
+  review finds in the plan row of a test already reworked for it is recorded in the report and the test stays (else signoff never comes), and
   otherwise it is warned about; `spec_open` (the test checks what the spec leaves open) becomes a question (`spec_gap`) and the fix drops that
   check. After a fix the review **only verifies** (`review_verify_prompt`): the findings it was sent and the diff of the fix — not a new search
   of the whole test (rv32iv: of 96 musts of the second full reviews, 56 were new ones no round was left to fix). `tb.review_rounds` times
