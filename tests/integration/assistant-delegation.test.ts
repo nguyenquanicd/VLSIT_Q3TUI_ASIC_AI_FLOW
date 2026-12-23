@@ -600,6 +600,258 @@ tasks:
   45000,
 )
 
+linux(
+  'a fresh Assistant conversation keeps delegated spend and leaves the next gate to the user',
+  async () => {
+    const model = 'team/vendor/model'
+    const paid = 'chip.chip'
+    const deferred = 'verify.verify'
+    const independent = 'independent.independent'
+    const releaseDeferred = Promise.withResolvers<void>()
+    const releaseIndependent = Promise.withResolvers<void>()
+    const gateCalls: string[] = []
+    const taskCalls: string[] = []
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const charge = (amount: number) => ({ amount, currency: 'USD' })
+    const reported = (amount: number) => ({
+      kind: 'reported',
+      charge: charge(amount),
+    })
+    const t = await setup(
+      "/bin/sh -c 'echo reviewed > report.md'",
+      `    cwd: .
+execution:
+  max_parallel_worktrees: 3
+  llm_budget: {amount: 2, currency: USD}
+assistant:
+  llm_budget: {amount: 1, currency: USD}
+`,
+      `${header}gate: auto
+outputs:
+  report:
+    paths: [report.md]
+tasks:
+  - generate: {type: tool, tool: lint, write: [report]}
+pass:
+  - {kind: exists, artifact: report}
+---
+`,
+      `${header}gate: auto
+model: ${model}
+inputs: [report]
+tasks:
+  - verify: {type: llm, output_format: text, read: [report]}
+---
+<!-- verify -->
+Verify the approved report.
+<!-- /verify -->
+`,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.delegation) {
+          gateCalls.push(request.delegation.stepId)
+          if (request.delegation.stepId !== paid)
+            throw Error('Unexpected gate dispatch.')
+          return { text: approve, tokens: {}, charge: charge(1) }
+        }
+        const task = request.assignment.task_id
+        taskCalls.push(task)
+        if (task === 'verify') await releaseDeferred.promise
+        else if (task === 'inspect') await releaseIndependent.promise
+        else throw Error('Unexpected STEP dispatch.')
+        return { text: 'Checked.', tokens: {}, charge: charge(0) }
+      },
+    )
+    const { c, observer } = t
+    try {
+      const flowKey = { ...fixtureFlow, kind: 'flow' } as const
+      const flowDoc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.createDefinition({
+        key: { ...fixtureFlow, kind: 'step', id: 'independent' },
+        content: `${header}gate: manual
+model: ${model}
+tasks:
+  - inspect: {type: llm, output_format: text}
+---
+<!-- inspect -->
+Perform an independent check.
+<!-- /inspect -->
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...fixtureFlow, kind: 'stage', id: 'independent' },
+        content: `${header}steps: [independent]
+---
+<!-- SYSTEM PROMPT -->
+Follow the task instructions and report your findings.
+<!-- /SYSTEM PROMPT -->
+`,
+      })
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: flowDoc.revision,
+        content: flowDoc.content.replace('\n---\n', '\n  - independent\n---\n'),
+      })
+      await t.trust()
+      const original = await c.assistant.setModel(model)
+      const executionId = await t.start()
+      const current = () => t.state.executions.get(executionId)
+      function runFor(stepId: StepInstanceId) {
+        const taskRun = current().runs.find((run) => run.stepId === stepId)
+        if (!taskRun) throw Error(`Missing run for ${stepId}.`)
+        return taskRun
+      }
+      await until(
+        () => taskCalls.includes('verify') && taskCalls.includes('inspect'),
+      )
+      const paidRun = runFor(paid)
+      const paidRef = t.state.results.get(paidRun.id).result.ref
+      expect((await observer.review.getResult(paidRef)).approval).toMatchObject(
+        {
+          actor: 'assistant',
+          authorization: { kind: 'delegation', id: executionId },
+        },
+      )
+      const accounting = observer.usage
+      const assistantBudget = { owner: 'assistant' } as const
+      const executionBudget = { owner: 'execution', executionId } as const
+      const listUsage = (scope: 'session' | 'project') =>
+        accounting.listCalls({ scope, executionId })
+      const before = await listUsage('session')
+      const paidCalls = before.items.filter(
+        (call) => call.owner === 'assistant',
+      )
+      expect(paidCalls).toMatchObject([
+        {
+          executionId,
+          sessionId: t.state.session.id,
+          connectionId: 'team',
+          modelId: 'vendor/model',
+          cost: reported(1),
+        },
+      ])
+      const spend = await accounting.getBudget(assistantBudget)
+      expect(spend).toMatchObject({
+        owner: 'assistant',
+        limit: charge(1),
+        spent: 1,
+        held: true,
+        incomplete: false,
+      })
+      const summary = await accounting.getSummary()
+      const currencyTotals = [
+        {
+          ...charge(1),
+          estimated: false,
+          includesSubscriptionEstimate: false,
+        },
+      ]
+      expect(summary.session.byCurrency).toEqual(currencyTotals)
+      expect(summary.project.byCurrency).toEqual(currencyTotals)
+      expect(await accounting.getBudget(executionBudget)).toMatchObject({
+        owner: 'execution',
+        executionId,
+        spent: 0,
+        held: false,
+      })
+
+      const next = await c.assistant.newSession()
+      expect(next.id).not.toBe(original.id)
+      expect(next.modelOverride).toBeNull()
+      expect(await c.assistant.setModel(model)).toMatchObject({
+        id: next.id,
+        modelOverride: model,
+      })
+      expect(await listUsage('session')).toEqual(before)
+      expect(await accounting.getSummary()).toEqual(summary)
+      expect(await accounting.getBudget(assistantBudget)).toEqual(spend)
+
+      const deferredRun = runFor(deferred)
+      releaseDeferred.resolve()
+      await until(() =>
+        current().activities.some(
+          (activity) =>
+            activity.stepRunId === deferredRun.id &&
+            activity.id.startsWith('delegation-') &&
+            activity.message.includes('Assistant needs user review'),
+        ),
+      )
+      const ref = t.state.results.get(deferredRun.id).result.ref
+      const pending = await c.review.getResult(ref)
+      expect(pending.approval).toBeNull()
+      expect(pending.delegatedReview?.reason).toContain(
+        'Assistant needs user review',
+      )
+      expect(gateCalls).toEqual([paid])
+
+      releaseIndependent.resolve()
+      await until(
+        () => current().state.steps[independent]?.status === 'waiting',
+      )
+      const independentRun = runFor(independent)
+      expect(t.state.tools.invocations(independentRun.id)).toMatchObject([
+        { type: 'llm', status: 'completed' },
+      ])
+      expect(
+        await observer.review.getResult({ stepRunId: independentRun.id }),
+      ).toMatchObject({ gate: 'manual', approval: null })
+      expect((await c.review.getResult(ref)).delegatedReview).toEqual(
+        pending.delegatedReview,
+      )
+      expect(current().state.steps[deferred]?.status).toBe('waiting')
+
+      const settled = await listUsage('session')
+      expect(settled.items).toHaveLength(3)
+      expect(
+        settled.items.filter((call) => call.owner === 'assistant'),
+      ).toEqual(paidCalls)
+      for (const stepRun of [deferredRun, independentRun])
+        expect(
+          settled.items.find(
+            (call) => call.owner === 'step' && call.stepRunId === stepRun.id,
+          ),
+        ).toMatchObject({
+          owner: 'step',
+          executionId,
+          stepId: stepRun.stepId,
+          sessionId: t.state.session.id,
+          cost: reported(0),
+        })
+      expect((await listUsage('project')).items).toEqual(settled.items)
+      const userApproval = { actor: 'user', authorization: null, result: ref }
+      expect(await c.review.approve(ref)).toMatchObject(userApproval)
+      await until(() => current().state.steps[deferred]?.status === 'completed')
+      expect(current().state.steps[deferred]?.currentRunId).toBe(deferredRun.id)
+      expect(await observer.review.getResult(ref)).toMatchObject({
+        approval: userApproval,
+      })
+      expect(gateCalls).toEqual([paid])
+      expect(taskCalls.toSorted()).toEqual(['inspect', 'verify'])
+      expect(await listUsage('session')).toEqual(settled)
+      expect(await accounting.getBudget(assistantBudget)).toEqual(spend)
+      expect(await accounting.getBudget(executionBudget)).toMatchObject({
+        owner: 'execution',
+        executionId,
+        spent: 0,
+        held: false,
+        incomplete: false,
+      })
+      const total = { byCurrency: currencyTotals, unknownCalls: 0 }
+      expect(await accounting.getSummary()).toEqual({
+        session: total,
+        project: total,
+      })
+    } finally {
+      releaseDeferred.resolve()
+      releaseIndependent.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
 test('only a reconnect hold retries after explicit recovery, never quota or an operation failure', async () => {
   result('lint')
   result('dv')
