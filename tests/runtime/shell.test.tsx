@@ -107,7 +107,7 @@ async function renderShell(
     await frame()
   }
   async function waitFor(
-    label: string | RegExp,
+    label: string | RegExp | ((frame: string) => boolean),
     present = true,
     timeout = 2000,
   ) {
@@ -116,9 +116,11 @@ async function renderShell(
       try {
         const frameText = ui.captureCharFrame()
         const matches =
-          typeof label === 'string'
-            ? frameText.includes(label)
-            : label.test(frameText)
+          typeof label === 'function'
+            ? label(frameText)
+            : typeof label === 'string'
+              ? frameText.includes(label)
+              : label.test(frameText)
         if (matches === present) return
       } catch (error) {
         if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
@@ -1212,7 +1214,16 @@ test('Assistant wraps long user text inside a right-aligned bubble', async () =>
   try {
     await s.waitFor('Which signals')
     await s.key('RETURN')
-    await s.waitFor('error?')
+    await s.waitFor(function messageInSidePanel(frame) {
+      const panel = s.ui.renderer.root.findDescendantById('SidePanel')
+      if (!panel?.visible || !panel.width || !panel.height) return false
+      const text = frame
+        .split('\n')
+        .slice(panel.screenY, panel.screenY + panel.height)
+        .map((row) => row.slice(panel.screenX, panel.screenX + panel.width))
+        .join('\n')
+      return text.includes('Which signals') && text.includes('error?')
+    })
     const width = s.ui.renderer.root.findDescendantById('SidePanel')?.width ?? 0
     const rows = s
       .screen()

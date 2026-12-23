@@ -4,6 +4,8 @@ import { RGBA } from '@opentui/core'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
+import { ApiError } from '../../src/api/error'
+import type { ResultRef, StepResult } from '../../src/api/review'
 import type { ClientEvent } from '../../src/api/sync'
 import {
   codeWindow,
@@ -327,6 +329,15 @@ async function renderExecution(
     })
   await frame()
   const screen = () => ui.captureCharFrame()
+  const control = (id: string) => ui.renderer.root.findDescendantById(id)
+  const focusedControl = () => ui.renderer.currentFocusedRenderable
+  async function waitForEnabled(id: string) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (control(id)?.focusable) return
+      await frame()
+    }
+    throw Error(`${id} did not become enabled in ${screen()}`)
+  }
   async function waitFor(label: string | RegExp, present = true) {
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
@@ -377,6 +388,9 @@ async function renderExecution(
     client,
     screen,
     waitFor,
+    control,
+    focusedControl,
+    waitForEnabled,
     spans: ui.captureSpans,
     scroll: async (x: number, y: number, direction: 'up' | 'down') => {
       await act(async () => {
@@ -519,22 +533,118 @@ linux(
 linux(
   'A waiting run uses the result revision for output review and gate approval',
   async () => {
-    const s = await renderSpecification(48, 120)
+    let emit!: ReturnType<typeof withClientEvents>
+    const submitted = Promise.withResolvers<ResultRef>()
+    const persist = Promise.withResolvers<void>()
+    const persisted = Promise.withResolvers<StepResult>()
+    const ack = Promise.withResolvers<void>()
+    const oldReads = (['review', 'artifacts'] as const).map((area) => ({
+      area,
+      captured: Promise.withResolvers<StepResult>(),
+      release: Promise.withResolvers<void>(),
+    }))
+    const gateRequests: ResultRef[] = []
+    let holdRead: (typeof oldReads)[number] | undefined
+    let suppressReviewEvents = false
+    const s = await renderSpecification(48, 120, {
+      prepare: async (client) => {
+        const subscribe = client.subscribe
+        client.subscribe = (listener) =>
+          subscribe((event) => {
+            if (
+              suppressReviewEvents &&
+              event.type === 'project.changed' &&
+              event.areas.includes('review')
+            )
+              return
+            listener(event)
+          })
+        emit = withClientEvents(client)
+        const { approve, confirmAll, getResult } = client.review
+        client.review.confirmAll = async (ref) => {
+          submitted.resolve(ref)
+          await persist.promise
+          const next = await confirmAll(ref)
+          persisted.resolve(next)
+          await ack.promise
+          return next
+        }
+        client.review.getResult = async (request, options) => {
+          const hold = holdRead
+          holdRead = undefined
+          const snapshot = await getResult(request, options)
+          if (!hold) return snapshot
+          hold.captured.resolve(snapshot)
+          await hold.release.promise
+          return snapshot
+        }
+        client.review.approve = (ref) => {
+          gateRequests.push(ref)
+          return approve(ref)
+        }
+      },
+    })
     try {
       const result = await s.client.review.getResult({ stepRunId: s.run.id })
+      let { revision } = await s.client.getSnapshot()
       expect(result.ref.revision).not.toBe(s.run.revision)
       await s.waitFor('Frame format')
       await s.click('Approve All')
       expect(s.screen()).not.toContain(`at ${s.run.revision}`)
       await s.click('Approve items')
       await s.waitFor('Approve items', false)
+      await s.waitFor('Step Inspect › Outputs')
+      const outputsFocus = s.focusedControl()
+      expect(outputsFocus).not.toBeNull()
+      expect(outputsFocus?.id).not.toBe('approve-all')
+      expect(await submitted.promise).toEqual(result.ref)
+      suppressReviewEvents = true
+      for (const read of oldReads) {
+        holdRead = read
+        await act(async () => {
+          revision++
+          emit({
+            type: 'project.changed',
+            areas: [read.area],
+            revision,
+          })
+        })
+        const old = await read.captured.promise
+        expect(old.ref).toEqual(result.ref)
+        expect(old.review.remaining).toBe(result.review.remaining)
+        expect(old.review.remaining).toBeGreaterThan(0)
+      }
+      await act(async () => {
+        persist.resolve()
+        expect((await persisted.promise).review.remaining).toBe(0)
+      })
       expect(
         (await s.client.review.getResult({ stepRunId: s.run.id })).review
           .remaining,
       ).toBe(0)
+      expect(s.control('approve-step')?.focusable === true).toBe(false)
+      await act(async () => {
+        ack.resolve()
+      })
+      await s.waitForEnabled('approve-step')
+      await act(async () => {
+        for (const read of oldReads) read.release.resolve()
+      })
+      await s.frame()
+      expect(s.screen()).not.toMatch(/Outputs .\d+./)
+      expect(s.control('approve-all')).toBeUndefined()
+      expect(s.focusedControl()).toBe(outputsFocus)
+      expect(s.screen()).toContain('Step Inspect › Outputs')
+      expect(s.screen()).not.toContain('Step Inspect › Approve All')
+      expect(s.control('approve-step')?.focusable).toBe(true)
+      suppressReviewEvents = false
       await s.click('Approve Step')
+      expect(gateRequests).toEqual([result.ref])
       await s.waitFor('Approved')
     } finally {
+      persist.resolve()
+      ack.resolve()
+      for (const read of oldReads) read.release.resolve()
       await s.close()
     }
   },
@@ -1502,7 +1612,9 @@ linux(
         kind: 'output',
         item: { itemId: 'uart_bank_02' },
       })
-      await s.click('Approve All')
+      await s.waitForEnabled('approve-all')
+      await s.click('Approve All', true)
+      await s.waitForEnabled('confirm-approve-all')
       await s.click('Approve items')
       await s.waitFor('Outputs ', false)
       expect(
@@ -1827,6 +1939,138 @@ function withClientEvents(client: ProjectClient) {
     for (const subscriber of subscribers) subscriber(event)
   }
 }
+
+linux(
+  'Approve All requires a fresh decision when the review scope changes',
+  async () => {
+    let emit!: ReturnType<typeof withClientEvents>
+    const s = await renderSpecification(48, 120, {
+      prepare: async (client) => {
+        emit = withClientEvents(client)
+      },
+    })
+    try {
+      await s.waitFor('1/6')
+      const getResult = s.client.review.getResult
+      const getItems = s.client.review.getReviewItems
+      const original = await getResult({ stepRunId: s.run.id })
+      const refreshed = (revision: string, remaining: number): StepResult => ({
+        ...original,
+        ref: { ...original.ref, revision },
+        review: { ...original.review, remaining },
+      })
+      const read = Promise.withResolvers<StepResult>()
+      let result: StepResult | Promise<StepResult> = read.promise
+      let unavailable = false
+      s.client.review.getResult = async () => {
+        if (unavailable) throw Error('Review read failed')
+        return result
+      }
+      s.client.review.getReviewItems = async (request) => {
+        const page = await getItems({ ...request, result: original.ref })
+        return {
+          ...page,
+          items: page.items.map((item) => ({
+            ...item,
+            result: request.result,
+          })),
+        }
+      }
+      const requests: ResultRef[] = []
+      const approval = Promise.withResolvers<StepResult>()
+      s.client.review.confirmAll = (ref) => {
+        requests.push(ref)
+        return approval.promise
+      }
+      let { revision } = await s.client.getSnapshot()
+      const notify = (area: 'review' | 'artifacts' = 'review') =>
+        act(async () => {
+          revision++
+          emit({ type: 'project.changed', areas: [area], revision })
+        })
+
+      await s.click('Approve All', true)
+      await s.waitFor('Approve all 6 pending items')
+      await notify('artifacts')
+      await s.waitFor('Refreshing review scope')
+      await s.click('Approve items')
+      expect(requests).toEqual([])
+      result = refreshed('review-b', 6)
+      await notify()
+      await s.waitFor('Now 6 pending items')
+      await s.waitFor('review-b')
+      await act(async () => {
+        read.reject(new ApiError('NOT_FOUND', 'Old inspection result missing.'))
+      })
+      await s.frame()
+      expect(s.screen()).toContain('review-b')
+      await s.click('Approve items')
+      expect(requests).toEqual([])
+      await s.key('ESCAPE')
+      await s.waitFor('Approve items', false)
+
+      await s.click('Approve All', true)
+      await s.waitFor('Approve all 6 pending items')
+      await s.waitFor('review-b')
+      result = refreshed('review-b', 5)
+      await notify()
+      await s.waitFor('Now 5 pending items')
+      await s.click('Approve items')
+      expect(requests).toEqual([])
+      await s.click('Cancel')
+
+      await s.click('Approve All', true)
+      await s.waitFor('Approve all 5 pending items')
+      await s.waitFor('review-b')
+      await s.click('Approve items')
+      expect(requests).toEqual([{ stepRunId: s.run.id, revision: 'review-b' }])
+      await s.click('Pending only')
+      const movedFocus = s.focusedControl()
+      expect(movedFocus).not.toBeNull()
+      expect(s.screen()).toContain('Step Inspect › Pending only')
+
+      result = refreshed('review-c', 4)
+      await notify()
+      await s.waitFor(/Outputs .4./)
+      result = refreshed('review-c', 3)
+      await act(async () => {
+        approval.resolve(refreshed('review-b', 0))
+      })
+      await s.waitFor(/Outputs .3./)
+      expect(s.focusedControl()).toBe(movedFocus)
+      expect(s.screen()).toContain('Step Inspect › Pending only')
+      await s.click('Approve All', true)
+      await s.waitFor('Approve all 3 pending items')
+      await s.waitFor('review-c')
+      result = refreshed('review-c', 0)
+      await notify()
+      await s.waitFor('Now 0 pending items')
+      expect(s.control('approve-all')).toBeUndefined()
+      await s.click('Cancel')
+      await s.waitFor('Step Inspect › Outputs')
+      expect(s.screen()).not.toContain('Step Inspect › Approve All')
+
+      result = refreshed('review-c', 3)
+      await notify()
+      await s.waitForEnabled('approve-all')
+      await s.click('Approve All', true)
+      await s.waitFor('Approve all 3 pending items')
+      unavailable = true
+      await notify()
+      await s.waitFor('Review scope unavailable.')
+      await s.click('Approve items')
+      await s.click('Cancel')
+      await s.waitFor('Step Inspect › Outputs')
+      expect(s.screen()).not.toContain('Step Inspect › Approve All')
+      expect(requests).toHaveLength(1)
+      expect((await s.client.execution.getStepRun(s.run.id)).status).toBe(
+        'waiting',
+      )
+    } finally {
+      await s.close()
+    }
+  },
+)
 
 linux(
   'Unrelated updates preserve the open output, scroll and focus until its revision changes',

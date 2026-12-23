@@ -1,3 +1,4 @@
+import { useRenderer } from '@opentui/react'
 import {
   type RefObject,
   useCallback,
@@ -49,7 +50,11 @@ import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { useBoxSize } from '@tui/lib/ui/use-box-size'
 import { useFeedback } from '../hooks/use-feedback'
 import type { InspectTarget } from '../hooks/use-flow-tree'
-import { useOutputReview } from '../hooks/use-output-review'
+import {
+  type BulkReviewScope,
+  matchesBulkReview,
+  useOutputReview,
+} from '../hooks/use-output-review'
 import { useStepInspect } from '../hooks/use-step-inspect'
 import { executionFocus } from '../lib/focus-info'
 import { stepStatus } from '../lib/step-status'
@@ -89,6 +94,14 @@ export function StepInspect({
   )
   const state = stepStatus[status]
   const tabs = ['Overview', 'Outputs', 'Log']
+  const inspection = useStepInspect(
+    run,
+    tab,
+    step,
+    flow,
+    data.artifactVersion,
+    displayed?.id,
+  )
   const {
     error,
     content,
@@ -100,8 +113,7 @@ export function StepInspect({
     file,
     choose,
     result,
-    setResult,
-  } = useStepInspect(run, tab, step, flow, data.artifactVersion, displayed?.id)
+  } = inspection
   const router = useRouter()
   function openTicket(id: string) {
     router.push(`/group-chat?ticket=${encodeURIComponent(id)}`)
@@ -109,13 +121,28 @@ export function StepInspect({
   const size = useBoxSize()
   const client = useProject()
   const observer = client.info.access === 'read_only'
-  const review = useOutputReview(result, setResult, group, file?.key, choose)
+  const review = useOutputReview(inspection, file?.key)
   const remaining = result?.review.remaining ?? 0
   const counts = new Map(
     result?.review.byArtifact.map((a) => [a.artifactId, a.remaining]),
   )
   const [call, setCall] = useState(inspectTarget?.callId)
-  const [bulk, setBulk] = useState(false)
+  const [bulk, setBulk] = useState<
+    { scope: BulkReviewScope; invalidated: boolean } | undefined
+  >()
+  const renderer = useRenderer()
+  const restoreBulkFocus = useRef(false)
+  function closeBulk() {
+    restoreBulkFocus.current = true
+    setBulk(undefined)
+  }
+  const bulkChanged =
+    !!bulk && (!!review.error || !matchesBulkReview(bulk.scope, result))
+  const bulkStale = bulkChanged || !!bulk?.invalidated
+  useLayoutEffect(() => {
+    if (bulkChanged && bulk && !bulk.invalidated)
+      setBulk({ ...bulk, invalidated: true })
+  }, [bulk, bulkChanged])
   const { draft, created, log, setLog, feedback, close, createdTicket } =
     useFeedback(
       displayed,
@@ -149,6 +176,19 @@ export function StepInspect({
     },
     [inspectRef],
   )
+  useLayoutEffect(() => {
+    if (bulk || !restoreBulkFocus.current) return
+    restoreBulkFocus.current = false
+    const focused = renderer.currentFocusedRenderable
+    // The dialog normally restores its opener, but busy or stale review can remove it.
+    if (
+      tab === 'Outputs' &&
+      (!focused ||
+        focused.isDestroyed ||
+        (focused.id === 'approve-all' && !focused.focusable))
+    )
+      focusContent()
+  }, [bulk, focusContent, renderer, tab])
   const openingOutput = useRef(false)
   useLayoutEffect(() => {
     if (tab === 'Log' && (log || inspectTarget)) focusContent()
@@ -233,7 +273,8 @@ export function StepInspect({
               <box marginLeft={1} flexShrink={0} width={14}>
                 {result.canApprove ? (
                   <Button
-                    disabled={review.busy}
+                    id="approve-step"
+                    disabled={review.busy || review.refreshing}
                     onPress={() => void review.approve('step')}
                   >
                     Approve Step
@@ -634,7 +675,9 @@ export function StepInspect({
                   <Button
                     focusRing={false}
                     paddingX={compact ? 0 : 1}
-                    disabled={review.busy || !!review.error}
+                    disabled={
+                      review.busy || review.refreshing || !!review.error
+                    }
                     onPress={() => void review.approve('item')}
                   >
                     Approve
@@ -642,11 +685,20 @@ export function StepInspect({
                 )}
                 {canReview && (
                   <Button
+                    id="approve-all"
                     variant="secondary"
                     focusRing={false}
                     paddingX={compact ? 0 : 1}
-                    disabled={review.busy || !!review.error}
-                    onPress={() => setBulk(true)}
+                    disabled={
+                      review.busy || review.refreshing || !!review.error
+                    }
+                    onPress={() => {
+                      if (result && remaining)
+                        setBulk({
+                          scope: { ref: { ...result.ref }, remaining },
+                          invalidated: false,
+                        })
+                    }}
                   >
                     Approve All
                   </Button>
@@ -667,16 +719,31 @@ export function StepInspect({
         />
       )}
       {bulk && (
-        <Dialog open onOpenChange={setBulk}>
+        <Dialog open onOpenChange={(open) => !open && closeBulk()}>
           <DialogContent width={48} gap={1} paddingY={1}>
             <DialogTitle>Approve All</DialogTitle>
-            <text>{`Approve all ${remaining} pending items across every artifact of ${step.displayName} at ${result?.ref.revision}? Step approval stays separate.`}</text>
+            {bulkStale ? (
+              <text>
+                {result && !review.error
+                  ? `Review scope changed. Now ${remaining} pending items at ${result.ref.revision}. Close and reopen Approve All to review the new scope.`
+                  : 'Review scope unavailable. Close and reopen Approve All when it is available.'}
+              </text>
+            ) : (
+              <text>{`Approve all ${bulk.scope.remaining} pending items across every artifact of ${step.displayName} at ${bulk.scope.ref.revision}? Step approval stays separate.`}</text>
+            )}
+            {review.refreshing && <text>Refreshing review scope…</text>}
             <DialogFooter>
               <DialogClose>Cancel</DialogClose>
               <Button
+                id="confirm-approve-all"
+                disabled={
+                  bulkStale || review.refreshing || review.busy || observer
+                }
                 onPress={() => {
-                  setBulk(false)
-                  void review.approve('all')
+                  if (bulkStale || review.refreshing || review.busy || observer)
+                    return
+                  closeBulk()
+                  void review.approve('all', bulk.scope)
                 }}
               >
                 Approve items

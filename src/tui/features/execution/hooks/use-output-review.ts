@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useProject } from '@tui/features/project/lib/client'
-import type { ReviewItem, StepResult } from '../../../../api/review'
-import type { OutputGroup } from './use-step-inspect'
+import type { ResultRef, ReviewItem, StepResult } from '../../../../api/review'
+import type { useStepInspect } from './use-step-inspect'
 
 export type ItemSelection = { id: string; revision: string }
 export type ViewerReview = {
@@ -11,12 +11,32 @@ export type ViewerReview = {
   select: (item: ItemSelection) => void
 }
 
+export type BulkReviewScope = Readonly<{
+  ref: Readonly<ResultRef>
+  remaining: number
+}>
+
+export function matchesBulkReview(scope: BulkReviewScope, result?: StepResult) {
+  return (
+    !!result &&
+    result.ref.stepRunId === scope.ref.stepRunId &&
+    result.ref.revision === scope.ref.revision &&
+    result.review.remaining === scope.remaining
+  )
+}
+
 export function useOutputReview(
-  result: StepResult | undefined,
-  setResult: (r: StepResult) => void,
-  group: OutputGroup | undefined,
+  {
+    result,
+    readResult,
+    isReviewPending,
+    isReviewCurrent,
+    reviewPending,
+    reviewReadError,
+    group,
+    choose,
+  }: ReturnType<typeof useStepInspect>,
   file: string | undefined,
-  choose: (key: string) => void,
 ) {
   const client = useProject()
   const [items, setItems] = useState<ReviewItem[]>([])
@@ -24,56 +44,47 @@ export function useOutputReview(
   const [pendingOnly, filter] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const lock = useRef(false)
+  const lock = useRef<'all' | 'other' | undefined>(undefined)
   const ref = result?.ref
   const total = group ? result?.review.total : 0
+  useEffect(
+    () =>
+      client.subscribe((event) => {
+        if (
+          event.type === 'project.changed' &&
+          event.areas.includes('review') &&
+          lock.current !== 'other'
+        )
+          void readResult()
+      }),
+    [client, readResult],
+  )
   useEffect(() => {
-    if (!ref) return
-    let generation = 0
-    async function load(refresh: boolean) {
-      if (!ref) return
-      const id = ++generation
+    if (result?.review.remaining === 0) filter(false)
+    if (!result || !total) return
+    let active = true
+    async function loadItems(result: ResultRef) {
       try {
-        if (refresh) {
-          const updated = await client.review.getResult({
-            stepRunId: ref.stepRunId,
-          })
-          if (id === generation) setResult(updated)
-          return
-        }
-        if (!total) return
         const all: ReviewItem[] = []
         let cursor: string | undefined
         do {
-          const page = await client.review.getReviewItems({
-            result: ref,
-            cursor,
-          })
-          if (id !== generation) return
+          const page = await client.review.getReviewItems({ result, cursor })
+          if (!active) return
           all.push(...page.items)
           cursor = page.nextCursor
         } while (cursor)
-        if (id !== generation) return
         setItems(all)
         if (!all.some((i) => !i.confirmedAt)) filter(false)
       } catch {
-        if (id === generation) setError('Unable to load review.')
+        if (active) setError('Unable to load review.')
       }
     }
-    const stop = client.subscribe((e) => {
-      if (
-        e.type === 'project.changed' &&
-        e.areas.includes('review') &&
-        !lock.current
-      )
-        void load(true)
-    })
-    void load(false)
+    // An explicit Reload also retries the item read when the result ref is unchanged.
+    void loadItems(result.ref)
     return () => {
-      generation++
-      stop()
+      active = false
     }
-  }, [client, ref, total, setResult])
+  }, [client, result, total])
   const selected = choice?.file === file ? choice?.item : undefined
   const current = items.find(
     (i) =>
@@ -101,18 +112,29 @@ export function useOutputReview(
       return
     }
   }
-  async function approve(kind: 'item' | 'all' | 'step' | 'reload') {
+  async function approve(
+    ...[kind, scope]: ['item' | 'step' | 'reload'] | ['all', BulkReviewScope]
+  ) {
     if (
-      !ref ||
+      !isReviewCurrent() ||
       lock.current ||
-      (kind !== 'reload' && client.info.access === 'read_only')
+      (kind !== 'reload' &&
+        (!ref || isReviewPending() || client.info.access === 'read_only')) ||
+      (kind === 'all' &&
+        (error || reviewReadError || !matchesBulkReview(scope, result)))
     )
       return
-    lock.current = true
+    lock.current = kind === 'all' ? 'all' : 'other'
     setBusy(true)
     setError('')
     try {
-      if (kind === 'item' && current) {
+      if (kind === 'all' && result) {
+        const confirmed = await client.review.confirmAll(scope.ref)
+        // Read after the ACK so a pre-confirmation snapshot cannot win.
+        await readResult({ before: result, confirmed })
+        return
+      }
+      if (kind === 'item' && current && ref) {
         const { artifactId, itemId, itemRevision } = current
         await client.review.confirmItem({
           result: ref,
@@ -120,19 +142,15 @@ export function useOutputReview(
           itemId,
           itemRevision,
         })
+        if (!isReviewCurrent()) return
         jump(1, true, current)
       }
-      if (kind === 'step') await client.review.approve(ref)
-      const next =
-        kind === 'all'
-          ? await client.review.confirmAll(ref)
-          : await client.review.getResult({ stepRunId: ref.stepRunId })
-      if (!next.review.remaining) filter(false)
-      setResult(next)
+      if (kind === 'step' && ref) await client.review.approve(ref)
+      await readResult()
     } catch {
-      setError('Review changed or unavailable.')
+      if (isReviewCurrent()) setError('Review changed or unavailable.')
     } finally {
-      lock.current = false
+      lock.current = undefined
       setBusy(false)
     }
   }
@@ -166,7 +184,8 @@ export function useOutputReview(
     approve,
     jump,
     busy,
-    error,
+    error: error || reviewReadError,
+    refreshing: reviewPending,
     filter,
     clear: () => setChoice(undefined),
   }
