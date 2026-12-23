@@ -529,13 +529,20 @@ test.skipIf(process.platform !== 'linux')(
       question: { to: 'User', blocking: true },
     }
     const replies = [stepReply, assistantReply, { content: 'Confirmed.' }]
+    const estimate = 0.018
+    const rates = { currency: 'USD', input: 1, output: 4 }
     let calls = 0
     const stepResponse = Promise.withResolvers<void>()
     const assistantResponse = Promise.withResolvers<void>()
     const requests: { modelId: string; prompt: string }[] = []
     const t = await setup(
       '/bin/true',
-      '    cwd: .\nexecution:\n  llm_budget: {amount: 1, currency: USD}\n',
+      `    cwd: .
+execution:
+  llm_budget: {amount: 1, currency: USD}
+assistant:
+  llm_budget: {amount: ${estimate}, currency: USD}
+`,
       `---
 schema_version: 1
 version: "1.0.0"
@@ -555,7 +562,15 @@ tasks:
         const reply = replies[calls++]
         if (!reply) throw Error('Unexpected additional discussion turn')
         if (reply === stepReply) await stepResponse.promise
-        if (reply === assistantReply) await assistantResponse.promise
+        if (reply === assistantReply) {
+          await assistantResponse.promise
+          return {
+            text: JSON.stringify(reply),
+            tokens: { input: 10000, output: 2000 },
+            rates,
+            subscription: true,
+          }
+        }
         return {
           text: JSON.stringify(reply),
           charge: { amount: 1, currency: 'USD' },
@@ -619,20 +634,20 @@ tasks:
         if (event.type === 'project.changed' && event.areas.includes('tickets'))
           changed = true
       })
-      stepResponse.resolve()
-      await until(() => calls === 2 && changed)
-      unsubscribe()
+      try {
+        stepResponse.resolve()
+        await until(() => calls === 2 && changed)
+      } finally {
+        unsubscribe()
+      }
       expect((await t.observer.tickets.getTicket(id)).agentActivity).toEqual({
         actor: { type: 'assistant' },
         status: 'running',
         queued: 0,
       })
       assistantResponse.resolve()
-      let ticket = await tickets.getTicket(id)
-      for (let n = 0; !ticket.needsUserReply && n < 200; n++) {
-        await Bun.sleep(25)
-        ticket = await tickets.getTicket(id)
-      }
+      await until(() => t.state.tickets.get(id).ticket.needsUserReply)
+      const ticket = await tickets.getTicket(id)
       expect(calls).toBe(2)
       for (const r of requests) {
         expect(r.prompt).not.toContain('fixture-private-value')
@@ -651,13 +666,75 @@ tasks:
           .map((c) => c.owner)
           .sort(),
       ).toEqual(['assistant', 'step'])
+      const accounting = t.observer.usage
+      const executionBudget = { owner: 'execution', executionId } as const
+      const assistantBudget = { owner: 'assistant' } as const
+      const listUsage = () =>
+        accounting.listCalls({ scope: 'session', executionId })
+      const { items: initialCalls } = await listUsage()
+      expect(initialCalls).toHaveLength(2)
+      expect(new Set(initialCalls.map((call) => call.id)).size).toBe(2)
+      expect(new Set(initialCalls.map((call) => call.requestId)).size).toBe(2)
+      expect(initialCalls.find((call) => call.owner === 'step')).toMatchObject({
+        executionId,
+        stepId,
+        stepRunId,
+        connectionId: 'team',
+        modelId: 'vendor/model',
+        cost: { kind: 'reported', charge: { amount: 1, currency: 'USD' } },
+      })
+      expect(
+        initialCalls.find((call) => call.owner === 'assistant'),
+      ).toMatchObject({
+        executionId,
+        connectionId: 'team',
+        modelId: 'vendor/public',
+        tokens: { input: 10000, output: 2000 },
+        cost: {
+          kind: 'estimated',
+          amount: estimate,
+          basis: 'subscription_api',
+        },
+      })
+      expect(await accounting.getBudget(executionBudget)).toMatchObject({
+        owner: 'execution',
+        executionId,
+        spent: 1,
+        incomplete: false,
+      })
+      const assistantSpend = await accounting.getBudget(assistantBudget)
+      expect(assistantSpend).toMatchObject({
+        owner: 'assistant',
+        limit: { amount: estimate, currency: 'USD' },
+        spent: estimate,
+        held: true,
+        incomplete: false,
+      })
+      function totals(amount: number) {
+        return {
+          byCurrency: [
+            {
+              currency: 'USD',
+              amount,
+              estimated: true,
+              includesSubscriptionEstimate: true,
+            },
+          ],
+          unknownCalls: 0,
+        }
+      }
+      const initialTotals = totals(1.018)
+      expect(await accounting.getSummary()).toEqual({
+        session: initialTotals,
+        project: initialTotals,
+      })
       expect(ticket.agentActivity).toBeUndefined()
       expect(ticket).toMatchObject({ discussionTurns: 2, needsUserReply: true })
       expect(ticket.openQuestions).toHaveLength(1)
       const [questionId] = ticket.openQuestions
       if (!questionId) throw Error('Missing Assistant question')
       const user = { type: 'user' }
-      const assistant = { type: 'assistant' }
+      const assistant = { type: 'assistant' } as const
       const question = await tickets.getQuestion(questionId)
       expect(question).toMatchObject({
         context,
@@ -736,6 +813,44 @@ tasks:
       ).toMatchObject({ replyTo: followUp.id, content: 'Confirmed.' })
       expect(current().runs).toEqual([run])
       expect((await t.c.review.getResult(ref)).ref).toEqual(ref)
+
+      const afterIncrease = await listUsage()
+      expect(afterIncrease.items).toHaveLength(3)
+      expect(
+        afterIncrease.items.filter((call) => call.owner === 'assistant'),
+      ).toEqual(initialCalls.filter((call) => call.owner === 'assistant'))
+      const assistantFollowUp = await tickets.sendMessage({
+        ticketId: id,
+        content: 'Assistant, please review the confirmation.',
+        mentions: [{ participant: assistant }],
+      })
+      await until(() => {
+        const next = t.state.tickets.get(id).discussion?.[0]
+        return (
+          next?.messageId === assistantFollowUp.id && next.status === 'budget'
+        )
+      })
+      expect((await t.observer.tickets.getTicket(id)).agentActivity).toEqual({
+        actor: assistant,
+        status: 'budget',
+        queued: 0,
+      })
+      expect(calls).toBe(3)
+      expect(await listUsage()).toEqual(afterIncrease)
+      expect(await accounting.getBudget(executionBudget)).toMatchObject({
+        owner: 'execution',
+        executionId,
+        spent: 2,
+        held: false,
+      })
+      expect(await accounting.getBudget(assistantBudget)).toEqual(
+        assistantSpend,
+      )
+      const finalTotals = totals(2.018)
+      expect(await accounting.getSummary()).toEqual({
+        session: finalTotals,
+        project: finalTotals,
+      })
     } finally {
       stepResponse.resolve()
       assistantResponse.resolve()
