@@ -250,6 +250,8 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
         unit = v.module if v.module in modules else next(iter(sorted(modules)), "")
         top = v.verdict == "tb_bug" and kind == "plain" and v.module.strip().lower().removesuffix(".sv") in ("top", "tb_top")  # (the shared tb_top, not the test)
         key = f"{v.verdict}|{unit if v.verdict == 'rtl_bug' else 'top' if top else v.id}|{v.id}"
+        if v.verdict in HANDS_OVER and not v.request.strip():  # (built without validation — an older answer, code: its summary and evidence say it)
+            v = v.model_copy(update={"request": f"Fix what this names, as the evidence shows: {v.summary} {v.evidence}".strip()})
         if v.verdict == "prepare_bug" and not prepare:  # (no prepare step here, or a UVM testbench: nobody to hand it to — a question)
             v = v.model_copy(update={"verdict": "unsure", "decision": v.decision or "test program fault, no prepare step"})
         again = v.verdict in HANDS_OVER and bool(v.request.strip()) and seen.get(key, 0) >= cfg.pipeline.escalate_after_repeats

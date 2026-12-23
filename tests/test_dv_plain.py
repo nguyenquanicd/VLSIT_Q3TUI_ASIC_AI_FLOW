@@ -229,7 +229,8 @@ def vlsit_handler(fake, stage, emit):
         from q3tui.flows.rtl.lib.models import Verdict
 
         verdicts = fake.vlsit_triage_verdicts(stage) if callable(fake.vlsit_triage_verdicts) else fake.vlsit_triage_verdicts  # (a callable: per call, e.g. it runs the debug tools)
-        return StageResult("", DvTriage(verdicts=[Verdict(**v) for v in verdicts]), 0.0, 1, "s")
+        built = [Verdict.model_construct(**{k: x for k, x in v.items() if k != "_unvalidated"}) if v.get("_unvalidated") else Verdict(**v) for v in verdicts]
+        return StageResult("", DvTriage.model_construct(verdicts=built), 0.0, 1, "s")  # (`_unvalidated`: an answer that skipped validation)
     if n == "prepare_install":  # (`fake.vlsit_install`: tool → its recipe (steps, binary); a tool not in it gets no recipe)
         from q3tui.flows.rtl.lib.models import InstallPlan, ToolInstall
 
@@ -1270,6 +1271,22 @@ def test_without_an_unattended_run_an_rtl_fix_waits_for_you_to_run_the_owner_flo
     ev = run_events(tmp_path)
     assert "rtl" not in [e["step"] for e in ev if e["kind"] == "step_started"] and eng.state.feedback.get("rtl")
     assert any("run it (q3tui --flow owner run)" in e["message"] for e in ev if e["kind"] == "error")
+
+
+def test_a_testbench_bug_without_a_request_is_asked_again_and_never_becomes_a_question(tmp_path, tools_dir, llm):
+    """rv32iv: three tb_bug verdicts with evidence and an empty `request` became questions with no options (SIM21-23)."""
+    from pydantic import ValidationError
+    from q3tui.flows.rtl.lib.models import Verdict
+
+    with pytest.raises(ValidationError, match="needs `request`"):        # (run_stage re-asks in the same session on a validation error)
+        Verdict(id="TC-002", verdict="tb_bug", summary="wrong pair", evidence="D1")
+    Verdict(id="TC-002", verdict="unsure", summary="open")               # (an open decision needs no request)
+    eng = failing(tmp_path, tools_dir, llm, [{"_unvalidated": True, "id": "TC-002", "verdict": "tb_bug", "summary": "the check reads the wrong pair",
+                                              "evidence": "D1: the bubble is between 0x40 and 0x44"}])
+    run_step(eng, "simulate")
+    fb = eng.state.feedback["tb"]
+    assert len(fb) == 1 and "Fix what this names, as the evidence shows: the check reads the wrong pair D1: the bubble is between 0x40 and 0x44" in fb[0]
+    assert not [q for q in eng.questions() if q["id"].startswith("SIM")]
 
 
 def test_a_fix_loop_under_auto_answer_does_not_approve_a_step_that_went_pending(tmp_path, tools_dir, llm):

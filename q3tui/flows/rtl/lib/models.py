@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from q3tui.steps.common import Question, QuestionOption
 
@@ -85,6 +85,14 @@ class Verdict(BaseModel):
     options: list[QuestionOption] = Field(default_factory=list, description=(
         "spec_issue / unsure: 2–4 ways to settle it, the one you recommend first. Each label is a complete decision worded as the answer itself "
         "(it is recorded as the user's decision and acted on: what changes, where), never \"the user must decide\" or a list of choices"))
+
+    @model_validator(mode="after")
+    def _hand_over_says_what(self) -> "Verdict":
+        # (a fix is handed over only with what to change: rv32iv: three tb_bug verdicts with evidence and no request became questions with no
+        # options — "keep the spec, the failing side is the bug" — for fixes nobody had to decide)
+        if self.verdict in ("rtl_bug", "tb_bug", "prepare_bug") and not self.request.strip():
+            raise ValueError(f"{self.id}: a {self.verdict} needs `request`: what to change, concretely (or answer spec_issue / unsure with options)")
+        return self
 
     def question(self, what: str, ids: list[str] | None = None) -> Question:
         """The question for the user (`what`: "Test" / "Smoke test"; `ids`: every failure that waits for the same decision): the options as its pick
