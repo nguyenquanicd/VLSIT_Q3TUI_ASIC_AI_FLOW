@@ -2202,6 +2202,200 @@ linux(
   45000,
 )
 
+linux(
+  'Format keeps itself and the generated RTL creator current but stales the earlier Lint result',
+  async () => {
+    const before = 'module chip; endmodule\n'
+    const formatted = 'module chip;\nendmodule\n'
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const formatCommand = `/bin/sh -c 'grep -qx "module chip; endmodule" chip.sv && printf "module chip;\\nendmodule\\n" > chip.sv'`
+    const t = await setup(
+      '/bin/sh -c \'echo "module chip; endmodule" > chip.sv\'',
+      `    cwd: .
+  format:
+    cmd: ${JSON.stringify(formatCommand)}
+    cwd: .
+  inspect:
+    cmd: "/bin/sh -c 'cat chip.sv > inspected.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+outputs: {rtl: {paths: [chip.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      `${header}gate: manual
+inputs: [rtl]
+outputs: {inspection: {paths: [inspected.txt]}}
+tasks:
+  - lint: {type: tool, tool: inspect, read: [rtl], write: [inspection]}
+pass: [{kind: exists, artifact: inspection}]
+---
+`,
+    )
+    const generate = 'chip.chip'
+    const format = 'format.format'
+    const lint = 'verify.verify'
+    const { c, git, root, state } = t
+    const path = join(root, 'chip.sv')
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    const key = <K extends 'step' | 'stage' | 'flow'>(kind: K, id: string) =>
+      ({ ...flow, kind, id }) as const
+    const getState = (id: string) => c.execution.getState(id)
+    async function trust() {
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+    }
+    async function waiting(id: string, stepId: StepInstanceId) {
+      const run = () =>
+        state.executions.get(id).runs.find((row) => row.stepId === stepId)
+      await until(() => run()?.status === 'waiting')
+      const current = run()
+      if (!current) throw Error(`Missing waiting run for ${stepId}.`)
+      const result = await c.review.getResult({ stepRunId: current.id })
+      expect(result.canApprove).toBe(true)
+      return { run: current, result }
+    }
+    try {
+      const originalGenerate = await c.workflow.getDefinition(
+        key('step', 'chip'),
+      )
+      const originalLint = await c.workflow.getDefinition(key('step', 'verify'))
+      await trust()
+      const baseline = await t.start()
+      const creator = await waiting(baseline, generate)
+      await c.review.approve(creator.result.ref)
+      const first = await waiting(baseline, lint)
+      await c.review.approve(first.result.ref)
+      const produced = creator.result.outputs.find(
+        ({ artifactId }) => artifactId === 'rtl',
+      )
+      const oldReading = first.result.outputs.find(
+        ({ artifactId }) => artifactId === 'inspection',
+      )
+      if (!produced || !oldReading) throw Error('Missing baseline evidence.')
+      const input = state.results.get(first.run.id).inputs.rtl
+      expect(input).toBe(produced.revision)
+      expect(readFileSync(path, 'utf8')).toBe(before)
+      expect((await getState(baseline)).steps[lint]).toMatchObject({
+        currentRunId: first.run.id,
+        freshness: 'fresh',
+      })
+
+      await c.workflow.createDefinition({
+        key: key('step', 'format'),
+        content: `${header}gate: manual
+modifies: [rtl]
+tasks:
+  - format: {type: tool, tool: format, read: [rtl], write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: key('stage', 'format'),
+        content: `${header}steps: [format]\n---\n`,
+      })
+      const doc = await c.workflow.getDefinition(key('flow', 'chip'))
+      await c.workflow.saveDefinition({
+        key: key('flow', 'chip'),
+        revision: doc.revision,
+        content: `${header}stages: [chip, format, verify]\n---\n`,
+      })
+      expect(await c.workflow.getDefinition(key('step', 'chip'))).toEqual(
+        originalGenerate,
+      )
+      expect(await c.workflow.getDefinition(key('step', 'verify'))).toEqual(
+        originalLint,
+      )
+      const graph = await c.workflow.resolveFlow(flow)
+      expect(graph.dependencies).toEqual(
+        expect.arrayContaining([
+          { from: generate, to: format, reason: 'artifact', artifactId: 'rtl' },
+          { from: format, to: lint, reason: 'artifact', artifactId: 'rtl' },
+        ]),
+      )
+      await trust()
+      const revisionBefore = head()
+      const id = await t.start()
+      const modifier = await waiting(id, format)
+      const newSource = modifier.result.outputs.find(
+        ({ artifactId }) => artifactId === 'rtl',
+      )
+      if (!newSource) throw Error('Missing Format evidence.')
+      expect(state.results.get(modifier.run.id).inputs.rtl).toBe(input)
+      expect(newSource.revision).not.toBe(input)
+      expect(readFileSync(join(modifier.run.worktree, 'chip.sv'), 'utf8')).toBe(
+        formatted,
+      )
+      expect(head()).toBe(revisionBefore)
+      expect(readFileSync(path, 'utf8')).toBe(before)
+      expect((await getState(id)).steps[generate]).toMatchObject({
+        currentRunId: creator.run.id,
+        reused: true,
+      })
+      expect((await getState(id)).steps[lint]?.currentRunId).toBeNull()
+      expect((await getState(baseline)).steps[lint]?.freshness).toBe('fresh')
+      await c.review.approve(modifier.result.ref)
+      expect(readFileSync(path, 'utf8')).toBe(formatted)
+      expect((await getState(baseline)).steps[lint]).toMatchObject({
+        currentRunId: first.run.id,
+        freshness: 'stale',
+      })
+      expect(state.results.get(first.run.id).inputs.rtl).toBe(input)
+      expect(
+        (
+          await c.artifacts.getFileContent({
+            ...oldReading,
+            path: 'inspected.txt',
+          })
+        ).content,
+      ).toBe(before)
+      expect(
+        (await c.artifacts.getFileContent({ ...produced, path: 'chip.sv' }))
+          .content,
+      ).toBe(before)
+
+      const next = await waiting(id, lint)
+      expect(next.run.id).not.toBe(first.run.id)
+      expect(next.run.revision).toBe(head())
+      expect(state.results.get(next.run.id).inputs.rtl).toBe(newSource.revision)
+      expect(
+        readFileSync(join(next.run.worktree, 'inspected.txt'), 'utf8'),
+      ).toBe(formatted)
+      await c.review.approve(next.result.ref)
+      expect((await getState(id)).execution.status).toBe('completed')
+      expect(
+        state.executions
+          .get(id)
+          .runs.map(({ stepId }) => stepId)
+          .sort(),
+      ).toEqual([format, lint])
+      const repeated = await t.start()
+      const reused = await getState(repeated)
+      expect(reused.execution.status).toBe('completed')
+      expect(state.executions.get(repeated).runs).toEqual([])
+      for (const [stepId, runId] of [
+        [generate, creator.run.id],
+        [format, modifier.run.id],
+        [lint, next.run.id],
+      ] as const)
+        expect(reused.steps[stepId]).toMatchObject({
+          currentRunId: runId,
+          freshness: 'fresh',
+          reused: true,
+        })
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 for (const publication of ['normal', 'recovered'] as const) {
   linux(
     `${publication} publication reruns only the reused reader with changed tracked inputs`,
