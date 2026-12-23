@@ -96,6 +96,7 @@ function record(value: unknown): value is Record<string, unknown> {
 
 type Check = (value: unknown) => boolean
 const string = (value: unknown) => typeof value === 'string'
+const nonempty = (value: unknown) => string(value) && value.trim().length > 0
 const boolean = (value: unknown) => typeof value === 'boolean'
 const oneOf =
   (...choices: string[]): Check =>
@@ -163,20 +164,26 @@ function errorDetails(value: unknown): ApiErrorDetails {
     )
   return details
 }
-const diagnostics = list(
-  shape({
-    code: string,
-    message: string,
-    severity: oneOf('error', 'warning', 'info'),
-    location: optional(location),
-  }),
-)
 const source: Check = (value) =>
   record(value) &&
   (value.kind === 'project' ||
     value.kind === 'user' ||
     (value.kind === 'site' && nonempty(value.siteId)))
 const key = (kind: Check) => shape({ id: string, source, kind })
+const definitionKey = shape({
+  id: nonempty,
+  source,
+  kind: oneOf('flow', 'stage', 'step'),
+})
+const diagnostics = list(
+  shape({
+    code: string,
+    message: string,
+    severity: oneOf('error', 'warning', 'info'),
+    location: optional(location),
+    origin: optional(shape({ key: definitionKey, revision: nonempty })),
+  }),
+)
 
 function stepId(value: unknown): value is string {
   return (
@@ -217,7 +224,6 @@ function plannedStep(value: unknown): value is StepExecutionPlan {
   )
 }
 
-const nonempty = (value: unknown) => string(value) && value.trim().length > 0
 const timestamp = (value: unknown) =>
   string(value) &&
   /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) &&
@@ -768,11 +774,6 @@ const assistantSummary = shape({
   title: nonempty,
   updatedAt: timestamp,
   status: oneOf('idle', 'running', 'confirmation', 'held'),
-})
-const definitionKey = shape({
-  id: nonempty,
-  source,
-  kind: oneOf('flow', 'stage', 'step'),
 })
 const assistantContexts = {
   home: shape({ flow: optional(flowKey) }),

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'tcn-router/navigation'
 import { Button } from '@tui/components/ui/button'
 import {
@@ -28,10 +28,15 @@ import {
 import { DefinitionExplorer } from '@tui/features/workflow/components/definition-explorer'
 import { FlowDependencies } from '@tui/features/workflow/components/flow-dependencies'
 import { useDefinitions } from '@tui/features/workflow/hooks/use-definitions'
-import { editorDrafts } from '@tui/features/workflow/utils/editor-drafts'
+import {
+  editorDrafts,
+  newDocuments,
+} from '@tui/features/workflow/utils/editor-drafts'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
+import { type SourceLocation, siteLabel } from '../../../api/common'
 import type { Problem } from '../../../api/problems'
+import type { DefinitionDocument, Diagnostic } from '../../../api/workflow'
 
 export default function FlowManagerPage() {
   return <FlowManager key={useSearchParams().get('problem')} />
@@ -70,6 +75,44 @@ function FlowManager() {
   const theme = useTheme()
   const { width } = useTerminalDimensions()
   const source = useRef<EditorHandle>(null)
+  const { diagnosticBasis, diagnosticOverlays, navigation } = browser
+  const activeBasis = useRef<{
+    reader: typeof diagnosticBasis
+    overlays: typeof diagnosticOverlays
+  }>(null)
+  const activation = useRef(0)
+  const pendingJump = useRef<{
+    file: DefinitionDocument
+    content: string
+    location?: SourceLocation
+    navigation: number
+  }>(null)
+  const [jumpFailure, setJumpFailure] = useState<{
+    basis: typeof diagnosticBasis
+    navigation: number
+    message: string
+  }>()
+  useLayoutEffect(() => {
+    activeBasis.current = {
+      reader: diagnosticBasis,
+      overlays: diagnosticOverlays,
+    }
+    return () => {
+      activeBasis.current = null
+    }
+  }, [diagnosticBasis, diagnosticOverlays])
+  useLayoutEffect(() => {
+    const pending = pendingJump.current
+    if (!pending) return
+    if (pending.navigation !== navigation.current) {
+      pendingJump.current = null
+      return
+    }
+    if (doc !== pending.file) return
+    pendingJump.current = null
+    if (source.current?.matchesContent(pending.content))
+      source.current.jump(pending.location?.line, pending.location?.column)
+  }, [doc, navigation])
   const jumped = useRef(false)
   useEffect(() => {
     if (
@@ -81,17 +124,105 @@ function FlowManager() {
     )
       return
     jumped.current = true
-    if (requested.revision === doc.revision) {
+    if (
+      requested.revision === doc.revision &&
+      source.current.matchesContent(doc.content)
+    ) {
       source.current.jump(requested.location?.line, requested.location?.column)
     }
   }, [doc, requested])
+  function affectedFile(file: DefinitionDocument, diagnostic: Diagnostic) {
+    const { location } = diagnostic
+    const key = diagnostic.origin?.key
+    const local = isDeepStrictEqual(file.key, key)
+    const origin = key?.source
+    const label =
+      origin?.kind === 'site'
+        ? siteLabel(origin.siteId)
+        : origin?.kind === 'project'
+          ? 'Project'
+          : origin?.kind === 'user'
+            ? 'User'
+            : undefined
+    const name = key
+      ? `${key.id}/${key.kind.toUpperCase()}.md`
+      : (location?.path ?? `${file.key.id}/${file.key.kind.toUpperCase()}.md`)
+    return `${label && !local ? `${label} / ` : ''}${name}${location?.line ? `:${location.line}` : ''}`
+  }
+  async function openDiagnostic(file: DefinitionDocument, item: Diagnostic) {
+    const request = ++activation.current
+    const { origin, location } = item
+    setJumpFailure(undefined)
+    if (!origin || !location) return
+    const browse = navigation.current
+    const current = () =>
+      request === activation.current &&
+      activeBasis.current?.reader === diagnosticBasis &&
+      activeBasis.current.overlays === diagnosticOverlays &&
+      browse === navigation.current
+    const submitted = (file: DefinitionDocument) =>
+      diagnosticOverlays.find(({ key }) => isDeepStrictEqual(key, file.key))
+    const viewedContent = submitted(file)?.content ?? file.content
+    const expectedContent = (target: DefinitionDocument) =>
+      submitted(target)?.content ??
+      (target.revision === origin.revision ? target.content : undefined)
+    const fail = (message: string) => {
+      if (current())
+        setJumpFailure({ basis: diagnosticBasis, navigation: browse, message })
+    }
+    if (!source.current?.matchesContent(viewedContent)) {
+      fail('The diagnostic source has changed.')
+      return
+    }
+    if (isDeepStrictEqual(file.key, origin.key)) {
+      if (expectedContent(file) === viewedContent)
+        source.current.jump(location.line, location.column)
+      else fail('The diagnostic source has changed.')
+      return
+    }
+    try {
+      const local = browser.observer
+        ? undefined
+        : newDocuments(client).find(({ key }) =>
+            isDeepStrictEqual(key, origin.key),
+          )
+      const target = local ?? (await client.workflow.getDefinition(origin.key))
+      if (!current()) return
+      const content = expectedContent(target)
+      const live =
+        (browser.observer
+          ? undefined
+          : editorDrafts(client).get(target.path)?.content) ?? target.content
+      if (
+        !isDeepStrictEqual(target.key, origin.key) ||
+        content === undefined ||
+        live !== content ||
+        !source.current?.matchesContent(viewedContent)
+      ) {
+        fail('The diagnostic source has changed.')
+        return
+      }
+      browser.openDefinition(target)
+      pendingJump.current = {
+        file: target,
+        content,
+        location,
+        navigation: navigation.current,
+      }
+    } catch {
+      fail('Unable to open the diagnostic source.')
+    }
+  }
   const diagnostics: Problem[] = doc
     ? browser.diagnostics.map((d, i) => ({
         ...d,
         id: `draft:${doc.path}:${i}`,
         scope: {},
-        target: { kind: 'definition', definition: doc.key },
-        affected: `${doc.key.id}/${doc.key.kind.toUpperCase()}.md${d.location?.line ? `:${d.location.line}` : ''}`,
+        target: {
+          kind: 'definition',
+          definition: d.origin?.key ?? doc.key,
+        },
+        affected: affectedFile(doc, d),
       }))
     : []
   const message =
@@ -213,7 +344,11 @@ function FlowManager() {
                   <box paddingLeft={1} height="100%">
                     {doc ? (
                       <DefinitionEditor
-                        key={doc.path}
+                        key={
+                          doc.key.source.kind === 'site'
+                            ? JSON.stringify([doc.path, doc.revision])
+                            : doc.path
+                        }
                         browser={browser}
                         showProblems={() => panels.setManagerBottom('Problems')}
                         ref={source}
@@ -292,15 +427,21 @@ function FlowManager() {
                   </TabsContent>
                   <TabsContent value="Problems">
                     <box height="100%" minHeight={0}>
+                      {jumpFailure?.basis === diagnosticBasis &&
+                        jumpFailure.navigation === navigation.current && (
+                          <text flexShrink={0} fg={theme.destructive}>
+                            {jumpFailure.message}
+                          </text>
+                        )}
                       <ProblemList
                         {...panels.problems}
                         items={[...diagnostics, ...panels.problems.items]}
                         onOpen={(item) => {
-                          if (!diagnostics.includes(item)) return false
-                          source.current?.jump(
-                            item.location?.line,
-                            item.location?.column,
-                          )
+                          if (!doc || !diagnostics.includes(item)) {
+                            activation.current++
+                            return false
+                          }
+                          void openDiagnostic(doc, item)
                           return true
                         }}
                       />

@@ -42,6 +42,7 @@ import { DefinitionDialog } from './definition-dialog'
 
 export type EditorHandle = FocusableHandle & {
   jump: (line?: number, column?: number) => void
+  matchesContent: (expected: string) => boolean
 }
 export function DefinitionEditor({
   browser,
@@ -80,6 +81,10 @@ export function DefinitionEditor({
     ref,
     () => ({
       ...focus.handle,
+      matchesContent(expected) {
+        const node = editor.current
+        return !!node && !node.isDestroyed && node.plainText === expected
+      },
       jump(line = 1, column = 1) {
         focus.handle.focus()
         const node = editor.current
@@ -155,7 +160,7 @@ export function DefinitionEditor({
       })
       if (!validation.valid) {
         if (active.current && node.plainText === content) {
-          browser.setSaveErrors(validation.diagnostics)
+          browser.setSaveErrors(validation.diagnostics, { key, content })
           showProblems()
         }
         return
@@ -194,13 +199,16 @@ export function DefinitionEditor({
       browser.saved(next, previousPath)
     } catch (error) {
       if (active.current) {
-        browser.setSaveErrors([
-          {
-            severity: 'error',
-            code: 'SAVE_FAILED',
-            message: error instanceof Error ? error.message : String(error),
-          },
-        ])
+        browser.setSaveErrors(
+          [
+            {
+              severity: 'error',
+              code: 'SAVE_FAILED',
+              message: error instanceof Error ? error.message : String(error),
+            },
+          ],
+          { key, content },
+        )
         showProblems()
       }
     } finally {

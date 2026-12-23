@@ -64,6 +64,8 @@ export interface Diagnostic {
   code: string
   message: string
   location?: SourceLocation
+  /** Exact definition and content revision used for the reported location. */
+  origin?: { key: DefinitionKey; revision: Revision }
 }
 
 export interface ValidationResult {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -10,6 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { diagnosticDefinition } from '../../src/api/definition-preview'
 import type { DefinitionDraft, WorkflowApi } from '../../src/api/workflow'
 import { selectedFlow, workflow } from '../../src/server/definitions/workflow'
 import { updateSiteIgnores } from '../../src/server/workspace/project'
@@ -115,6 +117,94 @@ test('shadowing redirects dependents and deletion rechecks live references', asy
 function markdown(body: string) {
   return `---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n${body}\n---\n`
 }
+
+function revision(content: string) {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+test('locates an unsaved project step rather than its saved user sibling', async () => {
+  await create()
+  const saved = await api.getDefinition(step)
+  const local = { ...step, source }
+  const content = '---\nschema_version: 1\ndescription: Unsaved'
+  const draft = { key: local, content }
+  const path = join(root, '.q3studio', 'steps', local.id, 'STEP.md')
+  const expected = {
+    origin: { key: local, revision: revision(content) },
+    location: { path, line: 3, column: 1 },
+  }
+
+  const direct = await api.previewStep({ step: local, drafts: [draft] })
+  expect(direct.resolved).toBeNull()
+  expect(direct.diagnostics).toMatchObject([expected])
+  const nested = await api.previewFlow({ flow: key, drafts: [draft] })
+  expect(nested.resolved).toBeNull()
+  expect(nested.diagnostics).toMatchObject([expected])
+  const diagnostic = nested.diagnostics[0]
+  if (!diagnostic) throw Error('Missing nested diagnostic.')
+  expect(diagnosticDefinition(diagnostic)).toEqual(local)
+  expect(JSON.parse(JSON.stringify(diagnostic)).origin).toEqual(expected.origin)
+  expect(await api.validateDefinition(draft)).toEqual({
+    valid: false,
+    diagnostics: direct.diagnostics,
+  })
+
+  expect((await api.previewStep({ step })).diagnostics).toEqual([])
+  expect((await api.previewFlow({ flow: key })).diagnostics).toEqual([])
+  expect((await api.getDefinition(step)).revision).toBe(saved.revision)
+  expect(existsSync(path)).toBe(false)
+})
+
+test('locates nested failures against saved or overlaid bytes on each request', async () => {
+  await create()
+  const saved = await api.getDefinition(stage)
+  const flowDoc = await api.getDefinition(flow)
+  const onDisk = 'Invalid saved stage'
+  const overlaid = '---\nschema_version: 1\ndescription: Stage overlay'
+  writeFileSync(saved.path, onDisk)
+  const draft = { key: stage, content: overlaid }
+
+  for (const [drafts, content, line] of [
+    [[], onDisk, 1],
+    [[draft], overlaid, 3],
+  ] as const) {
+    const expected = {
+      origin: { key: stage, revision: revision(content) },
+      location: { path: saved.path, line, column: 1 },
+    }
+    const nested = await api.previewFlow({ flow: key, drafts: [...drafts] })
+    expect(nested.diagnostics).toMatchObject([expected])
+    const direct = await api.previewStage({ stage, drafts: [...drafts] })
+    expect(direct.diagnostics).toMatchObject([expected])
+  }
+
+  const validated = await api.validateDefinition({
+    key: flow,
+    content: `${flowDoc.content}\nFlow validation draft`,
+  })
+  expect(validated.valid).toBe(false)
+  expect(validated.diagnostics).toMatchObject([
+    {
+      origin: { key: stage, revision: revision(onDisk) },
+      location: { path: saved.path, line: 1, column: 1 },
+    },
+  ])
+
+  const invalidFlow = 'Invalid flow overlay'
+  const own = await api.previewFlow({
+    flow: key,
+    drafts: [draft, { key: flow, content: invalidFlow }],
+  })
+  expect(own.diagnostics).toMatchObject([
+    {
+      origin: { key: flow, revision: revision(invalidFlow) },
+      location: { path: flowDoc.path, line: 1, column: 1 },
+    },
+  ])
+  expect(readFileSync(saved.path, 'utf8')).toBe(onDisk)
+  expect(readFileSync(flowDoc.path, 'utf8')).toBe(flowDoc.content)
+})
+
 test('overlays new definitions together and diagnoses cycles without creating files', async () => {
   const drafts = [
     { key: step, content: await api.getDefinitionTemplate('step') },

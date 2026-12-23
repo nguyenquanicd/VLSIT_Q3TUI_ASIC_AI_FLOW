@@ -31,6 +31,90 @@ async function waitFor(check: () => boolean) {
   throw Error('Project event did not arrive.')
 }
 
+linux('validates optional workflow diagnostic origins', async () => {
+  await using project = await openTestProject()
+  const unix = join(project.root, 'origins.sock')
+  const diagnostic = {
+    severity: 'error' as const,
+    code: 'INVALID_DEFINITION',
+    message: 'Invalid definition.',
+    location: { path: 'STEP.md', line: 1, column: 1 },
+  }
+  const source = { kind: 'project' } as const
+  const step = { kind: 'step', id: 'lint', source } as const
+  const origin = { key: step, revision: 'fixture-revision' }
+  let wireOrigin: unknown
+  const proxy = Bun.serve({
+    unix,
+    fetch(request) {
+      const { pathname } = new URL(request.url)
+      const validation = pathname === '/workflow/validateDefinition'
+      if (validation || pathname.startsWith('/workflow/preview')) {
+        return Response.json({
+          ...(validation ? { valid: false } : { resolved: null }),
+          diagnostics: [
+            wireOrigin === undefined
+              ? diagnostic
+              : { ...diagnostic, origin: wireOrigin },
+          ],
+        })
+      }
+      return fetch(request, { unix: project.socket })
+    },
+  })
+  try {
+    const client = await connectProject(unix)
+    try {
+      const checks = [
+        () => client.workflow.validateDefinition({ key: step, content: '' }),
+        () => client.workflow.previewStep({ step }),
+        () =>
+          client.workflow.previewStage({
+            stage: { kind: 'stage', id: 'verify', source },
+          }),
+        () => client.workflow.previewFlow({ flow: { id: 'chip', source } }),
+      ]
+      for (const check of checks) {
+        wireOrigin = undefined
+        expect((await check()).diagnostics).toEqual([diagnostic])
+        for (const target of [
+          origin,
+          {
+            ...origin,
+            key: { ...step, source: { kind: 'site', siteId: 'user:tools' } },
+          },
+        ] as const) {
+          wireOrigin = target
+          expect((await check()).diagnostics).toEqual([
+            { ...diagnostic, origin: target },
+          ])
+        }
+        for (const invalid of [
+          null,
+          { revision: origin.revision },
+          { ...origin, key: [] },
+          { ...origin, key: { ...step, id: ' ' } },
+          { ...origin, key: { ...step, kind: 'task' } },
+          { ...origin, key: { ...step, source: null } },
+          { ...origin, key: { ...step, source: { kind: 'remote' } } },
+          { ...origin, key: { ...step, source: { kind: 'site' } } },
+          { ...origin, key: { ...step, source: { kind: 'site', siteId: '' } } },
+          { key: step },
+          { ...origin, revision: ' ' },
+          { ...origin, revision: 1 },
+        ]) {
+          wireOrigin = invalid
+          await expect(check()).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+        }
+      }
+    } finally {
+      await client.close()
+    }
+  } finally {
+    await proxy.stop(true)
+  }
+})
+
 linux(
   'an offline observer cannot reconnect to the replacement session',
   async () => {

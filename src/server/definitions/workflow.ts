@@ -15,6 +15,7 @@ import { dirname, join, relative, sep } from 'node:path'
 import type { DetailRef, FlowKey } from '../../api/common'
 import {
   dependentsOf,
+  diagnosticDefinition,
   inspect,
   previewFlow,
   previewStage,
@@ -28,6 +29,7 @@ import type {
   DefinitionKey,
   DefinitionKind,
   DefinitionSummary,
+  Diagnostic,
   ResolvedFlow,
   WorkflowApi,
 } from '../../api/workflow'
@@ -212,6 +214,36 @@ function find(files: DefinitionDocument[], key: DefinitionKey) {
   return doc
 }
 
+function locateDiagnostics<T extends { diagnostics: Diagnostic[] }>(
+  result: T,
+  requested: DefinitionDocument,
+  files: DefinitionDocument[],
+): T {
+  for (const diagnostic of result.diagnostics) {
+    if (!diagnostic.location) continue
+    const owner = diagnosticDefinition(diagnostic)
+    const doc = owner
+      ? files.find((file) => matches(file.key, owner))
+      : requested
+    // Do not substitute the requested document for an unknown nested owner.
+    if (!doc || doc.path !== diagnostic.location.path) continue
+    const { kind, id, source } = doc.key
+    // Preserve the original diagnostic object used by diagnosticDefinition.
+    diagnostic.origin = {
+      key: {
+        kind,
+        id,
+        source:
+          source.kind === 'site'
+            ? { kind: 'site', siteId: source.siteId }
+            : { kind: source.kind },
+      },
+      revision: doc.revision,
+    }
+  }
+  return result
+}
+
 export interface DefinitionStore extends WorkflowApi {
   captureFlow(key: FlowKey): {
     flow: ResolvedFlow
@@ -393,8 +425,9 @@ export function workflow(
   function stagePreview(key: DefinitionKey, drafts?: DefinitionDraft[]) {
     if (checked(key).kind !== 'stage') invalid('Expected a stage.')
     const files = catalog(drafts)
-    return previewStage(
-      find(files, key),
+    const doc = find(files, key)
+    const result = previewStage(
+      doc,
       new Set(
         files
           .filter((f) => f.key.kind === 'step' && f.content)
@@ -408,10 +441,13 @@ export function workflow(
           ),
       ),
     )
+    return locateDiagnostics(result, doc, files)
   }
   function stepPreview(key: DefinitionKey, drafts?: DefinitionDraft[]) {
     if (checked(key).kind !== 'step') invalid('Expected a step.')
-    return previewStep(find(catalog(drafts), key))
+    const files = catalog(drafts)
+    const doc = find(files, key)
+    return locateDiagnostics(previewStep(doc), doc, files)
   }
   function flowPreview(
     flow: FlowKey,
@@ -420,7 +456,7 @@ export function workflow(
   ) {
     const key = flowKey(flow)
     const doc = find(files, { ...key, kind: 'flow' })
-    return previewFlow(
+    const result = previewFlow(
       doc,
       {
         key,
@@ -431,6 +467,7 @@ export function workflow(
       },
       files,
     )
+    return locateDiagnostics(result, doc, files)
   }
   function validate(draft: DefinitionDraft) {
     const key = checked(draft?.key)
