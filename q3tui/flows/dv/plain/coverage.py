@@ -387,7 +387,8 @@ def render(groups: list[CovGroup]) -> str:
 
 def api(groups: list[CovGroup]) -> str:
     """What the environment writer must call: per group its handle's `sample(...)`, the values in order, and when."""
-    out = []
+    out = ["Each value is what the monitor observed at that event. Never pass a literal for a value that differs between tests: its other bins could "
+           "then never be hit, whatever the tests do."] if groups else []
     for g in groups:
         args = ", ".join(f"{p.name} /* {' '.join(p.what.split())}; {p.width} bit{'s' if p.width > 1 else ''}{', signed' if p.signed else ''} */"
                          for p in g.points)
@@ -414,6 +415,88 @@ def sample_problems(top_text: str, tb_dir, groups: list[CovGroup]) -> list[str]:
     if common >= 0 and 0 <= env < common:
         out.append(f'{PROBLEM}`include "tb_common.svh" must come before the component files: they use its coverage classes (cov_<group>)')
     return out
+
+
+def _call_args(code: str, start: int) -> list[str] | None:
+    """The arguments of a call, from just after its opening parenthesis (nested brackets kept whole); None when it never closes."""
+    out, depth, cur = [], 0, ""
+    for ch in code[start:]:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return [x.strip() for x in [*out, cur]]
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return None
+
+
+_CAST = re.compile(r"^(?:\d+\s*'\s*)?\((.*)\)$", re.S)
+
+
+def _constant(arg: str, p: CovPoint) -> int | None:
+    """The value of a sampled argument that is a plain literal (`2'd1`, `4'(3)`, `'0`), as the point sees it; None: anything else — a value that can vary."""
+    arg = arg.strip()
+    while m := _CAST.match(arg):
+        arg = m.group(1).strip()
+    v = {"'0": 0, "'1": -1}.get(arg)
+    if v is None and (v := _num(arg)) is None:
+        return None
+    v &= (1 << p.width) - 1
+    return v - (1 << p.width) if p.signed and v >> (p.width - 1) else v
+
+
+def _bins_with(p: CovPoint, vals: set[int]) -> set[str]:
+    """The counted bins of a point that one of these values can hit (a bin whose values cannot be listed counts as reachable)."""
+    out = set()
+    counted = set(point_bins(p))
+    vals = vals - (_ignored(p) or set())
+    for b in p.bins:
+        if b.kind == "array":
+            out |= {f"{b.name}_{v}" for v in vals & set(values(b.values, p.width, p.signed) or [])}
+        elif b.kind == "bins":
+            vs = values(b.values, p.width, p.signed, cap=1 << 16)
+            if vs is None or vals & set(vs):
+                out.add(b.name)
+    return out & counted
+
+
+def constant_samples(tb_dir, groups: list[CovGroup]) -> dict[str, dict[str, set[str]]]:
+    """group → point / cross → the bins no test can ever hit because of the literals in the testbench's `sample(...)` calls: a point's when every call
+    gives it a literal outside the bin, a cross's when no single call can give all its parts (rv32iv: the image position sampled as `2'd1`, "middle";
+    a hazard's producer and its branch sampled by two calls, each with a literal for the other: the tests passed and the bins stayed holes, round
+    after round). Those holes are the testbench's, not a missing test."""
+    from pathlib import Path
+
+    tb_dir = Path(tb_dir)
+    files = [tb_dir / "tb_top.sv", *sorted((tb_dir / "env").glob("*.svh")), *sorted((tb_dir / "tests").glob("*.sv"))]
+    code = _SV_COMMENT.sub("", "\n".join(f.read_text(errors="replace") for f in files if f.is_file()))
+    out: dict[str, dict[str, set[str]]] = {}
+    for g in groups:
+        calls = [_call_args(code, m.end()) for m in re.finditer(rf"\bcov_{re.escape(g.name)}_h\s*\.\s*sample\s*\(", code)]
+        if not calls or any(a is None or len(a) != len(g.points) for a in calls):
+            continue  # (never sampled, or a call this does not understand: nothing is claimed)
+        counted = {p.name: set(point_bins(p)) for p in g.points}
+        reach = []  # per call: point → the bins it can hit
+        for a in calls:
+            vals = {p.name: _constant(x, p) for p, x in zip(g.points, a)}
+            reach.append({p.name: counted[p.name] if vals[p.name] is None else _bins_with(p, {vals[p.name]}) for p in g.points})
+        lost = {n: bins - set().union(*(r[n] for r in reach)) for n, bins in counted.items()}
+        for x in g.crosses:
+            lost[x.name] = {b for b in cross_bins(g, x) if not any(all(part in r.get(n, ()) for n, part in zip(x.points, b.split(","))) for r in reach)}
+        if lost := {n: b for n, b in lost.items() if b}:
+            out[g.name] = lost
+    return out
+
+
+def split_holes(s: dict, lost: dict[str, set[str]]) -> tuple[dict, dict[str, list[str]]]:
+    """One group's coverage without the holes the testbench's literals cause (`constant_samples`), and those holes per point / cross."""
+    mine = {i["name"]: dead for i in s["items"] if (dead := [b for b in i["holes"] if b in lost.get(i["name"], ())])}
+    return {**s, "items": [{**i, "holes": [b for b in i["holes"] if b not in mine.get(i["name"], ())]} for i in s["items"]]}, mine
 
 
 # -- the logs -------------------------------------------------------------------------------------------------------------------------------------------

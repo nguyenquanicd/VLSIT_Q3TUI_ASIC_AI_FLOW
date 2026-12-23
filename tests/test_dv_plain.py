@@ -350,7 +350,7 @@ def vlsit_handler(fake, stage, emit):
         if getattr(fake, "vlsit_cov_sample", True):  # (the coverage groups its prompt names: sampled from the top, like a monitor would)
             groups = sorted(set(re.findall(r"\bcov_(\w+?)_h\.sample\(", stage.prompt)))
             if groups:
-                top.write_text(top.read_text().replace('  `include "tb_tests.svh"', "".join(f"  initial cov_{g}_h.sample(0);\n" for g in groups)
+                top.write_text(top.read_text().replace('  `include "tb_tests.svh"', "".join(f"  initial cov_{g}_h.sample({getattr(fake, 'vlsit_cov_value', 'seen_v')});\n" for g in groups)
                                                        + '  `include "tb_tests.svh"'))
         return StageResult("", TbUnitResult(summary="top"), 0.0, 1, "s")
     if n == "dv_mutants":
@@ -3162,6 +3162,24 @@ def test_functional_coverage_from_the_dv_spec_model_to_the_holes_handed_to_the_t
     artifacts.write(eng.project, coverage.RESULTS, data, check=False)
     cur = coverage.current(eng.project)
     assert cur["excluded"] == [] and cur["groups"][0]["items"][0]["hit"] == 3
+
+
+def test_holes_a_constant_sample_causes_go_to_the_testbench_once_and_not_to_the_test_plan(tmp_path, tools_dir, llm):
+    """rv32iv: the monitor sampled the image position as `2'd1`: the tests of the first and the last image passed, their bins stayed holes, and round
+    after round the test plan was asked for tests that could not hit them."""
+    llm.vlsit_coverage = {"main": COV_MAIN}
+    llm.vlsit_cov_value = "4'd0"
+    eng = dv_engine(tmp_path, tools_dir)
+    run_step(eng, "dvspec")
+    run_all(eng)
+    eng.project.cfg.tb.rerun_passed = True
+    (tmp_path / "cov_TC-001.txt").write_text("TC_COVBIN <tc> main.cp_len one 4\n")
+    run_step(eng, "simulate")
+    fb = eng.state.feedback.pop("tb", None) or []
+    assert len(fb) == 1 and fb[0].startswith("[tb:top]") and "cp_len: mid, max. Definitions: cp_len: burst length" in fb[0]
+    assert not eng.state.feedback.get("testplan") and eng.state.step_meta["simulate"].pop("loop")  # (no test can fill them: the planner is not asked)
+    run_step(eng, "simulate")  # (still a constant after the fix it was asked for: holes like the others, the testbench is not asked again)
+    assert not eng.state.feedback.get("tb") and "mid = {[1:14]}" in eng.state.feedback["testplan"][0]
 
 
 def test_an_unreachable_claim_is_dropped_when_a_test_hit_the_bin_and_each_bin_is_asked_once():

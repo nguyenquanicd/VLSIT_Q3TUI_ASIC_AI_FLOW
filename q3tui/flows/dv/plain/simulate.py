@@ -752,12 +752,33 @@ def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) ->
         return False
     hist.append(score)
     model = {g.name: g for g in fcov.model(ctx.project)}
+    # (holes no test can fill because of the literals the testbench samples: a fix of the monitor, asked for once — still there after it, they are
+    # holes like the others: the planner says what they are)
+    constant = fcov.constant_samples(ctx.project.tb_dir, list(model.values())) if tb is not None else {}
+    asked_const = meta.setdefault("coverage_constant", [])
     in_group: dict[str, set[str]] = {}
     for c in (artifacts.read(ctx.project, "test_plan.json") or {}).get("test_cases") or []:
         in_group.setdefault(c.get("group") or "", set()).add(c.get("tc_id"))
     handed = meta.setdefault("coverage_handed", {})  # group → {holes, tests}: the last round's request, to see what the tests it brought did
+    planned = 0
     for g in todo:
         m = model.get(g["group"])
+        lost = {n: b for n, b in constant.get(g["group"], {}).items() if f"{g['group']}.{n}" not in asked_const}
+        if m is not None and lost:
+            g, mine = fcov.split_holes(g, lost)
+            if mine:
+                asked_const += [f"{m.name}.{n}" for n in mine]
+                ctx.emit("warning", message=f"functional coverage: the testbench samples literals for {', '.join(f'{m.name}.{n}' for n in mine)} — "
+                                            f"{sum(map(len, mine.values()))} hole(s) no test can fill: the monitor is fixed first")
+                engine.request_change(tb.name, scoped(tb.name, "top", (
+                    f"Functional coverage: the literals in the cov_{m.name}_h.sample(...) calls make bins no test can ever hit (a cross needs one call "
+                    "that passes the observed value of each of its points): "
+                    + "; ".join(f"{n}: {', '.join(b[:12])}{' …' if len(b) > 12 else ''}" for n, b in mine.items())
+                    + f". Definitions: {fcov.definitions_text({'items': [{'name': n, 'holes': b} for n, b in mine.items()]}, m)}. Sample what the "
+                    "monitor observed at that event for every point; keep a literal only where the definitions leave no other value.")))
+                if not any(i["holes"] for i in g["items"]):
+                    continue
+        planned += 1
         holes = sorted(f"{i['name']} {b}" for i in g["items"] for b in i["holes"])
         last = handed.get(g["group"]) or {}
         new = sorted(in_group.get(g["group"], set()) - set(last.get("tests") or []))
@@ -779,7 +800,7 @@ def _hand_holes(step, ctx, cur: dict | None, waiting: set[str] = frozenset()) ->
             + " Plan test cases that hit them through the DUT's ports (new cases, or more random cases / a wider random constraint in a test of "
             "the group); a bin no test can reach — the spec, or the points' own definitions, rule it out: list it in `coverage_unreachable` with "
             "the reason (never plan around the spec)." + missed)))
-    ctx.emit("log", message=f"functional coverage {score}% < {goal}%: the holes of {len(todo)} group(s) go to the test plan "
+    ctx.emit("log", message=f"functional coverage {score}% < {goal}%: the holes of {planned} group(s) go to the test plan "
                             f"(round {len(hist)}/{rounds})" + (f"; {', '.join(sorted(waiting & set(cur['below'])))} wait for blocked test(s)"
                                                                if waiting & set(cur["below"]) else ""))
     return True

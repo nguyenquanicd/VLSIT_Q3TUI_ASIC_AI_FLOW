@@ -446,7 +446,10 @@ GUI and reports see it), measured from the simulation logs by code — no vendor
 - **Closed, bounded** (`simulate`, when every test passes, every batch of tb is built and nothing went to tb / prepare; a group with a BLOCKED test waits
   for it — its holes may be that test's —, the other groups go on): below `tb.coverage_goal` (100), each group below it goes
   to `testplan` scoped to it — `[testplan:<group>] Functional coverage of group …: holes — <point> (hit/bins): <bin> = {values}, …` — and `testplan` re-plans only
-  that group (its batch, the request as what is missing); a group never sampled also goes to `[tb:top]` (its sample call is never reached). Rounds: at most
+  that group (its batch, the request as what is missing); a group never sampled also goes to `[tb:top]` (its sample call is never reached). Bins
+  the literals in the testbench's `sample(...)` calls rule out (`coverage.constant_samples`, read by code: a point every call gives a literal; a cross no
+  single call gives all its parts) are the monitor's fault, not a missing test: they go to `[tb:top]` only, once per point / cross
+  (`meta["coverage_constant"]`); still there after that they are holes like the others (rv32iv: the image position sampled as `2'd1`). Rounds: at most
   `tb.coverage_rounds` (3): the rounds go on until `tb.coverage_goal` is reached or they are used (a round that raised nothing does not stop
   them — `tb.coverage_stop_flat: true` does; rv32iv's closure ended after a flat round with holes a next round could take); then a warning names
   the holes and stops (`meta["coverage_rounds"]`). Settings → TB: "Coverage goal", "Coverage rounds", "Stop when coverage stalls".

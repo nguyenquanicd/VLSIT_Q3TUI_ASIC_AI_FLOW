@@ -93,6 +93,30 @@ def test_the_sample_calls_are_required_and_tb_common_comes_before_the_components
     assert "must come before" in c.sample_problems('`include "env/mon.svh"\n`include "tb_common.svh"\n', tmp_path, [group()])[0]
 
 
+def test_bins_the_literals_of_the_sample_calls_rule_out_are_found(tmp_path):
+    (tmp_path / "env").mkdir()
+    mon = tmp_path / "env" / "mon.svh"
+
+    def lost(text: str) -> dict:
+        mon.write_text(text)
+        return c.constant_samples(tmp_path, [group()]).get("wr", {})
+
+    assert lost("task t; cov_wr_h.sample(4'(len[f(a, b)]), 2'(k)); endtask") == {}
+    one = lost("task t; cov_wr_h.sample(4'(n > 15 ? 15 : n), 2'd1); endtask")
+    assert one == {"cp_kind": {"k_0", "k_2"}, "x_len_kind": {"one,k_0", "one,k_2", "mid,k_0", "mid,k_2", "max,k_0"}}
+    assert lost("task t; cov_wr_h.sample(4'(4'd0), k); cov_wr_h . sample('hF, k); endtask") == {                             # (two literals: two bins)
+        "cp_len": {"mid"}, "x_len_kind": {"mid,k_0", "mid,k_1", "mid,k_2"}}
+    assert lost("task t; cov_wr_h.sample(0, k); if (x) cov_wr_h.sample(len, k); endtask") == {}                           # (one call can vary)
+    # rv32iv: each point varies in one call and is a literal in the other: every point's bin can be hit, most of the cross's cannot
+    assert lost("task t; cov_wr_h.sample(len, 2'd3); cov_wr_h.sample(4'd0, k); endtask") == {
+        "x_len_kind": {"mid,k_0", "mid,k_1", "mid,k_2", "max,k_0", "max,k_1"}}
+    assert lost("// cov_wr_h.sample(0, 0);\n") == {} and lost("task t; cov_wr_h.sample(0); endtask") == {}                # (not sampled / not understood)
+    s = c.merge([group()], {"t": {"sim": {}, "bins": {"wr.cp_len": {"one": 1}, "wr.cp_kind": {"k_1": 1}, "wr.x_len_kind": {"one,k_1": 1}}}})["groups"][0]
+    rest, mine = c.split_holes(s, one)
+    assert mine == {"cp_kind": ["k_0", "k_2"], "x_len_kind": ["one,k_0", "one,k_2", "mid,k_0", "mid,k_2", "max,k_0"]}
+    assert {i["name"]: i["holes"] for i in rest["items"]} == {"cp_len": ["mid", "max"], "cp_kind": [], "x_len_kind": ["mid,k_1", "max,k_1"]}
+
+
 def test_the_logs_are_merged_over_every_test_and_checked_against_the_simulator():
     g = group()
     a = c.parse("TC_COV TC-1 wr 26.3889\nTC_COVBIN TC-1 wr.cp_len one 2\nTC_COVBIN TC-1 wr.cp_kind k_0 2\nTC_COVBIN TC-1 wr.x_len_kind one,k_0 2\n", "TC-1")
