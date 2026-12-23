@@ -2389,6 +2389,280 @@ test('Home handles /model and /new locally without submitting a model request', 
   }
 })
 
+test('/new preserves a newer durable draft in the previous conversation', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const original = await client.assistant.getSession()
+  const command = ' /new '
+  const newer = '  Keep this new draft\nexactly as written.  '
+  await client.assistant.saveDraft(command, original.id)
+  const send = spyOn(client.assistant, 'send')
+  const listSessions = client.assistant.listSessions
+  client.assistant.listSessions = async (page, options) => {
+    const result = await listSessions(page, options)
+    return {
+      ...result,
+      items: result.items.map((item) =>
+        item.id === original.id ? { ...item, title: 'Original draft' } : item,
+      ),
+    }
+  }
+  const s = await renderShell(projectManifest(client), 110, 32)
+  try {
+    const promptText = () => s.ui.renderer.currentFocusedEditor?.plainText
+    await s.waitFor(() => promptText() === command)
+    await act(async () => {
+      await client.assistant.saveDraft(newer, original.id)
+    })
+    expect(promptText()).toBe(command)
+    await s.key('RETURN')
+    await s.waitFor(() => promptText() === '')
+    const fresh = await client.assistant.getSession()
+    expect(fresh.id).not.toBe(original.id)
+    expect(fresh.modelOverride).toBeNull()
+    expect(await client.assistant.getDraft()).toBe('')
+    const panelDraft = 'Draft for the fresh conversation'
+    await act(async () => {
+      await client.assistant.saveDraft(panelDraft, fresh.id)
+    })
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.key('F7')
+    await s.waitFor('SidePanel › Assistant › Prompt')
+    // A focused editor can still be restoring and have its toolbar disabled.
+    await s.waitFor(() => promptText() === panelDraft)
+    await s.click(cod.history, 0)
+    await s.waitFor('Search conversations')
+    await s.waitFor('Original draft')
+    await s.click('Original draft')
+    await s.waitFor(() => promptText() === newer)
+    expect(await client.assistant.getSession()).toEqual(original)
+    expect(await client.assistant.getDraft()).toBe(newer)
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+test('A rejected or uncertain /new keeps the original draft across reattachment', async () => {
+  for (const accepted of [false, true]) {
+    await using project = await openSettingsProject()
+    const { client } = project
+    const original = await client.assistant.setModel('gateway/vendor/demo')
+    const command = ' /new '
+    await client.assistant.saveDraft(command, original.id)
+    const create = client.assistant.newSession
+    const newSession = spyOn(client.assistant, 'newSession').mockImplementation(
+      async () => {
+        if (accepted) await create()
+        throw Error('Conversation creation was not confirmed.')
+      },
+    )
+    const send = spyOn(client.assistant, 'send')
+    const first = await renderShell(projectManifest(client), 110, 32)
+    try {
+      await first.waitFor(
+        () => first.ui.renderer.currentFocusedEditor?.plainText === command,
+      )
+      await first.key('RETURN')
+      await first.waitFor(() => newSession.mock.calls.length === 1)
+      if (!accepted)
+        await first.waitFor('Conversation creation was not confirmed.')
+      expect(send).not.toHaveBeenCalled()
+      expect((await client.assistant.getSession()).id === original.id).toBe(
+        !accepted,
+      )
+      expect((await client.assistant.listMessages(original.id)).items).toEqual(
+        [],
+      )
+    } finally {
+      await first.close()
+      await client.close()
+    }
+    const reopened = await project.connect()
+    await reopened.assistant.switchSession(original.id)
+    const s = await renderShell(projectManifest(reopened), 110, 32)
+    try {
+      await s.waitFor(
+        () => s.ui.renderer.currentFocusedEditor?.plainText === command,
+      )
+      expect(await reopened.assistant.getSession()).toEqual(original)
+      expect(await reopened.assistant.getDraft()).toBe(command)
+    } finally {
+      await s.close()
+      await reopened.close()
+    }
+  }
+})
+
+test('A held /new is not dispatched after the managing connection reconnects', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const original = await client.assistant.getSession()
+  await client.assistant.saveDraft('/new', original.id)
+  const held = Promise.withResolvers<typeof original>()
+  const getSession = spyOn(client.assistant, 'getSession')
+  const create = spyOn(client.assistant, 'newSession')
+  const send = spyOn(client.assistant, 'send')
+  const subscribe = client.subscribe
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  client.subscribe = (listener) => {
+    emit = listener
+    return subscribe(listener)
+  }
+  const s = await renderShell(projectManifest(client), 110, 32)
+  try {
+    await s.waitFor('/new')
+    getSession.mockClear()
+    getSession.mockImplementationOnce(() => held.promise)
+    await s.key('RETURN')
+    expect(getSession).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      emit({ type: 'connection.changed', state: 'reconnecting' })
+    })
+    await s.waitFor('Reconnecting to project')
+    await act(async () => {
+      emit({ type: 'connection.changed', state: 'connected' })
+    })
+    await s.waitFor('Reconnecting to project', false)
+    await act(async () => held.resolve(original))
+    await s.frame()
+    expect(create).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(await client.assistant.getSession()).toEqual(original)
+    expect(await client.assistant.getDraft()).toBe('/new')
+  } finally {
+    held.resolve(original)
+    await s.close()
+  }
+})
+
+test('A stale Assistant model picker cannot change a different active conversation', async () => {
+  await using project = await openSettingsProject(true)
+  const { client } = project
+  client.connections.listModels = fixtureModelCatalog(client)
+  const first = await client.assistant.getSession()
+  const next = await client.assistant.newSession()
+  await client.assistant.saveDraft('Other conversation draft', next.id)
+  await client.assistant.switchSession(first.id)
+  await client.assistant.saveDraft('/model', first.id)
+  const history = Promise.withResolvers<void>()
+  let held = false
+  const listMessages = client.assistant.listMessages
+  const setModel = spyOn(client.assistant, 'setModel')
+  const send = spyOn(client.assistant, 'send')
+  client.assistant.listMessages = async (id, page, options) => {
+    if (id === next.id) {
+      held = true
+      await history.promise
+    }
+    return listMessages(id, page, options)
+  }
+  const s = await renderShell(projectManifest(client), 110, 32)
+  try {
+    await s.waitFor('/model')
+    await s.key('RETURN')
+    await s.waitFor('demo-chat')
+    await act(async () => {
+      await client.assistant.switchSession(next.id)
+    })
+    await s.waitFor(() => held)
+    await s.click('demo-chat')
+    await s.waitFor('Search connections or models', false)
+    expect(setModel).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => history.resolve())
+    await s.waitFor('Other conversation draft')
+    expect((await client.assistant.getSession()).modelOverride).toBeNull()
+    expect(await client.assistant.getDraft()).toBe('Other conversation draft')
+  } finally {
+    history.resolve()
+    await s.close()
+  }
+})
+
+test('Assistant dispatch uses /model override after flow switch and default after /new', async () => {
+  const calls: string[] = []
+  await using project = await openSettingsProject(true, async (request) => {
+    const model = `${request.connectionId}/${request.modelId}`
+    calls.push(model)
+    return { text: `Fixture model: ${model}`, tokens: {} }
+  })
+  const { client } = project
+  client.connections.listModels = fixtureModelCatalog(client)
+  const first = await client.assistant.getSession()
+  const source = { kind: 'project' } as const
+  for (const [kind, id, body] of [
+    ['step', 'lint', 'display_name: Fixture lint'],
+    ['stage', 'check', 'steps: [lint]'],
+    ['flow', 'first', 'stages: [check]'],
+    ['flow', 'second', 'stages: [check]'],
+  ] as const)
+    await client.workflow.createDefinition({
+      key: { kind, id, source },
+      content: definition(body),
+    })
+  await client.workflow.selectFlow({ source, id: 'first' })
+  await client.assistant.saveDraft('/model', first.id)
+  const initial = await renderShell(projectManifest(client), 135, 36)
+  try {
+    await initial.waitFor('/model')
+    await initial.key('RETURN')
+    await initial.waitFor('vendor/demo')
+    await initial.click('vendor/demo')
+    await initial.waitFor('Search connections or models', false)
+    await initial.waitFor(
+      () => initial.ui.renderer.currentFocusedEditor?.plainText === '',
+    )
+    expect((await client.assistant.getSession()).modelOverride).toBe(
+      'gateway/vendor/demo',
+    )
+    expect(calls).toEqual([])
+    await client.assistant.saveDraft('Explain the selected flow', first.id)
+    await client.workflow.selectFlow({ source, id: 'second' })
+  } finally {
+    await initial.close()
+    await client.close()
+  }
+  const reopened = await project.connect()
+  const s = await renderShell(projectManifest(reopened), 135, 36)
+  try {
+    expect((await reopened.assistant.getSession()).id).toBe(first.id)
+    await s.waitFor('Explain the selected flow')
+    await s.key('RETURN')
+    await s.waitFor('Fixture model: gateway/vendor/demo')
+    expect(calls).toEqual(['gateway/vendor/demo'])
+    await s.key('F7')
+    await s.waitFor('SidePanel › Assistant › Prompt')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText('/new')
+    })
+    await s.key('RETURN')
+    await s.waitFor(`uart ${cod.chevron_down}`)
+    const next = await reopened.assistant.getSession()
+    expect(next.id).not.toBe(first.id)
+    expect(next.modelOverride).toBeNull()
+    await s.key('F7')
+    await s.waitFor(() => s.ui.renderer.currentFocusedEditor?.plainText === '')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText('Explain the default')
+    })
+    await s.key('RETURN')
+    await s.waitFor('Fixture model: demo/uart')
+    expect(calls).toEqual(['gateway/vendor/demo', 'demo/uart'])
+    await s.click(cod.history, 0)
+    await s.waitFor('Search conversations')
+    for (const key of 'selected') await s.key(key)
+    await s.key('RETURN')
+    await s.waitFor('Fixture model: gateway/vendor/demo')
+    expect((await reopened.assistant.getSession()).id).toBe(first.id)
+    expect(await reopened.assistant.getDraft()).toBe('')
+  } finally {
+    await s.close()
+    await reopened.close()
+  }
+})
+
 test('Assistant keeps input literal and renders Markdown, tables and diagrams in replies', async () => {
   const stream = modelStream()
   await using project = await openSettingsProject(false, stream.send)

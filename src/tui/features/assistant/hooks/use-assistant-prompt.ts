@@ -109,7 +109,9 @@ export function useAssistantPrompt(
     client: ProjectClient
     id: string
   }>()
-  const [modelOpen, setModelOpen] = useState(false)
+  type Picker = { id: string; authorized: () => boolean }
+  const pickerRef = useRef<Picker>(null)
+  const [picker, setPicker] = useState<Picker | null>(null)
   const [selection, setSelection] = useState<BoundSession>()
   const selected = selection?.client === client ? selection.session : undefined
   const restoring =
@@ -127,6 +129,20 @@ export function useAssistantPrompt(
   const [messages, setMessages] = useState<AssistantMessage[]>([])
   const [historyError, setHistoryError] = useState('')
   const active = messages.find((m) => m.state.status === 'running')
+  function setModelOpen(open: boolean) {
+    if (!open) {
+      pickerRef.current = null
+      setPicker(null)
+      return
+    }
+    if (!id || observer || restoring || busy.current || work.reserved.has(id))
+      return
+    const authorized = reserve(client)
+    if (!authorized || !ownsSession()) return
+    const opened = { id, authorized }
+    pickerRef.current = opened
+    setPicker(opened)
+  }
   useEffect(() => {
     type Delta = Extract<
       AssistantEvent,
@@ -257,12 +273,24 @@ export function useAssistantPrompt(
   }, [client, home, selected, work])
   useLayoutEffect(() => {
     owner.current = client
+    pickerRef.current = null
+    setPicker(null)
     busy.current = false
     setPending(false)
     setError('')
     setHistoryError('')
+    const stop = client.subscribe((event) => {
+      if (
+        event.type === 'connection.changed' ||
+        event.type === 'session.ended'
+      ) {
+        pickerRef.current = null
+        setPicker(null)
+      }
+    })
     return () => {
       owner.current = null
+      stop()
     }
   }, [client])
   useLayoutEffect(() => {
@@ -279,7 +307,8 @@ export function useAssistantPrompt(
     setRestoredDraft(undefined)
     setError('')
     setValue('')
-    setModelOpen(false)
+    pickerRef.current = null
+    setPicker(null)
     async function restore(sessionId: string, reconnect = false) {
       const request = ++generation
       pending?.abort()
@@ -366,41 +395,68 @@ export function useAssistantPrompt(
       !ownsSession()
     )
       return
+    const authorized = reserve(client)
+    if (!authorized) return
+    const edit = work.latest.get(id)
+    const current = () => authorized() && ownsSession()
+    work.reserved.add(id)
     const finish = submitting(work)
     busy.current = true
     setPending(true)
     setError('')
     try {
       await work.saves
-      if (!ownsSession()) return
+      if (!current() || (await client.assistant.getSession()).id !== id) return
+      if (!current()) return
       // A failed autosave must not discard the editor when switching.
-      if (command || work.failed.has(id)) {
-        const text = command ? '' : value
+      if (work.failed.has(id)) {
         try {
-          await client.assistant.saveDraft(text, id)
+          await client.assistant.saveDraft(value, id)
           work.failed.delete(id)
         } catch (cause) {
           work.failed.set(id, { text: value })
           throw cause
         }
+        if (!current() || (await client.assistant.getSession()).id !== id)
+          return
       }
-      if (!ownsSession()) return
+      if (!current()) return
+      let clearCommand = false
+      if (command) {
+        clearCommand = (await client.assistant.getDraft()) === value
+        if (!current() || (await client.assistant.getSession()).id !== id)
+          return
+        if (!current()) return
+      }
       const selected = next
         ? await client.assistant.switchSession(next)
         : await client.assistant.newSession()
-      if (!ownsSession()) return
-      setMessages([])
-      const bound = { client, session: selected }
-      setResolvedSession(bound)
-      setSelection(bound)
+      if (!authorized() || selected.id === id) return
+      if (ownsSession()) {
+        setMessages([])
+        const bound = { client, session: selected }
+        setResolvedSession(bound)
+        setSelection(bound)
+      }
+      // A failed/uncertain create leaves the command intact. Once creation is
+      // confirmed, only the matching old command may be cleaned up.
+      if (clearCommand && work.latest.get(id) === edit && authorized()) {
+        try {
+          await client.assistant.saveDraft('', id)
+          if (work.latest.get(id) === edit) work.latest.delete(id)
+        } catch {
+          // The old draft stays recoverable; the new session already exists.
+        }
+      }
     } catch (cause) {
-      if (!ownsSession()) return
+      if (!current()) return
       setError(
         cause instanceof Error
           ? cause.message
           : 'Could not switch conversation.',
       )
     } finally {
+      work.reserved.delete(id)
       if (ownsClient()) {
         busy.current = false
         setPending(false)
@@ -409,25 +465,46 @@ export function useAssistantPrompt(
     }
   }
   async function selectModel(model: string | null) {
-    if (observer || busy.current || !session || restoring || !ownsSession())
+    const opened = pickerRef.current
+    if (
+      observer ||
+      busy.current ||
+      !id ||
+      !opened ||
+      opened !== picker ||
+      opened.id !== id ||
+      work.reserved.has(id) ||
+      restoring ||
+      !ownsSession() ||
+      !opened.authorized()
+    )
       return
+    const current = () => opened.authorized() && ownsSession()
+    work.reserved.add(id)
+    const finish = submitting(work)
     busy.current = true
     setPending(true)
     setError('')
     try {
+      const active = await client.assistant.getSession()
+      if (!current() || pickerRef.current !== opened) return
       setModelOpen(false)
+      if (active.id !== id) return
       const selected = await client.assistant.setModel(model)
-      if (ownsSession()) setResolvedSession({ client, session: selected })
+      if (current() && selected.id === id)
+        setResolvedSession({ client, session: selected })
     } catch (cause) {
-      if (!ownsSession()) return
+      if (!current()) return
       setError(
         cause instanceof Error ? cause.message : 'Could not change model.',
       )
     } finally {
+      work.reserved.delete(id)
       if (ownsClient()) {
         busy.current = false
         setPending(false)
       }
+      finish()
     }
   }
   async function recover(request: HeldModelRequest) {
@@ -598,7 +675,7 @@ export function useAssistantPrompt(
     home,
     session,
     changeSession,
-    modelOpen: !!session && modelOpen,
+    modelOpen: !!id && picker?.id === id && picker.authorized(),
     setModelOpen,
     selectModel,
     recover,
