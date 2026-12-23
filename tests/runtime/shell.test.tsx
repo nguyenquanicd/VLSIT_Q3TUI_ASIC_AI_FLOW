@@ -8937,3 +8937,132 @@ test('resizing the open palette keeps the search and Escape restores the editor'
     await s.close()
   }
 })
+
+test.skipIf(process.platform !== 'linux')(
+  'Private Assistant explains the selected UART ticket without changing shared state',
+  async () => {
+    const explanation = 'Check fanout before approval.'
+    const request = 'Privately explain this ticket. Do not post a reply.'
+    const title = 'Review UART fanout'
+    const anchor = 'Check the receive register fanout.'
+    let modelCalls = 0
+    await using project = await openUartAuthoringProject(true, async () => {
+      if (++modelCalls !== 1) throw Error('Unexpected offline model dispatch')
+      return { text: explanation, tokens: {} }
+    })
+    const { client } = project
+    const snapshot = await client.getSnapshot()
+    const executionId = snapshot.execution?.execution.id
+    const stepRunId = snapshot.execution?.steps['rtl.spec']?.currentRunId
+    const flow = snapshot.selectedFlow?.flow.key
+    if (!executionId || !stepRunId || !flow)
+      throw Error('Expected the waiting UART Specification result')
+    const run = await client.execution.getStepRun(stepRunId)
+    const { id: ticketId } = await client.tickets.createFeedback({
+      context: { stepRunId, workId: run.workId, revision: run.revision },
+      target: { kind: 'step' },
+      intent: 'discuss',
+      content: title,
+    })
+    const opening = (await client.tickets.listMessages({ ticketId })).items[0]
+    if (!opening) throw Error('Missing the feedback ticket opening message')
+    await client.tickets.sendMessage({
+      ticketId,
+      replyTo: opening.id,
+      content: anchor,
+      recipients: [],
+    })
+
+    const sharedState = async () => {
+      const ticket = await client.tickets.getTicket(ticketId)
+      const thread = await client.tickets.listMessages({ ticketId })
+      const questionIds = new Set(ticket.openQuestions)
+      for (const message of thread.items)
+        if (message.questionId) questionIds.add(message.questionId)
+      const questions = await Promise.all(
+        Array.from(questionIds, (id) => client.tickets.getQuestion(id)),
+      )
+      return {
+        ticket,
+        thread,
+        questions,
+        resolution: await client.tickets.getResolution(ticketId),
+        tickets: await client.tickets.listTickets({ flow }),
+        feed: await client.tickets.listMessages({ flow }),
+        review: await client.review.getResult({ stepRunId }),
+        execution: await client.execution.getState(executionId),
+        runs: await client.execution.listStepRuns({ executionId }),
+        executions: await client.execution.listExecutions({ flow }),
+      }
+    }
+    const before = await sharedState()
+    expect(before.ticket.feedback).toMatchObject({
+      intent: 'discuss',
+      target: { kind: 'step' },
+    })
+    expect(before.thread.items.map((message) => message.content)).toContain(
+      anchor,
+    )
+    expect(before.review.approval).toBeNull()
+    expect(before.questions).toEqual([])
+    expect(before.execution.execution.status).toBe('waiting')
+    const session = await client.assistant.getSession()
+    expect((await client.assistant.listMessages(session.id)).items).toEqual([])
+    await client.assistant.saveDraft(request, session.id)
+    const s = await renderShell(projectRoutes(client), 155, 40)
+    try {
+      await s.click('View')
+      await s.click('Group Chat')
+      await s.click(`  ${title}`, 3)
+      await s.waitFor(anchor)
+      await s.key('F7')
+      await s.waitFor(() => {
+        const editor = s.ui.renderer.currentFocusedEditor
+        return editor?.id === 'assistant-prompt' && editor.plainText === request
+      })
+      await s.key('RETURN')
+      await s.waitFor(explanation, true, 5000)
+
+      const signal = AbortSignal.timeout(5000)
+      let persisted: AssistantMessage[] = []
+      while (!signal.aborted) {
+        persisted = (
+          await client.assistant.listMessages(session.id, {}, { signal })
+        ).items
+        if (
+          persisted.some(
+            (message) =>
+              message.role === 'assistant' &&
+              message.state.status === 'completed' &&
+              message.text === explanation,
+          )
+        )
+          break
+        await s.frame()
+      }
+      const user = persisted.find((message) => message.role === 'user')
+      const reply = persisted.find((message) => message.role === 'assistant')
+      expect(persisted).toHaveLength(2)
+      expect(user).toMatchObject({ sessionId: session.id, text: request })
+      expect(user?.role === 'user' && user.context).toEqual({
+        workbench: 'group_chat',
+        ticketId,
+      })
+      expect(reply).toMatchObject({
+        sessionId: session.id,
+        turnId: user?.turnId,
+        state: { status: 'completed' },
+        text: explanation,
+      })
+      expect(modelCalls).toBe(1)
+      await s.click('Tickets')
+      await s.waitFor(explanation, false)
+      expect(s.screen()).toContain(anchor)
+      expect(s.screen()).not.toContain(request)
+      expect(await sharedState()).toEqual(before)
+    } finally {
+      await s.close()
+    }
+  },
+  30000,
+)

@@ -1019,6 +1019,251 @@ linux(
 )
 
 linux(
+  'private ticket explanations stay private and a confirmed RTL relay receives a same-thread reply',
+  async () => {
+    const privateRequestMarker = 'private-request-cobalt'
+    const privateAnswerMarker = 'private-answer-amber'
+    const privateRequest = `Explain privately: ${privateRequestMarker}.`
+    const privateAnswer = `Only the private chat sees ${privateAnswerMarker}.`
+    const relayRequest = 'Relay only the reset question to RTL.'
+    const publicQuestion = 'Should the reset be active low?'
+    const publicReply = 'RTL confirms active-low reset.'
+    const rtl = { type: 'step', stepId: 'rtl.chip' } as const
+    const assistantActor = { type: 'assistant' } as const
+    const rtlPrompts: string[] = []
+    const privatePrompts: string[] = []
+    const releaseRtl = Promise.withResolvers<void>()
+    let relay: unknown
+    const t = await setup(
+      "/bin/sh -c 'echo checked > rtl.txt'",
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: RTL review
+gate: manual
+model: team/vendor/model
+outputs: {rtl: {paths: [rtl.txt]}}
+tasks:
+  - verify: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        let text: string
+        if (request.discussion) {
+          rtlPrompts.push(prompt)
+          await releaseRtl.promise
+          text = JSON.stringify({ content: publicReply })
+        } else {
+          privatePrompts.push(prompt)
+          if (request.user === privateRequest) text = privateAnswer
+          else if (request.user === relayRequest)
+            text = request.observations.length
+              ? 'Question relayed.'
+              : `Q3_ACTION ${JSON.stringify({
+                  operation: 'tickets/sendMessage',
+                  input: relay,
+                })}`
+          else throw Error('Unexpected Assistant request.')
+        }
+        return { text, tokens: { input: 2, output: 1 } }
+      },
+    )
+    const { c, observer, git, state } = t
+    const api = c.assistant
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    function turnState(turn: AssistantTurn) {
+      return state.assistant
+        .messages(turn.sessionId)
+        .find((message) => message.turnId === turn.turnId)?.state
+    }
+    try {
+      const home = join(t.root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `---
+schema_version: 1
+version: "1.0.0"
+description: RTL ticket relay
+stages: [{chip: {as: rtl}}]
+---
+`,
+      })
+      const { id: sessionId } = await api.setModel('team/vendor/model')
+      await t.trust()
+      const before = head()
+      const executionId = await t.start()
+      const execution = () => state.executions.get(executionId)
+      await until(
+        () => execution().state.steps[rtl.stepId]?.status === 'waiting',
+      )
+      const [run] = execution().runs
+      if (!run) throw Error('Missing waiting RTL run.')
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const result = await c.review.getResult({ stepRunId: run.id })
+      const { id: ticketId } = await c.tickets.createFeedback({
+        context,
+        target: { kind: 'step' },
+        intent: 'discuss',
+        content: 'Review the reset convention.',
+      })
+      const tickets = observer.tickets
+      const shared = async () =>
+        (await tickets.listMessages({ ticketId })).items
+      const original = await shared()
+      const [opening] = original
+      if (!opening) throw Error('Missing opening ticket message.')
+      expect(original).toHaveLength(1)
+      const ticket = await tickets.getTicket(ticketId)
+      const review = () => observer.review.getResult(result.ref)
+      const originalReview = await review()
+      expect(originalReview).toMatchObject({
+        approval: null,
+        repairStarted: false,
+      })
+      const binding = {
+        workbench: 'group_chat',
+        ticketId,
+        messageId: opening.id,
+      } as const
+      const explanation = await api.send({
+        sessionId,
+        message: privateRequest,
+        context: binding,
+      })
+      await until(() => turnState(explanation)?.status === 'completed')
+      const chat = (await observer.assistant.listMessages(sessionId)).items
+      expect(chat).toMatchObject([
+        { role: 'user', text: privateRequest, context: binding },
+        { role: 'assistant', text: privateAnswer },
+      ])
+      const unchanged = async () => {
+        expect(await shared()).toEqual(original)
+        expect(await tickets.getTicket(ticketId)).toEqual(ticket)
+        expect(await review()).toEqual(originalReview)
+        expect(rtlPrompts).toEqual([])
+      }
+      await unchanged()
+
+      relay = {
+        ticketId,
+        replyTo: opening.id,
+        recipients: [rtl],
+        mentions: [{ participant: rtl, workId: run.workId }],
+        content: publicQuestion,
+      }
+      const turn = await api.send({
+        sessionId,
+        message: relayRequest,
+        context: binding,
+      })
+      await until(() => turnState(turn)?.status === 'confirmation')
+      const pending = turnState(turn)
+      if (pending?.status !== 'confirmation')
+        throw Error('Missing relay confirmation.')
+      expect(pending.target.id).toBe(ticketId)
+      expect(pending.confirmLabel).toBe('Send')
+      expect(privatePrompts).toHaveLength(2)
+      expect(privatePrompts[1]).toContain(privateRequest)
+      expect(privatePrompts[1]).toContain(privateAnswer)
+      const relayMessage = (await api.listMessages(sessionId)).items.find(
+        (message) => message.turnId === turn.turnId && message.role === 'user',
+      )
+      if (!relayMessage) throw Error('Missing private relay request.')
+      await unchanged()
+
+      await api.confirm(pending.confirmationId, 'confirm')
+      await until(() => rtlPrompts.length > 0)
+      const [rtlPrompt] = rtlPrompts
+      if (!rtlPrompt) throw Error('Missing RTL discussion invocation.')
+      const [, posted] = await shared()
+      if (!posted) throw Error('Missing confirmed relay.')
+      expect(posted).toMatchObject({
+        ticketId,
+        sender: assistantActor,
+        replyTo: opening.id,
+        recipients: [rtl],
+        mentions: [{ participant: rtl, workId: run.workId }],
+        context,
+        content: publicQuestion,
+      })
+      const confirmed = await tickets.getTicket(ticketId)
+      expect(confirmed.evidence).toEqual([
+        ...ticket.evidence,
+        {
+          kind: 'assistant_confirmation',
+          id: pending.confirmationId,
+          revision: relayMessage.id,
+        },
+        { kind: 'message', id: posted.id, revision: pending.confirmationId },
+      ])
+      expect(JSON.parse(rtlPrompt)).toMatchObject({
+        discussion: {
+          actor: rtl.stepId,
+          replyTo: posted.id,
+          context,
+          result: { ref: result.ref, outputs: result.outputs },
+          ticket: { id: ticketId, context },
+        },
+      })
+      expect(
+        JSON.parse(rtlPrompt).discussion.messages.map(
+          ({ id }: { id: string }) => id,
+        ),
+      ).toEqual([opening.id, posted.id])
+      expect(rtlPrompt).not.toContain(privateRequestMarker)
+      expect(rtlPrompt).not.toContain(privateAnswerMarker)
+      releaseRtl.resolve()
+      await until(
+        () => state.tickets.get(ticketId).ticket.discussionTurns === 1,
+      )
+      await until(() => turnState(turn)?.status === 'completed')
+      const thread = await shared()
+      expect(thread).toHaveLength(3)
+      expect(thread.slice(0, 2)).toEqual([opening, posted])
+      expect(thread[2]).toMatchObject({
+        ticketId,
+        sender: rtl,
+        recipients: [assistantActor],
+        replyTo: posted.id,
+        context,
+        content: publicReply,
+      })
+      expect(JSON.stringify(thread)).not.toContain(privateRequestMarker)
+      expect(JSON.stringify(thread)).not.toContain(privateAnswerMarker)
+      expect(rtlPrompts).toHaveLength(1)
+      expect(await review()).toEqual(originalReview)
+      expect(await tickets.getResolution(ticketId)).toBeNull()
+      expect((await tickets.getTicket(ticketId)).openQuestions).toEqual([])
+      expect(
+        (await observer.execution.listStepRuns({ executionId })).items,
+      ).toEqual([run])
+      expect(head()).toBe(before)
+    } finally {
+      releaseRtl.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'Assistant checks tools after a Project edit and waits for separate authorization before changing User',
   async () => {
     const t = await fixture(({ prompt }) => {

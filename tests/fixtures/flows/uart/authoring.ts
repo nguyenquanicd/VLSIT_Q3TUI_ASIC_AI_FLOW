@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { ModelSend } from '../../../../src/server/runtime/models/types'
 import { openTestProject } from '../../project'
 import { definition } from '../../workflow'
 
@@ -10,10 +11,9 @@ export const uartFlow = { id: 'uart', source: projectSource } as const
 
 export async function openUartAuthoringProject(
   run: boolean | 'affected' = false,
+  send: ModelSend = async () => ({ text: 'Fixture reply.', tokens: {} }),
 ) {
-  const project = await openTestProject({
-    send: async () => ({ text: 'Fixture reply.', tokens: {} }),
-  })
+  const project = await openTestProject({ send })
   const { client, root, home } = project
   try {
     for (const [kind, id, name, body, source] of [
