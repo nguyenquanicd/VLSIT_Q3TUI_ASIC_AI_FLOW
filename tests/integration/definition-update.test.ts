@@ -124,6 +124,204 @@ test('definition comparisons bind captured prompts and resources to the supplyin
 })
 
 test.skipIf(process.platform !== 'linux')(
+  'changing one repeated instance parameter prompts and reruns only that instance',
+  async () => {
+    const changed = 'special.chip'
+    const sibling = 'plain.chip'
+    const requests: { step: string; value: string }[] = []
+    const t = await setup(
+      '/bin/true',
+      '',
+      step('Inspect with budget {{budget}}.', '{{report_id}}')
+        .replace(
+          'outputs:',
+          `params:
+  report_id: {type: string, default: draft_report}
+  report_path: {type: string, default: draft.md}
+  budget: {type: integer, default: 3}
+outputs:`,
+        )
+        .replace('  {{report_id}}:', '  "{{report_id}}":')
+        .replace('[{{report_id}}.md]', '["{{report_path}}"]')
+        .replace('- {{report_id}}:', '- "{{report_id}}":')
+        .replace('artifact: {{report_id}}', 'artifact: "{{report_id}}"'),
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        requests.push({ step: request.step, value: request.assignment.prompt })
+        return {
+          text: `# ${request.assignment.prompt}\n`,
+          tokens: { input: 2, output: 2 },
+        }
+      },
+    )
+    try {
+      const { execution, review, workflow } = t.c
+      const home = join(t.root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const stepKey = { ...flow, kind: 'step' } as const
+      const stageKey = { ...flow, kind: 'stage' } as const
+      const originalStep = await workflow.getDefinition(stepKey)
+      const originalStage = await workflow.getDefinition(stageKey)
+      const source = (budget: number) => `---
+schema_version: 1
+version: "1.0.0"
+description: Compare repeated stage instances
+stages:
+  - chip:
+      as: special
+      overrides:
+        chip:
+          with: {report_id: special_report, report_path: special.md, budget: ${budget}}
+  - chip:
+      as: plain
+      overrides:
+        chip:
+          with: {report_id: plain_report, report_path: plain.md, budget: 3}
+---
+`
+      async function saveFlow(budget: number) {
+        const { revision } = await workflow.getDefinition(flowKey)
+        await workflow.saveDefinition({
+          key: flowKey,
+          revision,
+          content: source(budget),
+        })
+      }
+      async function steps() {
+        return (await workflow.resolveFlow(flow)).stages.flatMap(
+          ({ steps }) => steps,
+        )
+      }
+      async function approve(executionId: string, stepId: string) {
+        const waiting = () =>
+          t.state.executions
+            .get(executionId)
+            .runs.find(
+              (run) => run.stepId === stepId && run.status === 'waiting',
+            )
+        await until(() => !!waiting())
+        const run = waiting()
+        if (!run) throw Error(`Missing waiting result for ${stepId}.`)
+        const result = await review.getResult({ stepRunId: run.id })
+        expect(result.canApprove).toBe(true)
+        await review.approve(result.ref)
+        return run.id
+      }
+
+      await saveFlow(3)
+      const before = await steps()
+      expect(
+        before.map(({ id, parameters, outputs }) => ({
+          id,
+          budget: parameters.budget,
+          outputs,
+        })),
+      ).toEqual([
+        { id: changed, budget: 3, outputs: ['special_report'] },
+        { id: sibling, budget: 3, outputs: ['plain_report'] },
+      ])
+      expect(
+        (await workflow.resolveFlow(flow)).artifacts.map(({ id, paths }) => [
+          id,
+          paths,
+        ]),
+      ).toEqual([
+        ['special_report', ['special.md']],
+        ['plain_report', ['plain.md']],
+      ])
+      const baseline = await t.start()
+      const originalChanged = await approve(baseline, changed)
+      const originalSibling = await approve(baseline, sibling)
+      expect((await execution.getState(baseline)).execution.status).toBe(
+        'completed',
+      )
+      expect(requests).toHaveLength(2)
+      for (const step of [changed, sibling])
+        expect(requests).toContainEqual({
+          step,
+          value: 'Inspect with budget 3.',
+        })
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+
+      await saveFlow(7)
+      const [changedStep, siblingStep] = await steps()
+      expect(changedStep?.parameters).toEqual({
+        ...before[0]?.parameters,
+        budget: 7,
+      })
+      expect(siblingStep).toEqual(before[1])
+      expect(await workflow.getDefinition(stepKey)).toEqual(originalStep)
+      expect(await workflow.getDefinition(stageKey)).toEqual(originalStage)
+      expect(
+        (await execution.getDefinitionUpdate(flow))?.affectedSteps,
+      ).toEqual([changed])
+      await saveFlow(3)
+      expect(await steps()).toEqual(before)
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+      expect(requests).toHaveLength(2)
+      await saveFlow(7)
+
+      const update = await execution.getDefinitionUpdate(flow)
+      if (!update) throw Error('Missing parameter-only definition update.')
+      expect(update.affectedSteps).toEqual([changed])
+      const preview = await execution.resolveDefinitionUpdate({
+        flow,
+        revision: update.revision,
+        action: 'rerun',
+      })
+      if (!preview) throw Error('Missing update preview.')
+      expect(
+        preview.steps.map(({ stepId, action }) => [stepId, action]),
+      ).toEqual([[changed, 'run']])
+      const next = await execution.execute({ previewId: preview.id })
+      expect(next.outcome).toBe('started')
+      const revised = await approve(next.executionId, changed)
+      expect(revised).not.toBe(originalChanged)
+      expect(requests.slice(2)).toEqual([
+        { step: changed, value: 'Inspect with budget 7.' },
+      ])
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+      expect(t.git('show', 'HEAD:special.md').toString()).toBe(
+        '# Inspect with budget 7.\n',
+      )
+      expect(t.git('show', 'HEAD:plain.md').toString()).toBe(
+        '# Inspect with budget 3.\n',
+      )
+      expect(
+        (await execution.preview({ flow })).steps.map(({ stepId, action }) => [
+          stepId,
+          action,
+        ]),
+      ).toEqual([
+        [changed, 'reuse'],
+        [sibling, 'reuse'],
+      ])
+      const reused = await t.start()
+      const state = await execution.getState(reused)
+      expect(state.steps[changed]).toMatchObject({
+        currentRunId: revised,
+        reused: true,
+      })
+      expect(state.steps[sibling]).toMatchObject({
+        currentRunId: originalSibling,
+        reused: true,
+      })
+      expect(requests).toHaveLength(3)
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
+test.skipIf(process.platform !== 'linux')(
   'selected flow prompt updates survive Later, reject stale decisions and require manager confirmation to execute',
   async () => {
     const root = await mkdtemp(join(tmpdir(), 'q3-update-'))
