@@ -300,6 +300,7 @@ export function finishResult(
           read,
           calls,
           manual ? undefined : extensions,
+          record.flow,
         ),
       )
       const bad = checks.find(

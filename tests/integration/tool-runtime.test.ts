@@ -6,7 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { StepInstanceId } from '../../src/api/workflow'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -447,6 +447,171 @@ tasks:
           ])
         }
         expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(supplied)
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  60000,
+)
+
+linux(
+  'Supplied partial outputs and writable modifiers use the declaring schema',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const owner = 'chip.chip'
+    const modifier = 'patch.patch'
+    const reader = 'verify.verify'
+    for (const mode of [
+      'valid',
+      'invalid supplied',
+      'invalid update',
+    ] as const) {
+      const supplied =
+        mode === 'invalid supplied' ? '{"ok":0}\n' : '{"ok":true}\n'
+      const updated =
+        mode === 'invalid update' ? '{"ok":"no"}\n' : '{"ok":false}\n'
+      const t = await setup(
+        '/bin/false',
+        `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'echo report > report.md'"
+    cwd: .
+  patch:
+    cmd: "/bin/cp replacement.json supplied.json"
+    cwd: .
+  read:
+    cmd: "/bin/cat supplied.json"
+    cwd: .
+`,
+        `${header}gate: manual
+outputs:
+  data: {paths: [generated.json], schema: data.schema.json}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [data]}
+  - report: {type: tool, tool: report, write: [report]}
+---
+`,
+        `${header}gate: manual
+inputs: [data]
+tasks:
+  - read: {type: tool, tool: read, read: [data]}
+---
+`,
+      )
+      const { c, root, state } = t
+      const file = join(root, 'supplied.json')
+      try {
+        const definition = await c.workflow.getDefinition({
+          ...flow,
+          kind: 'step',
+        })
+        writeFileSync(
+          join(dirname(definition.path), 'data.schema.json'),
+          '{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}',
+        )
+        const patch = await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'patch' },
+          content: `${header}gate: manual
+modifies: [data]
+tasks:
+  - patch: {type: tool, tool: patch, read: [data], write: [data]}
+---
+`,
+        })
+        writeFileSync(
+          join(dirname(patch.path), 'data.schema.json'),
+          mode === 'invalid update' ? 'true' : 'false',
+        )
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'patch' },
+          content: `${header}steps: [patch]\n---\n`,
+        })
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            '\n  - patch\nsources:\n  data: {paths: [supplied.json], writable: true}\n---\n',
+          ),
+        })
+        writeFileSync(file, supplied)
+        writeFileSync(join(root, 'replacement.json'), updated)
+        t.git('add', 'supplied.json', 'replacement.json')
+        t.git('commit', '-qm', 'Supplied JSON')
+        for (const tool of await c.tools.check())
+          if (tool.status === 'untrusted')
+            await c.workspace.trustExternalSource(tool.source, tool.revision)
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        const runFor = (step: string) =>
+          current().runs.find((run) => run.stepId === step)
+        const calls = () =>
+          state.tools
+            .calls()
+            .map(({ tool }) => tool)
+            .sort()
+        async function resultAt(
+          step: StepInstanceId,
+          status: 'failed' | 'waiting',
+        ) {
+          try {
+            await until(() => runFor(step)?.status === status)
+          } catch (cause) {
+            const observed = current().state.steps[step]
+            const statuses = state.tools
+              .calls()
+              .map(({ tool, status }) => ({ tool, status }))
+            throw Error(
+              `${mode}: ${step} expected ${status}; observed ${observed?.status ?? 'missing'} (${observed?.reason ?? 'no reason'}); calls ${JSON.stringify(statuses)}`,
+              { cause },
+            )
+          }
+          const run = runFor(step)
+          if (!run) throw Error(`Missing ${status} run for ${step}.`)
+          return c.review.getResult({ stepRunId: run.id })
+        }
+        async function refuseSchema(step: typeof owner | typeof modifier) {
+          const result = await resultAt(step, 'failed')
+          expect(current().state.steps[step]?.reason).toContain(
+            'Schema mismatch in supplied.json at /ok',
+          )
+          expect(result.approval).toBeNull()
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+          })
+          expect(runFor(reader)).toBeUndefined()
+          expect(readFileSync(file, 'utf8')).toBe(supplied)
+        }
+        if (mode === 'invalid supplied') {
+          await refuseSchema(owner)
+          expect(runFor(modifier)).toBeUndefined()
+          expect(calls()).toEqual(['report'])
+          expect(existsSync(join(root, 'report.md'))).toBe(false)
+          continue
+        }
+        const approvedSource = await resultAt(owner, 'waiting')
+        expect(runFor(reader)).toBeUndefined()
+        await c.review.approve(approvedSource.ref)
+        if (mode === 'invalid update') {
+          await refuseSchema(modifier)
+          expect(calls()).toEqual(['patch', 'report'])
+          continue
+        }
+        const approvedUpdate = await resultAt(modifier, 'waiting')
+        expect(runFor(reader)).toBeUndefined()
+        expect(readFileSync(file, 'utf8')).toBe(supplied)
+        await c.review.approve(approvedUpdate.ref)
+        await resultAt(reader, 'waiting')
+        const call = state.tools.calls().find(({ tool }) => tool === 'read')
+        if (!call) throw Error('Missing supplied JSON reader call.')
+        expect((await c.tools.readLog(call.id)).text).toBe(updated)
+        expect(readFileSync(file, 'utf8')).toBe(updated)
+        expect(calls()).toEqual(['patch', 'read', 'report'])
       } finally {
         await t.close()
       }

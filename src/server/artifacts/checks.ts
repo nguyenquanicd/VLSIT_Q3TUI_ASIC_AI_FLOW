@@ -13,8 +13,10 @@ import type {
   ParameterValue,
   PassCheck,
   ResolvedArtifact,
+  ResolvedFlow,
   ResolvedStep,
 } from '../../api/workflow'
+import { readSuppliedOutputSchema } from '../definitions/resources'
 
 export function jsonFile(
   file: ArtifactFile,
@@ -76,12 +78,20 @@ function validateOutput(
   artifact: ResolvedArtifact,
   files: ArtifactFile[],
   read: (path: string) => Buffer,
+  flow?: ResolvedFlow,
 ) {
   if (!artifact.schema) return
   let validate: ValidateFunction
   try {
-    const path = resolve(dirname(realpathSync(step.path)), artifact.schema)
-    const schema = JSON.parse(readFileSync(path, 'utf8'))
+    const content =
+      artifact.source.kind === 'supplied'
+        ? flow && readSuppliedOutputSchema(flow, artifact)
+        : readFileSync(
+            resolve(dirname(realpathSync(step.path)), artifact.schema),
+            'utf8',
+          )
+    if (content === undefined) throw new Error()
+    const schema = JSON.parse(content)
     const dialect = String(schema?.$schema ?? '')
     const Validator = dialect.includes('2020-12')
       ? Ajv2020
@@ -182,13 +192,14 @@ export function evaluateChecks(
   read: (path: string) => Buffer,
   calls: Map<string, ToolCall>,
   extensions?: Map<number, ExtensionEvidence>,
+  flow?: ResolvedFlow,
 ): CheckResult[] {
   for (const artifact of artifacts) {
     if (
       step.outputs.includes(artifact.id) ||
       step.modifies.includes(artifact.id)
     )
-      validateOutput(step, artifact, files.get(artifact.id) ?? [], read)
+      validateOutput(step, artifact, files.get(artifact.id) ?? [], read, flow)
   }
   return step.checks.map((check, index): CheckResult => {
     const evidence: CheckResult['evidence'] = []

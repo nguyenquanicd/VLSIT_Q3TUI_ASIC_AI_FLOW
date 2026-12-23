@@ -123,6 +123,72 @@ test('conditional output schema changes only its active instance and the aggrega
   )
   expect(after.resourceHashes?.['verify.second']).toBe('')
 })
+
+test('supplied schemas bind to the declaring step across writable modifiers', async () => {
+  const patch = { ...selected, id: 'patch' } as const
+  const modifier = await definitions.createDefinition({
+    key: patch,
+    content: `---
+schema_version: 1
+version: "1.0.0"
+description: Fixture
+modifies: [report]
+---
+`,
+  })
+  await setup(
+    'outputs:\n  report: {paths: [generated.json], schema: report.schema.json}',
+    'steps: [review, patch]',
+  )
+  const flow = { ...key, kind: 'flow' } as const
+  const doc = await definitions.getDefinition(flow)
+  await definitions.saveDefinition({
+    key: flow,
+    revision: doc.revision,
+    content: doc.content.replace(
+      '\n---\n',
+      '\nsources:\n  report: {paths: [supplied.json], writable: true}\n---\n',
+    ),
+  })
+  function hashes() {
+    const { documents } = definitions.captureFlow(key)
+    return {
+      owner: documents.find((row) => row.key.id === 'review')?.resourceHash,
+      modifier: documents.find((row) => row.key.id === 'patch')?.resourceHash,
+    }
+  }
+  const owner = put(step, 'report.schema.json', '{"type":"object"}')
+  const decoy = put(dirname(modifier.path), 'report.schema.json', 'false')
+  const baseline = hashes()
+  expect(baseline.owner).toMatch(/^[a-f0-9]{64}$/)
+  expect(baseline.modifier).toBe(baseline.owner)
+  writeFileSync(decoy, 'true')
+  expect(hashes()).toEqual(baseline)
+  writeFileSync(owner, '{"type":"array"}')
+  const changed = hashes()
+  expect(changed.owner).not.toBe(baseline.owner)
+  expect(changed.modifier).toBe(changed.owner)
+
+  // A generated output may legitimately use the modifier's own same-name schema.
+  await definitions.saveDefinition({
+    key: patch,
+    revision: modifier.revision,
+    content: modifier.content.replace(
+      '\n---\n',
+      '\noutputs:\n  extra: {paths: [extra.json], schema: report.schema.json}\n---\n',
+    ),
+  })
+  const both = hashes()
+  writeFileSync(decoy, '{"type":"string"}')
+  const localChanged = hashes()
+  expect(localChanged.owner).toBe(both.owner)
+  expect(localChanged.modifier).not.toBe(both.modifier)
+  writeFileSync(owner, '{"type":"number"}')
+  const ownerChanged = hashes()
+  expect(ownerChanged.owner).not.toBe(localChanged.owner)
+  expect(ownerChanged.modifier).not.toBe(localChanged.modifier)
+})
+
 test('resource-free definitions retain their original snapshot shape', async () => {
   await setup('tasks:\n  - lint:\n      type: tool\n      tool: lint')
   put(step, 'addons.ts', 'unreferenced')

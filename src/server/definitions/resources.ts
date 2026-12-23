@@ -17,6 +17,7 @@ import { inspect, same } from '../../api/definition-preview'
 import { ApiError } from '../../api/error'
 import type {
   DefinitionDocument,
+  ResolvedArtifact,
   ResolvedFlow,
   ResolvedStep,
 } from '../../api/workflow'
@@ -37,7 +38,7 @@ const privateName =
 function digest(
   root: string,
   name: string,
-  output?: number,
+  output?: number | ((chunk: Buffer) => void),
 ): string | undefined {
   if (
     !name ||
@@ -95,9 +96,11 @@ function digest(
           null,
         )
         if (!n) return 'changed'
-        if (output !== undefined && writeSync(output, buffer, 0, n) !== n)
+        if (typeof output === 'number' && writeSync(output, buffer, 0, n) !== n)
           return 'unavailable'
-        hash.update(buffer.subarray(0, n))
+        const chunk = buffer.subarray(0, n)
+        hash.update(chunk)
+        if (typeof output === 'function') output(chunk)
         remaining -= n
       }
       const after = fstatSync(fd, { bigint: true })
@@ -126,6 +129,31 @@ export function effectiveTasks(step: ResolvedStep) {
   if (step.taskFlow.runner === 'extension') return step.tasks
   const ids = new Set(step.taskFlow.invocations.map((entry) => entry.taskId))
   return step.tasks.filter((task) => ids.has(task.id))
+}
+
+// Substitution changes the selected files, not the declaration of their schema.
+function suppliedSchemaDirectory(
+  flow: ResolvedFlow,
+  artifact: ResolvedArtifact,
+) {
+  const declaration = flow.stages
+    .flatMap(({ steps }) => steps)
+    .find(({ outputs }) => outputs.includes(artifact.id))
+  return declaration && dirname(declaration.path)
+}
+
+export function readSuppliedOutputSchema(
+  flow: ResolvedFlow,
+  artifact: ResolvedArtifact,
+) {
+  const directory = suppliedSchemaDirectory(flow, artifact)
+  if (!directory || !artifact.schema) return
+  const chunks: Buffer[] = []
+  const hash = digest(directory, artifact.schema, (chunk) =>
+    chunks.push(Buffer.from(chunk)),
+  )
+  if (hash && /^[a-f0-9]{64}$/.test(hash))
+    return Buffer.concat(chunks).toString('utf8')
 }
 
 // Share file reads across instances, but fingerprint only each instance's
@@ -161,12 +189,13 @@ export function captureResources(
       const resources = new Map<string, string>()
       function add(kind: string, id: string, path: string, roots: string[]) {
         const key = JSON.stringify([roots === shared, path])
-        let hash = cached.get(key)
+        const cacheKey = JSON.stringify([roots, path])
+        let hash = cached.get(cacheKey)
         if (hash === undefined) {
           const file = lookup(path, roots)
           hash = file.hash
           if (kind !== 'output') modelFiles[key] = file
-          cached.set(key, hash)
+          cached.set(cacheKey, hash)
         } else if (kind === 'response' && !modelFiles[key])
           modelFiles[key] = lookup(path, roots)
         resources.set(JSON.stringify([kind, id, path]), hash)
@@ -195,8 +224,13 @@ export function captureResources(
           add('response', task.id, task.outputSchema, local)
       }
       for (const id of [...step.outputs, ...step.modifies]) {
-        const schema = flow.artifacts.find((a) => a.id === id)?.schema
-        if (schema) add('output', id, schema, local)
+        const artifact = flow.artifacts.find((a) => a.id === id)
+        if (!artifact?.schema) continue
+        const directory =
+          artifact.source.kind === 'supplied'
+            ? suppliedSchemaDirectory(flow, artifact)
+            : local[0]
+        add('output', id, artifact.schema, directory ? [directory] : [])
       }
       if (needsAddon({ ...step, tasks }, configs)) {
         const key = JSON.stringify(['extension', 'addons', 'addons.ts'])

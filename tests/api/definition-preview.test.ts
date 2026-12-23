@@ -550,7 +550,7 @@ tasks:
 test('only an active partial output adds a supplied-source validation dependency', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client
-  const preview = (stages: string, active: boolean) =>
+  const preview = (stages: string, active: boolean, full = false) =>
     workflow.previewFlow({
       flow,
       drafts: [
@@ -559,8 +559,8 @@ test('only an active partial output adds a supplied-source validation dependency
           content: definition(
             `stages: ${stages}
 sources:
-  rtl_files: {paths: [supplied.sv]}
-  reference: {paths: [reference.txt]}`,
+  rtl_files: {paths: ["supplied/*.json"], excludes: [supplied/draft.json], writable: true}
+  reference: {paths: [reference.txt]}${full ? '\n  report: {paths: [supplied.md]}' : ''}`,
           ),
         },
         { key: stage, content: definition('steps: [generate]') },
@@ -570,7 +570,12 @@ sources:
             `params:
   enabled: {type: boolean, default: ${active}}
 outputs:
-  rtl_files: {paths: [generated.sv], when: 'enabled == true'}
+  rtl_files:
+    paths: [generated.json]
+    excludes: [generated-draft.json]
+    schema: design.schema.json
+    view: {kind: files}
+    when: 'enabled == true'
   report: {paths: [report.md]}`,
           ),
         },
@@ -601,9 +606,11 @@ outputs:
   )
   expect(supplied).toEqual({
     id: 'rtl_files',
-    paths: ['supplied.sv'],
-    excludes: [],
-    source: { kind: 'supplied', writable: false },
+    paths: ['supplied/*.json'],
+    excludes: ['supplied/draft.json'],
+    source: { kind: 'supplied', writable: true },
+    schema: 'design.schema.json',
+    view: { kind: 'files' },
     modifiers: [],
     consumers: ['verify.inspect'],
   })
@@ -614,6 +621,20 @@ outputs:
   const inactive = await preview('[verify, rtl]', false)
   expect(inactive.diagnostics).toEqual([])
   expect(inactive.resolved?.dependencies).toEqual([])
+  for (const [view, id] of [
+    [inactive, 'rtl_files'],
+    [active, 'reference'],
+  ] as const) {
+    const external = view.resolved?.artifacts.find((item) => item.id === id)
+    expect(external?.source.kind).toBe('supplied')
+    expect(external?.schema).toBeUndefined()
+    expect(external?.view).toBeUndefined()
+  }
+  const full = await preview('[verify, rtl]', true, true)
+  expect(full.diagnostics).toEqual([])
+  expect(full.resolved?.artifacts.find(({ id }) => id === 'rtl_files')).toEqual(
+    supplied,
+  )
   const reverse = await preview(
     '[verify, {rtl: {overrides: {generate: {run_after: [verify.inspect]}}}}]',
     true,

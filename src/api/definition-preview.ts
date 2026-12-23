@@ -852,10 +852,15 @@ export function previewFlow(
         })
       }
     for (const [id, stepId] of producers) {
-      if (artifacts.has(id)) continue
       const output =
         outputs.get(stepId)?.[id] ?? base.artifacts.find((a) => a.id === id)
       if (!record(output)) continue
+      const supplied = artifacts.get(id)
+      if (supplied) {
+        if (typeof output.schema === 'string') supplied.schema = output.schema
+        if (output.view) supplied.view = output.view as ResolvedArtifact['view']
+        continue
+      }
       artifacts.set(id, {
         id,
         paths: output.paths as string[],
