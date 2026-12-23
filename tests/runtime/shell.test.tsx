@@ -2281,6 +2281,211 @@ test('Assistant requires a second confirmation for a destructive proposal', asyn
   }
 })
 
+test('Assistant discards a held preview across reconnect and lets observers reopen it', async () => {
+  await using project = await openProposalProject()
+  const { client } = project
+  await client.assistant.saveDraft('Inspect the proposed change')
+  const late = Promise.withResolvers<{ path: string; patch: string }>()
+  const preview = mock(
+    (...args: Parameters<ProjectClient['assistant']['getConfirmationDiff']>) =>
+      client.assistant.getConfirmationDiff(...args),
+  )
+  preview.mockImplementationOnce(() => late.promise)
+  const confirm = spyOn(client.assistant, 'confirm')
+  let access = client.info.access
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      subscribe(listener) {
+        emit = listener
+        return client.subscribe(listener)
+      },
+      async getSnapshot(options) {
+        return { ...(await client.getSnapshot(options)), access }
+      },
+      assistant: { ...client.assistant, getConfirmationDiff: preview },
+    }),
+    135,
+    36,
+  )
+  try {
+    await s.waitFor('Inspect the proposed change')
+    await s.key('RETURN')
+    await s.click('View diff')
+    await s.waitFor('Loading diff')
+    const [id, options] = preview.mock.calls[0] ?? []
+    expect(id).toBeDefined()
+    expect(options?.signal?.aborted).toBe(false)
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'reconnecting' }),
+    )
+    await s.waitFor('Reconnecting to project')
+    await s.waitFor('Loading diff', false)
+    expect(options?.signal?.aborted).toBe(true)
+    access = 'read_only'
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'connected' }),
+    )
+    await s.waitFor('Read-only project')
+    await s.click('Dismiss')
+    await s.waitFor('Read-only project', false)
+    await s.waitFor('View diff')
+    await s.waitFor('Apply', false)
+    await act(async () =>
+      late.resolve({ path: 'expired-preview', patch: '+old generation' }),
+    )
+    expect(s.screen()).not.toContain('expired-preview')
+    expect(preview).toHaveBeenCalledTimes(1)
+    await s.click('View diff')
+    await s.waitFor(() => preview.mock.calls.length === 2)
+    expect(preview.mock.calls[1]?.[0]).toBe(id)
+    await s.waitFor('steps/uart/STEP.md')
+    await s.waitFor('+gate: auto')
+    expect(confirm).not.toHaveBeenCalled()
+  } finally {
+    late.resolve({ path: '', patch: '' })
+    await s.close()
+  }
+})
+
+test('Assistant requires a fresh destructive click after reconnect or proposal replacement', async () => {
+  await using project = await openProposalProject()
+  const { client } = project
+  await client.assistant.saveDraft('Inspect the destructive proposal')
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  let replacement = false
+  const confirm = mock(
+    async (_id: string, _decision: 'confirm' | 'cancel') => {},
+  )
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      subscribe(listener) {
+        emit = listener
+        return client.subscribe(listener)
+      },
+      assistant: {
+        ...client.assistant,
+        confirm,
+        async listMessages(id, page, options) {
+          const result = await client.assistant.listMessages(id, page, options)
+          return {
+            ...result,
+            items: result.items.map((message) => {
+              if (message.state.status !== 'confirmation') return message
+              return {
+                ...message,
+                state: {
+                  ...message.state,
+                  confirmationId: replacement
+                    ? 'replacement-confirmation'
+                    : message.state.confirmationId,
+                  destructive: true,
+                  hasDiff: false,
+                  title: replacement ? 'Replace second?' : 'Replace first?',
+                  confirmLabel: replacement
+                    ? 'Execute second'
+                    : 'Execute first',
+                },
+              }
+            }),
+          }
+        },
+      },
+    }),
+    135,
+    36,
+  )
+  try {
+    await s.waitFor('Inspect the destructive proposal')
+    await s.key('RETURN')
+    await s.click('Execute first')
+    await s.waitFor('Confirm action')
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'reconnecting' }),
+    )
+    await s.waitFor('Confirm action', false)
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'connected' }),
+    )
+    await s.waitFor('Reconnecting to project', false)
+    await s.waitFor('Refreshing project', false)
+    await s.click('Execute first')
+    await s.waitFor('Confirm action')
+    expect(confirm).not.toHaveBeenCalled()
+    // Model a history refresh that skips the running state between proposals
+    // on the same reply. Keep the underlying service operation unchanged.
+    replacement = true
+    const { revision } = await client.getSnapshot()
+    await act(async () =>
+      emit({ type: 'project.changed', revision, areas: ['assistant'] }),
+    )
+    await s.waitFor('Replace second?')
+    await s.waitFor('Confirm action', false)
+    expect(confirm).not.toHaveBeenCalled()
+    await s.click('Execute second')
+    await s.waitFor('Confirm action')
+    await s.key('TAB')
+    await s.key('RETURN')
+    expect(confirm.mock.calls).toEqual([
+      ['replacement-confirmation', 'confirm'],
+    ])
+    // The fixture deliberately keeps B in the available history after ACK.
+    await s.click('Execute second')
+    await s.click('Cancel')
+    expect(s.screen()).not.toContain('Confirm action')
+    expect(confirm).toHaveBeenCalledTimes(1)
+  } finally {
+    await s.close()
+  }
+})
+
+for (const outcome of ['accept', 'reject'] as const) {
+  test(`A late Assistant decision ${outcome} does not update a different workbench`, async () => {
+    await using project = await openProposalProject()
+    const { client } = project
+    await client.assistant.saveDraft('Inspect before navigation')
+    const held = Promise.withResolvers<void>()
+    const confirm = mock(() => held.promise)
+    const s = await renderShell(
+      projectManifest({
+        ...client,
+        assistant: { ...client.assistant, confirm },
+      }),
+      135,
+      36,
+    )
+    try {
+      await s.waitFor('Inspect before navigation')
+      await s.key('RETURN')
+      await s.click('Apply')
+      expect(confirm).toHaveBeenCalledTimes(1)
+      await s.click('View')
+      await s.click('Task Manager')
+      await s.key('F7')
+      await s.waitFor('SidePanel › Assistant › Prompt')
+      await s.click('History', 1, 2)
+      const focus = s.ui.renderer.currentFocusedRenderable
+      expect(s.ui.renderer.currentFocusedEditor?.id).not.toBe(
+        'assistant-prompt',
+      )
+      await act(async () => {
+        if (outcome === 'accept') held.resolve()
+        else held.reject(Error('Obsolete decision error'))
+      })
+      await s.frame()
+      expect(s.store.getState().pathname).toBe('/task-manager')
+      expect(s.ui.renderer.currentFocusedRenderable).toBe(focus)
+      expect(s.screen()).not.toContain('Obsolete decision error')
+      expect(confirm).toHaveBeenCalledTimes(1)
+    } finally {
+      held.resolve()
+      await s.close()
+    }
+  })
+}
+
 test('Assistant toolbar restores drafts, model and background replies by conversation', async () => {
   const stream = modelStream()
   await using project = await openSettingsProject(true, stream.send)

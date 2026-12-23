@@ -23,11 +23,13 @@ import { assistantFocus } from '../lib/focus-info'
 export function ConfirmationDialog({
   confirmation,
   mode,
+  current,
   close,
   confirm,
 }: {
   confirmation: Extract<AssistantState, { status: 'confirmation' }>
   mode: 'diff' | 'destructive'
+  current: () => boolean
   close: () => void
   confirm: () => void
 }) {
@@ -39,7 +41,7 @@ export function ConfirmationDialog({
   const [error, setError] = useState('')
   useOverlayFocus(viewing ? assistantFocus.diff : assistantFocus.confirmation)
   useEffect(() => {
-    if (!viewing) return
+    if (!viewing || !current()) return
     const controller = new AbortController()
     client.assistant
       .getConfirmationDiff(confirmation.confirmationId, {
@@ -47,17 +49,17 @@ export function ConfirmationDialog({
       })
       .then(
         (data) => {
-          if (!controller.signal.aborted) setDiff(data)
+          if (!controller.signal.aborted && current()) setDiff(data)
         },
         (cause) => {
-          if (!controller.signal.aborted)
+          if (!controller.signal.aborted && current())
             setError(
               cause instanceof Error ? cause.message : 'Unable to load diff.',
             )
         },
       )
     return () => controller.abort()
-  }, [client, viewing, confirmation.confirmationId])
+  }, [client, viewing, confirmation.confirmationId, current])
   const patch = useMemo(() => {
     if (!diff?.patch) return
     const lines = diff.patch.replace(/\n$/, '').split('\n')
@@ -138,6 +140,7 @@ export function ConfirmationDialog({
             <Button
               variant="destructive"
               onPress={() => {
+                if (!current()) return
                 close()
                 confirm()
               }}

@@ -4,6 +4,7 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useState,
 } from 'react'
 import type { ProjectClient } from '../../../../api/client'
 import type { ProjectSnapshot } from '../../../../api/sync'
@@ -16,10 +17,16 @@ type PublishSnapshot = (
 ) => void
 const Scope = createContext<{
   reserve: Reserve
+  reservePreview: Reserve
+  connected: boolean
+  connectionRevision: number
   displayedSnapshot: DisplayedSnapshot
   publishSnapshot: PublishSnapshot
 }>({
   reserve: () => undefined,
+  reservePreview: () => undefined,
+  connected: false,
+  connectionRevision: 0,
   displayedSnapshot: () => undefined,
   publishSnapshot: () => {},
 })
@@ -30,6 +37,7 @@ export function AssistantSubmissionScope({
   children,
 }: PropsWithChildren<{ client: ProjectClient; connected: boolean }>) {
   const sessionId = client.project.session.id
+  const [connectionRevision, setConnectionRevision] = useState(0)
   const authority = useMemo(
     () => ({
       client,
@@ -49,6 +57,7 @@ export function AssistantSubmissionScope({
         authority.generation++
         authority.live =
           !ended && authority.connected && event.state === 'connected'
+        setConnectionRevision((revision) => revision + 1)
       } else if (
         event.type === 'session.ended' &&
         event.sessionId === authority.sessionId
@@ -56,6 +65,7 @@ export function AssistantSubmissionScope({
         authority.generation++
         ended = true
         authority.live = false
+        setConnectionRevision((revision) => revision + 1)
       }
     })
     return () => {
@@ -65,19 +75,29 @@ export function AssistantSubmissionScope({
     }
   }, [authority, client])
   const scope = useMemo(() => {
+    const generation = authority.generation
     const matches = (owner: ProjectClient) =>
       owner === authority.client &&
       owner.project.session.id === authority.sessionId
+    const reserveConnection = (owner: ProjectClient, manager: boolean) => {
+      const access = owner.info.access
+      const current = () =>
+        matches(owner) &&
+        authority.live &&
+        generation === authority.generation &&
+        (!manager || access === 'manager') &&
+        owner.info.access === access &&
+        owner.connectionState === 'connected'
+      return current() ? current : undefined
+    }
     return {
+      connected: authority.connected,
+      connectionRevision,
       reserve(owner: ProjectClient) {
-        const generation = authority.generation
-        const current = () =>
-          matches(owner) &&
-          authority.live &&
-          generation === authority.generation &&
-          owner.info.access === 'manager' &&
-          owner.connectionState === 'connected'
-        return current() ? current : undefined
+        return reserveConnection(owner, true)
+      },
+      reservePreview(owner: ProjectClient) {
+        return reserveConnection(owner, false)
       },
       displayedSnapshot(owner: ProjectClient) {
         return matches(owner) ? authority.displayed : undefined
@@ -88,7 +108,7 @@ export function AssistantSubmissionScope({
             snapshot?.session.id === authority.sessionId ? snapshot : undefined
       },
     }
-  }, [authority])
+  }, [authority, connectionRevision])
   return <Scope value={scope}>{children}</Scope>
 }
 
