@@ -30,11 +30,17 @@ import { AboutDialog } from './about-dialog'
 import { CommandPalette } from './command-palette'
 import { MenuCommand } from './menu-command'
 
-export function MenuBar({ openFlow }: { openFlow: () => void }) {
+export function MenuBar({
+  openFlow,
+  openCost,
+}: {
+  openFlow: () => void
+  openCost: () => void
+}) {
   const switcher = useProjectSwitch()
   const [projectAction, setProjectAction] = useState<ProjectAction>()
   const { menu, setMenu, dialog, close, about, palette, showAssistant, quit } =
-    useShellShortcuts(openFlow)
+    useShellShortcuts(openFlow, openCost)
   const commands = useExecutionCommands()
   const { launch: checkTools } = useCheckToolsLaunch()
   const session = useEndSession()

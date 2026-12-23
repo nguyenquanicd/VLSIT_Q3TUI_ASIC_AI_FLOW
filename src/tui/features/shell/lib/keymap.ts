@@ -6,6 +6,7 @@ export const shellKeymap = {
   menu: { key: 'F10', label: 'Menu' },
   flow: { key: 'F6', label: 'Flow' },
   assistant: { key: 'F7', label: 'Assistant' },
+  cost: { key: 'F8', label: 'Cost' },
   switchMenu: { key: '←→', label: 'Menu' },
   command: { key: '↑↓', label: 'Command' },
   run: { key: 'Enter', label: 'Run' },

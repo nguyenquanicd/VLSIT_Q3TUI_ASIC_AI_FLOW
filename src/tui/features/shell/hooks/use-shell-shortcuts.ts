@@ -5,7 +5,7 @@ import { useFocusScope } from '@tui/lib/ui/focus/focus-scope'
 import { shellKeymap } from '../lib/keymap'
 import { type ShellDialog, useAssistantVisibility } from '../lib/navigation'
 
-export function useShellShortcuts(openFlow: () => void) {
+export function useShellShortcuts(openFlow: () => void, openCost: () => void) {
   const renderer = useRenderer()
   const scope = useFocusScope()
   const [menu, setMenu] = useState('')
@@ -39,6 +39,13 @@ export function useShellShortcuts(openFlow: () => void) {
         },
       },
       { shortcut: shellKeymap.assistant, run: showAssistant },
+      {
+        shortcut: shellKeymap.cost,
+        run: () => {
+          setMenu('')
+          openCost()
+        },
+      },
       { shortcut: shellKeymap.menu, run: focusMenu },
     ],
     () => !dialog,
