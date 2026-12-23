@@ -249,6 +249,212 @@ tasks:
 )
 
 linux(
+  'A cross-stage reader of only supplied RTL waits for its partial validator',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const supplied = 'module supplied;\nendmodule\n'
+    const owner = 'chip.chip'
+    const reader = 'verify.verify'
+    const control = 'control.control'
+    for (const missingEvidence of [false, true]) {
+      const t = await setup(
+        "/bin/sh -c 'echo overwritten > chip.sv; exit 17'",
+        `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'echo report > report.md'"
+    cwd: .
+  read:
+    cmd: "/bin/sh -c 'grep -Fx \\"module supplied;\\" chip.sv && echo verified > verified.txt'"
+    cwd: .
+  control:
+    cmd: "/bin/sh -c 'cat reference.txt > control.txt'"
+    cwd: .
+`,
+        `${header}gate: auto
+outputs:
+  rtl: {paths: [chip.sv]}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+  - report: {type: tool, tool: report, write: [report]}
+run: [{generate: {as: generate_rtl}}, report]
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: exists, artifact: report}
+${
+  missingEvidence
+    ? '  - {kind: tool, call: generate_rtl, select: $.exit_code, operator: eq, value: 0}\n'
+    : ''
+}---
+`,
+        `${header}gate: manual
+inputs: [rtl]
+outputs:
+  verified: {paths: [verified.txt]}
+tasks:
+  - read: {type: tool, tool: read, read: [rtl], write: [verified]}
+---
+`,
+      )
+      const { c, git, root, state } = t
+      try {
+        writeFileSync(join(root, 'chip.sv'), supplied)
+        writeFileSync(join(root, 'reference.txt'), 'reference\n')
+        git('add', 'chip.sv', 'reference.txt')
+        git('commit', '-qm', 'Supplied inputs')
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'control' },
+          content: `${header}gate: manual
+inputs: [reference]
+outputs:
+  control: {paths: [control.txt]}
+tasks:
+  - control: {type: tool, tool: control, read: [reference], write: [control]}
+---
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'control' },
+          content: `${header}steps: [control]\n---\n`,
+        })
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            '\n  - control\nsources:\n  rtl: {paths: [chip.sv]}\n  reference: {paths: [reference.txt]}\n---\n',
+          ),
+        })
+        const resolved = await c.workflow.resolveFlow(flow)
+        expect(resolved.dependencies).toEqual([
+          { from: owner, to: reader, reason: 'artifact', artifactId: 'rtl' },
+        ])
+        for (const tool of await c.tools.check())
+          if (tool.status === 'untrusted')
+            await c.workspace.trustExternalSource(tool.source, tool.revision)
+        const scoped = await c.execution.preview({
+          flow,
+          scope: { type: 'from', from: reader },
+        })
+        expect(scoped.steps).toHaveLength(2)
+        expect(scoped.steps).toMatchObject([
+          {
+            stepId: owner,
+            action: 'run',
+            gate: 'manual',
+            approval: false,
+            reason: 'Required prerequisite outside the requested range.',
+          },
+          { stepId: reader, action: 'run', gate: 'manual' },
+        ])
+        const range = { type: 'from-to', from: owner, to: reader } as const
+        expect(
+          (await c.execution.preview({ flow, scope: range })).steps.map(
+            ({ stepId }) => stepId,
+          ),
+        ).toEqual([owner, reader])
+        const preview = missingEvidence
+          ? await c.execution.preview({ flow, mode: 'manual' })
+          : scoped
+        const { executionId } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        const current = () => state.executions.get(executionId)
+        const runFor = (id: string) =>
+          current().runs.find((run) => run.stepId === id)
+        function checkHeld() {
+          expect(current().state.steps[reader]?.currentRunId).toBeNull()
+          expect(runFor(reader)).toBeUndefined()
+          expect(state.tools.calls().some(({ tool }) => tool === 'read')).toBe(
+            false,
+          )
+        }
+        const ownerStatus = missingEvidence ? 'failed' : 'waiting'
+        await until(() => runFor(owner)?.status === ownerStatus)
+        const ownerRun = runFor(owner)
+        if (!ownerRun) throw Error('Missing validation run.')
+        const result = await c.review.getResult({ stepRunId: ownerRun.id })
+        checkHeld()
+        if (missingEvidence) {
+          expect(await c.review.getChecks(result.ref)).toContainEqual(
+            expect.objectContaining({
+              check: expect.objectContaining({ kind: 'tool' }),
+              status: 'failed',
+              reason: 'Missing evidence.',
+            }),
+          )
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+          })
+          await until(() => runFor(control)?.status === 'waiting')
+          const independent = runFor(control)
+          if (!independent) throw Error('Missing independent control run.')
+          const proof = await c.review.getResult({ stepRunId: independent.id })
+          await c.review.approve(proof.ref)
+          await until(() => current().state.execution.status === 'failed')
+          checkHeld()
+          expect(readFileSync(join(root, 'control.txt'), 'utf8')).toBe(
+            'reference\n',
+          )
+          expect(existsSync(join(root, 'report.md'))).toBe(false)
+          expect(
+            state.tools
+              .calls()
+              .map(({ tool }) => tool)
+              .sort(),
+          ).toEqual(['control', 'report'])
+        } else {
+          expect(result.approval).toBeNull()
+          expect(current().capacity).toBeGreaterThan(1)
+          expect(current().state.execution.status).toBe('waiting')
+          expect((await c.review.approve(result.ref)).actor).toBe('user')
+          const accepted = git('rev-parse', 'HEAD').toString().trim()
+          expect(
+            git(
+              'diff-tree',
+              '--no-commit-id',
+              '--name-only',
+              '-r',
+              accepted,
+            ).toString(),
+          ).toBe('report.md\n')
+          await until(() => runFor(reader)?.status === 'waiting')
+          const consumed = runFor(reader)
+          if (!consumed) throw Error('Missing approved-source reader run.')
+          expect(consumed.revision).toBe(accepted)
+          expect(readFileSync(join(consumed.worktree, 'chip.sv'), 'utf8')).toBe(
+            supplied,
+          )
+          const call = state.tools.calls().find(({ tool }) => tool === 'read')
+          if (!call) throw Error('Missing approved-source reader call.')
+          expect((await c.tools.readLog(call.id)).text).toBe(
+            'module supplied;\n',
+          )
+          const proof = await c.review.getResult({ stepRunId: consumed.id })
+          await c.review.approve(proof.ref)
+          await until(() => current().state.execution.status === 'completed')
+          expect(
+            (await c.execution.preview({ flow, scope: range })).steps.map(
+              ({ stepId, action }) => [stepId, action],
+            ),
+          ).toEqual([
+            [owner, 'reuse'],
+            [reader, 'reuse'],
+          ])
+        }
+        expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(supplied)
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  60000,
+)
+
+linux(
   'Check tools follows inherited commands without launching a task',
   async () => {
     const t = await setup('/missing/q3-lint')

@@ -872,8 +872,20 @@ export function previewFlow(
       })
     }
     const dependencies: StepDependency[] = []
+    const validators = new Map<string, StepInstanceId>()
     for (const step of steps) {
       checkPartialSubstitution(step, artifacts, stepFiles.get(step.id))
+      // A partial run validates these supplied bytes without owning their writes.
+      if (
+        step.taskFlow.runner === 'builtin' &&
+        step.outputs.some((id) => artifacts.get(id)?.source.kind === 'output')
+      )
+        for (const id of step.outputs)
+          if (
+            artifacts.get(id)?.source.kind === 'supplied' &&
+            !step.modifies.includes(id)
+          )
+            validators.set(id, step.id)
       for (const id of step.modifies) {
         const artifact = artifacts.get(id)
         if (!artifact)
@@ -903,20 +915,24 @@ export function previewFlow(
     }
     dependencies.push(...order, ...after)
     for (const artifact of artifacts.values()) {
-      if (artifact.source.kind !== 'output') continue
+      const validator = validators.get(artifact.id)
+      const from =
+        artifact.source.kind === 'output' ? artifact.source.stepId : validator
+      if (!from) continue
       for (const to of new Set([
         ...artifact.modifiers,
         ...artifact.consumers,
       ])) {
+        if (to === validator) continue
         dependencies.push({
-          from: artifact.source.stepId,
+          from,
           to,
           reason: 'artifact',
           artifactId: artifact.id,
         })
       }
     }
-    orderModifiers(artifacts.values(), dependencies)
+    orderModifiers(artifacts.values(), dependencies, validators)
     // Traverse incoming and outgoing constraints in declaration order.
     const positions = new Map(steps.map((step, i) => [step.id, i]))
     dependencies.sort(
@@ -944,6 +960,7 @@ export function previewFlow(
 function orderModifiers(
   artifacts: Iterable<ResolvedArtifact>,
   edges: StepDependency[],
+  validators: ReadonlyMap<string, StepInstanceId>,
 ) {
   const outgoing = Map.groupBy(edges, (edge) => edge.from)
   function precedes(from: StepInstanceId, to: StepInstanceId) {
@@ -966,7 +983,8 @@ function orderModifiers(
     const last = modifiers.at(-1)
     if (!last) continue
     for (const to of consumers) {
-      if (!modifiers.includes(to))
+      // A partial output's validator reads the selection before modification.
+      if (to !== validators.get(id) && !modifiers.includes(to))
         edges.push({ from: last, to, reason: 'artifact', artifactId: id })
     }
   }

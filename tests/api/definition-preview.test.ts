@@ -547,6 +547,152 @@ tasks:
   expect(fullySupplied.resolved).not.toBeNull()
 })
 
+test('only an active partial output adds a supplied-source validation dependency', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  const preview = (stages: string, active: boolean) =>
+    workflow.previewFlow({
+      flow,
+      drafts: [
+        {
+          key: flow,
+          content: definition(
+            `stages: ${stages}
+sources:
+  rtl_files: {paths: [supplied.sv]}
+  reference: {paths: [reference.txt]}`,
+          ),
+        },
+        { key: stage, content: definition('steps: [generate]') },
+        {
+          key: step,
+          content: definition(
+            `params:
+  enabled: {type: boolean, default: ${active}}
+outputs:
+  rtl_files: {paths: [generated.sv], when: 'enabled == true'}
+  report: {paths: [report.md]}`,
+          ),
+        },
+        {
+          key: { ...stage, id: 'verify' },
+          content: definition('steps: [inspect]'),
+        },
+        {
+          key: { ...step, id: 'inspect' },
+          content: definition(
+            'inputs: [{rtl_files: {invalidate_on_change: false}}, reference]',
+          ),
+        },
+      ],
+    })
+  const active = await preview('[verify, rtl]', true)
+  expect(active.diagnostics).toEqual([])
+  expect(active.resolved?.dependencies).toEqual([
+    {
+      from: 'rtl.generate',
+      to: 'verify.inspect',
+      reason: 'artifact',
+      artifactId: 'rtl_files',
+    },
+  ])
+  const supplied = active.resolved?.artifacts.find(
+    ({ id }) => id === 'rtl_files',
+  )
+  expect(supplied).toEqual({
+    id: 'rtl_files',
+    paths: ['supplied.sv'],
+    excludes: [],
+    source: { kind: 'supplied', writable: false },
+    modifiers: [],
+    consumers: ['verify.inspect'],
+  })
+  expect(active.resolved?.stages[0]?.steps[0]?.inputs[0]).toMatchObject({
+    id: 'rtl_files',
+    invalidateOnChange: false,
+  })
+  const inactive = await preview('[verify, rtl]', false)
+  expect(inactive.diagnostics).toEqual([])
+  expect(inactive.resolved?.dependencies).toEqual([])
+  const reverse = await preview(
+    '[verify, {rtl: {overrides: {generate: {run_after: [verify.inspect]}}}}]',
+    true,
+  )
+  expect(reverse.resolved).toBeNull()
+  expect(reverse.diagnostics[0]?.message).toContain('Dependency cycle')
+})
+
+test('partial supplied validation precedes ordered modifiers without a back-edge to the validator', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  const preview = (writable: boolean, ordered: boolean) => {
+    const format = ordered
+      ? '{format: {overrides: {format: {run_after: [patch.patch]}}}}'
+      : 'format'
+    return workflow.previewFlow({
+      flow,
+      drafts: [
+        {
+          key: flow,
+          content: definition(
+            `stages: [rtl, patch, ${format}, inspect]
+sources:
+  rtl_files: {paths: [supplied.sv], writable: ${writable}}`,
+          ),
+        },
+        { key: stage, content: definition('steps: [generate]') },
+        {
+          key: step,
+          content: definition(
+            'inputs: [rtl_files]\noutputs:\n  rtl_files: {paths: [generated.sv]}\n  report: {paths: [report.md]}',
+          ),
+        },
+        ...['patch', 'format', 'inspect'].flatMap((id) => [
+          { key: { ...stage, id }, content: definition(`steps: [${id}]`) },
+          {
+            key: { ...step, id },
+            content: definition(
+              id === 'inspect'
+                ? 'inputs: [rtl_files]'
+                : 'modifies: [rtl_files]',
+            ),
+          },
+        ]),
+      ],
+    })
+  }
+  const ordered = await preview(true, true)
+  expect(ordered.diagnostics).toEqual([])
+  expect(ordered.resolved?.dependencies).toHaveLength(5)
+  expect(ordered.resolved?.dependencies).toContainEqual({
+    from: 'patch.patch',
+    to: 'format.format',
+    reason: 'run_after',
+  })
+  expect(
+    ordered.resolved?.dependencies
+      .filter(
+        (edge) => edge.reason === 'artifact' && edge.artifactId === 'rtl_files',
+      )
+      .map(({ from, to }) => `${from} -> ${to}`)
+      .sort(),
+  ).toEqual([
+    'format.format -> inspect.inspect',
+    'rtl.generate -> format.format',
+    'rtl.generate -> inspect.inspect',
+    'rtl.generate -> patch.patch',
+  ])
+  expect(
+    ordered.resolved?.artifacts.find(({ id }) => id === 'rtl_files')?.modifiers,
+  ).toEqual(['patch.patch', 'format.format'])
+  const unordered = await preview(true, false)
+  expect(unordered.resolved).toBeNull()
+  expect(unordered.diagnostics[0]?.message).toContain('Unordered modifiers')
+  const readOnly = await preview(false, true)
+  expect(readOnly.resolved).toBeNull()
+  expect(readOnly.diagnostics[0]?.message).toContain('Cannot modify read-only')
+})
+
 test('ordered modifiers of one artifact share its claim and supplied readers are not writers', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client
