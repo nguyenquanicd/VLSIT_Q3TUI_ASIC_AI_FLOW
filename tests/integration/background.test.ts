@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ClientEvent } from '../../src/api/sync'
@@ -58,7 +58,9 @@ async function fixture(send: ModelSend = async () => reply) {
     idle: () => idle,
     async restart() {
       await server.stop(true)
+      const revision = state.eventRevision
       server = start()
+      return revision
     },
     async close() {
       await Promise.allSettled(clients.map((c) => c.close()))
@@ -80,50 +82,132 @@ test('problem events match snapshots across reconnect and clear only resolved ID
     observer.subscribe((e) => events.push(e))
     const initial = await observer.getSnapshot()
     const config = join(t.root, '.q3studio', 'config.yaml')
-    await writeFile(config, 'execution: {max_step_loops: 0}')
+    const settingsAreas = [
+      'settings',
+      'connections',
+      'assistant',
+      'usage',
+      'tools',
+    ]
+    let revision = initial.revision
+    const changes = (from: number) =>
+      events.slice(from).filter((event) => event.type !== 'connection.changed')
+    const diagnostic = (phase: string, from: number) =>
+      `${phase}; expected base ${revision}, durable ${t.state.eventRevision}, events ${JSON.stringify(events.slice(from))}`
+    async function waitPhase(
+      phase: string,
+      from: number,
+      ready: () => boolean,
+    ) {
+      try {
+        await until(ready)
+      } catch (cause) {
+        throw Error(diagnostic(phase, from), { cause })
+      }
+    }
+    async function settled(phase: string, from: number, count: number) {
+      await waitPhase(phase, from, () => changes(from).length >= count)
+      const snapshot = await observer.getSnapshot()
+      const detail = diagnostic(phase, from)
+      expect(
+        changes(from).map((event) => event.revision),
+        detail,
+      ).toEqual(
+        Array.from({ length: count }, (_, index) => revision + index + 1),
+      )
+      expect(snapshot.revision, detail).toBe(revision + count)
+      expect(t.state.eventRevision, detail).toBe(snapshot.revision)
+      revision = snapshot.revision
+      return snapshot
+    }
+    async function replaceConfig(content: string) {
+      const temp = `${config}.pending`
+      await writeFile(temp, content)
+      await rename(temp, config)
+    }
+    const invalid = events.length
+    await replaceConfig('execution: {max_step_loops: 0}')
+    const current = await settled('invalid external config', invalid, 2)
+    const opened = changes(invalid)
+    expect(opened.filter((e) => e.type === 'project.changed')).toEqual([
+      expect.objectContaining({ areas: settingsAreas }),
+    ])
+    const updated = opened.find((e) => e.type === 'problems.updated')
+    if (!updated) throw Error(diagnostic('missing settings problem', invalid))
+    const { id } = updated.problem
+    expect(updated.problem).not.toHaveProperty('actions')
+    expect(current.problems).toEqual(updated.counts)
+    expect(current.problems).toEqual({
+      errors: initial.problems.errors + 1,
+      warnings: initial.problems.warnings,
+    })
     const key = {
       source: { kind: 'project' },
       id: 'chip',
       kind: 'step',
     } as const
     const content = await manager.workflow.getDefinitionTemplate('step')
+    const created = events.length
     await manager.workflow.createDefinition({ key, content })
-    await until(() => events.some((e) => e.type === 'problems.updated'))
-    const updated = events.find((e) => e.type === 'problems.updated')
-    if (!updated) throw Error('Missing problem')
-    const { id } = updated.problem
-    expect(updated.problem).not.toHaveProperty('actions')
-    const current = await observer.getSnapshot()
-    expect(current.problems).toEqual(updated.counts)
-    expect(current.problems.errors).toBeGreaterThan(initial.problems.errors)
-    expect(current.revision).toBeGreaterThanOrEqual(updated.revision)
+    const afterCreate = await settled('create step', created, 1)
+    expect(changes(created)).toEqual([
+      { type: 'project.changed', areas: ['workflow'], revision },
+    ])
+    expect(afterCreate.problems).toEqual(current.problems)
     expect((await observer.problems.list()).items).toContainEqual(
       updated.problem,
     )
     expect((await manager.problems.get(id)).actions).toContain('open_settings')
-    expect((await observer.getSnapshot()).revision).toBe(current.revision)
-    await writeFile(config, '{}')
-    await manager.workflow.deleteDefinition(key)
-    await until(() =>
-      events.some((e) => e.type === 'problems.cleared' && e.id === id),
-    )
-    const cleared = await observer.getSnapshot()
+    expect((await observer.getSnapshot()).revision).toBe(revision)
+    const valid = events.length
+    await replaceConfig('{}')
+    const cleared = await settled('repaired external config', valid, 2)
+    const resolved = changes(valid)
+    expect(resolved.filter((e) => e.type === 'project.changed')).toEqual([
+      expect.objectContaining({ areas: settingsAreas }),
+    ])
+    expect(resolved.filter((e) => e.type !== 'project.changed')).toEqual([
+      expect.objectContaining({
+        type: 'problems.cleared',
+        id,
+        counts: initial.problems,
+      }),
+    ])
     expect(cleared.problems).toEqual(initial.problems)
+    const deleted = events.length
+    await manager.workflow.deleteDefinition(key)
+    const beforeRestart = await settled('delete step', deleted, 1)
+    expect(changes(deleted)).toEqual([
+      { type: 'project.changed', areas: ['workflow'], revision },
+    ])
+    expect(beforeRestart.problems).toEqual(cleared.problems)
     await expect(observer.problems.get(id)).rejects.toMatchObject({
       code: 'NOT_FOUND',
     })
+    const reconnect = events.length
     await manager.close()
-    await t.restart()
-    await until(() =>
-      events.some(
-        (e) => e.type === 'connection.changed' && e.state === 'connected',
-      ),
+    const stopped = await t.restart()
+    expect(stopped, diagnostic('old server stopped', reconnect)).toBe(revision)
+    await waitPhase('reconnect', reconnect, () =>
+      events
+        .slice(reconnect)
+        .some(
+          (e) => e.type === 'connection.changed' && e.state === 'connected',
+        ),
     )
     const restored = await observer.getSnapshot()
     expect(restored.session.id).toBe(initial.session.id)
     expect(restored.access).toBe('manager')
     expect(restored.problems).toEqual(cleared.problems)
-    expect(restored.revision).toBe(cleared.revision)
+    const again = await observer.getSnapshot()
+    const detail = diagnostic('restored and repeated snapshots', reconnect)
+    expect(restored.revision, detail).toBe(revision)
+    expect(again.revision, detail).toBe(revision)
+    expect(t.state.eventRevision, detail).toBe(revision)
+    expect(events.slice(reconnect), detail).toEqual([
+      { type: 'connection.changed', state: 'reconnecting' },
+      { type: 'connection.changed', state: 'connected' },
+    ])
   } finally {
     await t.close()
   }

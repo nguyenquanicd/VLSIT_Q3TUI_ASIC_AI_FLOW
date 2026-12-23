@@ -299,6 +299,7 @@ export function ExecuteDialog({
           </Button>
           {flow && !error && (
             <Button
+              id="execute-confirm"
               disabled={busy || !plan?.steps.length || blocked}
               onPress={() => {
                 if (plan && !blocked) void execute(plan)

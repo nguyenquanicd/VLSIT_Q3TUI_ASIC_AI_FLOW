@@ -871,6 +871,7 @@ export function StepInspect({
                 <box flexGrow={1} />
                 {review.current && !review.current.confirmedAt && (
                   <Button
+                    id="approve-item"
                     focusRing={false}
                     paddingX={compact ? 0 : 1}
                     disabled={

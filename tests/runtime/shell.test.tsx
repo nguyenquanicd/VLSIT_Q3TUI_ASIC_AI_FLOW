@@ -7739,10 +7739,20 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
   let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
   let forwardEvents = true
   const held = Promise.withResolvers<void>()
-  const previewed = Promise.withResolvers<void>()
   const heldRun = Promise.withResolvers<void>()
-  const runRead = Promise.withResolvers<void>()
+  let previewed = false
+  let runRead = false
   let holdRun = false
+  let finalStart = false
+  let phase = 'initial decision'
+  let previewSource: StepRun | undefined
+  const freshSourceRequests: string[] = []
+  let freshSource: StepRun | undefined
+  let acknowledged:
+    | Awaited<ReturnType<ProjectClient['review']['confirmRepair']>>
+    | undefined
+  let confirmationError: unknown
+  let refreshedRepairRunId: string | undefined
   const plans: Awaited<ReturnType<ProjectClient['review']['previewRepair']>>[] =
     []
   const decisions: Parameters<ProjectClient['tickets']['decideFeedback']>[0][] =
@@ -7762,6 +7772,12 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
       },
       tickets: {
         ...c.tickets,
+        async getTicket(id, options) {
+          const current = await c.tickets.getTicket(id, options)
+          if (options?.signal && acknowledged && id === acknowledged.ticketId)
+            refreshedRepairRunId = current.feedback?.repairRunId
+          return current
+        },
         decideFeedback(request) {
           decisions.push(request)
           return c.tickets.decideFeedback(request)
@@ -7770,14 +7786,19 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
       execution: {
         ...c.execution,
         async getStepRun(id, options) {
+          const fresh = finalStart && !options?.signal
+          if (fresh) freshSourceRequests.push(id)
           const run = await c.execution.getStepRun(id, options)
+          if (fresh) freshSource = run
+          else if (!options?.signal && id === plans[2]?.result.stepRunId)
+            previewSource = run
           if (
             holdRun &&
             !options?.signal &&
             id === plans[1]?.result.stepRunId
           ) {
             holdRun = false
-            runRead.resolve()
+            runRead = true
             await heldRun.promise
           }
           return run
@@ -7789,14 +7810,20 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
           const plan = await c.review.previewRepair(id)
           plans.push(plan)
           if (plans.length === 1) {
-            previewed.resolve()
+            previewed = true
             await held.promise
           }
           return plan
         },
-        confirmRepair(request) {
+        async confirmRepair(request) {
           confirmations.push(request)
-          return c.review.confirmRepair(request)
+          try {
+            acknowledged = await c.review.confirmRepair(request)
+            return acknowledged
+          } catch (error) {
+            confirmationError = error
+            throw error
+          }
         },
       },
     }),
@@ -7805,7 +7832,8 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
   const resolutionControl = () =>
     s.ui.renderer.root.findDescendantById('ticket-resolution')
   async function reconnect(dismissed: string) {
-    // The live tool still reports metrics while this fixture disconnects the UI.
+    // Use real snapshots for both synthetic reconnects. Do not resume a stream
+    // with dropped metrics revisions mid-gesture; the final ACK drives reload.
     forwardEvents = false
     await act(async () =>
       emit({ type: 'connection.changed', state: 'reconnecting' }),
@@ -7821,7 +7849,6 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     await s.waitFor('Refreshing project', false)
     await s.waitFor(() => !!resolutionControl())
     await s.waitFor('Preview repair')
-    forwardEvents = true
   }
   const readyToPreview = () => resolutionControl()?.focusable === true
   try {
@@ -7831,8 +7858,9 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     await s.click('Explain the decision')
     await s.key('x')
     await s.click('Save and preview')
-    await previewed.promise
+    await s.waitFor(() => previewed)
     await s.waitFor('Loading preview...')
+    phase = 'held preview reconnect'
     await reconnect('Loading preview...')
     await act(async () => held.resolve())
     await s.waitFor('Preview repair')
@@ -7852,6 +7880,7 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
       decision: decisions[0],
     })
 
+    phase = 'held Stop preflight'
     await s.click('Preview repair')
     await s.waitFor('Choose action')
     await s.click('Choose action')
@@ -7859,31 +7888,79 @@ test('Group Chat discards a held repair preview and requires a fresh affected ch
     expect(s.screen()).toContain('Starting repair will stop the listed runs.')
     holdRun = true
     await s.click('Start repair')
-    await runRead.promise
+    await s.waitFor(() => runRead)
     await reconnect('Starting repair will stop the listed runs.')
     await act(async () => heldRun.resolve())
     expect(confirmations).toEqual([])
     await s.waitFor('Preview repair')
     await s.waitFor(readyToPreview)
+    phase = 'fresh preview and affected choice'
     await s.click('Preview repair')
     await s.waitFor('Choose action')
+    expect(plans).toHaveLength(3)
+    expect(new Set(plans.map((plan) => plan.id)).size).toBe(3)
+    const freshPlan = plans[2]
+    if (!freshPlan || !previewSource)
+      throw Error('Missing third repair preview')
+    const sourceIdentity = (run: StepRun) => ({
+      id: run.id,
+      stepId: run.stepId,
+      executionId: run.executionId,
+      workId: run.workId,
+      worktree: run.worktree,
+      revision: run.revision,
+    })
+    const source = sourceIdentity(previewSource)
+    expect(source.id).toBe(freshPlan.result.stepRunId)
     await s.click('Start repair')
     expect(confirmations).toEqual([])
     await s.click('Choose action')
     await s.click('Keep running')
+    await s.waitFor(`Keep running ${cod.chevron_down}`)
+    expect(confirmations).toEqual([])
+    expect(freshSourceRequests).toEqual([])
+    expect(
+      (await client.tickets.getTicket(ticket.id)).feedback?.repairRunId,
+    ).toBeUndefined()
+
+    phase = 'fresh source preflight'
+    finalStart = true
     await s.click('Start repair')
-    await s.waitFor('Start repair', false)
-    expect(plans).toHaveLength(3)
-    expect(new Set(plans.map((plan) => plan.id)).size).toBe(3)
-    const freshPlan = plans[2]
-    if (!freshPlan) throw Error('Missing third repair preview')
+    await s.waitFor(() => !!freshSource)
+    if (!freshSource) throw Error('Missing fresh source run')
+    expect(freshSourceRequests).toEqual([source.id])
+    expect(sourceIdentity(freshSource)).toEqual(source)
+    phase = 'fresh confirmation dispatch'
+    await s.waitFor(() => confirmations.length > 0)
     expect(confirmations).toEqual([
       { previewId: freshPlan.id, affectedRuns: 'keep_running' },
     ])
+    phase = 'repair acknowledgement'
+    await s.waitFor(() => !!acknowledged || !!confirmationError)
+    if (confirmationError) throw confirmationError
+    const repair = acknowledged
+    if (!repair) throw Error('Missing repair acknowledgement')
+    expect(repair).toMatchObject({
+      ticketId: ticket.id,
+      original: freshPlan.result,
+    })
+    expect(repair.stepRunId).not.toBe(source.id)
+    phase = 'durable repair and refreshed thread'
+    await s.waitFor(() => refreshedRepairRunId === repair.stepRunId)
+    await s.waitFor('Start repair', false)
+    await s.waitFor('Preview repair', false)
+    await s.waitFor('Message or @mention')
     expect(decisions).toHaveLength(1)
     expect(
       (await client.tickets.getTicket(ticket.id)).feedback?.repairRunId,
-    ).toBeTruthy()
+    ).toBe(repair.stepRunId)
+    expect(plans).toHaveLength(3)
+    expect(confirmations).toHaveLength(1)
+  } catch (cause) {
+    throw Error(
+      `Repair fixture failed during ${phase}; source reads: ${JSON.stringify(freshSourceRequests)}; confirmations: ${JSON.stringify(confirmations)}\n${s.screen()}`,
+      { cause },
+    )
   } finally {
     held.resolve()
     heldRun.resolve()

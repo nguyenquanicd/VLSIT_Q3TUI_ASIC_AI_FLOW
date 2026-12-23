@@ -31,6 +31,35 @@ export function artifact(flow: ResolvedFlow, id: string) {
   return found
 }
 
+/** Supplied outputs are read-only evidence for an ordinary partial run. */
+export function partialSuppliedOutputs(
+  record: ExecutionRecord,
+  run: StepRun,
+  step: ResolvedStep,
+): string[] {
+  if (step.taskFlow.runner !== 'builtin' || record.repairs?.[run.id]) return []
+  const supplied = step.outputs.filter(
+    (id) => artifact(record.flow, id).source.kind === 'supplied',
+  )
+  return supplied.length < step.outputs.length
+    ? supplied.filter((id) => !step.modifies.includes(id))
+    : []
+}
+
+export function checkSuppliedOutputs(
+  directory: string,
+  flow: ResolvedFlow,
+  supplied: string[],
+  inputs: Record<string, string>,
+) {
+  for (const id of supplied)
+    if (
+      !Object.hasOwn(inputs, id) ||
+      fingerprint(directory, artifact(flow, id)) !== inputs[id]
+    )
+      throw new ApiError('CONFLICT', `Supplied output changed: ${id}`)
+}
+
 export function reader(root: string, evidence: Evidence[]) {
   return (path: string) => {
     for (const e of evidence) {
@@ -51,6 +80,7 @@ export function recordInputs(
   step: ResolvedStep,
 ) {
   const inputs: Record<string, string> = Object.create(null)
+  const supplied = partialSuppliedOutputs(record, run, step)
   for (const id of step.modifies) {
     inputs[id] = capture(root, run.worktree, artifact(record.flow, id)).revision
   }
@@ -65,10 +95,19 @@ export function recordInputs(
       throw new ApiError('BLOCKED', `Required input is missing: ${input.id}`)
     inputs[input.id] = data.revision
   }
+  for (const id of supplied) {
+    const data = capture(root, run.worktree, artifact(record.flow, id))
+    if (!data.files.length)
+      throw new ApiError('BLOCKED', `Supplied output is missing: ${id}`)
+    inputs[id] = data.revision
+  }
   const latest = state.executions.get(run.executionId)
   latest.inputs ??= {}
   const prior = latest.inputs[run.id]
   if (prior) {
+    for (const id of supplied)
+      if (inputs[id] !== prior[id])
+        throw new ApiError('CONFLICT', `Supplied output changed: ${id}`)
     for (const { id } of step.inputs) {
       if (!step.modifies.includes(id) && prior[id] !== inputs[id])
         throw new ApiError(
@@ -81,7 +120,9 @@ export function recordInputs(
   latest.outputPaths ??= {}
   latest.outputPaths[run.id] ??= [
     ...new Set([...step.outputs, ...step.modifies]),
-  ].flatMap((id) => matchingPaths(run.worktree, artifact(record.flow, id)))
+  ]
+    .filter((id) => !supplied.includes(id))
+    .flatMap((id) => matchingPaths(run.worktree, artifact(record.flow, id)))
   latest.inputs[run.id] = inputs
   state.executions.save(latest)
   return inputs
@@ -167,6 +208,8 @@ export function finishResult(
     : applicableTools(state, run, record.flow, step, inputs)
   const files = new Map<string, ArtifactFile[]>()
   const declarations: ResolvedArtifact[] = []
+  const supplied = partialSuppliedOutputs(record, run, step)
+  const protectedPaths = new Set<string>()
   try {
     for (const id of new Set([...step.outputs, ...step.modifies])) {
       const declaration = artifact(record.flow, id)
@@ -181,12 +224,23 @@ export function finishResult(
           throw new ApiError('CONFLICT', 'Missing prior output revision.')
         data = selectionEvidence(original, data, unselected)
       }
+      if (supplied.includes(id)) {
+        if (data.revision !== inputs[id])
+          throw new ApiError('CONFLICT', `Supplied output changed: ${id}`)
+        for (const file of data.files) protectedPaths.add(file.path)
+      } else {
+        for (const file of data.files) currentPaths.add(file.path)
+      }
       declarations.push(declaration)
       writes.set(id, data)
-      for (const file of data.files) currentPaths.add(file.path)
       files.set(id, data.files)
       outputs.push({ flow, artifactId: id, revision: data.revision })
     }
+    if ([...protectedPaths].some((path) => currentPaths.has(path)))
+      throw new ApiError(
+        'CONFLICT',
+        'Generated output overlaps supplied files.',
+      )
     const conflict = artifactConflict(
       record.flow.artifacts,
       new Set([...baseline, ...currentPaths]),
@@ -259,7 +313,9 @@ export function finishResult(
         ? error.message
         : 'Could not validate step outputs.'
   }
-  const deleted = baseline.filter((path) => !currentPaths.has(path))
+  const deleted = baseline.filter(
+    (path) => !currentPaths.has(path) && !protectedPaths.has(path),
+  )
   const revision = createHash('sha256')
     .update(
       JSON.stringify([

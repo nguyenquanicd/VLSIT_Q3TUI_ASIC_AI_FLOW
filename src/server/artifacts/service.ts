@@ -41,7 +41,15 @@ import {
   readPage,
 } from './evidence'
 import { applyEdit, edits } from './manual'
-import { artifact, finishResult, fresh, reader, recordInputs } from './results'
+import {
+  artifact,
+  checkSuppliedOutputs,
+  finishResult,
+  fresh,
+  partialSuppliedOutputs,
+  reader,
+  recordInputs,
+} from './results'
 import { buildView } from './views'
 
 function page<T>(items: T[], { cursor, limit = 100 }: PageRequest) {
@@ -448,10 +456,37 @@ export function resultService(
         'BLOCKED',
         'Complete the required checks and review before approving.',
       )
-    const files = new Map<string, string | null>(
-      data.evidence.flatMap((e) => Object.entries(e.hashes)),
+    const step = record.flow.stages
+      .flatMap((s) => s.steps)
+      .find((s) => s.id === run.stepId)
+    const supplied = step ? partialSuppliedOutputs(record, run, step) : []
+    checkSuppliedOutputs(run.worktree, record.flow, supplied, data.inputs)
+    const protectedSelectors = supplied.map((id) =>
+      matchesArtifact(artifact(record.flow, id)),
     )
-    for (const path of data.deleted ?? []) files.set(path, null)
+    const protectedPath = (path: string) =>
+      protectedSelectors.some((matches) => matches(path))
+    const files = new Map<string, string | null>()
+    for (const [index, evidence] of data.evidence.entries()) {
+      const output = data.result.outputs[index]
+      if (output && supplied.includes(output.artifactId)) continue
+      for (const [path, hash] of Object.entries(evidence.hashes)) {
+        if (protectedPath(path))
+          throw new ApiError(
+            'CONFLICT',
+            'Generated output overlaps supplied files.',
+          )
+        files.set(path, hash)
+      }
+    }
+    for (const path of data.deleted ?? []) {
+      if (protectedPath(path))
+        throw new ApiError(
+          'CONFLICT',
+          'Generated deletion overlaps supplied files.',
+        )
+      files.set(path, null)
+    }
     const parent = reviewedParent(current)
     requireDelegatedReview(current, party)
     // The reporter checked these exact files before the owner published them.
@@ -467,8 +502,10 @@ export function resultService(
       candidate?: string,
     ) => {
       const latest = active(ref)
+      checkSuppliedOutputs(directory, record.flow, supplied, data.inputs)
       const paths = new Set(files.keys())
       for (const output of data.result.outputs) {
+        if (supplied.includes(output.artifactId)) continue
         const declaration = artifact(record.flow, output.artifactId)
         for (const path of [
           ...matchingPaths(directory, declaration),
@@ -488,9 +525,6 @@ export function resultService(
             'CONFLICT',
             `Target file is outside the reviewed change set: ${path}`,
           )
-      const step = record.flow.stages
-        .flatMap((s) => s.steps)
-        .find((s) => s.id === run.stepId)
       for (const input of [
         ...(step?.inputs ?? []),
         ...(step?.modifies ?? []).map((id) => ({

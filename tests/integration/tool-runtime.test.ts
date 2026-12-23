@@ -76,6 +76,179 @@ run: [{generate: {as: synthesize}}]
 )
 
 linux(
+  'partial substitution skips generation, retries the remaining task and protects publication',
+  async () => {
+    for (const mode of [
+      'retry',
+      'missing check',
+      'target drift',
+      'worktree drift',
+    ] as const) {
+      const original = 'module supplied;\nendmodule\n'
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+      const generate =
+        mode === 'retry'
+          ? `/bin/sh -c 'if [ ! -f .attempt ]; then touch .attempt; echo started; exec /bin/sleep 60; fi; echo report > report.md'`
+          : `/bin/sh -c 'echo report > report.md'`
+      const t = await setup(
+        `/bin/sh -c 'echo overwritten > chip.sv; exit 17'`,
+        `    cwd: .
+  report:
+    cmd: ${JSON.stringify(generate)}
+    cwd: .
+  read:
+    cmd: "/bin/grep -Fx 'module supplied;' chip.sv"
+    cwd: .
+`,
+        `${header}gate: manual
+outputs:
+  rtl: {paths: ["chip*.sv"]}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+  - report: {type: tool, tool: report, write: [report]}
+run: [{generate: {as: generate_rtl}}, report]
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: exists, artifact: report}
+${
+  mode === 'missing check'
+    ? '  - {kind: tool, call: generate_rtl, select: $.exit_code, operator: eq, value: 0}\n'
+    : ''
+}---
+`,
+        `${header}gate: manual
+inputs: [rtl, report]
+tasks:
+  - read: {type: tool, tool: read, read: [rtl, report]}
+---
+`,
+      )
+      const { c, state } = t
+      try {
+        writeFileSync(join(t.root, 'chip.sv'), original)
+        t.git('add', 'chip.sv')
+        t.git('commit', '-qm', 'Supplied RTL')
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            '\nsources:\n  rtl: {paths: ["chip*.sv"]}\n---\n',
+          ),
+        })
+        for (const tool of await c.tools.check())
+          if (tool.status === 'untrusted')
+            await c.workspace.trustExternalSource(tool.source, tool.revision)
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        let interruptedId: string | undefined
+        if (mode === 'retry') {
+          await until(() => !!state.tools.live()[0]?.lastLogAt)
+          const [first] = state.tools.live()
+          if (!first) throw Error('Missing live report call.')
+          expect(first.tool).toBe('report')
+          expect((await c.tools.interrupt(first.id)).status).toBe('interrupted')
+          const retry = await c.tools.retry(first.id)
+          expect(retry).toMatchObject({
+            taskInvocationId: first.taskInvocationId,
+            worktree: first.worktree,
+            retryOf: first.id,
+          })
+          interruptedId = first.id
+        }
+        const status = mode === 'missing check' ? 'failed' : 'waiting'
+        await until(() => current().state.steps['chip.chip']?.status === status)
+        const producer = current().runs.find(
+          (run) => run.stepId === 'chip.chip',
+        )
+        if (!producer) throw Error('Missing producer run.')
+        expect(current().state.steps['verify.verify']?.currentRunId).toBeNull()
+        const calls = state.tools.calls()
+        expect(calls.map((call) => call.tool)).toEqual(
+          mode === 'retry' ? ['report', 'report'] : ['report'],
+        )
+        expect(state.tools.invocations(producer.id)).toMatchObject([
+          { declarationId: 'report', status: 'completed' },
+        ])
+        if (interruptedId)
+          expect(state.tools.call(interruptedId).status).toBe('interrupted')
+        expect(readFileSync(join(producer.worktree, 'chip.sv'), 'utf8')).toBe(
+          original,
+        )
+        expect(readFileSync(join(producer.worktree, 'report.md'), 'utf8')).toBe(
+          'report\n',
+        )
+        const result = await c.review.getResult({ stepRunId: producer.id })
+        expect(result.outputs.map(({ artifactId }) => artifactId)).toEqual([
+          'rtl',
+          'report',
+        ])
+        if (mode === 'missing check') {
+          expect(await c.review.getChecks(result.ref)).toContainEqual(
+            expect.objectContaining({
+              check: expect.objectContaining({ kind: 'tool' }),
+              status: 'failed',
+              reason: 'Missing evidence.',
+            }),
+          )
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+          })
+        } else if (mode === 'target drift') {
+          writeFileSync(
+            join(t.root, 'chip_extra.sv'),
+            'module extra; endmodule\n',
+          )
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: 'Supplied output changed: rtl',
+          })
+        } else if (mode === 'worktree drift') {
+          const base = t.git('rev-parse', 'HEAD').toString()
+          writeFileSync(join(producer.worktree, 'chip.sv'), 'module changed;\n')
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: 'Review evidence changed. Run the step again.',
+          })
+          expect(t.git('rev-parse', 'HEAD').toString()).toBe(base)
+          expect(
+            current().state.steps['verify.verify']?.currentRunId,
+          ).toBeNull()
+        } else {
+          expect((await c.review.approve(result.ref)).actor).toBe('user')
+          expect(
+            t
+              .git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')
+              .toString(),
+          ).toBe('report.md\n')
+          await until(
+            () => current().state.steps['verify.verify']?.status === 'waiting',
+          )
+          const read = state.tools.calls().find((call) => call.tool === 'read')
+          if (!read) throw Error('Missing ordered consumer call.')
+          expect(read.exitCode).toBe(0)
+          expect((await c.tools.readLog(read.id)).text).toBe(
+            'module supplied;\n',
+          )
+        }
+        expect(readFileSync(join(t.root, 'chip.sv'), 'utf8')).toBe(original)
+        if (mode !== 'retry') {
+          expect(existsSync(join(t.root, 'report.md'))).toBe(false)
+          expect(state.tools.calls()).toHaveLength(1)
+        }
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  60000,
+)
+
+linux(
   'Check tools follows inherited commands without launching a task',
   async () => {
     const t = await setup('/missing/q3-lint')

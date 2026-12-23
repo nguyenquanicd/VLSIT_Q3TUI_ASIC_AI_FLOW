@@ -6,6 +6,7 @@ import type { ResolvedInvocation, ResolvedStep } from '../../../api/workflow'
 import {
   captureToolInputs,
   finishResult,
+  partialSuppliedOutputs,
   recordInputs,
 } from '../../artifacts/results'
 import { allowLoop } from '../../engine/loop-limit'
@@ -283,6 +284,7 @@ export function tools(
         planEntries = plan.declarations
       }
     }
+    const supplied = partialSuppliedOutputs(record, run, step)
     const inputs = recordInputs(root, state, run, record, step)
     const execute = async (
       declarations: ResolvedInvocation[],
@@ -339,6 +341,25 @@ export function tools(
             : declaration
         const task = step.tasks.find((t) => t.id === current.taskId)
         if (!task) return blocked('Task definition is unavailable.')
+        const replaced = task.write.find(({ artifactId }) =>
+          supplied.includes(artifactId),
+        )
+        if (replaced) {
+          if (
+            task.write.some(
+              ({ artifactId }) => !supplied.includes(artifactId),
+            ) ||
+            Array.isArray(current.next) ||
+            history[position]?.declarationId === current.id
+          )
+            return blocked(
+              `${step.id} run.${current.id}: Cannot safely skip a write to supplied artifact ${replaced.artifactId}.`,
+            )
+          declaration = current.next
+            ? declarations.find((d) => d.id === current.next)
+            : undefined
+          continue
+        }
         const previous = history[position++]
         if (
           previous &&

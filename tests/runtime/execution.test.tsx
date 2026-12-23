@@ -1,11 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { basename, join } from 'node:path'
 import { RGBA } from '@opentui/core'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
-import type { ResultRef, StepResult } from '../../src/api/review'
+import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent } from '../../src/api/sync'
 import {
   codeWindow,
@@ -346,6 +346,19 @@ async function renderExecution(
     }
     throw Error(`${id} did not become enabled in ${screen()}`)
   }
+  async function clickControl(id: string) {
+    await waitForEnabled(id)
+    const node = control(id)
+    if (!node?.focusable || !node.width || !node.height)
+      throw Error(`${id} is not an enabled mouse target in ${screen()}`)
+    await act(async () => {
+      await ui.mockMouse.click(
+        node.screenX + Math.floor(node.width / 2),
+        node.screenY + Math.floor(node.height / 2),
+      )
+    })
+    await frame()
+  }
   async function waitFor(label: string | RegExp, present = true) {
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
@@ -420,6 +433,7 @@ async function renderExecution(
     control,
     focusedControl,
     waitForEnabled,
+    clickControl,
     spans: ui.captureSpans,
     scroll: async (x: number, y: number, direction: 'up' | 'down') => {
       await act(async () => {
@@ -1031,6 +1045,37 @@ linux(
       },
     })
     try {
+      const confirm = spyOn(s.client.review, 'confirmItem')
+      const approve = spyOn(s.client.review, 'approve')
+      const { ref } = await s.client.review.getResult({ stepRunId: s.run.id })
+      async function pending() {
+        const result = await s.client.review.getResult({ stepRunId: s.run.id })
+        expect(result.ref).toEqual(ref)
+        expect(result.approval).toBeNull()
+        const items: ReviewItem[] = []
+        let cursor: string | undefined
+        do {
+          const page = await s.client.review.getReviewItems({
+            result: ref,
+            pendingOnly: true,
+            cursor,
+          })
+          items.push(...page.items)
+          cursor = page.nextCursor
+        } while (cursor)
+        expect(result.review.remaining).toBe(items.length)
+        return items
+      }
+      const pendingRow = (label: string) =>
+        new RegExp(`${cod.circle} +${label} +[12] +1`)
+      async function waitForItem(position: number, label: string) {
+        await s.waitFor(
+          new RegExp(`reports/metrics\\.json[^\\n]*\\b${position}/3\\b`),
+        )
+        await s.waitFor(pendingRow(label))
+        await s.waitForEnabled('approve-item')
+        expect(s.control('approve-step')?.focusable).not.toBe(true)
+      }
       await s.click('Outputs')
       await s.waitFor('module uart')
       await act(async () => {
@@ -1044,35 +1089,57 @@ linux(
       expect(toolbar).toContain(cod.chevron_right)
       const footer = lines.findIndex((line) => line.includes('Request Changes'))
       expect(lines[footer - 1]).toMatch(/\u2500{20}/)
+      const initial = await pending()
+      expect(initial.map((item) => item.label)).toEqual([
+        'uart',
+        'uart_tx',
+        'uart_rx',
+      ])
+      const requests: Parameters<typeof s.client.review.confirmItem>[0][] = []
+      async function approveItem(index: number) {
+        const item = initial[index]
+        if (!item) throw Error(`Missing review item ${index}`)
+        await waitForItem(index + 1, item.label)
+        if (index === 1) {
+          expect(s.screen()).toContain('Load more')
+          expect(s.screen()).not.toContain('uart_rx')
+        }
+        await s.click('Approve ', true)
+        requests.push({
+          result: ref,
+          artifactId: item.artifactId,
+          itemId: item.itemId,
+          itemRevision: item.itemRevision,
+        })
+        expect(confirm.mock.calls).toEqual(requests.map((request) => [request]))
+        const dispatch = confirm.mock.results[index]
+        if (dispatch?.type !== 'return')
+          throw Error(`Review dispatch ${index} did not return`)
+        await act(async () => {
+          await dispatch.value
+        })
+        const remaining = initial.slice(index + 1).map((row) => row.itemId)
+        expect((await pending()).map((row) => row.itemId)).toEqual(remaining)
+      }
+
       await s.click(cod.chevron_right)
-      await s.waitFor('reports/metrics.json')
-      await s.click('Approve ', true)
-      await s.waitFor('2/3')
-      await s.frame()
-      await s.click('Approve ', true)
-      await s.waitFor('3/3')
-      const result = await s.client.review.getResult({ stepRunId: s.run.id })
-      const { items } = await s.client.review.getReviewItems({
-        result: result.ref,
-        pendingOnly: true,
-      })
-      const [pending] = items
-      if (!pending) throw Error('Missing the last pending table row')
-      expect(items).toHaveLength(1)
-      await s.waitFor(pending.label)
-      expect(s.screen()).toMatch(
-        new RegExp(`${cod.circle} +${pending.label} +1 +1`),
-      )
-      await s.click(pending.label)
-      await s.click('Approve ', true)
+      await approveItem(0)
+      await approveItem(1)
+      await waitForItem(3, 'uart_rx')
+      expect(s.screen()).not.toContain('Load more')
+      expect(s.screen()).toMatch(new RegExp(`${cod.circle} +uart_rx +1 +1`))
+      await s.click('uart_rx')
+      await approveItem(2)
       await s.waitFor('Outputs ', false)
       expect(s.screen()).toMatch(/reports\/metrics\.json.*\/3/)
-      expect(
-        (await s.client.review.getResult({ stepRunId: s.run.id })).review
-          .remaining,
-      ).toBe(0)
+      expect(approve).not.toHaveBeenCalled()
+      await s.waitForEnabled('approve-step')
       await s.click('Approve Step')
       await s.waitFor('Approved')
+      expect(approve.mock.calls).toEqual([[ref]])
+      expect(
+        (await s.client.review.getResult({ stepRunId: s.run.id })).approval,
+      ).toMatchObject({ result: ref, actor: 'user' })
     } finally {
       await s.close()
     }
@@ -1747,52 +1814,85 @@ export default {
   },
   12000,
 )
-linux(
-  'Problems prevents trust after a source change and hides decisions for observers',
-  async () => {
-    for (const observer of [false, true]) {
+for (const role of ['manager', 'read_only'] as const) {
+  linux(
+    role === 'manager'
+      ? 'Problems withdraws stale manager trust controls and requires reopening the new revision'
+      : 'Problems lets observers inspect a source without trust or deny controls',
+    async () => {
       const project = await setup('/bin/true', '    setup_script: env.sh\n')
       let s: Awaited<ReturnType<typeof renderExecution>> | undefined
       try {
         await Bun.write(project.script, '# Initial setup\n')
         await project.trust()
+        const client = role === 'manager' ? project.c : project.observer
+        expect(client.info.access).toBe(role)
+        expect((await client.getSnapshot()).access).toBe(role)
         const [check] = await project.c.tools.check()
         if (check?.status !== 'untrusted')
           throw Error('Expected an untrusted setup script')
-        const client = observer ? project.observer : project.c
-        const emit = withClientEvents(client)
+        const { items } = await client.problems.list()
+        const original = items.find(
+          (item) =>
+            item.target.kind === 'source' &&
+            item.target.source === check.source &&
+            item.target.revision === check.revision,
+        )
+        if (!original) throw Error('Missing initial source diagnostic')
         s = await renderExecution(client, 40, 140)
+        if (role === 'read_only') {
+          await s.waitFor('Read-only project')
+          await s.click('Dismiss')
+        }
         await s.waitFor('By Flow')
         await s.click('Problems')
         const sourceRow = `${cod.error} ${join(project.root, '.q3studio')}/`
         await s.click(sourceRow)
-        await s.waitFor(check.revision)
+        await s.waitFor('Affected steps: chip.chip')
+        expect(s.screen()).toContain(check.revision)
         expect(s.screen()).toContain('env.sh')
-        if (!observer) {
+        if (role === 'manager') {
+          expect(s.screen()).toMatch(/Close\s+Trust\s+Deny/)
           await act(async () => {
             await Bun.write(project.script, '# Updated setup\n')
-            const { items } = await client.problems.list()
-            const changed = items.find(
-              (item) =>
-                item.target.kind === 'source' &&
-                item.target.source === check.source,
-            )
-            if (changed?.target.kind !== 'source')
-              throw Error('Missing updated source diagnostic')
-            expect(changed.target.revision).not.toBe(check.revision)
-            const snapshot = await client.getSnapshot()
-            emit({
-              type: 'problems.updated',
-              problem: changed,
-              counts: snapshot.problems,
-              revision: snapshot.revision + 1,
-            })
+            // The snapshot publishes the real Problems diff for the edited source.
+            await client.getSnapshot()
           })
+          await s.waitFor('Affected steps:', false)
           await s.waitFor(check.revision, false)
+          expect(s.screen()).not.toMatch(/Close\s+Trust|Close\s+Deny/)
+          await expect(client.problems.get(original.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+          })
+          await expect(
+            client.workspace.trustExternalSource(check.source, check.revision),
+          ).rejects.toMatchObject({ code: 'CONFLICT' })
+          await expect(
+            client.workspace.denyExternalSource(check.source, check.revision),
+          ).rejects.toMatchObject({ code: 'CONFLICT' })
           const [updated] = await client.tools.check()
-          expect(updated?.status).toBe('untrusted')
+          if (updated?.status !== 'untrusted')
+            throw Error('Expected the updated source to remain untrusted')
+          expect(updated.source).toBe(check.source)
+          expect(updated.revision).not.toBe(check.revision)
+          await s.click(sourceRow)
+          await s.waitFor(updated.revision)
+          expect(s.screen()).toMatch(/Close\s+Trust\s+Deny/)
+        } else {
+          expect(s.screen()).not.toMatch(/Close\s+Trust|Close\s+Deny/)
+          await expect(
+            client.workspace.trustExternalSource(check.source, check.revision),
+          ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+          await expect(
+            client.workspace.denyExternalSource(check.source, check.revision),
+          ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+          const [unchanged] = await project.c.tools.check()
+          expect(unchanged).toMatchObject({
+            status: 'untrusted',
+            source: check.source,
+            revision: check.revision,
+          })
         }
-        expect(s.screen()).not.toMatch(/Close\s+Trust|Close\s+Deny/)
         await s.key('ESCAPE')
         await s.waitFor('Affected steps:', false)
         await s.waitFor(sourceRow)
@@ -1800,9 +1900,9 @@ linux(
         await s?.close()
         await project.close()
       }
-    }
-  },
-)
+    },
+  )
+}
 linux(
   'Activities opens the exact failed call and records approval without losing history',
   async () => {
@@ -2294,7 +2394,15 @@ linux(
     const otherCallId = replacementInvocation?.toolCallIds.at(-1)
     if (!invocation || !callId || !otherCallId || callId === otherCallId)
       throw Error('Missing distinct historical and replacement calls')
-    const emit = withClientEvents(client)
+    let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+    let forwardEvents = true
+    const subscribe = client.subscribe
+    client.subscribe = (listener) => {
+      emit = listener
+      return subscribe((event) => {
+        if (forwardEvents) listener(event)
+      })
+    }
     const read = client.tools.readLog
     const held = Promise.withResolvers<void>()
     const entered = Promise.withResolvers<void>()
@@ -2307,6 +2415,8 @@ linux(
       )
     let append = false
     let hold = false
+    let initialCursor: string | undefined
+    const appendReads: { id: string; after: string }[] = []
     // Keep the real historical call and ticket path. Give the chooser a
     // second call through the client fixture only; never submit against it.
     client.execution.listInvocations = async (request) => {
@@ -2340,6 +2450,7 @@ linux(
         }
         if (append) {
           append = false
+          appendReads.push({ id, after: request.after })
           return {
             text: 'Historical call append\n',
             previous: null,
@@ -2349,7 +2460,10 @@ linux(
         if (request.after === 'historical-append')
           return { text: '', previous: null, next: request.after }
       }
-      return read(id, request, options)
+      const page = await read(id, request, options)
+      if (id === callId && request?.tail !== undefined)
+        initialCursor ??= page.next
+      return page
     }
     const create = client.tickets.createFeedback
     const requests: Parameters<typeof create>[0][] = []
@@ -2370,11 +2484,26 @@ linux(
       await s.click('spec - completed')
       await s.waitFor(snippet)
       await s.drag(snippet, snippet)
+      const cursor = initialCursor
+      if (cursor === undefined) throw Error('Missing the historical log cursor')
+      // The live generator still emits metrics during the synthetic interruption.
+      forwardEvents = false
+      await act(async () => {
+        emit({ type: 'connection.changed', state: 'reconnecting' })
+      })
+      await s.waitFor('Reconnecting to project')
       append = true
       await act(async () => {
         emit({ type: 'connection.changed', state: 'connected' })
       })
+      await s.waitFor('Reconnecting to project', false)
+      await s.waitFor('Refreshing project', false)
       await s.waitFor('Historical call append')
+      await s.waitFor(` · ${original.id} ·`)
+      await s.waitFor('Call 2')
+      expect(appendReads).toEqual([{ id: callId, after: cursor }])
+      expect(s.screen().match(/Historical call append/g)).toHaveLength(1)
+      forwardEvents = true
       await s.click('Discuss', true)
       await s.waitFor(`Tool call: ${callId}`)
       await s.waitFor(preview(callId))
@@ -3556,27 +3685,48 @@ linux(
   'Execution commands respect cancellation and reject a replaced pause',
   async () => {
     await using project = await openLiveToolProject()
+    const execute = spyOn(project.c.execution, 'execute')
     const s = await renderExecution(project.c, 30)
+    const title = 'Execute — chip · Default'
+    const warning =
+      'This replaces the paused execution. Its history is preserved.'
+    async function openPausedPreview() {
+      await s.key('p', true)
+      await s.click('Execute')
+      await s.waitFor(title)
+      await s.waitFor(warning)
+      await s.waitFor('1 step · 1 to run · 0 reused')
+      await s.waitFor(/Simulation +.*Run +.*Manual/)
+      await s.waitForEnabled('execute-confirm')
+    }
     try {
       const id = (await s.client.getSnapshot()).execution?.execution.id
       if (!id) throw Error('Missing execution')
       await act(async () => s.client.execution.pause(id))
       await s.waitFor('Paused 0/1')
-      await s.key('p', true)
-      await s.click('Execute')
-      await s.frame()
+      await openPausedPreview()
       await s.click('Cancel')
-      expect((await s.client.getSnapshot()).execution?.execution.status).toBe(
-        'paused',
+      await s.waitFor(title, false)
+      expect((await s.client.getSnapshot()).execution?.execution).toMatchObject(
+        { id, status: 'paused' },
       )
-      await s.key('p', true)
-      await s.click('Execute')
-      await s.frame()
+      expect(execute).not.toHaveBeenCalled()
+      await openPausedPreview()
       await act(async () => s.client.execution.resume(id))
       await s.waitFor('Running 0/1')
-      await s.click('  Execute  ')
-      await s.waitFor('Execution changed')
-      expect((await s.client.getSnapshot()).execution?.execution.id).toBe(id)
+      expect((await s.client.getSnapshot()).execution?.execution).toMatchObject(
+        { id, status: 'running' },
+      )
+      expect(s.screen()).toContain(title)
+      expect(s.screen()).toContain(warning)
+      await s.clickControl('execute-confirm')
+      await s.waitFor(
+        'Execution changed. Reopen Execute to review the current plan.',
+      )
+      expect(execute).not.toHaveBeenCalled()
+      expect((await s.client.getSnapshot()).execution?.execution).toMatchObject(
+        { id, status: 'running' },
+      )
     } finally {
       await s.close()
     }
