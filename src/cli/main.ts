@@ -49,10 +49,12 @@ export async function main(args: string[]) {
 }
 
 if (import.meta.main) {
+  const args = process.argv.slice(2)
+  const opensTui = args.length === 1 && args[0] === '--open-tui'
   try {
-    await main(process.argv.slice(2))
+    await main(args)
     // The renderer and client have shut down. Native handles can keep Bun alive.
-    if (process.argv[2] === '--open-tui') process.exit(0)
+    if (opensTui) process.exit(0)
   } catch (error) {
     console.error(
       error instanceof Error ? error.message : 'Could not open Q3 Studio.',
@@ -62,5 +64,11 @@ if (import.meta.main) {
         'Run q3studio init in the intended project directory first.',
       )
     process.exitCode = 1
+    if (opensTui) {
+      // Startup can load native handles before a renderer exists. Let any
+      // diagnostics drain after main has unwound, then exit as on normal close.
+      await new Promise<void>((done) => process.stderr.write('', () => done()))
+      process.exit(1)
+    }
   }
 }

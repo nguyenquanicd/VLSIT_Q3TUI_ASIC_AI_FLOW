@@ -21,7 +21,14 @@ exe="$sandbox/q3studio"
 cd "$sandbox"
 isolated "$exe" >help
 grep -q -- '--open-tui' help
-if isolated "$exe" --open-tui >missing 2>&1; then exit 1; fi
+missing_status=0
+isolated timeout --kill-after=2 5 "$exe" --open-tui >missing 2>&1 || missing_status=$?
+if [[ "$missing_status" -ne 1 ]]; then
+  echo "Expected missing-project exit 1, got $missing_status." >&2
+  cat missing >&2
+  exit 1
+fi
+grep -qF 'No Q3 Studio project found.' missing
 grep -q 'q3studio init' missing
 test ! -e .q3studio
 echo keep >.gitignore
