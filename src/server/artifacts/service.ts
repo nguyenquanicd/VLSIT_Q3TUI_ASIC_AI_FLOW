@@ -12,7 +12,11 @@ import { ApiError } from '../../api/error'
 import type { ExecuteRequest, StepRun } from '../../api/execution'
 import type { Approval, ResultRef, ReviewApi } from '../../api/review'
 import type { SettingsView } from '../../api/settings'
-import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
+import type {
+  DefinitionDocument,
+  ResolvedFlow,
+  StepInstanceId,
+} from '../../api/workflow'
 import { signature } from '../engine/definition-update'
 import {
   checkpointApproval,
@@ -87,6 +91,11 @@ export function reusable(
   const runs = new Map<string, string>()
   const history = state.results.all(flow.key)
   if (config.layer !== 'user') return runs
+  const steps = new Map(
+    flow.stages.flatMap(({ steps }) =>
+      steps.map((step) => [step.id, step] as const),
+    ),
+  )
   const visited = new Set<string>()
   for (const data of history) {
     const { stepId, ref, approval } = data.result
@@ -111,9 +120,7 @@ export function reusable(
       !resourcesFresh(root, record, ref.stepRunId, stepId, resources[stepId])
     )
       continue
-    const step = flow.stages
-      .flatMap((s) => s.steps)
-      .find((s) => s.id === stepId)
+    const step = steps.get(stepId)
     const gate =
       request.mode && request.mode !== 'default' ? request.mode : step?.gate
     if (
@@ -122,6 +129,33 @@ export function reusable(
     )
       continue
     if (fresh(root, flow, data, history)) runs.set(stepId, ref.stepRunId)
+  }
+  // For a supplied artifact, the resolver emits edges from its partial output
+  // validator and from its last modifier. Only validator edges seed withholding.
+  const supplied = new Set(
+    flow.artifacts
+      .filter(({ source }) => source.kind === 'supplied')
+      .map(({ id }) => id),
+  )
+  const withheld = new Set<StepInstanceId>()
+  for (const edge of flow.dependencies) {
+    if (edge.reason !== 'artifact' || !supplied.has(edge.artifactId)) continue
+    const validator = steps.get(edge.from)
+    if (
+      !runs.has(edge.from) &&
+      validator?.outputs.includes(edge.artifactId) &&
+      !validator.modifies.includes(edge.artifactId)
+    )
+      withheld.add(edge.to)
+  }
+  if (withheld.size) {
+    // A cached descendant must not hide the unmet prerequisite, even if an
+    // intermediate result is already absent from the reusable map.
+    const outgoing = Map.groupBy(flow.dependencies, ({ from }) => from)
+    for (const id of withheld) {
+      runs.delete(id)
+      for (const { to } of outgoing.get(id) ?? []) withheld.add(to)
+    }
   }
   return runs
 }

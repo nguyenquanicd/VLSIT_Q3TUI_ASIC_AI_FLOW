@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import type { StepInstanceId } from '../../src/api/workflow'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { ModelSend } from '../../src/server/runtime/models/types'
@@ -449,6 +450,308 @@ tasks:
       } finally {
         await t.close()
       }
+    }
+  },
+  60000,
+)
+
+linux(
+  'Cached descendants require current partial supplied-source validation',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const owner = 'chip.chip'
+    const reader = 'verify.verify'
+    const modifier = 'format.format'
+    const relay = 'relay.relay'
+    const ordered = 'ordered.ordered'
+    const companion = 'companion.companion'
+    const independent = 'control.control'
+    const consumers = [reader, modifier, relay, ordered]
+    const unaffected = [companion, independent] as const
+    const baselineSteps = [
+      owner,
+      modifier,
+      reader,
+      relay,
+      ordered,
+      ...unaffected,
+    ] as const
+    const ownerDefinition = `${header}gate: manual
+outputs:
+  rtl: {paths: [chip.sv]}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+  - report: {type: tool, tool: report, write: [report]}
+run: [{generate: {as: generate_rtl}}, report]
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: exists, artifact: report}
+---
+`
+    const readerDefinition = `${header}gate: manual
+inputs: [{rtl: {invalidate_on_change: false}}]
+outputs:
+  verified: {paths: [verified.txt]}
+tasks:
+  - read: {type: tool, tool: read, read: [rtl], write: [verified]}
+---
+`
+    const commands = {
+      report: 'echo report > report.md',
+      format: "echo 'module formatted; endmodule' > chip.sv",
+      read: 'cat chip.sv > verified.txt',
+      relay: 'cat verified.txt > relay.txt',
+      ordered: 'echo ordered > ordered.txt',
+      companion: 'cat report.md > companion.txt',
+      control: 'cat reference.txt > control.txt',
+    }
+    const t = await setup(
+      "/bin/sh -c 'exit 17'",
+      `    cwd: .\n${Object.entries(commands)
+        .map(([id, command]) => {
+          const shell = `/bin/sh -c ${JSON.stringify(command)}`
+          return `  ${id}:\n    cmd: ${JSON.stringify(shell)}\n    cwd: .`
+        })
+        .join('\n')}\n`,
+      ownerDefinition,
+      readerDefinition,
+    )
+    const { c, git, root, state } = t
+    const current = (id: string) => state.executions.get(id)
+    const from = (step: StepInstanceId, force = false) =>
+      c.execution.preview({ flow, scope: { type: 'from', from: step }, force })
+    const toOwner = (force = false) =>
+      c.execution.preview({ flow, scope: { type: 'to', to: owner }, force })
+    const start = async (previewId: string) =>
+      (await c.execution.execute({ previewId })).executionId
+    const actions = (preview: Awaited<ReturnType<typeof from>>) =>
+      Object.fromEntries(
+        preview.steps.map(({ stepId, action }) => [stepId, action]),
+      )
+    async function waiting(id: string, stepId: StepInstanceId) {
+      const run = () =>
+        current(id).runs.find(
+          (r) => r.stepId === stepId && r.status === 'waiting',
+        )
+      try {
+        await until(() => !!run())
+      } catch (cause) {
+        throw Error(
+          `Expected ${stepId} at its manual gate: ${JSON.stringify(current(id).state.steps[stepId])}`,
+          { cause },
+        )
+      }
+      const found = run()
+      if (!found) throw Error(`Missing waiting run for ${stepId}.`)
+      return c.review.getResult({ stepRunId: found.id })
+    }
+    async function saveStep(id: string, content: string) {
+      const key = { ...flow, kind: 'step', id } as const
+      const { revision } = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({ key, revision, content })
+    }
+    function expectWithheld(preview: Awaited<ReturnType<typeof from>>) {
+      expect(actions(preview)).toEqual(
+        Object.fromEntries([owner, ...consumers].map((id) => [id, 'run'])),
+      )
+      expect(
+        preview.steps.find(({ stepId }) => stepId === owner),
+      ).toMatchObject({
+        gate: 'manual',
+        approval: false,
+        reason: 'Required prerequisite outside the requested range.',
+      })
+    }
+    try {
+      writeFileSync(join(root, 'chip.sv'), 'module supplied; endmodule\n')
+      writeFileSync(join(root, 'reference.txt'), 'reference\n')
+      git('add', 'chip.sv', 'reference.txt')
+      git('commit', '-qm', 'Supplied inputs')
+      const stages = [
+        {
+          id: 'format',
+          fields: 'modifies: [rtl]',
+          task: 'read: [rtl], write: [rtl]',
+        },
+        { id: 'relay', input: 'verified' },
+        { id: 'ordered' },
+        { id: 'companion', input: 'report' },
+        { id: 'control', input: 'reference' },
+      ]
+      for (const { id, fields, task, input } of stages) {
+        const declarations =
+          fields ??
+          `${input ? `inputs: [${input}]\n` : ''}outputs:\n  ${id}: {paths: [${id}.txt]}`
+        const access =
+          task ?? `${input ? `read: [${input}], ` : ''}write: [${id}]`
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id },
+          content: `${header}gate: manual
+${declarations}
+tasks:
+  - execute: {type: tool, tool: ${id}, ${access}}
+---
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id },
+          content: `${header}steps: [${id}]\n---\n`,
+        })
+      }
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          `
+  - format
+  - relay
+  - ordered: {overrides: {ordered: {run_after: [relay.relay]}}}
+  - companion
+  - control
+sources:
+  rtl: {paths: [chip.sv], writable: true}
+  reference: {paths: [reference.txt]}
+---
+`,
+        ),
+      })
+      const graph = await c.workflow.resolveFlow(flow)
+      expect(graph.dependencies.filter(({ to }) => to === ordered)).toEqual([
+        { from: relay, to: ordered, reason: 'run_after' },
+      ])
+      for (const tool of await c.tools.check())
+        if (tool.status === 'untrusted')
+          await c.workspace.trustExternalSource(tool.source, tool.revision)
+      const baseline = await t.start()
+      const cached = new Map<StepInstanceId, string>()
+      for (const step of baselineSteps) {
+        const result = await waiting(baseline, step)
+        await c.review.approve(result.ref)
+        cached.set(step, result.ref.stepRunId)
+      }
+      await until(
+        () => current(baseline).state.execution.status === 'completed',
+      )
+      const bytes = () => readFileSync(join(root, 'chip.sv'), 'utf8')
+      expect(bytes()).toBe('module formatted; endmodule\n')
+      expect(readFileSync(join(root, 'relay.txt'), 'utf8')).toBe(bytes())
+      expect(actions(await from(reader))).toEqual({
+        [reader]: 'reuse',
+        [relay]: 'reuse',
+        [ordered]: 'reuse',
+      })
+      expect(actions(await from(relay))).toEqual({
+        [relay]: 'reuse',
+        [ordered]: 'reuse',
+      })
+      expect(actions(await from(reader, true))).toEqual({
+        [owner]: 'reuse',
+        [modifier]: 'reuse',
+        [reader]: 'run',
+        [relay]: 'run',
+        [ordered]: 'run',
+      })
+
+      const forced = await toOwner(true)
+      expect(actions(forced)).toEqual({ [owner]: 'run' })
+      const unapproved = await start(forced.id)
+      const pending = await waiting(unapproved, owner)
+      expect(pending.approval).toBeNull()
+      expectWithheld(await from(relay))
+      await c.review.approve(pending.ref)
+      await until(
+        () => current(unapproved).state.execution.status === 'completed',
+      )
+      expect(actions(await from(ordered))).toEqual({ [ordered]: 'reuse' })
+
+      const head = git('rev-parse', 'HEAD').toString()
+      await saveStep(
+        'chip',
+        ownerDefinition.replace(
+          '\n---\n',
+          '\n  - {kind: tool, call: generate_rtl, select: $.exit_code, operator: eq, value: 0}\n---\n',
+        ),
+      )
+      expectWithheld(await from(reader))
+      expect(actions(await c.execution.preview({ flow }))).toMatchObject({
+        [companion]: 'reuse',
+        [independent]: 'reuse',
+      })
+      const attempts = new Set(state.tools.calls().map(({ id }) => id))
+      const blocked = await from(relay)
+      expectWithheld(blocked)
+      const failed = await start(blocked.id)
+      await until(() => current(failed).state.execution.status === 'failed')
+      expect(current(failed).runs.map(({ stepId }) => stepId)).toEqual([owner])
+      const [failedRun] = current(failed).runs
+      if (!failedRun) throw Error('Missing failed validator.')
+      const result = await c.review.getResult({ stepRunId: failedRun.id })
+      expect(await c.review.getChecks(result.ref)).toContainEqual(
+        expect.objectContaining({
+          check: expect.objectContaining({ call: 'generate_rtl' }),
+          status: 'failed',
+          reason: 'Missing evidence.',
+        }),
+      )
+      await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(
+        state.tools
+          .calls()
+          .filter(({ id }) => !attempts.has(id))
+          .map(({ tool }) => tool),
+      ).toEqual(['report'])
+      expect(git('rev-parse', 'HEAD').toString()).toBe(head)
+      expect(bytes()).toBe('module formatted; endmodule\n')
+
+      await saveStep('chip', ownerDefinition)
+      // The newer failed proof still prevents fallback to the prior approval.
+      expectWithheld(await from(relay))
+      await saveStep(
+        'verify',
+        readerDefinition.replace(
+          '\n---\n',
+          '\npass: [{kind: exists, artifact: verified}]\n---\n',
+        ),
+      )
+      expectWithheld(await from(ordered))
+      await saveStep('verify', readerDefinition)
+      const restore = await toOwner()
+      expect(actions(restore)).toEqual({ [owner]: 'run' })
+      const revalidation = await start(restore.id)
+      const clean = await waiting(revalidation, owner)
+      expectWithheld(await from(relay))
+      await c.review.approve(clean.ref)
+      await until(
+        () => current(revalidation).state.execution.status === 'completed',
+      )
+      expect(bytes()).toBe('module formatted; endmodule\n')
+      expect(readFileSync(join(root, 'report.md'), 'utf8')).toBe('report\n')
+      cached.set(owner, clean.ref.stepRunId)
+
+      const warmed = await c.execution.preview({ flow })
+      expect(actions(warmed)).toEqual(
+        Object.fromEntries([...cached.keys()].map((id) => [id, 'reuse'])),
+      )
+      const callCount = state.tools.calls().length
+      const reused = await start(warmed.id)
+      await until(() => current(reused).state.execution.status === 'completed')
+      expect(current(reused).runs).toEqual([])
+      for (const [id, runId] of cached)
+        expect(current(reused).state.steps[id]).toMatchObject({
+          currentRunId: runId,
+          status: 'skipped',
+          reused: true,
+        })
+      expect(state.tools.calls()).toHaveLength(callCount)
+    } finally {
+      await t.close()
     }
   },
   60000,
