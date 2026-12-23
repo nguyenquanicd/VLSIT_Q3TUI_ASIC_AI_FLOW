@@ -4352,6 +4352,187 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
   }
 })
 
+test('Task Manager revokes History Retry after an external retry without changing the selected log', async () => {
+  await using project = await openLiveToolProject()
+  const client = project.c
+  const [running] = await client.tools.listCalls()
+  if (!running) throw Error('Expected a running simulation')
+  const original = await client.tools.interrupt(running.id)
+  const peer: typeof original = {
+    ...original,
+    id: 'history-peer',
+    stepId: 'history.peer',
+    worktree: '/work/history-peer',
+    actions: [],
+  }
+  const history = mock(
+    async (...args: Parameters<typeof client.tools.listHistory>) => {
+      const page = await client.tools.listHistory(...args)
+      return { ...page, items: [...page.items, peer] }
+    },
+  )
+  const log = mock(client.tools.readLog)
+  const uiRetry = mock(client.tools.retry)
+  const staleSuccess = Promise.withResolvers<typeof original>()
+  const staleFailure = Promise.withResolvers<typeof original>()
+  let hold: Promise<typeof original> | undefined
+  let held = 0
+  let failCurrent = false
+  const observed: (typeof original)[] = []
+  const snapshot = await client.getSnapshot()
+  const validation = Promise.withResolvers<typeof snapshot>()
+  let holdValidation = false
+  let validationHeld = false
+  let detailReads = 0
+  let validationReads = 0
+  const listeners = new Set<Parameters<ProjectClient['subscribe']>[0]>()
+  const uiClient: ProjectClient = {
+    ...client,
+    subscribe(listener) {
+      listeners.add(listener)
+      const stop = client.subscribe(listener)
+      return () => {
+        listeners.delete(listener)
+        stop()
+      }
+    },
+    getSnapshot(options) {
+      if (options?.signal) {
+        validationReads++
+        if (holdValidation) {
+          holdValidation = false
+          validationHeld = true
+          return validation.promise
+        }
+      }
+      return client.getSnapshot(options)
+    },
+    tools: {
+      ...client.tools,
+      listHistory: history,
+      retry: uiRetry,
+      getCall: async (id, options) => {
+        if (id === peer.id) return peer
+        if (id === original.id) detailReads++
+        if (id === original.id && hold) {
+          const reply = hold
+          hold = undefined
+          held++
+          return reply
+        }
+        if (id === original.id && failCurrent)
+          throw Error('Current read failed')
+        const call = await client.tools.getCall(id, options)
+        observed.push(call)
+        return call
+      },
+      readLog: (id, ...args) =>
+        id === peer.id
+          ? Promise.resolve({
+              text: 'Peer worktree history',
+              previous: null,
+              next: '1',
+            })
+          : log(id, ...args),
+    },
+  }
+  const s = await renderShell(projectManifest(uiClient), 170, 40)
+  try {
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.waitFor(original.stepId)
+    expect(history).not.toHaveBeenCalled()
+    await s.click('History')
+    await s.waitFor('history.peer')
+    expect(history).toHaveBeenCalledTimes(1)
+
+    hold = staleSuccess.promise
+    await s.click(original.stepId)
+    expect(held, s.screen()).toBe(1)
+    await s.click('history.peer')
+    await s.waitFor('Peer worktree history')
+    await act(async () => staleSuccess.resolve(original))
+    await s.frame()
+    expect(s.screen()).not.toContain('Retry')
+    expect(s.screen()).toContain('Peer worktree history')
+
+    hold = staleFailure.promise
+    await s.click(original.stepId)
+    expect(held, s.screen()).toBe(2)
+    await s.click('history.peer')
+    await s.waitFor('Peer worktree history')
+    await act(async () => staleFailure.reject(Error('Superseded read')))
+    await s.frame()
+    expect(s.screen()).not.toContain('Unable to inspect this call.')
+    failCurrent = true
+    await s.click(original.stepId)
+    await s.waitFor('Unable to inspect this call.')
+    await s.waitFor('UART loopback frame 640')
+    expect(s.screen()).not.toContain('Retry')
+    failCurrent = false
+    await s.click(original.stepId)
+    await s.waitFor('Retry')
+    expect(s.screen()).toContain(original.id)
+    expect(history).toHaveBeenCalledTimes(1)
+    const tailReads = () =>
+      log.mock.calls.filter(
+        ([id, request]) => id === original.id && request?.tail,
+      ).length
+    const tailsBeforeRetry = tailReads()
+    const focused = s.ui.renderer.currentFocusedRenderable
+    const beforeDetails = detailReads
+    const beforeValidation = validationReads
+    const sample = () => {
+      for (const listener of listeners)
+        listener({
+          type: 'project.changed',
+          revision: snapshot.revision,
+          areas: ['tools', 'execution', 'usage'],
+        })
+    }
+    holdValidation = true
+    await act(async () => sample())
+    await s.waitFor(() => validationHeld)
+    for (let i = 0; i < 16; i++) {
+      await act(async () => sample())
+      await s.frame()
+      expect(s.screen()).toContain('Retry')
+      expect(s.ui.renderer.currentFocusedRenderable).toBe(focused)
+    }
+    expect(detailReads - beforeDetails).toBe(1)
+    expect(validationReads - beforeValidation).toBe(1)
+    await act(async () => validation.resolve(snapshot))
+    await s.waitFor(() => validationReads >= beforeValidation + 2)
+    expect(detailReads - beforeDetails).toBeLessThanOrEqual(3)
+    expect(validationReads - beforeValidation).toBeLessThanOrEqual(3)
+    expect(s.screen()).toContain('Retry')
+    let retry!: Awaited<ReturnType<typeof client.tools.retry>>
+    await act(async () => {
+      retry = await client.tools.retry(original.id)
+    })
+    expect(retry.id).not.toBe(original.id)
+    expect(retry.retryOf).toBe(original.id)
+    expect(retry.worktree).toBe(original.worktree)
+    expect(retry.taskInvocationId).toBe(original.taskInvocationId)
+    await s.waitFor(() =>
+      observed.some((call) => call.id === original.id && !call.actions.length),
+    )
+    await s.waitFor('Retry', false)
+    expect(s.screen()).toContain(original.id)
+    expect(s.screen()).toContain('UART loopback frame 640')
+    expect(s.screen()).not.toContain(retry.id)
+    expect(s.ui.renderer.currentFocusedRenderable).toBe(focused)
+    expect(tailReads()).toBe(tailsBeforeRetry)
+    expect(history).toHaveBeenCalledTimes(1)
+    expect(uiRetry).not.toHaveBeenCalled()
+    expect((await client.tools.listCalls()).map(({ id }) => id)).toContain(
+      retry.id,
+    )
+  } finally {
+    s.close()
+  }
+}, 20000)
+
 test('Group Chat opens a read-only feed and keeps the selected thread beside private Assistant', async () => {
   await using project = await openTicketProject('Verify register')
   const { client } = project
