@@ -1,4 +1,8 @@
-import { type BoxRenderable, ScrollBoxRenderable } from '@opentui/core'
+import {
+  type BoxRenderable,
+  type Renderable,
+  ScrollBoxRenderable,
+} from '@opentui/core'
 import { type RefObject, useLayoutEffect, useRef } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
@@ -12,9 +16,11 @@ import { useToolLog } from '../hooks/use-tool-log'
 export function ToolLog({
   callId,
   scrollRef,
+  bindPage,
 }: {
   callId: string
   scrollRef: RefObject<ScrollAreaHandle | null>
+  bindPage?: (node: Renderable, callId: string) => (() => void) | undefined
 }) {
   const {
     pages,
@@ -87,20 +93,32 @@ export function ToolLog({
               </Button>
             </box>
           )}
-          {pages.map((page) => (
-            <box
-              key={page.next}
-              flexShrink={0}
-              ref={(node) => {
-                if (node) nodes.current.set(page.next, node)
-                else nodes.current.delete(page.next)
-              }}
-            >
-              <text selectable>
-                {page.text.replace(/\n$/, '') || 'No log output yet.'}
-              </text>
-            </box>
-          ))}
+          {pages.map((page) => {
+            const text = page.text.replace(/\n$/, '')
+            return (
+              <box
+                key={page.next}
+                flexShrink={0}
+                ref={(node) => {
+                  if (node) nodes.current.set(page.next, node)
+                  else nodes.current.delete(page.next)
+                }}
+              >
+                {text ? (
+                  <text
+                    selectable
+                    ref={(node) =>
+                      node ? bindPage?.(node, callId) : undefined
+                    }
+                  >
+                    {text}
+                  </text>
+                ) : (
+                  <text>No log output yet.</text>
+                )}
+              </box>
+            )
+          })}
           {newer && last && (
             <>
               <box flexDirection="row" justifyContent="center" marginTop={1}>

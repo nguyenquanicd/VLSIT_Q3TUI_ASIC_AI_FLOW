@@ -97,6 +97,9 @@ export function FeedbackDialog({
             .join(' · ')}
         </text>
         <text>{`Git revision: ${context.revision}`}</text>
+        {target.kind === 'log' && target.toolCallId && (
+          <text>{`Tool call: ${target.toolCallId}`}</text>
+        )}
         {target.kind === 'output' && (
           <text>{`Artifact revision: ${target.artifactRevision}`}</text>
         )}

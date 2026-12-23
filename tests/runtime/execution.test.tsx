@@ -753,6 +753,10 @@ linux('Overview opens a file without a declared view in Outputs', async () => {
     expect(s.screen()).toContain('generate exists')
     expect(s.screen()).toContain('passed')
     expect(s.screen()).not.toContain('Status')
+    // Move off the Flow Tree hover anchor before activating the Overview row.
+    await s.hover('Configuration')
+    await s.waitFor(/^[ \t]*Waiting · missing[ \t]*$/m, false)
+    await s.waitFor('report · reports/report.md')
     await s.click('reports/report.md')
     await s.waitFor('# UART report')
     expect(s.screen()).not.toContain('generate exists')
@@ -1785,6 +1789,173 @@ linux(
     }
   },
 )
+linux(
+  'Log feedback keeps exact historical text across reconnect and clears it on call switch',
+  async () => {
+    await using project = await openUartRepairProject()
+    const { client, original, replacement } = project
+    const list = client.execution.listInvocations
+    const [invocation] = (await list({ stepRunId: original.id })).items
+    const [replacementInvocation] = (await list({ stepRunId: replacement.id }))
+      .items
+    const callId = invocation?.toolCallIds.at(-1)
+    const otherCallId = replacementInvocation?.toolCallIds.at(-1)
+    if (!invocation || !callId || !otherCallId || callId === otherCallId)
+      throw Error('Missing distinct historical and replacement calls')
+    const emit = withClientEvents(client)
+    const read = client.tools.readLog
+    const held = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    const snippet = 'Specification generated'
+    const inset = '[ \\t]*(?:│[ \\t]*)?'
+    const preview = (id: string) =>
+      new RegExp(
+        `^${inset}Tool call: ${id}[ \\t]*\\n(?:${inset}\\n)*${inset}Specification generated[ \\t]*$`,
+        'm',
+      )
+    let append = false
+    let hold = false
+    // Keep the real historical call and ticket path. Give the chooser a
+    // second call through the client fixture only; never submit against it.
+    client.execution.listInvocations = async (request) => {
+      const page = await list(request)
+      return {
+        ...page,
+        items: page.items.map((task) =>
+          task.id === invocation.id
+            ? { ...task, toolCallIds: [otherCallId, callId] }
+            : task,
+        ),
+      }
+    }
+    client.tools.readLog = async (id, request, options) => {
+      if (id === otherCallId)
+        return {
+          text: 'Replacement call output\n',
+          previous: null,
+          next: 'replacement-tail',
+        }
+      if (id === callId && request?.after !== undefined) {
+        if (hold) {
+          hold = false
+          entered.resolve()
+          await held.promise
+          return {
+            text: 'Obsolete historical update\n',
+            previous: null,
+            next: 'obsolete-tail',
+          }
+        }
+        if (append) {
+          append = false
+          return {
+            text: 'Historical call append\n',
+            previous: null,
+            next: 'historical-append',
+          }
+        }
+        if (request.after === 'historical-append')
+          return { text: '', previous: null, next: request.after }
+      }
+      return read(id, request, options)
+    }
+    const create = client.tickets.createFeedback
+    const requests: Parameters<typeof create>[0][] = []
+    let createdId: string | undefined
+    client.tickets.createFeedback = async (request) => {
+      requests.push(request)
+      const ticket = await create(request)
+      createdId = ticket.id
+      return ticket
+    }
+    const s = await renderExecution(client, 48, 165)
+    try {
+      await s.click('Specification')
+      await s.waitFor('Overview')
+      await s.click('Log')
+      await s.click(`${original.id} ·`)
+      await s.waitFor(`› ${original.id}`)
+      await s.click('spec - completed')
+      await s.waitFor(snippet)
+      await s.drag(snippet, snippet)
+      append = true
+      await act(async () => {
+        emit({ type: 'connection.changed', state: 'connected' })
+      })
+      await s.waitFor('Historical call append')
+      await s.click('Discuss', true)
+      await s.waitFor(`Tool call: ${callId}`)
+      await s.waitFor(preview(callId))
+      await s.key('ESCAPE')
+      await s.waitFor('Create ticket', false)
+
+      hold = true
+      const { revision } = await client.getSnapshot()
+      await act(async () => {
+        emit({ type: 'tools.log_available', toolCallId: callId, revision })
+      })
+      await entered.promise
+      await s.click('Call 2')
+      await s.click('Call 1')
+      await s.waitFor('Replacement call output')
+      await act(async () => {
+        held.resolve()
+      })
+      await s.frame()
+      expect(s.screen()).not.toContain('Obsolete historical update')
+      await s.click('Discuss', true)
+      await s.waitFor(`Tool call: ${otherCallId}`)
+      expect(s.screen()).not.toMatch(preview(otherCallId))
+      expect(requests).toHaveLength(0)
+      await s.key('ESCAPE')
+      await s.waitFor('Create ticket', false)
+
+      await s.click('Call 1')
+      await s.click('Call 2')
+      await s.waitFor(snippet)
+      await s.drag(snippet, snippet)
+      await s.click('Discuss', true)
+      await s.waitFor(invocation.id)
+      await s.waitFor(`Git revision: ${original.revision}`)
+      await s.waitFor(`Tool call: ${callId}`)
+      await s.waitFor(preview(callId))
+      await s.type('Check this historical log excerpt')
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      expect(requests).toEqual([
+        {
+          context: {
+            stepRunId: original.id,
+            workId: original.workId,
+            revision: original.revision,
+          },
+          target: {
+            kind: 'log',
+            invocationId: invocation.id,
+            toolCallId: callId,
+          },
+          intent: 'discuss',
+          blocking: false,
+          content: 'Check this historical log excerpt',
+          selection: { kind: 'text', text: snippet },
+        },
+      ])
+      if (!createdId) throw Error('Missing accepted log ticket')
+      const ticket = await client.tickets.getTicket(createdId)
+      expect(ticket.feedback?.selection).toEqual({
+        kind: 'text',
+        text: snippet,
+      })
+      await s.click(createdId)
+      await s.waitFor('Check this historical log excerpt')
+      expect(s.screen()).toContain(snippet)
+    } finally {
+      held.resolve()
+      await s.close()
+    }
+  },
+)
+
 linux(
   'Switching runs ignores late invocations and opens the historical tool call',
   async () => {

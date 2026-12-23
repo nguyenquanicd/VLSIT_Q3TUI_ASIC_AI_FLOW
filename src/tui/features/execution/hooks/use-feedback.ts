@@ -53,14 +53,15 @@ export function useFeedback(
   const previousChoice = useRef<ItemSelection | undefined>(undefined)
   const pinnedItem = useRef<FeedbackContext | undefined>(undefined)
   const sectionNodes = useRef(new WeakMap<Renderable, RenderedSection>())
+  const logPages = useRef(new WeakMap<Renderable, string>())
   const bindSection = useCallback(
     (node: Renderable, section: RenderedSection) => {
       sectionNodes.current.set(node, section)
     },
     [],
   )
-  const activeFile = file?.key
-  const item = viewer.selected
+  const activeFile = tab === 'Outputs' ? file?.key : undefined
+  const item = tab === 'Outputs' ? viewer.selected : undefined
   const itemId = item?.id
   const scope = JSON.stringify([
     run?.id,
@@ -72,6 +73,17 @@ export function useFeedback(
     tab === 'Log' ? log : undefined,
     tab === 'Log' ? toolCallId : undefined,
   ])
+  const bindLogPage = useCallback(
+    (node: Renderable, callId: string) => {
+      if (tab !== 'Log' || !log || callId !== toolCallId) return
+      const pages = logPages.current
+      pages.set(node, scope)
+      return () => {
+        pages.delete(node)
+      }
+    },
+    [log, scope, tab, toolCallId],
+  )
   useLayoutEffect(() => {
     const sameChoice = previousChoice.current === item
     previousChoice.current = item
@@ -137,10 +149,23 @@ export function useFeedback(
   useEffect(() => {
     function capture() {
       const context = current.current
-      if (context?.target.kind !== 'output' || context.binary) return
       const selected = renderer.getSelection()
       const node = selected?.selectedRenderables[0]
-      if (!node || node.isDestroyed || !selected) return
+      if (!context || !node || node.isDestroyed || !selected) return
+      if (context.target.kind === 'log' && context.target.toolCallId) {
+        const pages = logPages.current
+        if (!selected.selectedRenderables.some((page) => pages.has(page)))
+          return
+        const valid = selected.selectedRenderables.every(
+          (page) => !page.isDestroyed && pages.get(page) === context.scope,
+        )
+        const text = valid ? selected.getSelectedText() : ''
+        selection.current = text.trim()
+          ? { ...context, selection: { kind: 'text', text } }
+          : undefined
+        return
+      }
+      if (context.target.kind !== 'output' || context.binary) return
       let origin = context
       let range: CreateFeedbackRequest['selection']
       if (node.id.startsWith('source-lines-')) {
@@ -204,6 +229,7 @@ export function useFeedback(
     draft,
     created: created?.scope === scope ? created.id : undefined,
     bindSection,
+    bindLogPage,
     log,
     setLog,
     feedback,

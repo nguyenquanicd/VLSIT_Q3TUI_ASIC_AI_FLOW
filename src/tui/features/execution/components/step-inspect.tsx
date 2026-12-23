@@ -152,6 +152,7 @@ export function StepInspect({
     close,
     createdTicket,
     bindSection,
+    bindLogPage,
   } = useFeedback(
     displayed,
     tab,
@@ -494,6 +495,7 @@ export function StepInspect({
                           key={call}
                           callId={call}
                           scrollRef={inspectRef}
+                          bindPage={bindLogPage}
                         />
                       ) : (
                         <text>No tool calls for this invocation.</text>
