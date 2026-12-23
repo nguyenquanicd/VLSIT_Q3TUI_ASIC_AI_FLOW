@@ -28,6 +28,7 @@ import {
   save,
 } from '../../src/server/tickets/questions'
 import { Input } from '../../src/tui/components/ui/input'
+import { finishAssistantDrafts } from '../../src/tui/features/assistant/hooks/use-assistant-prompt'
 import {
   createProjectSwitch,
   type ProjectSwitch,
@@ -3523,6 +3524,313 @@ test('File Quit closes the renderer', async () => {
     if (!s.ui.renderer.isDestroyed) s.close()
   }
 })
+
+test.skipIf(process.platform !== 'linux')(
+  'File Quit keeps session settings and cost, while End Session resets only session state',
+  async () => {
+    let dispatches = 0
+    const charge = { amount: 1.25, currency: 'USD' }
+    await using project = await openTestProject({
+      restartAfterEnd: true,
+      send: async () => {
+        if (++dispatches !== 1) throw Error('Unexpected offline dispatch')
+        return {
+          text: '# UART review\nFixture result.',
+          tokens: { input: 30, output: 8 },
+          charge,
+        }
+      },
+    })
+    const firstClient = project.client
+    const oldSocket = project.socket
+    const { session, info } = firstClient.project
+    const loops = ['execution', 'max_step_loops'] as const
+    const parallel = ['execution', 'max_parallel_worktrees'] as const
+    const findField = (
+      view: Awaited<ReturnType<ProjectClient['settings']['get']>>,
+      [, name]: typeof loops | typeof parallel,
+    ) =>
+      view.fields.find(
+        (field) => field.path[0] === 'execution' && field.path[1] === name,
+      )
+    const defaults = findField(
+      await firstClient.settings.get('session'),
+      parallel,
+    )
+    expect(defaults?.effective?.source).toBe('defaults')
+
+    for (const [layer, value] of [
+      ['project', 7],
+      ['session', 3],
+    ] as const) {
+      await firstClient.settings.apply({
+        layer,
+        revision: (await firstClient.settings.get(layer)).revision,
+        edits: [{ op: 'set', path: [...loops], value }],
+      })
+    }
+    await firstClient.settings.apply({
+      layer: 'user',
+      revision: (await firstClient.settings.get('user')).revision,
+      edits: [
+        {
+          op: 'set',
+          path: ['llm', 'connections', 'demo'],
+          value: { provider: 'openai', models: { uart: {} } },
+        },
+        { op: 'set', path: ['llm', 'model'], value: 'demo/uart' },
+      ],
+    })
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          ...args,
+        ],
+        {
+          cwd: project.root,
+          env: {
+            PATH: process.env.PATH,
+            HOME: project.home,
+            GIT_CONFIG_NOSYSTEM: '1',
+          },
+        },
+      )
+    git('init', '-qb', 'main')
+    git('commit', '--allow-empty', '-qm', 'Base')
+    const flow = { id: 'uart-session', source: { kind: 'project' } } as const
+    for (const [kind, id, body, prompt] of [
+      [
+        'step',
+        'lint',
+        `gate: manual
+model: demo/uart
+outputs: {report: {paths: [report.md]}}
+tasks:
+  - report:
+      type: llm
+      output_format: markdown
+      write:
+        - report: {from: response}
+pass:
+  - {kind: exists, artifact: report}`,
+        '<!-- report -->\nReport the fixture UART lint result.\n<!-- /report -->\n',
+      ],
+      [
+        'stage',
+        'review',
+        'steps: [lint]',
+        '<!-- SYSTEM PROMPT -->\nCheck the UART design.\n<!-- /SYSTEM PROMPT -->\n',
+      ],
+      ['flow', flow.id, 'stages: [review]', ''],
+    ] as const) {
+      await firstClient.workflow.createDefinition({
+        key: { kind, id, source: flow.source },
+        content: definition(body) + prompt,
+      })
+    }
+    await firstClient.workflow.selectFlow(flow)
+    const preview = await firstClient.execution.preview({ flow })
+    const started = await firstClient.execution.execute({
+      previewId: preview.id,
+    })
+    expect(started.outcome).toBe('started')
+    const { executionId } = started
+
+    async function observe<T>(
+      description: string,
+      read: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
+    ) {
+      const signal = AbortSignal.timeout(8000)
+      while (!signal.aborted) {
+        const value = await read(signal)
+        if (value !== undefined) return value
+        await Bun.sleep(25)
+      }
+      throw Error(`Timed out waiting for ${description}`)
+    }
+    const waiting = await observe(
+      'charged STEP at its manual gate',
+      async (signal) => {
+        const snapshot = await firstClient.getSnapshot({ signal })
+        return snapshot.execution?.execution.status === 'waiting' &&
+          snapshot.pendingApprovals.some(
+            (approval) => approval.gate === 'manual',
+          )
+          ? snapshot
+          : undefined
+      },
+    )
+    expect(waiting.execution?.execution.id).toBe(executionId)
+    const originalUsage = await firstClient.usage.getSummary()
+    const { items: calls } = await firstClient.usage.listCalls({
+      scope: 'session',
+    })
+    expect(calls).toMatchObject([
+      {
+        owner: 'step',
+        executionId,
+        sessionId: session.id,
+        cost: { kind: 'reported', charge },
+      },
+    ])
+    expect(originalUsage.session).toEqual(originalUsage.project)
+
+    const mount = (client: ProjectClient) =>
+      renderProjectSwitch(
+        createProjectSwitch(client, fixtureLauncher({}), finishAssistantDrafts),
+        145,
+      )
+    type Shell = Awaited<ReturnType<typeof mount>>
+    const waitForCost = (s: Shell, amount: string) =>
+      s.waitFor((frame) =>
+        Boolean(
+          frame
+            .split('\n')[0]
+            ?.endsWith(
+              `${md.clock_outline} ${amount}  ${cod.folder} USD 1.25 `,
+            ),
+        ),
+      )
+    async function checkSetting(s: Shell, inheritedFrom: string) {
+      await s.key('p', true)
+      await s.waitFor('Search commands')
+      for (const key of 'settings') await s.key(key)
+      await s.waitFor(/(?:^|[│ \t])Settings[ \t]*(?:│|$)/m)
+      await s.key('RETURN')
+      await s.waitFor('User / Execution')
+      await s.waitFor('Maximum step loops')
+      await s.waitFor(inheritedFrom)
+    }
+
+    const first = await mount(firstClient)
+    try {
+      await waitForCost(first, 'USD 1.25')
+      await checkSetting(first, 'Overridden by This session · 3')
+      await first.click('File')
+      await first.click('Quit')
+      expect(first.ui.renderer.isDestroyed).toBe(true)
+    } finally {
+      await first.close()
+    }
+    expect(firstClient.connectionState).toBe('disconnected')
+    await expect(project.reopenAfterEnd()).rejects.toThrow(
+      'Reopen requires an observed End Session.',
+    )
+
+    const manager = await project.connect()
+    const end = spyOn(manager.project, 'endSession')
+    const ended: string[] = []
+    const unsubscribe = manager.subscribe((event) => {
+      if (event.type === 'session.ended') ended.push(event.sessionId)
+    })
+    try {
+      const reopened = await mount(manager)
+      try {
+        expect(project.socket).toBe(oldSocket)
+        expect(manager.info.access).toBe('manager')
+        expect(manager.info.id).not.toBe(firstClient.info.id)
+        expect(manager.project.session).toEqual(session)
+        expect(manager.project.info).toEqual(info)
+        expect((await manager.getSnapshot()).execution).toMatchObject({
+          execution: { id: executionId, status: 'waiting' },
+        })
+        expect(
+          findField(await manager.settings.get('session'), loops),
+        ).toMatchObject({
+          value: 3,
+          effective: { source: 'session', value: 3 },
+        })
+        expect(await manager.usage.getSummary()).toEqual(originalUsage)
+        expect(
+          (await manager.usage.listCalls({ scope: 'session' })).items,
+        ).toEqual(calls)
+        await waitForCost(reopened, 'USD 1.25')
+        await checkSetting(reopened, 'Overridden by This session · 3')
+
+        async function confirmation() {
+          await reopened.click('File')
+          await reopened.click('End Session')
+          await reopened.waitFor('Pause and Exit')
+          const frame = reopened.screen().replace(/[\s│]/g, '')
+          expect(frame).toContain(`Pauseexecution${executionId}`)
+        }
+        await confirmation()
+        await reopened.click('Cancel')
+        await reopened.waitFor('Pause and Exit', false)
+        expect(end).not.toHaveBeenCalled()
+        expect(ended).toEqual([])
+        expect(manager.connectionState).toBe('connected')
+        expect(await manager.getSnapshot()).toMatchObject({
+          session,
+          access: 'manager',
+          execution: { execution: { id: executionId, status: 'waiting' } },
+        })
+
+        await confirmation()
+        await reopened.click('Pause and Exit')
+        await reopened.waitFor('Project session ended')
+        await observe(
+          'old renderer teardown',
+          () => reopened.ui.renderer.isDestroyed || undefined,
+        )
+        expect(end).toHaveBeenCalledTimes(1)
+        expect(end).toHaveBeenCalledWith({
+          sessionId: session.id,
+          pauseExecutionId: executionId,
+        })
+        expect(ended).toEqual([session.id])
+        expect(manager.connectionState).toBe('disconnected')
+        await expect(manager.getSnapshot()).rejects.toMatchObject({
+          code: 'UNAVAILABLE',
+        })
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      unsubscribe()
+      end.mockRestore()
+    }
+
+    const fresh = await project.reopenAfterEnd()
+    const last = await mount(fresh)
+    try {
+      expect(project.socket).not.toBe(oldSocket)
+      expect(fresh.project.info).toEqual(info)
+      expect(fresh.project.session.id).not.toBe(session.id)
+      expect(fresh.info.access).toBe('manager')
+      // Dropping the override can make the paused execution stale on reopening.
+      const previousExecution = await fresh.execution.getState(executionId)
+      expect(['paused', 'stale']).toContain(previousExecution.execution.status)
+      const settings = await fresh.settings.get('session')
+      const field = findField(settings, loops)
+      expect(field?.value).toBeUndefined()
+      expect(field?.effective).toEqual({ source: 'project', value: 7 })
+      expect(findField(settings, parallel)).toEqual(defaults)
+      expect(await fresh.usage.getSummary()).toEqual({
+        session: { byCurrency: [], unknownCalls: 0 },
+        project: originalUsage.project,
+      })
+      expect((await fresh.usage.listCalls({ scope: 'session' })).items).toEqual(
+        [],
+      )
+      expect((await fresh.usage.listCalls({ scope: 'project' })).items).toEqual(
+        calls,
+      )
+      await waitForCost(last, '$0.00')
+      await checkSetting(last, 'Overridden by Project · 7')
+      expect(last.screen()).not.toContain('Overridden by This session')
+      expect(dispatches).toBe(1)
+    } finally {
+      await last.close()
+    }
+  },
+  45000,
+)
 
 test.skipIf(process.platform !== 'linux')(
   'Status bar keeps the selected flow history across workbenches and reopening',
