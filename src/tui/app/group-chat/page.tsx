@@ -1,4 +1,4 @@
-import { useTerminalDimensions } from '@opentui/react'
+import { useRenderer, useTerminalDimensions } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'tcn-router/navigation'
 import { Badge } from '@tui/components/ui/badge'
@@ -28,6 +28,7 @@ import { TicketList } from '@tui/features/tickets/components/ticket-list'
 import { useGroupChat } from '@tui/features/tickets/hooks/use-group-chat'
 import { useMessageComposer } from '@tui/features/tickets/hooks/use-message-composer'
 import { useTicketResolution } from '@tui/features/tickets/hooks/use-ticket-resolution'
+import { ticketFocus } from '@tui/features/tickets/lib/focus-info'
 import {
   agentStatus,
   participant,
@@ -42,6 +43,7 @@ import type { FlowKey } from '../../../api/common'
 
 export default function GroupChatPage() {
   const { width } = useTerminalDimensions()
+  const renderer = useRenderer()
   const panels = usePanels()
   const router = useRouter()
   const theme = useTheme()
@@ -68,6 +70,40 @@ export default function GroupChatPage() {
     (q) => q.ticketId === ticket?.id,
   )
   const [creating, setCreating] = useState<FlowKey>()
+  const withdrawn = composer.withdrawnIntervention
+  const restored = useRef<typeof withdrawn>(undefined)
+  const composerFocus = composer.answering
+    ? ticketFocus.answer
+    : composer.draft.reply
+      ? ticketFocus.reply
+      : ticketFocus.message
+  useEffect(() => {
+    if (!withdrawn || restored.current === withdrawn) return
+    if (composer.draft.busy) return
+    restored.current = withdrawn
+    if (
+      !writable ||
+      !withdrawn.sameConnection() ||
+      resolution.dialog ||
+      creating
+    )
+      return
+    const focused = renderer.currentFocusedRenderable
+    if (focused && !focused.isDestroyed && focused.focusable) return
+    composer.input.current?.focus()
+    if (renderer.currentFocusedEditor?.id === 'ticket-composer')
+      setFocusInfo(composerFocus)
+  }, [
+    composer.draft.busy,
+    composer.input,
+    composerFocus,
+    creating,
+    renderer,
+    resolution.dialog,
+    setFocusInfo,
+    withdrawn,
+    writable,
+  ])
   const source = ticket && sourceLabel(ticket)
   return (
     <>
@@ -186,6 +222,7 @@ export default function GroupChatPage() {
                     messages={messages}
                     open={chat.select}
                     questions={chat.questions}
+                    interventionsReady={chat.interventionsReady}
                     reply={
                       writable && !composer.draft.busy
                         ? composer.reply

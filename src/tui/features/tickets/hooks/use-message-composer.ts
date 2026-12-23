@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import type { TextareaHandle } from '@tui/components/ui/textarea'
+import { sameFlow } from '@tui/features/execution/utils/flow-tree'
 import { useProject } from '@tui/features/project/lib/client'
 import { useProjectSwitchGuard } from '@tui/features/project/lib/project-switch'
 import { ApiError } from '../../../../api/error'
@@ -35,6 +36,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
   const input = useRef<TextareaHandle>(null)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const sending = useRef(new Set<string>())
+  const submitted = useRef(new WeakSet<() => boolean>())
   useProjectSwitchGuard(() => {
     if (sending.current.size)
       throw Error(
@@ -54,6 +56,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
     kind: TicketIntervention['kind']
     error?: string
     current: () => boolean
+    sameConnection: () => boolean
   }>()
   const { ticket, participants, questions } = chat
   const id = ticket?.id ?? ''
@@ -96,16 +99,19 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
       (q) => q.id === message.questionId && canAnswer(q),
     )
     if (action) {
+      const lease = chat.reserveIntervention(id)
       if (
+        lease &&
         question &&
-        !chat.observer &&
+        question.messageId === message.id &&
         ticket?.escalation?.questionId === question.id &&
-        ticket.escalation.actions?.includes(action)
+        ticket.escalation.actions?.includes(action) &&
+        !sending.current.has(id)
       )
         setDialog({
           question,
           kind: action,
-          current: () => chat.ownsTicket(id),
+          ...lease,
         })
       return
     }
@@ -127,6 +133,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
   async function intervene(intervention: TicketIntervention) {
     if (
       !dialog?.current() ||
+      !ticket ||
       dialog.kind !== intervention.kind ||
       dialog.question.ticketId !== id ||
       chat.observer ||
@@ -134,7 +141,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
       sending.current.has(id)
     )
       return
-    const { question } = dialog
+    const { question, current: ownsIntervention } = dialog
     sending.current.add(id)
     update({ busy: true })
     try {
@@ -143,16 +150,25 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
         client.tickets.getTicket(id),
         client.tickets.getQuestion(question.id),
       ])
-      if (!chat.ownsTicket(id)) return
+      if (!ownsIntervention()) return
       if (view.access !== 'manager')
         throw Error('Another client manages this project.')
       if (
+        current.id !== id ||
+        view.session.id !== client.project.session.id ||
+        !sameFlow(chat.flow, view.selectedFlow?.flow.key) ||
+        !sameFlow(chat.flow, current.flow) ||
+        current.context.stepRunId !== ticket.context.stepRunId ||
+        current.context.workId !== ticket.context.workId ||
+        current.context.revision !== ticket.context.revision ||
         current.status === 'done' ||
         current.escalation?.questionId !== question.id ||
         !current.escalation.actions?.includes(intervention.kind) ||
+        !current.openQuestions.includes(question.id) ||
         !canAnswer(q) ||
         q.ticketId !== id ||
         q.id !== question.id ||
+        q.messageId !== question.messageId ||
         q.context.stepRunId !== question.context.stepRunId ||
         q.context.workId !== question.context.workId ||
         q.context.revision !== question.context.revision
@@ -164,6 +180,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
           : intervention.commit
             ? `Verify commit ${intervention.commit}.`
             : 'Verify the manually edited worktree.'
+      submitted.current.add(ownsIntervention)
       await client.tickets.submitAnswer({
         questions: [
           {
@@ -175,21 +192,37 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
         content,
         intervention,
       })
+      if (!ownsIntervention()) return
       setDialog((open) => (open === dialog ? undefined : open))
       if (targets.some((t) => t.id === q.id))
-        write({ questions: targets.filter((t) => t.id !== q.id) })
+        setDrafts((old) => {
+          const latest = old[id]
+          if (
+            !ownsIntervention() ||
+            latest?.questions !== targets ||
+            latest.text !== draft.text ||
+            latest.reply !== draft.reply
+          )
+            return old
+          return {
+            ...old,
+            [id]: {
+              ...latest,
+              questions: targets.filter((t) => t.id !== q.id),
+            },
+          }
+        })
     } catch (cause) {
-      if (!chat.ownsTicket(id)) return
-      setDialog({
-        ...dialog,
-        error:
-          cause instanceof Error
-            ? cause.message
-            : 'Unable to submit intervention.',
-      })
+      if (!ownsIntervention()) return
+      submitted.current.delete(ownsIntervention)
+      const error =
+        cause instanceof Error
+          ? cause.message
+          : 'Unable to submit intervention.'
+      setDialog((open) => (open === dialog ? { ...open, error } : open))
     } finally {
       finish()
-      if (chat.ownsTicket(id)) chat.reload()
+      if (ownsIntervention()) chat.reload()
     }
   }
   async function checkTargets() {
@@ -345,6 +378,13 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
   return {
     dialog:
       dialog?.question.ticketId === id && dialog.current() ? dialog : undefined,
+    withdrawnIntervention:
+      dialog &&
+      !dialog.current() &&
+      dialog.sameConnection() &&
+      !submitted.current.has(dialog.current)
+        ? dialog
+        : undefined,
     dismiss: () => {
       if (!sending.current.has(id)) setDialog(undefined)
     },

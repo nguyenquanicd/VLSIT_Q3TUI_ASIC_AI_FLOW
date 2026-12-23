@@ -6585,32 +6585,93 @@ async function escalationFixture(actions?: ('extend' | 'verify')[]) {
   thread.ticket.escalation.actions = actions
   thread.ticket.repairRounds = 5
   save(state, thread)
+  let holdQuestion: (() => Promise<void>) | undefined
+  let holdAnswer: (() => Promise<void>) | undefined
+  let preflight: { snapshot: () => void; ticket: () => void } | undefined
   const submitAnswer = mock<typeof client.tickets.submitAnswer>(
-    async (request) =>
-      request.intervention?.kind === 'verify'
+    async (request) => {
+      await holdAnswer?.()
+      return request.intervention?.kind === 'verify'
         ? recordAnswer(state, request, undefined, () => {
             // This test checks which evidence the dialog submits, without a handback.
           })
-        : client.tickets.submitAnswer(request),
+        : client.tickets.submitAnswer(request)
+    },
   )
   let observer = false
+  let displayedWorkId: string | undefined
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
   const s = await renderShell(
     projectManifest({
       ...client,
+      subscribe(listener) {
+        emit = listener
+        return client.subscribe(listener)
+      },
       async getSnapshot(options) {
         const view = await client.getSnapshot(options)
+        if (!options?.signal) preflight?.snapshot()
         return observer ? { ...view, access: 'read_only' as const } : view
       },
-      tickets: { ...client.tickets, submitAnswer },
+      tickets: {
+        ...client.tickets,
+        submitAnswer,
+        async getTicket(id, options) {
+          const current = await client.tickets.getTicket(id, options)
+          if (id === ticketId && !options?.signal) preflight?.ticket()
+          return current
+        },
+        async getQuestion(id, options) {
+          const current = await client.tickets.getQuestion(id, options)
+          if (id === question.id && !options?.signal) await holdQuestion?.()
+          return id === question.id && displayedWorkId
+            ? {
+                ...current,
+                context: { ...current.context, workId: displayedWorkId },
+              }
+            : current
+        },
+      },
     }),
     90,
     26,
   )
+  async function refresh() {
+    const { revision } = await client.getSnapshot()
+    await act(async () =>
+      emit({ type: 'project.changed', revision, areas: ['tickets'] }),
+    )
+  }
   return {
     ...s,
     questionId: question.id,
+    question: () => client.tickets.getQuestion(question.id),
     ticket: () => client.tickets.getTicket(ticketId),
+    messages: () => client.tickets.listMessages({ ticketId }),
     submitAnswer,
+    holdNextQuestion(read?: () => Promise<void>) {
+      holdQuestion = read
+    },
+    observePreflight(snapshot: () => void, ticket: () => void) {
+      preflight = { snapshot, ticket }
+    },
+    holdNextAnswer(read: () => Promise<void>) {
+      holdAnswer = read
+    },
+    async connection(state: 'reconnecting' | 'connected') {
+      await act(async () => emit({ type: 'connection.changed', state }))
+    },
+    async changeActions(actions: ('extend' | 'verify')[]) {
+      const current = state.tickets.get(ticketId)
+      if (!current.ticket.escalation) throw Error('Expected escalation')
+      current.ticket.escalation.actions = actions
+      save(state, current)
+      await refresh()
+    },
+    async projectQuestionWorkId(workId: string) {
+      displayedWorkId = workId
+      await refresh()
+    },
     revoke: () => {
       observer = true
     },
@@ -6731,6 +6792,185 @@ test('Escalation rechecks manager access before verification', async () => {
     await s.close()
   }
 })
+
+test('A held escalation intervention needs fresh confirmation after reconnect', async () => {
+  const s = await escalationFixture(['extend'])
+  const extendVisible = (frame: string) =>
+    frame
+      .split('\n')
+      .some((line) => line.includes('│') && line.includes('Extend'))
+  const captured = Promise.withResolvers<void>()
+  const snapshot = Promise.withResolvers<void>()
+  const ticket = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  try {
+    await s.open()
+    const original = await s.ticket()
+    const { context, messageId } = await s.question()
+    const before = await s.messages()
+    s.observePreflight(snapshot.resolve, ticket.resolve)
+    s.holdNextQuestion(() => {
+      captured.resolve()
+      return release.promise
+    })
+    await s.click('Extend')
+    await s.key('2')
+    await s.click('Authorize')
+    await Promise.all([captured.promise, snapshot.promise, ticket.promise])
+    await s.connection('reconnecting')
+    await s.waitFor('Reconnecting to project')
+    await s.waitFor('Additional attempts', false)
+    await s.waitFor(extendVisible, false)
+    await s.connection('connected')
+    await s.waitFor('Reconnecting to project', false)
+    await s.waitFor('Refreshing project', false)
+    await act(async () => release.resolve())
+    s.holdNextQuestion()
+    await s.waitFor(extendVisible)
+    expect(s.submitAnswer).not.toHaveBeenCalled()
+    expect((await s.ticket()).escalation).toEqual(original.escalation)
+
+    await s.click('Extend')
+    await s.waitFor('Additional attempts')
+    await s.key('2')
+    await s.click('Authorize')
+    await s.waitFor('Additional attempts', false)
+    expect(s.submitAnswer.mock.calls).toEqual([
+      [
+        {
+          questions: [
+            {
+              questionId: s.questionId,
+              workId: context.workId,
+              revision: context.revision,
+            },
+          ],
+          content: 'Authorize 2 more attempts.',
+          intervention: { kind: 'extend', attempts: 2 },
+        },
+      ],
+    ])
+    expect(await s.ticket()).toMatchObject({
+      id: original.id,
+      context: original.context,
+      discussionTurns: original.discussionTurns,
+      repairRounds: original.repairRounds,
+      escalation: null,
+    })
+    expect(await s.question()).toMatchObject({
+      context,
+      messageId,
+      answer: { author: { type: 'user' }, authorization: null },
+    })
+    expect((await s.messages()).items.map((message) => message.id)).toEqual(
+      before.items.map((message) => message.id),
+    )
+  } finally {
+    release.resolve()
+    await s.close()
+  }
+})
+
+test('A refreshed escalation withdraws an open intervention whose action changed', async () => {
+  const s = await escalationFixture(['extend'])
+  try {
+    await s.open()
+    await s.click('Extend')
+    await s.waitFor('Additional attempts')
+    await s.key('3')
+    await s.changeActions(['verify'])
+    await s.waitFor('Additional attempts', false)
+    await s.waitFor('Extend', false)
+    await s.waitFor('Group Chat › Message')
+    expect(s.ui.renderer.currentFocusedEditor?.id).toBe('ticket-composer')
+    await s.waitFor('Verify')
+    expect(s.submitAnswer).not.toHaveBeenCalled()
+    expect((await s.ticket()).escalation?.actions).toEqual(['verify'])
+    await s.click('Verify')
+    await s.waitFor('Full prior commit ID')
+    await s.projectQuestionWorkId('replacement-worktree')
+    await s.waitFor('Full prior commit ID', false)
+    expect(s.submitAnswer).not.toHaveBeenCalled()
+    await s.click('Verify')
+    await s.waitFor('Full prior commit ID')
+    await s.waitFor('replacement-worktree')
+    await s.key('ESCAPE')
+    expect(s.submitAnswer).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+test('A rejected escalation restores composer focus if its action is withdrawn', async () => {
+  const s = await escalationFixture(['extend'])
+  const response = Promise.withResolvers<void>()
+  s.holdNextAnswer(() => response.promise)
+  try {
+    await s.open()
+    await s.click('Extend')
+    await s.key('2')
+    await s.click('Authorize')
+    await s.waitFor(() => s.submitAnswer.mock.calls.length === 1)
+    await act(async () => response.reject(Error('Intervention rejected')))
+    await s.waitFor('Intervention rejected')
+    expect((await s.ticket()).escalation?.actions).toEqual(['extend'])
+    expect(s.screen()).toContain('Additional attempts')
+
+    await s.changeActions(['verify'])
+    await s.waitFor('Additional attempts', false)
+    await s.waitFor('Intervention rejected', false)
+    await s.waitFor(/Group Chat › Message[^\n]*Send[^\n]*New line/)
+    expect(s.ui.renderer.currentFocusedEditor?.id).toBe('ticket-composer')
+    expect(s.screen()).not.toContain('Extend')
+    await s.waitFor('Verify')
+    expect(s.submitAnswer).toHaveBeenCalledTimes(1)
+  } finally {
+    response.resolve()
+    await s.close()
+  }
+})
+
+for (const outcome of ['success', 'failure'] as const) {
+  test(`A late escalation ${outcome} leaves the reopened ticket draft alone`, async () => {
+    const s = await escalationFixture(['extend'])
+    const release = Promise.withResolvers<void>()
+    s.holdNextAnswer(() => release.promise)
+    try {
+      await s.open()
+      await s.click('Extend')
+      await s.key('2')
+      await s.click('Authorize')
+      await s.waitFor(() => s.submitAnswer.mock.calls.length === 1)
+      await s.connection('reconnecting')
+      await s.waitFor('Additional attempts', false)
+      await s.connection('connected')
+      await s.waitFor('Reconnecting to project', false)
+      await s.waitFor('Refreshing project', false)
+      await s.click('View')
+      await s.click('Task Manager')
+      await s.open()
+      await s.click('Message or @mention')
+      const draft = 'Newer guidance'
+      await act(async () =>
+        s.ui.renderer.currentFocusedEditor?.insertText(draft),
+      )
+      await s.waitFor(draft)
+      await act(async () => {
+        if (outcome === 'success') release.resolve()
+        else release.reject(Error('Obsolete intervention error'))
+      })
+      if (outcome === 'success') await s.waitFor('Authorize 2 more attempts.')
+      else await s.frame()
+      expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(draft)
+      expect(s.screen()).not.toContain('Additional attempts')
+      expect(s.screen()).not.toContain('Obsolete intervention error')
+      expect(s.submitAnswer).toHaveBeenCalledTimes(1)
+    } finally {
+      release.resolve()
+      await s.close()
+    }
+  })
+}
 
 test('Group Chat answers an open user question through Reply', async () => {
   await using project = await openTicketProject('UART parity', true)

@@ -10,7 +10,7 @@ import type {
   TicketResolution,
   TicketSummary,
 } from '../../../../api/tickets'
-import { collect } from '../utils/ticket'
+import { canAnswer, collect } from '../utils/ticket'
 
 interface Conversation {
   flow?: FlowKey
@@ -20,6 +20,37 @@ interface Conversation {
   resolution?: TicketResolution | null
   ticket?: Ticket
   messages: Message[]
+}
+
+function interventionKey({ ticket, questions, messages }: Conversation) {
+  const escalation = ticket?.escalation
+  if (!ticket || ticket.status === 'done' || !escalation?.actions?.length)
+    return
+  const question = questions?.find((q) => q.id === escalation.questionId)
+  if (
+    !question ||
+    !canAnswer(question) ||
+    question.ticketId !== ticket.id ||
+    !ticket.openQuestions.includes(question.id) ||
+    !messages.some(
+      (message) =>
+        message.id === question.messageId && message.questionId === question.id,
+    )
+  )
+    return
+  const { stepRunId, workId, revision } = question.context
+  return JSON.stringify([
+    ticket.id,
+    ticket.context.stepRunId,
+    ticket.context.workId,
+    ticket.context.revision,
+    question.id,
+    question.messageId,
+    stepRunId,
+    workId,
+    revision,
+    [...escalation.actions].sort(),
+  ])
 }
 
 export function useGroupChat(initial?: string) {
@@ -35,6 +66,12 @@ export function useGroupChat(initial?: string) {
       flow: undefined as FlowKey | undefined,
       id: initial,
       selection: 0,
+      sessionId: client.project.session.id,
+      connected: client.connectionState === 'connected',
+      ended: false,
+      connectionRevision: 0,
+      intervention: undefined as string | undefined,
+      interventionRevision: 0,
     }),
     [client, initial],
   )
@@ -69,6 +106,11 @@ export function useGroupChat(initial?: string) {
     owner.id = id
     let controller: AbortController | undefined
     let again = false
+    function updateIntervention(key?: string) {
+      if (key === owner.intervention) return
+      owner.intervention = key
+      owner.interventionRevision++
+    }
     async function load(supersede = false) {
       if (controller && !supersede) {
         again = true
@@ -145,21 +187,24 @@ export function useGroupChat(initial?: string) {
             ])
           : [undefined, undefined, undefined]
         if (!current() || selection !== owner.selection) return
-        setView({
-          owner,
-          scope,
-          data: {
-            flow,
-            tickets,
-            ticket,
-            messages,
-            participants,
-            questions,
-            resolution,
-          },
-        })
+        const data = {
+          flow,
+          tickets,
+          ticket,
+          messages,
+          participants,
+          questions,
+          resolution,
+        }
+        updateIntervention(
+          owner.connected && snapshot.access === 'manager'
+            ? interventionKey(data)
+            : undefined,
+        )
+        setView({ owner, scope, data })
       } catch {
         if (current() && selection === owner.selection) {
+          updateIntervention()
           const scope = owner.scope
           setView((previous) => ({
             owner,
@@ -182,9 +227,25 @@ export function useGroupChat(initial?: string) {
       }
     }
     const unsubscribe = client.subscribe((event) => {
-      if (event.type === 'connection.changed' && event.state === 'connected')
-        void load(true)
-      else if (event.type === 'project.changed') {
+      if (
+        event.type === 'connection.changed' ||
+        (event.type === 'session.ended' && event.sessionId === owner.sessionId)
+      ) {
+        if (event.type === 'session.ended') owner.ended = true
+        owner.connected =
+          !owner.ended &&
+          event.type === 'connection.changed' &&
+          event.state === 'connected'
+        owner.connectionRevision++
+        updateIntervention()
+        controller?.abort()
+        controller = undefined
+        again = false
+        setView((previous) =>
+          previous?.owner === owner ? { ...previous } : previous,
+        )
+        if (owner.connected) void load(true)
+      } else if (event.type === 'project.changed') {
         if (event.areas.includes('workflow') || event.areas.includes('project'))
           void load(true)
         else if (event.areas.includes('tickets')) void load()
@@ -201,6 +262,30 @@ export function useGroupChat(initial?: string) {
   const visible = data?.ticket?.id === id ? data : undefined
   const scope = currentView?.scope
   const selected = owner.selection
+  const key = visible && interventionKey(visible)
+  const connectionRevision = owner.connectionRevision
+  const interventionRevision = owner.interventionRevision
+  const ownsTicket = (ticketId: string) =>
+    owner.active &&
+    scope === owner.scope &&
+    selected === owner.selection &&
+    ticketId === owner.id &&
+    ticketId === visible?.ticket?.id
+  function reserveIntervention(ticketId: string) {
+    const sameConnection = () =>
+      ownsTicket(ticketId) &&
+      owner.connected &&
+      connectionRevision === owner.connectionRevision &&
+      client.project.session.id === owner.sessionId &&
+      client.info.access === 'manager' &&
+      client.connectionState === 'connected'
+    const current = () =>
+      !!key &&
+      sameConnection() &&
+      interventionRevision === owner.interventionRevision &&
+      key === owner.intervention
+    return current() ? { current, sameConnection } : undefined
+  }
   return {
     id,
     select: (next?: string) => {
@@ -212,12 +297,9 @@ export function useGroupChat(initial?: string) {
     tickets,
     filtered: needsReply ? tickets.filter((t) => t.needsUserReply) : tickets,
     ticket: visible?.ticket,
-    ownsTicket: (ticketId: string) =>
-      owner.active &&
-      scope === owner.scope &&
-      selected === owner.selection &&
-      ticketId === owner.id &&
-      ticketId === visible?.ticket?.id,
+    ownsTicket,
+    reserveIntervention,
+    interventionsReady: !!id && !!reserveIntervention(id),
     messages: visible?.messages,
     questions: visible?.questions ?? [],
     participants: visible?.participants ?? [],

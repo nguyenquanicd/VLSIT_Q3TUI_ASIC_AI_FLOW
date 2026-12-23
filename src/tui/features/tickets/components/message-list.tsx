@@ -28,12 +28,14 @@ export function MessageList({
   feed,
   open,
   questions,
+  interventionsReady = false,
   reply: respond,
   resolution,
   ticket,
 }: {
   ticket?: Ticket
   questions: Question[]
+  interventionsReady?: boolean
   reply?: (
     message: Message,
     option?: string,
@@ -211,6 +213,7 @@ export function MessageList({
                 <text fg={theme.chart1}>{escalation.reason}</text>
                 {eligible &&
                   respond &&
+                  interventionsReady &&
                   escalation.actions?.map((action) => (
                     <Button
                       key={action}
