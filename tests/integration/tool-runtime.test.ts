@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -78,6 +79,228 @@ run: [{generate: {as: synthesize}}]
     }
   },
 )
+
+for (const next of ['report_only', 'generate_both'] as const)
+  linux(
+    `partial substitution respects the recorded optional branch (${next})`,
+    async () => {
+      const original = 'module supplied;\nendmodule\n'
+      const report = 'Validated report\n'
+      const prompts: string[] = []
+      const t = await setup(
+        "/bin/sh -c 'echo overwritten > chip.sv; echo mixed > report.md'",
+        `    cwd: .
+    setup_script: env.sh
+  report:
+    cmd: "/bin/sh -c 'echo Validated report > report.md'"
+    cwd: .
+  read:
+    cmd: /bin/cat chip.sv report.md
+    cwd: .
+`,
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Route partial substitution
+gate: manual
+model: team/vendor/model
+outputs:
+  rtl: {paths: [chip.sv]}
+  report: {paths: [report.md]}
+tasks:
+  - choose: {type: llm, output_format: text}
+  - mixed: {type: tool, tool: lint, write: [rtl, report]}
+  - report: {type: tool, tool: report, write: [report]}
+run:
+  - choose: {as: route, next: [generate_both, report_only]}
+  - mixed: {as: generate_both}
+  - report: {as: report_only}
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: tool, call: report_only, select: $.exit_code, operator: eq, value: 0}
+---
+<!-- choose -->
+Select a path for the supplied RTL and report.
+<!-- /choose -->
+`,
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Read validated artifacts
+gate: manual
+inputs: [rtl, report]
+tasks:
+  - read: {type: tool, tool: read, read: [rtl, report]}
+---
+`,
+        '',
+        async ({ prompt }) => {
+          prompts.push(prompt)
+          return {
+            text: JSON.stringify({
+              response: 'Selected generation path.',
+              next,
+            }),
+            tokens: { input: 1, output: 1 },
+          }
+        },
+      )
+      try {
+        const { c, git, root, state } = t
+        const input = join(root, 'chip.sv')
+        const companion = join(root, 'report.md')
+        const marker = join(dirname(t.script), 'mixed-setup-ran')
+        const head = () => git('rev-parse', 'HEAD').toString()
+        writeFileSync(t.script, 'touch mixed-setup-ran\n')
+        writeFileSync(input, original)
+        git('add', 'chip.sv')
+        git('commit', '-qm', 'Select supplied RTL')
+        const base = head()
+        const home = join(root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+        )
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            '\nsources:\n  rtl: {paths: [chip.sv]}\n---\n',
+          ),
+        })
+        for (const item of await c.tools.check())
+          if (
+            item.status === 'untrusted' &&
+            ['lint', 'report', 'read'].includes(item.tool) &&
+            item.source !== t.script
+          )
+            await c.workspace.trustExternalSource(item.source, item.revision)
+        const checksBeforeRun = await c.tools.check()
+        const setupTrust = checksBeforeRun.find(
+          (item) => item.tool === 'lint' && item.status === 'untrusted',
+        )
+        if (setupTrust?.status !== 'untrusted')
+          throw Error(
+            `Missing mixed-writer setup trust fixture: ${JSON.stringify(checksBeforeRun)}`,
+          )
+        expect(setupTrust.source).toBe(t.script)
+        expect(setupTrust.revision).toBe(
+          createHash('sha256').update(readFileSync(t.script)).digest('hex'),
+        )
+        await c.workspace.trustExternalSource(
+          setupTrust.source,
+          setupTrust.revision,
+        )
+        expect(existsSync(marker)).toBe(false)
+        const preview = await c.execution.preview({ flow })
+        expect(preview.blockers).toEqual([])
+        expect(preview.steps.map(({ stepId }) => stepId)).toEqual([
+          'chip.chip',
+          'verify.verify',
+        ])
+        const { executionId } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        const current = () => state.executions.get(executionId)
+        const reader = () => current().state.steps['verify.verify']
+        await until(() => current().state.execution.status !== 'running')
+        const [producer] = current().runs
+        if (!producer) throw Error('Missing producer run.')
+        const history = state.tools.invocations(producer.id)
+        const [selector] = history
+        if (selector?.status !== 'completed') {
+          const { reason } = current().state.steps['chip.chip'] ?? {}
+          // Report only fixed diagnostics; never echo prompt or response data.
+          const diagnostic =
+            reason === 'Operation outside the task scope.' ||
+            reason === 'The model task could not complete.' ||
+            reason === 'Missing captured model instructions.'
+              ? reason
+              : reason
+                ? 'unrecognized step reason'
+                : 'no step reason'
+          throw Error(
+            `${next}: selector ${selector?.status ?? 'missing'} (${diagnostic})`,
+          )
+        }
+        expect(selector).toMatchObject({
+          declarationId: 'route',
+          taskId: 'choose',
+          type: 'llm',
+          status: 'completed',
+          toolCallIds: [],
+        })
+        expect(prompts).toHaveLength(1)
+        expect(state.models.choice(selector.id)).toBe(next)
+        expect(reader()?.currentRunId).toBeNull()
+        expect(existsSync(marker)).toBe(false)
+        expect(existsSync(companion)).toBe(false)
+        expect(head()).toBe(base)
+        expect(readFileSync(input, 'utf8')).toBe(original)
+        expect(readFileSync(join(producer.worktree, 'chip.sv'), 'utf8')).toBe(
+          original,
+        )
+        if (next === 'generate_both') {
+          expect(current().state.steps['chip.chip']).toMatchObject({
+            status: 'blocked',
+            reason:
+              'chip.chip run.generate_both: Cannot safely skip a write to supplied artifact rtl.',
+          })
+          expect(history).toHaveLength(1)
+          expect(state.tools.calls()).toEqual([])
+          expect(existsSync(join(producer.worktree, 'report.md'))).toBe(false)
+          expect(() => state.results.get(producer.id)).toThrow()
+          expect(current().runs).toHaveLength(1)
+          return
+        }
+
+        expect(current().state.steps['chip.chip']?.status).toBe('waiting')
+        expect(history.map(({ declarationId }) => declarationId)).toEqual([
+          'route',
+          'report_only',
+        ])
+        const [call] = state.tools.calls()
+        if (!call) throw Error('Missing companion tool call.')
+        expect(state.tools.calls()).toHaveLength(1)
+        expect(call).toMatchObject({ tool: 'report', exitCode: 0 })
+        expect(history[1]?.toolCallIds).toEqual([call.id])
+        expect(readFileSync(join(producer.worktree, 'report.md'), 'utf8')).toBe(
+          report,
+        )
+        const { ref } = await c.review.getResult({ stepRunId: producer.id })
+        const checks = await c.review.getChecks(ref)
+        expect(checks.map(({ status }) => status)).toEqual(['passed', 'passed'])
+        expect(checks[1]?.evidence).toContainEqual({
+          kind: 'tool_call',
+          id: call.id,
+        })
+        expect((await c.review.approve(ref)).actor).toBe('user')
+        expect(
+          git(
+            'diff-tree',
+            '--no-commit-id',
+            '--name-only',
+            '-r',
+            'HEAD',
+          ).toString(),
+        ).toBe('report.md\n')
+        expect(readFileSync(companion, 'utf8')).toBe(report)
+        expect(readFileSync(input, 'utf8')).toBe(original)
+        await until(() => reader()?.status === 'waiting')
+        const read = state.tools.calls().find(({ tool }) => tool === 'read')
+        if (!read) throw Error('Missing downstream read.')
+        expect((await c.tools.readLog(read.id)).text).toBe(original + report)
+        expect(existsSync(marker)).toBe(false)
+      } finally {
+        await t.close()
+      }
+    },
+    30000,
+  )
 
 linux(
   'partial substitution skips generation, retries the remaining task and protects publication',
