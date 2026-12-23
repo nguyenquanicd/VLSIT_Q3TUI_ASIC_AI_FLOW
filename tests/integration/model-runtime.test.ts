@@ -1,11 +1,13 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { ConnectionInfo } from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
 import {
   ModelFailure,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
+import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -180,6 +182,188 @@ linux(
     }
   },
   120000,
+)
+
+linux(
+  'reauthentication resumes only the STEP using that subscription connection',
+  async () => {
+    const modelId = 'vendor/model'
+    const otherStep = step
+      .replace('team/vendor/model', 'other/vendor/model')
+      .replaceAll('report', 'independent')
+    const connection = (id: string): ConnectionInfo => ({
+      id,
+      provider: 'chatgpt',
+      method: 'chatgpt',
+      status: 'connected',
+    })
+    const sessions = new Map<
+      string,
+      { info: ConnectionInfo; models: string[]; cancel(): Promise<void> }
+    >()
+    function connect(id: string) {
+      const info = connection(id)
+      sessions.set(id, { info, models: [modelId], async cancel() {} })
+      return info
+    }
+    let complete: ((info: ConnectionInfo) => void) | undefined
+    const worker = spyOn(
+      subscriptions,
+      'subscriptionSessions',
+    ).mockImplementation((_home, settled) => {
+      complete = settled
+      return {
+        async begin() {
+          throw Error('Unexpected subscription sign-in')
+        },
+        state(info) {
+          const session = sessions.get(info.id)
+          return session?.info.provider === info.provider ? session : undefined
+        },
+        async cancel() {},
+        async close() {},
+      }
+    })
+    let fixture: Awaited<ReturnType<typeof setup>> | undefined
+    try {
+      const calls: string[] = []
+      let reauthenticated = false
+      const t = await setup(
+        '/bin/true',
+        '    cwd: .\n',
+        step,
+        otherStep,
+        '',
+        async ({ connectionId, modelId }) => {
+          calls.push(`${connectionId}/${modelId}`)
+          if (connectionId === 'team' && !reauthenticated)
+            throw new ModelFailure('auth')
+          if (connectionId !== 'team' && connectionId !== 'other')
+            throw Error('Unexpected connection.')
+          return { ...reply, text: `# ${connectionId}\n`, subscription: true }
+        },
+      )
+      fixture = t
+      const user = join(t.root, 'user')
+      mkdirSync(user, { recursive: true })
+      writeFileSync(
+        join(user, 'config.yaml'),
+        'llm: {connections: {team: {provider: chatgpt}, other: {provider: chatgpt}}}',
+      )
+      const id = await t.start()
+      const current = () => t.state.executions.get(id)
+      const runFor = (stepId: 'chip.chip' | 'verify.verify') => {
+        const run = current().runs.find((run) => run.stepId === stepId)
+        if (!run) throw Error(`Missing ${stepId} run.`)
+        return run
+      }
+      await until(
+        () =>
+          current().state.steps['chip.chip']?.status === 'waiting' &&
+          current().state.steps['verify.verify']?.status === 'waiting',
+      )
+      const a = runFor('chip.chip')
+      const b = runFor('verify.verify')
+      const invocations = (run: typeof a) => t.state.tools.invocations(run.id)
+      const [held] = invocations(a)
+      const request = held?.heldRequest
+      const [finished] = invocations(b)
+      if (!held || !request || !finished) throw Error('Missing invocations.')
+      expect(request).toMatchObject({
+        action: 'reconnect',
+        connectionId: 'team',
+        model: 'team/vendor/model',
+      })
+      expect(finished.status).toBe('completed')
+      expect(calls.toSorted()).toEqual([
+        'other/vendor/model',
+        'team/vendor/model',
+      ])
+      const problems = (await t.observer.problems.list()).items.filter(
+        (problem) => problem.target.kind === 'connection',
+      )
+      expect(problems).toMatchObject([{ target: { connectionId: 'team' } }])
+      const [problem] = problems
+      if (!problem || !complete) throw Error('Missing recovery fixture.')
+
+      const independent = await t.c.review.getResult({ stepRunId: b.id })
+      await t.c.review.approve(independent.ref)
+      expect(current().state.steps['verify.verify']?.status).toBe('completed')
+      expect(current().state.steps['chip.chip']?.status).toBe('waiting')
+      expect(t.git('show', 'HEAD:independent.md').toString()).toBe('# other\n')
+
+      const problemDetails = await t.observer.problems.get(problem.id)
+      const { revision } = await t.observer.getSnapshot()
+      let invalidated = false
+      const unsubscribe = t.observer.subscribe((event) => {
+        if (
+          event.type === 'project.changed' &&
+          event.revision > revision &&
+          event.areas.length === 1 &&
+          event.areas[0] === 'connections'
+        )
+          invalidated = true
+      })
+      try {
+        complete(connect('other'))
+        await until(() => invalidated)
+      } finally {
+        unsubscribe()
+      }
+      expect(invocations(a)).toEqual([held])
+      expect(await t.observer.problems.get(problem.id)).toEqual(problemDetails)
+      expect(calls).toHaveLength(2)
+
+      reauthenticated = true
+      const connected = connect('team')
+      complete(connected)
+      complete(connected)
+      await until(() => invocations(a)[0]?.status === 'completed')
+      await until(
+        () => current().state.steps['chip.chip']?.status === 'waiting',
+      )
+      expect(invocations(a)).toMatchObject([
+        { id: held.id, status: 'completed' },
+      ])
+      expect(invocations(b)).toEqual([finished])
+      expect(runFor('chip.chip')).toMatchObject({
+        id: a.id,
+        workId: a.workId,
+        worktree: a.worktree,
+      })
+      expect(calls.slice(2)).toEqual(['team/vendor/model'])
+      const usage = (
+        await t.observer.usage.listCalls({ scope: 'project', executionId: id })
+      ).items
+      expect(
+        usage.filter((call) => call.connectionId === 'team'),
+      ).toMatchObject(
+        [0, 1].map(() => ({
+          taskInvocationId: held.id,
+          requestId: request.requestId,
+          modelId,
+        })),
+      )
+      expect(
+        usage.filter((call) => call.connectionId === 'other'),
+      ).toHaveLength(1)
+      await expect(t.observer.problems.get(problem.id)).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      })
+      const recovered = await t.c.review.getResult({ stepRunId: a.id })
+      await t.c.review.approve(recovered.ref)
+      expect(current().state.execution.status).toBe('completed')
+      expect(t.git('show', 'HEAD:report.md').toString()).toBe('# team\n')
+      expect(t.git('show', 'HEAD:independent.md').toString()).toBe('# other\n')
+    } finally {
+      try {
+        await fixture?.close()
+      } finally {
+        worker.mockRestore()
+      }
+    }
+  },
+  45000,
 )
 
 linux(

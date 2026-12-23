@@ -5162,21 +5162,40 @@ test('Settings refreshes all layers after removing an override without resaving 
   const get = client.settings.get
   const apply = client.settings.apply
   const hold = Promise.withResolvers<typeof oldProject>()
+  const mixed = Promise.withResolvers<typeof oldProject>()
+  const heldRead = Promise.withResolvers<void>()
+  const mixedRead = Promise.withResolvers<void>()
+  const freshRead = Promise.withResolvers<void>()
   const requests: Parameters<typeof apply>[0][] = []
-  let refreshes = 0
+  let phase: 'initial' | 'held' | 'mixed' | 'fresh' = 'initial'
+  let forwardEvents = true
   const uiClient: ProjectClient = {
     ...client,
+    subscribe(listener) {
+      return client.subscribe((event) => {
+        if (forwardEvents) listener(event)
+      })
+    },
     settings: {
       ...client.settings,
       async apply(request) {
         requests.push(request)
+        // This fixture drives post-commit reads through the ACK and Retry only.
+        forwardEvents = false
+        phase = 'held'
         return apply(request)
       },
       async get(layer, options) {
-        if (requests.length && layer === 'project') {
-          refreshes++
-          if (refreshes === 1) return hold.promise
-          if (refreshes === 2) return oldProject
+        if (layer === 'project') {
+          if (phase === 'held') {
+            heldRead.resolve()
+            return hold.promise
+          }
+          if (phase === 'mixed') {
+            mixedRead.resolve()
+            return mixed.promise
+          }
+          if (phase === 'fresh') freshRead.resolve()
         }
         return get(layer, options)
       },
@@ -5213,7 +5232,7 @@ test('Settings refreshes all layers after removing an override without resaving 
     await chooseLayer('This session')
     await s.click('Use inherited value')
     await s.click('Apply')
-    await s.waitFor(() => refreshes === 1)
+    await heldRead.promise
     await s.waitFor('Loading settings...')
     expect(s.screen()).not.toContain('Overridden by This session')
     expect(requests).toEqual([
@@ -5227,11 +5246,16 @@ test('Settings refreshes all layers after removing an override without resaving 
     // The operation committed; failed or mixed reads must not resubmit it.
     await act(async () => hold.reject(Error('Failed to read the saved views')))
     await s.waitFor('Unable to load settings. Retry.')
+    phase = 'mixed'
     await s.click('Retry ')
-    await s.waitFor(() => refreshes === 2)
+    await mixedRead.promise
+    await s.waitFor('Unable to load settings. Retry.', false)
+    await act(async () => mixed.resolve(oldProject))
     await s.waitFor('Unable to load settings. Retry.')
     expect(s.screen()).not.toContain('Overridden by This session')
+    phase = 'fresh'
     await s.click('Retry ')
+    await freshRead.promise
     await s.waitFor('Inherited from Project')
     expect(requests).toHaveLength(1)
 
@@ -5258,6 +5282,8 @@ test('Settings refreshes all layers after removing an override without resaving 
     ).toEqual([2, 1, undefined])
     expect(requests).toHaveLength(1)
   } finally {
+    hold.resolve(oldProject)
+    mixed.resolve(oldProject)
     await s.close()
   }
 })
