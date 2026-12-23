@@ -37,7 +37,9 @@ export function protectedSuppliedOutputs(
   runId: StepRun['id'],
   step: ResolvedStep,
 ): string[] {
-  if (step.taskFlow.runner !== 'builtin' || record.repairs?.[runId]) return []
+  // A confirmed proposal only runs and records its specifically assigned artifact.
+  if (step.taskFlow.runner !== 'builtin' || record.repairs?.[runId]?.proposal)
+    return []
   return step.outputs.filter(
     (id) =>
       artifact(record.flow, id).source.kind === 'supplied' &&

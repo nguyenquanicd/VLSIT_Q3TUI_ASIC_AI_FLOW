@@ -90,6 +90,7 @@ function repairPlan(
     arguments: {},
     next: ['finish', ...allowed.map((entry) => entry.id)],
   }
+  const taskIds = new Set(allowed.map((entry) => entry.taskId))
   const scoped: ResolvedStep = {
     ...step,
     outputs: step.outputs.filter((id) => id === artifactId),
@@ -105,7 +106,7 @@ function repairPlan(
         assets: [],
         skills: [],
       },
-      ...step.tasks,
+      ...step.tasks.filter((task) => taskIds.has(task.id)),
     ],
   }
   return {
@@ -230,25 +231,6 @@ export function tools(
     if (!original) return blocked('Step definition is unavailable.')
     const extension = original.taskFlow.runner === 'extension'
     const configs = bindings(record.toolFields ?? [], root, home)
-    const supplied = protectedSuppliedOutputs(record, run.id, original)
-    const writesSupplied = ({ artifactId }: { artifactId: string }) =>
-      supplied.includes(artifactId)
-    // Unavailable parsers on skipped generators must not block real validation.
-    const addon = await prepareAddon(
-      state,
-      record,
-      run,
-      supplied.length
-        ? {
-            ...original,
-            tasks: original.tasks.filter(
-              (task) => !task.write.some(writesSupplied),
-            ),
-          }
-        : original,
-      configs,
-      signal,
-    )
     let step = original
     let planEntries =
       original.taskFlow.runner === 'builtin'
@@ -258,6 +240,15 @@ export function tools(
     const proposal = repair?.proposal
     if (repair && proposal) {
       const { artifactId } = proposal
+      const artifact = record.flow.artifacts.find(({ id }) => id === artifactId)
+      const writable =
+        artifact &&
+        ((artifact.source.kind === 'output' &&
+          artifact.source.stepId === step.id &&
+          step.outputs.includes(artifactId)) ||
+          (step.modifies.includes(artifactId) &&
+            artifact.modifiers.includes(step.id) &&
+            (artifact.source.kind === 'output' || artifact.source.writable)))
       const { ticket } = state.tickets.get(repair.ticketId)
       const reporter = record.runs.find(
         (r) => r.id === ticket.context.stepRunId,
@@ -269,8 +260,7 @@ export function tools(
         reporter.worktree !== run.worktree ||
         ticket.context.workId !== run.workId ||
         reporter.workId !== run.workId ||
-        (!step.outputs.includes(artifactId) &&
-          !step.modifies.includes(artifactId)) ||
+        !writable ||
         step.tasks.some((task) => task.id === repairCoordinator)
       )
         return blocked('Invalid repair assignment.')
@@ -295,6 +285,25 @@ export function tools(
         planEntries = plan.declarations
       }
     }
+    const supplied = protectedSuppliedOutputs(record, run.id, step)
+    const writesSupplied = ({ artifactId }: { artifactId: string }) =>
+      supplied.includes(artifactId)
+    // Unavailable parsers on skipped generators must not block real validation.
+    const addon = await prepareAddon(
+      state,
+      record,
+      run,
+      supplied.length
+        ? {
+            ...step,
+            tasks: step.tasks.filter(
+              (task) => !task.write.some(writesSupplied),
+            ),
+          }
+        : step,
+      configs,
+      signal,
+    )
     const inputs = recordInputs(root, state, run, record, step)
     const execute = async (
       declarations: ResolvedInvocation[],

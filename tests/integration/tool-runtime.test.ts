@@ -11,7 +11,10 @@ import type { StepInstanceId } from '../../src/api/workflow'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { ModelSend } from '../../src/server/runtime/models/types'
-import { reportToolTicket } from '../../src/server/runtime/tools/runner'
+import {
+  reportToolTicket,
+  tools as toolRuntime,
+} from '../../src/server/runtime/tools/runner'
 import { askQuestion } from '../../src/server/tickets/questions'
 import { acceptChanges } from '../../src/server/workspace/acceptance'
 import { flow, setup, until } from './runtime-fixture'
@@ -2673,6 +2676,358 @@ function feedback(t: Awaited<ReturnType<typeof reviewFixture>>) {
     content: 'Please explain reset.',
   } as const
 }
+
+linux(
+  'Reviewed companion repair retains builtin supplied-output protection',
+  async () => {
+    const rtl = 'module provided;\nendmodule\n'
+    for (const mode of [
+      'companion',
+      'drift',
+      'read-only target',
+      'writable target',
+    ] as const) {
+      const t = await setup(
+        "/bin/sh -c 'echo overwritten > chip.sv; exit 17'",
+        `    cwd: .
+    parse: unused_generator_parser
+  report:
+    cmd: "/bin/sh -c 'echo reviewed >> report.md'"
+    cwd: .
+`,
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Supplied RTL with a generated companion
+gate: manual
+outputs:
+  rtl: {paths: ["chip*.sv"]}
+  report: {paths: [report.md]}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+  - report: {type: tool, tool: report, write: [report]}
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: tool, call: report, select: $.exit_code, operator: eq, value: 0}
+---
+`,
+      )
+      const { c, root, git, state } = t
+      const direct = mode === 'read-only target' || mode === 'writable target'
+      const supplied = join(root, 'chip.sv')
+      const companion = join(root, 'report.md')
+      async function waiting(id: string, phase: string) {
+        try {
+          await until(() => state.executions.run(id).status === 'waiting')
+        } catch (cause) {
+          const run = state.executions.run(id)
+          const execution = state.executions.get(run.executionId)
+          const step = execution.state.steps[run.stepId]
+          throw Error(
+            `${mode} ${phase}: expected gate, observed ${run.status} (${step?.reason ?? 'no reason'})`,
+            { cause },
+          )
+        }
+        return c.review.getResult({ stepRunId: id })
+      }
+      async function checked(ref: Parameters<typeof c.review.getChecks>[0]) {
+        const rows = await c.review.getChecks(ref)
+        expect(rows.map(({ status }) => status)).toEqual(['passed', 'passed'])
+        const calls = state.tools.invocations(ref.stepRunId)
+        expect(calls).toMatchObject([{ declarationId: 'report' }])
+        const [invocation] = calls
+        const callId = invocation?.toolCallIds[0]
+        if (!callId) throw Error('Missing companion report call.')
+        expect(state.tools.call(callId).tool).toBe('report')
+        expect(rows[1]?.evidence).toContainEqual({
+          kind: 'tool_call',
+          id: callId,
+        })
+      }
+      try {
+        writeFileSync(supplied, rtl)
+        git('add', 'chip.sv')
+        git('commit', '-qm', 'Supplied RTL')
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            `\nsources:\n  rtl: {paths: ["chip*.sv"], writable: ${mode === 'writable target'}}\n---\n`,
+          ),
+        })
+        for (const item of await c.tools.check())
+          if (item.status === 'untrusted')
+            await c.workspace.trustExternalSource(item.source, item.revision)
+        const original = await t.start()
+        const currentRun = () => state.executions.get(original).runs[0]
+        await until(() => currentRun() !== undefined)
+        const run = currentRun()
+        if (!run) throw Error('Missing original run.')
+        const result = await waiting(run.id, 'original')
+        await checked(result.ref)
+        await c.review.approve(result.ref)
+        const head = git('rev-parse', 'HEAD').toString()
+        expect(readFileSync(supplied, 'utf8')).toBe(rtl)
+        expect(readFileSync(companion, 'utf8')).toBe('reviewed\n')
+
+        const output = result.outputs.find(
+          ({ artifactId }) => artifactId === (direct ? 'rtl' : 'report'),
+        )
+        if (!output) throw Error('Missing feedback output.')
+        const context = {
+          stepRunId: run.id,
+          workId: run.workId,
+          revision: run.revision,
+        }
+        const ticket = await c.tickets.createFeedback({
+          context,
+          target: {
+            kind: 'output',
+            artifactId: output.artifactId,
+            artifactRevision: output.revision,
+            path: direct ? 'chip.sv' : 'report.md',
+          },
+          intent: 'request_changes',
+          content: 'Please revise the selected result.',
+        })
+        await c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context,
+          outcome: 'repair',
+          reason: 'Apply the requested revision.',
+        })
+        if (direct) {
+          await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject(
+            {
+              code: 'BLOCKED',
+              message: 'The recipient cannot write the selected artifact.',
+            },
+          )
+          if (mode === 'writable target') {
+            // Synthetic persisted assignment, not obtainable via the public repair API.
+            const saved = state.executions.get(original)
+            saved.repairs = {
+              ...saved.repairs,
+              [run.id]: {
+                ticketId: ticket.id,
+                original: result.ref,
+                stopped: [],
+                kept: [],
+                proposal: {
+                  artifactId: 'rtl',
+                  recipient: run.stepId,
+                  reason: 'Exercise dispatch preflight.',
+                  change: 'Review the supplied RTL.',
+                  mode: 'manual',
+                  revision: output.revision,
+                  runId: run.id,
+                },
+              },
+            }
+            state.executions.save(saved)
+            const runtime = toolRuntime(
+              root,
+              join(root, 'user'),
+              state,
+              () => {},
+              async () => {
+                throw Error('Invalid proposal dispatched a model.')
+              },
+              () => {},
+            )
+            expect(
+              await runtime.dispatch(
+                run,
+                state.executions.get(original),
+                new AbortController().signal,
+              ),
+            ).toEqual({
+              status: 'blocked',
+              reason: 'Invalid repair assignment.',
+            })
+            expect(state.executions.get(original).extensions).toBeUndefined()
+          }
+          expect(state.tools.calls().map(({ tool }) => tool)).toEqual([
+            'report',
+          ])
+          expect(git('rev-parse', 'HEAD').toString()).toBe(head)
+          expect(readFileSync(supplied, 'utf8')).toBe(rtl)
+          continue
+        }
+        const preview = await c.review.previewRepair(ticket.id)
+        expect(preview.repair.kind).toBe('new')
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        const revised = await waiting(repair.stepRunId, 'repair')
+        await checked(revised.ref)
+        expect(revised.originalResult).toEqual(result.ref)
+        const worktree = state.executions.run(repair.stepRunId).worktree
+        expect(readFileSync(join(worktree, 'chip.sv'), 'utf8')).toBe(rtl)
+        expect(readFileSync(join(worktree, 'report.md'), 'utf8')).toBe(
+          'reviewed\nreviewed\n',
+        )
+        expect(state.tools.calls().map(({ tool }) => tool)).toEqual([
+          'report',
+          'report',
+        ])
+        expect(readFileSync(companion, 'utf8')).toBe('reviewed\n')
+        const resolved = await c.tickets.getTicket(ticket.id)
+        expect(resolved.status).toBe('resolved')
+        expect(
+          (await c.tickets.getResolution(ticket.id))?.verification?.outcome,
+        ).toBe('passed')
+        await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+          code: 'BLOCKED',
+        })
+        const questionId = resolved.openQuestions[0]
+        if (!questionId) throw Error('Missing repair verification question.')
+        const q = await c.tickets.getQuestion(questionId)
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId,
+              workId: q.context.workId,
+              revision: q.context.revision,
+            },
+          ],
+          content: 'Accept',
+        })
+        expect((await c.tickets.getTicket(ticket.id)).status).toBe('done')
+        if (mode === 'drift') {
+          writeFileSync(join(root, 'chip_extra.sv'), 'module extra;\n')
+          await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: 'Supplied output changed: rtl',
+          })
+          expect(git('rev-parse', 'HEAD').toString()).toBe(head)
+          expect(readFileSync(companion, 'utf8')).toBe('reviewed\n')
+        } else {
+          expect((await c.review.approve(revised.ref)).actor).toBe('user')
+          expect(
+            git(
+              'diff-tree',
+              '--no-commit-id',
+              '--name-only',
+              '-r',
+              'HEAD',
+            ).toString(),
+          ).toBe('report.md\n')
+          expect(readFileSync(companion, 'utf8')).toBe('reviewed\nreviewed\n')
+        }
+        expect(readFileSync(supplied, 'utf8')).toBe(rtl)
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  60000,
+)
+
+linux(
+  'Reviewed repair still accepts a registered writable supplied modifier',
+  async () => {
+    const t = await setup(
+      "/bin/sh -c 'echo amended >> selected.txt'",
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Supplied modifier fixture
+gate: manual
+---
+`,
+    )
+    try {
+      const { c, git, root, state } = t
+      const target = join(root, 'selected.txt')
+      writeFileSync(target, 'supplied\n')
+      git('add', 'selected.txt')
+      git('commit', '-qm', 'Supplied file')
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          '\nsources:\n  data: {paths: [selected.txt], writable: true}\n---\n',
+        ),
+      })
+      const stepKey = { ...flow, kind: 'step' } as const
+      const step = await c.workflow.getDefinition(stepKey)
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision: step.revision,
+        content: step.content.replace(
+          '\n---\n',
+          '\nmodifies: [data]\ntasks:\n  - amend: {type: tool, tool: lint, read: [data], write: [data]}\npass: [{kind: exists, artifact: data}]\n---\n',
+        ),
+      })
+      for (const item of await c.tools.check())
+        if (item.status === 'untrusted')
+          await c.workspace.trustExternalSource(item.source, item.revision)
+      const id = await t.start()
+      const runs = () => state.executions.get(id).runs
+      await until(() => runs()[0]?.status === 'waiting')
+      const [run] = runs()
+      if (!run) throw Error('Missing original modifier.')
+      const original = await c.review.getResult({ stepRunId: run.id })
+      const [output] = original.outputs
+      if (!output) throw Error('Missing modified supplied result.')
+      await c.review.approve(original.ref)
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const ticket = await c.tickets.createFeedback({
+        context,
+        target: {
+          kind: 'output',
+          artifactId: output.artifactId,
+          artifactRevision: output.revision,
+          path: 'selected.txt',
+        },
+        intent: 'request_changes',
+        content: 'Amend the supplied file.',
+      })
+      await c.tickets.decideFeedback({
+        ticketId: ticket.id,
+        context,
+        outcome: 'repair',
+        reason: 'Amend the writable file.',
+      })
+      const preview = await c.review.previewRepair(ticket.id)
+      const repair = await c.review.confirmRepair({ previewId: preview.id })
+      const revised = () => state.executions.run(repair.stepRunId)
+      await until(() => revised().status === 'waiting')
+      expect(readFileSync(target, 'utf8')).toBe('supplied\namended\n')
+      expect(
+        readFileSync(join(revised().worktree, 'selected.txt'), 'utf8'),
+      ).toBe('supplied\namended\namended\n')
+      const resolved = await c.tickets.getTicket(ticket.id)
+      const questionId = resolved.openQuestions[0]
+      if (!questionId) throw Error('Missing writable repair verification.')
+      const { context: pending } = await c.tickets.getQuestion(questionId)
+      await c.tickets.submitAnswer({
+        questions: [
+          { questionId, workId: pending.workId, revision: pending.revision },
+        ],
+        content: 'Accept',
+      })
+      const result = await c.review.getResult({ stepRunId: repair.stepRunId })
+      await c.review.approve(result.ref)
+      expect((await c.tickets.getTicket(ticket.id)).status).toBe('done')
+      expect(readFileSync(target, 'utf8')).toBe('supplied\namended\namended\n')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'feedback over IPC holds only the gate and no-change preserves the recorded output',
   async () => {
