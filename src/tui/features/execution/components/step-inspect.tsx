@@ -48,6 +48,7 @@ import { useOverlayFocus } from '@tui/hooks/use-focus-info'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { useBoxSize } from '@tui/lib/ui/use-box-size'
+import type { AssistantContext } from '../../../../api/assistant'
 import { useFeedback } from '../hooks/use-feedback'
 import type { InspectTarget } from '../hooks/use-flow-tree'
 import {
@@ -63,16 +64,23 @@ import { FeedbackDialog } from './feedback-dialog'
 import { OutputView } from './output-view'
 import { StepOverview } from './step-overview'
 
+export type InspectedAssistantTarget = Pick<
+  Extract<AssistantContext, { workbench: 'execution' }>,
+  'stepRunId' | 'revision'
+>
+
 export function StepInspect({
   item,
   data,
   inspectRef,
   inspectTarget,
+  onAssistantTarget,
 }: {
   inspectTarget?: InspectTarget
   item: TreeStep
   data: TreeData
   inspectRef: RefObject<ScrollAreaHandle | null>
+  onAssistantTarget: (target: InspectedAssistantTarget) => void
 }) {
   const { step, stage, run } = item
   const { flow, runs } = data
@@ -114,6 +122,22 @@ export function StepInspect({
     choose,
     result,
   } = inspection
+  const displayedRunId =
+    displayed?.executionId === data.state?.execution.id
+      ? displayed?.id
+      : undefined
+  // Log can show a different run than the review hook's current run.
+  const displayedRevision =
+    tab !== 'Log' && result && result.ref.stepRunId === displayedRunId
+      ? result.ref.revision
+      : displayed?.revision
+  useLayoutEffect(() => {
+    onAssistantTarget(
+      displayedRunId
+        ? { stepRunId: displayedRunId, revision: displayedRevision }
+        : {},
+    )
+  }, [onAssistantTarget, displayedRunId, displayedRevision])
   const router = useRouter()
   function openTicket(id: string) {
     router.push(`/group-chat?ticket=${encodeURIComponent(id)}`)

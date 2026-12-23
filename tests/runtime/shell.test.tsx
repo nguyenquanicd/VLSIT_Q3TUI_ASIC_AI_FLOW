@@ -10,9 +10,11 @@ import {
   RouterView,
 } from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
+import type { AssistantSubmission } from '../../src/api/assistant'
 import type { ProjectClient, ProjectLauncher } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
-import type { ExecutionSummary } from '../../src/api/execution'
+import { ApiError } from '../../src/api/error'
+import type { ExecutionSummary, StepRun } from '../../src/api/execution'
 import type { AgentActivity } from '../../src/api/tickets'
 import type { CallCost, UsageBreakdown, UsageCall } from '../../src/api/usage'
 import {
@@ -2366,6 +2368,212 @@ test('Flow execution switches tabs and reopens either panel from View', async ()
     expect(s.screen()).toContain('No problems to display.')
   } finally {
     s.close()
+  }
+})
+
+test('Assistant pins the displayed Lint binding before DV and uses a new Settings scope', async () => {
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
+  const snapshot = await client.getSnapshot()
+  const original = snapshot.execution
+  const executionId = original?.execution.id
+  const specId = original?.steps['rtl.spec']?.currentRunId
+  if (!original || !executionId || !specId) throw Error('Missing fixture run')
+  const spec = await client.execution.getStepRun(specId)
+  const specResult = await client.review.getResult({ stepRunId: specId })
+  const sessionId = (await client.assistant.getSession()).id
+  const makeRun = (
+    id: string,
+    stepId: StepRun['stepId'],
+    revision: string,
+  ): StepRun => ({
+    ...spec,
+    id,
+    stepId,
+    workId: `${id}-work`,
+    worktree: `/fixture/${id}`,
+    revision,
+  })
+  const old = makeRun('lint-history', 'dv.lint', 'historic-git')
+  const lint = makeRun('lint-current', 'dv.lint', 'current-git')
+  const dv = makeRun('dv-simulation', 'dv.sim', 'simulation-git')
+  const execution = {
+    ...original,
+    steps: {
+      ...original.steps,
+      'dv.lint': {
+        status: lint.status,
+        freshness: lint.freshness,
+        currentRunId: lint.id,
+        reused: false,
+      },
+      'dv.sim': {
+        status: dv.status,
+        freshness: dv.freshness,
+        currentRunId: dv.id,
+        reused: false,
+      },
+    },
+  }
+  const result = {
+    ...specResult,
+    ref: { stepRunId: lint.id, revision: 'visible-result-revision' },
+    stepId: lint.stepId,
+    gate: 'manual' as const,
+    outputs: [],
+    approval: null,
+    repairStarted: false,
+    canApprove: true,
+  }
+  const lateResult = Promise.withResolvers<typeof result>()
+  let holdReview = false
+  let heldReview = false
+  const releaseSend = Promise.withResolvers<void>()
+  const currentText = 'Explain this Lint result'
+  const historicalText = 'Explain the Lint history'
+  const settingsText = 'Explain this tool setting'
+  const send = mock(async (request: AssistantSubmission) => {
+    if (request.message === historicalText) await releaseSend.promise
+    await client.assistant.saveDraft('', request.sessionId)
+    return {
+      sessionId: request.sessionId,
+      turnId: request.message,
+      state: { status: 'completed' as const },
+    }
+  })
+  const uiClient: ProjectClient = {
+    ...client,
+    async getSnapshot(options) {
+      return { ...(await client.getSnapshot(options)), execution }
+    },
+    assistant: { ...client.assistant, send },
+    execution: {
+      ...client.execution,
+      async listStepRuns() {
+        return { items: [lint, old, dv, spec] }
+      },
+      async listInvocations(request, options) {
+        return request.stepRunId === specId
+          ? client.execution.listInvocations(request, options)
+          : { items: [] }
+      },
+      async listActivities() {
+        return {
+          items: [
+            {
+              id: 'dv-activity',
+              executionId,
+              timestamp: dv.startedAt,
+              level: 'info',
+              message: 'Inspect DV activity',
+              stepId: dv.stepId,
+              stepRunId: dv.id,
+            },
+          ],
+        }
+      },
+    },
+    review: {
+      ...client.review,
+      async getResult(request, options) {
+        if (request.stepRunId === dv.id)
+          throw new ApiError('NOT_FOUND', 'No DV result')
+        if (request.stepRunId !== lint.id)
+          return client.review.getResult(request, options)
+        if (holdReview) {
+          heldReview = true
+          return lateResult.promise
+        }
+        return result
+      },
+      async getChecks(request, options) {
+        return request.stepRunId === lint.id
+          ? []
+          : client.review.getChecks(request, options)
+      },
+    },
+  }
+  const s = await renderShell(projectManifest(uiClient), 145, 44)
+  const sendFromPrompt = async (text: string) => {
+    await client.assistant.saveDraft(text, sessionId)
+    await s.key('F7')
+    await s.waitFor(
+      () => s.ui.renderer.currentFocusedEditor?.plainText === text,
+    )
+    await s.key('RETURN')
+  }
+  try {
+    await s.click('View')
+    await s.click('Flow execution')
+    await s.click('Lint')
+    await s.waitFor('Approve Step')
+    await sendFromPrompt(currentText)
+    await s.waitFor(() => send.mock.calls.length === 1)
+    await s.waitFor(currentText, false)
+    expect(send.mock.calls[0]?.[0].context).toEqual({
+      workbench: 'execution',
+      executionId,
+      stepRunId: lint.id,
+      revision: result.ref.revision,
+    })
+
+    await s.click('Flow Tree')
+    holdReview = true
+    await s.click('Log')
+    await s.waitFor(() => heldReview)
+    await s.click(old.id)
+    await s.waitFor(`› ${old.id}`)
+    await act(async () => {
+      lateResult.resolve({
+        ...result,
+        ref: { ...result.ref, revision: 'late-current-result' },
+      })
+    })
+    await sendFromPrompt(historicalText)
+    await s.waitFor(() => send.mock.calls.length === 2)
+    const historical = {
+      workbench: 'execution' as const,
+      executionId,
+      stepRunId: old.id,
+      revision: old.revision,
+    }
+    expect(send.mock.calls[1]?.[0].context).toEqual(historical)
+    await s.click('Inspect DV activity')
+    await s.waitFor('Verification / Simulation')
+    expect(s.screen()).toContain(dv.id)
+    expect(send.mock.calls[1]?.[0].context).toEqual(historical)
+    expect(send).toHaveBeenCalledTimes(2)
+    await act(async () => releaseSend.resolve())
+    await s.waitFor(historicalText, false)
+
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.click(`${cod.chevron_down} User`)
+    await s.click('Project')
+    await s.click('Tools')
+    await s.click('spec')
+    await s.waitFor('Project / Tools / spec')
+    await sendFromPrompt(settingsText)
+    await s.waitFor(() => send.mock.calls.length === 3)
+    expect(send.mock.calls[2]?.[0]).toEqual({
+      sessionId,
+      message: settingsText,
+      delivery: 'steer',
+      context: {
+        workbench: 'settings',
+        layer: 'project',
+        setting: 'tools.spec',
+      },
+    })
+    expect(send.mock.calls.map(([request]) => request.sessionId)).toEqual([
+      sessionId,
+      sessionId,
+      sessionId,
+    ])
+  } finally {
+    lateResult.resolve(result)
+    releaseSend.resolve()
+    await s.close()
   }
 })
 

@@ -1,5 +1,5 @@
 import { useTerminalDimensions } from '@opentui/react'
-import { useRef } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
   ResizableHandle,
@@ -16,17 +16,49 @@ import {
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
 import { ActivityList } from '@tui/features/execution/components/activity-list'
 import { FlowTree } from '@tui/features/execution/components/flow-tree'
-import { StepInspect } from '@tui/features/execution/components/step-inspect'
+import {
+  type InspectedAssistantTarget,
+  StepInspect,
+} from '@tui/features/execution/components/step-inspect'
 import { useFlowTree } from '@tui/features/execution/hooks/use-flow-tree'
 import { ProblemList } from '@tui/features/problems/components/problem-list'
+import { useProject } from '@tui/features/project/lib/client'
 import { usePanels } from '@tui/features/shell/hooks/use-panels'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
+import type { AssistantContext } from '../../../api/assistant'
 
 export default function FlowExecutionPage() {
   const panels = usePanels()
   const tree = useFlowTree()
   const { selected } = tree
   const execution = tree.data?.state?.execution
+  const client = useProject()
+  const inspectKey = JSON.stringify([
+    tree.scope,
+    tree.data?.flow.key,
+    execution?.id,
+    selected?.step.id,
+    selected?.run?.id,
+    selected?.run?.workId,
+    selected?.run?.revision,
+    tree.inspectTarget?.request,
+  ])
+  const owner = useMemo(() => ({ client, inspectKey }), [client, inspectKey])
+  const [bound, setBound] = useState<{
+    owner: typeof owner
+    target: InspectedAssistantTarget
+  }>()
+  const onAssistantTarget = useCallback(
+    (target: InspectedAssistantTarget) => setBound({ owner, target }),
+    [owner],
+  )
+  const context: AssistantContext | undefined = execution
+    ? {
+        workbench: 'execution',
+        executionId: execution.id,
+        ...(bound?.owner === owner ? bound.target : {}),
+      }
+    : undefined
   const flowNotice =
     tree.status === 'pending' || tree.status === 'error' ? tree.message : null
   const inspect = useRef<ScrollAreaHandle>(null)
@@ -75,7 +107,7 @@ export default function FlowExecutionPage() {
                 />
               </TabsContent>
               <TabsContent value="Assistant">
-                <AssistantPanel promptRef={panels.prompt} run={selected?.run} />
+                <AssistantPanel promptRef={panels.prompt} context={context} />
               </TabsContent>
             </Tabs>
           </box>
@@ -105,18 +137,12 @@ export default function FlowExecutionPage() {
               )}
               {selected && tree.data ? (
                 <StepInspect
-                  key={JSON.stringify([
-                    tree.scope,
-                    execution?.id,
-                    selected.step.id,
-                    selected.run?.id,
-                    selected.run?.revision,
-                    tree.inspectTarget?.request,
-                  ])}
+                  key={inspectKey}
                   item={selected}
                   inspectTarget={tree.inspectTarget}
                   data={tree.data}
                   inspectRef={inspect}
+                  onAssistantTarget={onAssistantTarget}
                 />
               ) : (
                 <box alignItems="center">

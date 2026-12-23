@@ -72,18 +72,23 @@ async function canonicalCreatePath(path: string) {
     const next = join(current, component)
     if (!missing) {
       // Resolve each existing component before interpreting the next "..".
-      const actual = await optional(realpath(next))
+      let actual = await optional(realpath(next))
+      if (!actual) {
+        const entry = await optional(lstat(next))
+        // Another creator may have made the directory after realpath missed.
+        if (entry?.isDirectory()) actual = await optional(realpath(next))
+        if (entry && !actual)
+          throw new ApiError(
+            'VALIDATION_ERROR',
+            'Project path contains an unresolved entry.',
+          )
+      }
       if (actual) {
         if (!(await stat(actual)).isDirectory())
           throw new ApiError('VALIDATION_ERROR', 'Expected a directory.')
         current = actual
         continue
       }
-      if (await optional(lstat(next)))
-        throw new ApiError(
-          'VALIDATION_ERROR',
-          'Project path contains an unresolved entry.',
-        )
       missing = true
     }
     current = next

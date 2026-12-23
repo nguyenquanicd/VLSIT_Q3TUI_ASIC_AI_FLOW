@@ -176,6 +176,69 @@ test('concurrent File New requests for the same canonical directory admit only o
   )
 })
 
+test('File New retries a concurrent directory creation', async () => {
+  const directory = join(root, 'designs')
+  const alias = join(root, 'alias')
+  await mkdir(directory)
+  await symlink(directory, alias, 'junction')
+  const target = join(directory, 'chip')
+  const childTest = join(root, 'creation-race.test.ts')
+  const launcherUrl = new URL('../../src/cli/launcher.ts', import.meta.url).href
+  // Isolate the single filesystem interception from the parent test process.
+  await writeFile(
+    childTest,
+    `
+import { expect, mock, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
+
+test('other creator publishes between realpath and lstat', async () => {
+  const original = { ...fs }
+  const target = ${JSON.stringify(target)}
+  const viaAlias = ${JSON.stringify(join(alias, 'chip'))}
+  let missed = false
+  let winner
+  mock.module('node:fs/promises', () => ({
+    ...original,
+    async realpath(path, ...options) {
+      try {
+        return await original.realpath(path, ...options)
+      } catch (error) {
+        if (path === target && !missed && error.code === 'ENOENT') {
+          missed = true
+          winner = await launcher.createProject(target)
+        }
+        throw error
+      }
+    },
+  }))
+  const { launcher } = await import(${JSON.stringify(launcherUrl)})
+  await expect(launcher.createProject(viaAlias)).rejects.toMatchObject({
+    code: 'CONFLICT',
+    message: 'A project already exists at this directory.',
+  })
+  expect(missed).toBe(true)
+  expect(winner?.path).toBe(target)
+  expect(await launcher.discoverProject(target)).toEqual(winner)
+})
+`,
+  )
+  const child = Bun.spawn(
+    [process.execPath, 'test', './creation-race.test.ts'],
+    { cwd: root, stdout: 'pipe', stderr: 'pipe' },
+  )
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  if (exitCode !== 0) throw Error(`Race fixture failed:\n${stdout}\n${stderr}`)
+  expect((await readdir(target)).sort()).toEqual(['.gitignore', '.q3studio'])
+  expect(await readdir(join(target, '.q3studio'))).toEqual([])
+  expect(await readFile(join(target, '.gitignore'), 'utf8')).toBe(
+    '.q3studio/state/\n.q3studio/sites/\n',
+  )
+})
+
 test('File New leaves no marker on ignore failure and can be retried', async () => {
   const ignore = join(root, '.gitignore')
   const other = join(root, 'other')

@@ -3078,6 +3078,11 @@ linux(
   async () => {
     await using project = await openUartRepairProject()
     const { original, replacement } = project
+    const { ref } = await project.client.review.getResult({
+      stepRunId: original.id,
+    })
+    expect(ref.stepRunId).toBe(original.id)
+    expect(ref.revision).not.toBe(original.revision)
     const s = await renderExecution(project.client, 46, 170)
     try {
       await s.click('Specification')
@@ -3089,6 +3094,7 @@ linux(
       await s.click(`${cod.check} Specification`)
       await s.waitFor(original.workId.slice(0, 8))
       await s.waitFor(`Completed · ${original.freshness}`)
+      await s.waitFor('Approved')
 
       await s.key('F7')
       await s.waitFor('Assistant › Prompt')
@@ -3108,9 +3114,12 @@ linux(
         await s.frame()
         messages = await s.client.assistant.listMessages(session.id)
       }
-      expect(
-        messages.items.find((m) => m.role === 'user')?.context,
-      ).toMatchObject({ stepRunId: original.id, revision: original.revision })
+      expect(messages.items.find((m) => m.role === 'user')?.context).toEqual({
+        workbench: 'execution',
+        executionId: original.executionId,
+        stepRunId: original.id,
+        revision: ref.revision,
+      })
     } finally {
       await s.close()
     }
