@@ -191,6 +191,7 @@ pass:
     return {
       client,
       connect: project.connect,
+      socket: project.socket,
       flow,
       ask,
       prompts,

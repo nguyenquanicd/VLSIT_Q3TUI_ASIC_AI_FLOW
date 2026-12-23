@@ -7,6 +7,7 @@ import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
+import type { LogChunk, LogRead } from '../../src/api/tools'
 import {
   codeWindow,
   indexCode,
@@ -2881,6 +2882,289 @@ tasks:
     throw error
   }
 }
+
+linux(
+  'The selected simulator log resumes its cursor after a real SSE interruption',
+  async () => {
+    await using project = await openUartDetachProject()
+    const manager = project.client
+    const { dv, lint, frame } = uartDetach
+    async function observe<T>(
+      description: string,
+      read: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
+      timeout = 8000,
+    ) {
+      const signal = AbortSignal.timeout(timeout)
+      while (!signal.aborted) {
+        const value = await read(signal)
+        if (value !== undefined) return value
+        await Bun.sleep(20)
+      }
+      throw Error(`Timed out waiting for ${description}`)
+    }
+    const { id } = await manager.execution.preview({ flow: project.flow })
+    const start = await manager.execution.execute({ previewId: id })
+    expect(start.outcome).toBe('started')
+    const { executionId } = start
+    const running = await observe(
+      'live simulator and waiting Lint',
+      async (signal) => {
+        const snapshot = await manager.getSnapshot({ signal })
+        return snapshot.execution?.steps[dv]?.status === 'running' &&
+          snapshot.execution.steps[lint]?.status === 'waiting' &&
+          snapshot.tools.some((call) => call.stepId === dv && call.lastLogAt)
+          ? snapshot
+          : undefined
+      },
+    )
+    const runId = running.execution?.steps[dv]?.currentRunId
+    const lintRunId = running.execution?.steps[lint]?.currentRunId
+    const [call] = running.tools
+    if (!runId || !lintRunId || !call) throw Error('Missing active UART work')
+    const run = await manager.execution.getStepRun(runId)
+    const pid = await observe(
+      'initial simulator PID',
+      async () => (await project.framePid('initial')) ?? undefined,
+    )
+    expect(pid).toMatch(/^[1-9]\d*$/)
+
+    // The manager is already attached. Intercept only observer stream requests
+    // to this fixture socket, leaving all RPCs and handshake data untouched.
+    const fetch = Bun.fetch
+    const allowReconnect = new AbortController()
+    const stream: { cut?: () => Promise<void> } = {}
+    let attempts = 0
+    async function observeFetch(...args: Parameters<typeof fetch>) {
+      const [input, init] = args
+      if (
+        input !== 'http://localhost/events' ||
+        !init ||
+        !('unix' in init) ||
+        init.unix !== project.socket
+      )
+        return fetch(...args)
+      if (++attempts > 1) {
+        const signals = [allowReconnect.signal]
+        if (init.signal) signals.push(init.signal)
+        const gate = AbortSignal.any(signals)
+        if (!gate.aborted)
+          await new Promise<void>((resolve) => {
+            gate.addEventListener('abort', () => resolve(), { once: true })
+          })
+        init.signal?.throwIfAborted()
+        return fetch(...args)
+      }
+      const response = await fetch(...args)
+      if (!response.body) return response
+      const reader = response.body.getReader()
+      let closed = false
+      async function stop() {
+        closed = true
+        await reader.cancel().catch(() => {})
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream.cut = async () => {
+            if (closed) return
+            const cancellation = stop()
+            controller.close()
+            await cancellation
+          }
+        },
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read()
+            if (closed) return
+            if (!done) controller.enqueue(value)
+            else {
+              closed = true
+              controller.close()
+            }
+          } catch (error) {
+            if (!closed) {
+              closed = true
+              controller.error(error)
+            }
+          }
+        },
+        cancel: stop,
+      })
+      return new Response(body, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
+      })
+    }
+    const watch = spyOn(Bun, 'fetch').mockImplementation(
+      Object.assign(observeFetch, { preconnect: fetch.preconnect }),
+    )
+    let observer: ProjectClient | undefined
+    let s: Awaited<ReturnType<typeof renderExecution>> | undefined
+    let restoreObserver = () => {}
+    let stopManager = () => {}
+    try {
+      const client = await project.connect()
+      observer = client
+      expect(client.info.access).toBe('read_only')
+      const originalObserver = client.info.id
+      const states: string[] = []
+      const reads: { id: string; request?: LogRead; chunk?: LogChunk }[] = []
+      let restored: ProjectSnapshot | undefined
+      const snapshot = client.getSnapshot
+      const readLog = client.tools.readLog
+      const stopObserver = client.subscribe((event) => {
+        if (event.type === 'connection.changed') states.push(event.state)
+      })
+      restoreObserver = () => {
+        stopObserver()
+        client.getSnapshot = snapshot
+        client.tools.readLog = readLog
+      }
+      client.getSnapshot = async (options) => {
+        const value = await snapshot(options)
+        if (states.at(-1) === 'connected') restored ??= value
+        return value
+      }
+      client.tools.readLog = async (id, request, options) => {
+        const read: (typeof reads)[number] = { id, request }
+        reads.push(read)
+        const chunk = await readLog(id, request, options)
+        read.chunk = chunk
+        return chunk
+      }
+      s = await renderExecution(client, 36, 150)
+      await s.click('Simulation')
+      await s.click('Log')
+      expect(reads).toHaveLength(0)
+      await s.click('simulate - running')
+      await s.waitFor(frame.initial)
+      expect(reads[0]).toMatchObject({ id: call.id, request: { tail: 200 } })
+      expect(reads[0]?.chunk?.text).toContain(frame.initial)
+      const savedNext = await observe('accepted initial log cursor', () =>
+        reads.every((read) => !!read.chunk)
+          ? reads.at(-1)?.chunk?.next
+          : undefined,
+      )
+      const readCount = reads.length
+      expect(attempts).toBe(1)
+      if (!stream.cut) throw Error('Missing original observer stream')
+      await act(stream.cut)
+      await s.waitFor('Reconnecting to project')
+      expect(states).toEqual(['reconnecting'])
+      await observe(
+        'replacement handshake at the fetch gate',
+        () => (attempts === 2 ? true : undefined),
+        1800,
+      )
+
+      const revisions: number[] = []
+      stopManager = manager.subscribe((event) => {
+        if (
+          event.type === 'tools.log_available' &&
+          event.toolCallId === call.id
+        )
+          revisions.push(event.revision)
+      })
+      const { revision: floor } = await manager.getSnapshot({
+        signal: AbortSignal.timeout(800),
+      })
+      await project.requestFrame('detached')
+      const missedNotice = await observe(
+        'manager log notice for the missed frame',
+        () => revisions.find((revision) => revision > floor),
+        1800,
+      )
+      const missed = await manager.tools.readLog(
+        call.id,
+        { after: savedNext },
+        { signal: AbortSignal.timeout(800) },
+      )
+      expect(missed.text).toContain(frame.detached)
+      expect(manager.connectionState).toBe('connected')
+      expect(client.connectionState).toBe('reconnecting')
+      expect(reads).toHaveLength(readCount)
+      expect(s.screen()).not.toContain(frame.detached)
+
+      await act(async () => allowReconnect.abort())
+      await s.waitFor(frame.detached)
+      await s.waitFor('Reconnecting to project', false)
+      await s.waitFor('Refreshing project', false)
+      expect(states).toEqual(['reconnecting', 'connected'])
+      expect(attempts).toBe(2)
+      expect(client.info.id).not.toBe(originalObserver)
+      const fresh = await observe('restored real observer snapshot', () => {
+        return restored
+      })
+      expect(fresh.revision).toBeGreaterThanOrEqual(missedNotice)
+      expect(fresh.session).toEqual(running.session)
+      expect(fresh.access).toBe('read_only')
+      expect(fresh.execution).toMatchObject({
+        execution: { id: executionId, status: 'running' },
+        steps: {
+          [dv]: { currentRunId: runId, status: 'running' },
+          [lint]: { currentRunId: lintRunId, status: 'waiting' },
+        },
+      })
+      expect(fresh.tools).toMatchObject([
+        {
+          id: call.id,
+          taskInvocationId: call.taskInvocationId,
+          status: 'running',
+        },
+      ])
+      expect(reads[readCount]).toMatchObject({
+        id: call.id,
+        request: { after: savedNext },
+        chunk: missed,
+      })
+      expect(s.screen().split(frame.initial)).toHaveLength(2)
+      expect(s.screen().split(frame.detached)).toHaveLength(2)
+      expect(s.screen()).toContain(`${cod.arrow_left} Back`)
+
+      // Only now produce later output: it must extend the resumed log.
+      await act(async () => project.requestFrame('following'))
+      await s.waitFor(frame.following)
+      expect(s.screen().split(frame.detached)).toHaveLength(2)
+      expect(s.screen().split(frame.following)).toHaveLength(2)
+      expect(
+        reads.find((read) => read.chunk?.text.includes(frame.following)),
+      ).toMatchObject({ id: call.id, request: { after: missed.next } })
+      expect(
+        reads
+          .slice(1)
+          .every((read) => read.id === call.id && read.request?.after),
+      ).toBe(true)
+      for (const name of ['detached', 'following'] as const)
+        expect(
+          await observe(
+            `${name} simulator PID`,
+            async () => (await project.framePid(name)) ?? undefined,
+          ),
+        ).toBe(pid)
+      expect(await project.starts()).toEqual([pid])
+      expect(await client.execution.getStepRun(runId)).toEqual(run)
+      expect(
+        (await client.execution.listInvocations({ stepRunId: runId })).items,
+      ).toMatchObject([{ id: call.taskInvocationId, toolCallIds: [call.id] }])
+      expect(await client.tools.listCalls()).toMatchObject([
+        { id: call.id, executionId, retryOf: null, status: 'running' },
+      ])
+      expect((await client.tools.listHistory()).items).toHaveLength(0)
+    } finally {
+      stopManager()
+      try {
+        if (s) await s.close()
+        else await observer?.close()
+      } finally {
+        allowReconnect.abort()
+        restoreObserver()
+        watch.mockRestore()
+        await stream.cut?.()
+      }
+    }
+  },
+  45000,
+)
 
 linux(
   'Log follows one call across reconnects and keeps older pages separate',
