@@ -55,3 +55,18 @@ def record(project, kind: str, name: str, res, note: str, at: str, status: str |
     data["entries"].append(entry)
     write_json(path(project, file), data)
     return entry
+
+
+def last_runs(project, file: str = "dv_evidence.json") -> dict[str, dict]:
+    """name → its last `run` entry in schemas/`file` (what `keep` carries into the next run's record)."""
+    data = read_json(path(project, file), default=None) or {}
+    return {e["name"]: e for e in data.get("entries") or [] if isinstance(e, dict) and e.get("kind") == "run" and e.get("name")}
+
+
+def keep(project, entry: dict, note: str, file: str = "dv_evidence.json") -> dict:
+    """Append an earlier run's entry again (a test not run now: nothing it depends on changed since it passed), marked `kept`."""
+    data = read_json(path(project, file), default=None) or {"schema_version": 1, "entries": []}
+    kept = {**entry, "id": f"run-{len(data['entries']) + 1:03d}", "kept": True, "note": note}
+    data["entries"].append(kept)
+    write_json(path(project, file), data)
+    return kept

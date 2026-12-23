@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -40,6 +41,10 @@ class StageError(RuntimeError):
         self.cost_usd = cost_usd
 
 
+class StageStalled(StageError):
+    """The provider did not answer one request of the stage (see `STALL_S`): `_run_busy` runs the stage again."""
+
+
 OUTPUT_RETRIES = 2  # re-ask (same session) when structured output fails schema validation
 
 
@@ -49,6 +54,10 @@ class Stage:
     system_prompt: str
     prompt: str
     cwd: Path
+    # static context that is the same for every session of this kind of stage (the specification and the requirements of a triage): sent at
+    # the end of the system prompt, so the next session reads it from the prompt cache instead of writing it again (measured: a 16k-token
+    # system prompt is read by another fresh session; rv32iv: each triage wrote the same 70k tokens of spec). Never what changes per call.
+    shared: str = ""
     builtin_tools: list[str] = field(default_factory=lambda: ["Read", "Grep", "Glob"])
     sdk_tools: list[SdkMcpTool] = field(default_factory=list)
     output_model: type[BaseModel] | None = None
@@ -69,7 +78,20 @@ class Stage:
     on_compact: Any = None
     notes_file: Path | None = None  # the role's NOTES.md: always writable, whatever the task's own tools
     submit_tool: bool = False  # the result comes through the role's `submit` tool, not the SDK's structured output
-    text_json: bool = False  # the result as a JSON block in the reply (after the SDK's structured output failed)
+    # the result as a JSON block in the reply, its schema in the message: after the SDK's structured output failed — or set by a step whose
+    # stages continue one session with different results (a writer, its review, its fixes): the SDK's structured output is a tool whose
+    # schema is part of the cached prefix, so a resumed stage with another result re-wrote the whole conversation to the prompt cache
+    # (measured: resumed with another schema 0 tokens read / 25k written; with the same one 24.8k read / 339 written)
+    text_json: bool = False
+    # what of the files this stage only reads is in its context already: path -> [(first line, last line, where: "the prompt: §6.2" / "a Read")].
+    # A Read of lines it has (≥ READ_AGAIN of them) is refused, saying where they are; a Read let through is added (the dict is updated
+    # in place: a stage resuming this session passes the same dict). None = no check.
+    context_lines: dict[Path, list[tuple[int, int, str]]] | None = None
+    # soft limits (Q3TUI sets no turn limit — a stage cut short loses its work): after `read_budget` Read / Grep / Glob calls a lookup is
+    # refused ("write the files now"); after `edit_budget` Edits of one file an Edit is refused ("one Write of the whole file"). Writing is
+    # never refused for them. None = no limit.
+    read_budget: int | None = None
+    edit_budget: int | None = None
 
     @property
     def allowed_dirs(self) -> list[Path]:
@@ -142,7 +164,7 @@ def _short(value: Any, limit: int = 120) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-FILE_TOOLS = "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit"
+FILE_TOOLS = "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|mcp__q3tui__glob"
 
 
 def _within(path: Path, roots: list[Path]) -> bool:
@@ -188,7 +210,98 @@ def check_tool_paths(stage: Stage, tool_input: dict[str, Any], tool_name: str | 
     return None
 
 
+READ_AGAIN = 0.8  # the share of a Read's lines already in the context that makes it a read again
+
+
+def check_read_again(stage: Stage, tool_input: dict[str, Any]) -> str | None:
+    """A Read of lines this stage has in its context already (the prompt, an earlier Read): the reason to refuse it, or None (then recorded).
+    Only for files it does not write (its own files change between reads)."""
+    if stage.context_lines is None or not isinstance(tool_input.get("file_path"), str):
+        return None
+    p = Path(tool_input["file_path"]).expanduser()
+    p = (p if p.is_absolute() else stage.cwd / p).resolve()
+    if stage.write_files and p in [f.resolve() for f in stage.write_files]:
+        return None
+    if stage.write_dirs and _within(p, [d.resolve() for d in stage.write_dirs]) and p.name.endswith(".sv") and "tests" in p.parts:
+        return None  # (other tests: they may be rewritten by another writer meanwhile)
+    try:
+        n = len(p.read_text(errors="replace").splitlines())
+    except OSError:
+        return None
+    first = max(1, int(tool_input.get("offset") or 1))
+    last = min(n, first + int(tool_input.get("limit") or 2000) - 1)
+    if last < first:
+        return None
+    key = next((k for k in stage.context_lines if Path(k).resolve() == p), p)
+    have = stage.context_lines.setdefault(key, [])
+    seen = set()
+    where = []
+    for a, b, label in have:
+        hit = set(range(max(a, first), min(b, last) + 1))
+        if hit:
+            seen |= hit
+            where.append(f"lines {a}–{b} ({label})")
+    if len(seen) >= READ_AGAIN * (last - first + 1):
+        return (f"lines {first}–{last} of {tool_input['file_path']} are in your context already: " + "; ".join(where[:6])
+                + ". Use them from there; Read only lines you have not seen.")
+    have.append((first, last, "a Read"))
+    return None
+
+
+READ_TOOLS = {"Read", "Grep", "Glob", "mcp__q3tui__glob"}
+
+
+_RESPONSE: dict[str, str] = {}  # tool call id -> the id of the model response it came in (`_query_once` records it; the newest calls only)
+
+
+async def _response_of(tool_use_id: str | None) -> str | None:
+    """The response a tool call came in — the SDK hands the response over before it asks the hook, but to another task: wait a moment for
+    it. None when it is not known (the call then counts as a response of its own)."""
+    for _ in range(40):
+        if tool_use_id in _RESPONSE:
+            return _RESPONSE[tool_use_id]
+        await anyio.sleep(0.025)
+    return None
+
+
+def check_budget(stage: Stage, name: str | None, tool_input: dict[str, Any], used: dict, count: bool, response: str | None = None) -> str | None:
+    """The soft limits of a stage (`read_budget`, `edit_budget`): the reason to refuse this call, or None; `count`: count it (a call let
+    through). The edit budget counts the responses that edited a file, not the Edit calls: several Edits in one response cost one turn
+    (rv32iv: test updates sent ten Edits in one response, seven were refused and the file was written whole again — 52 refused Edits in
+    one day's run)."""
+    if name in READ_TOOLS and stage.read_budget is not None:
+        if used.get("reads", 0) >= stage.read_budget:
+            return (f"this task's {stage.read_budget} lookups are used: what you need is in the prompt and in what you read — write the "
+                    "files now (Write); a point the spec does not settle goes in `questions`, not in another search")
+        if count:
+            used["reads"] = used.get("reads", 0) + 1
+    if name == "Edit" and stage.edit_budget is not None and isinstance(tool_input.get("file_path"), str):
+        key = ("edit", str(Path(tool_input["file_path"]).name))
+        turns = used.setdefault(key, [])
+        if response is None or response not in turns:
+            if len(turns) >= stage.edit_budget:
+                return (f"{stage.edit_budget} rounds of Edits of {Path(tool_input['file_path']).name} already: write the whole file again "
+                        "with ONE Write (every further round re-sends the whole conversation; several Edits sent in one response are one round)")
+            if count:
+                turns.append(response or f"?{len(turns)}")
+    return None
+
+
+def own_tool_result(path: str, session_id: str | None) -> bool:
+    """A file the SDK saved for a long tool result of THIS session (`~/.claude/projects/<project>/<session>/tool-results/…`): the stage already
+    read its content through an allowed tool (rv32iv: the generated tb_coverage.svh, too long for one Read, was saved there and its reader was
+    blocked). Another session's results are not: they may hold what this stage may not see."""
+    if not session_id:
+        return False
+    p = Path(path).expanduser().resolve()
+    root = (Path.home() / ".claude" / "projects").resolve()
+    parts = p.relative_to(root).parts if p.is_relative_to(root) else ()
+    return len(parts) >= 4 and parts[1] == session_id and parts[2] == "tool-results" and ".." not in parts
+
+
 def _path_guard(stage: Stage, emit: StepEmitter | None):
+    used: dict = {}
+
     async def hook(hook_input, tool_use_id, context):
         name = hook_input.get("tool_name")
         target = (hook_input.get("tool_input") or {}).get("file_path")
@@ -197,8 +310,18 @@ def _path_guard(stage: Stage, emit: StepEmitter | None):
             return {}
         if stage.task_tools is not None and name not in stage.task_tools and not str(name).startswith("mcp__"):
             reason = f"{name} is not available in this task (it has: {', '.join(stage.task_tools) or 'no file tools'})"
+        elif name == "Read" and isinstance(target, str) and own_tool_result(target, hook_input.get("session_id")):
+            return {}  # (a long result of this session's own tool call, saved by the SDK outside the project: what it already read)
         else:
             reason = check_tool_paths(stage, hook_input.get("tool_input") or {}, name)
+            ti = hook_input.get("tool_input") or {}
+            response = await _response_of(tool_use_id) if reason is None and name == "Edit" and stage.edit_budget is not None else None
+            if reason is None:
+                reason = check_budget(stage, name, ti, used, count=False, response=response)
+            if reason is None and name == "Read":
+                reason = check_read_again(stage, ti)  # (a Read of what it has is refused, not counted)
+            if reason is None:
+                check_budget(stage, name, ti, used, count=True, response=response)
         if reason is None:
             return {}
         if emit is not None:
@@ -300,7 +423,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
 
     # a role session's system prompt is its charter, the same for every task (the prompt cache): the access note
     # goes into the task's message instead (llm/roles.py)
-    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage)
+    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage) + (f"\n\n{stage.shared}" if stage.shared else "")
 
     # the step's own model / effort when one is set (llm.steps.<step>), else the global ones
     llm = cfg.llm.for_stage(emit.step if emit is not None else None, stage.name)
@@ -316,7 +439,8 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
     except provider.ProviderError as exc:
         raise StageError(f"{stage.name}: {exc}", 0.0) from None
     thinking = None
-    if llm.effort is None and llm.thinking_budget is not None:  # effort steers thinking when it is set
+    # effort steers thinking: a budget only for the models that take none (Haiku 4.5) — Sonnet 5.6 answers a budget, or "disabled", with an error
+    if llm.effort is None and llm.thinking_budget is not None and not efforts_for(cfg.llm.provider, llm.model)[0]:
         budget = llm.thinking_budget
         thinking = {"type": "disabled"} if budget == 0 else {"type": "enabled", "budget_tokens": max(1024, budget)}
 
@@ -325,7 +449,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
         fallback_model=cfg.llm.fallback_model,
         effort=llm.effort,
         thinking=thinking,
-        system_prompt=system_prompt,
+        system_prompt=_long_prompt(system_prompt),
         tools=builtin,
         allowed_tools=allowed,
         permission_mode="dontAsk",
@@ -350,7 +474,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
 
 
 async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, emit: StepEmitter
-                      ) -> tuple[ResultMessage | None, list[str], str | None]:
+                      ) -> tuple[ResultMessage | None, list[str], str | None, str | None]:
     """One query, streamed as events. Like Claude Code: the model decides how long it thinks and the effort stays what
     was configured — no thinking limit, no watchdog, no lowered effort (only llm.timeout_s bounds a stage)."""
     from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock, UserMessage
@@ -359,31 +483,54 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
     texts: list[str] = []
     last_progress = 0.0
     last_uuid: str | None = None
-    async for message in query(prompt=prompt, options=options):
-        if isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
-            emit("log", message=f"{stage.name}: the session's context was compacted")
-            if stage.on_compact:
-                stage.on_compact()
-        if isinstance(message, SystemMessage) and message.subtype == "thinking_tokens":
-            now = time.monotonic()
-            if now - last_progress >= 1.0:  # front ends show it; not written to the log
-                last_progress = now
-                emit("progress", stage=stage.name, thinking_tokens=(message.data or {}).get("estimated_tokens"))
-            continue
-        emit("sdk", stage=stage.name, message=_jsonable(message))
-        if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
-            emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
-        if isinstance(message, AssistantMessage):
-            last_uuid = getattr(message, "uuid", None) or last_uuid
-            for block in message.content:
-                if isinstance(block, TextBlock) and block.text.strip():
-                    texts.append(block.text)
-                    emit("llm_text", stage=stage.name, text=block.text.strip())
-                elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
-                    emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
-        elif isinstance(message, ResultMessage):
-            result = message
-    return result, texts, last_uuid
+    cut = False  # the answer hit the output token limit and went on in a new response
+    answer: list[str] = []  # the text since the last tool call: the answer, when it was cut
+    heard = time.monotonic()
+    stalled: StageStalled | None = None
+    with anyio.CancelScope() as scope:  # (a stall cancels the query like the time limit does: the SDK closes its client process)
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, SystemMessage) and message.subtype == "api_retry":
+                data, silent = message.data or {}, time.monotonic() - heard
+                emit("warning", message=f"{stage.name}: the provider did not answer a request ({data.get('error_status') or data.get('error') or 'no answer'}"
+                                        f", {silent / 60:.0f} min); the client tries it again ({data.get('attempt')}/{data.get('max_retries')})")
+                if not data.get("error_status") and silent >= STALL_S:
+                    stalled = StageStalled(f"{stage.name}: a request got no answer for {silent / 60:.0f} min (request timed out)", 0.0)
+                    scope.cancel()
+                    await anyio.sleep(0)  # (cancelled here)
+            heard = time.monotonic()
+            if isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
+                emit("log", message=f"{stage.name}: the session's context was compacted")
+                if stage.on_compact:
+                    stage.on_compact()
+            if isinstance(message, SystemMessage) and message.subtype == "thinking_tokens":
+                now = time.monotonic()
+                if now - last_progress >= 1.0:  # front ends show it; not written to the log
+                    last_progress = now
+                    emit("progress", stage=stage.name, thinking_tokens=(message.data or {}).get("estimated_tokens"))
+                continue
+            emit("sdk", stage=stage.name, message=_jsonable(message))
+            if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
+                emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
+                cut = True
+            if isinstance(message, AssistantMessage):
+                last_uuid = getattr(message, "uuid", None) or last_uuid
+                for block in message.content:
+                    if isinstance(block, TextBlock) and block.text.strip():
+                        texts.append(block.text)
+                        answer.append(block.text)
+                        emit("llm_text", stage=stage.name, text=block.text.strip())
+                    elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
+                        answer.clear()
+                        if getattr(message, "message_id", None) and getattr(block, "id", None):
+                            _RESPONSE[block.id] = message.message_id  # (for the edit budget: the Edits of one response are one round)
+                            while len(_RESPONSE) > 2000:
+                                _RESPONSE.pop(next(iter(_RESPONSE)))
+                        emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
+            elif isinstance(message, ResultMessage):
+                result = message
+    if stalled:
+        raise stalled
+    return result, texts, last_uuid, ("".join(answer) if cut and answer else None)
 
 
 # A resumed (or forked) session reports the session's running totals, not this query's: every result is recorded
@@ -463,10 +610,24 @@ async def run_stage(stage: Stage, cfg: Config, emit: StepEmitter) -> StageResult
         raise StageError(f"{stage.name}: {exc}", 0.0) from None
     if KEEP in stage.prompt:  # (the team's dedupe marker: a fresh session sends every section in full anyway)
         stage = dataclasses.replace(stage, prompt=stage.prompt.replace(KEEP, ""))
+    if stage.text_json and stage.output_model and not stage.submit_tool and TEXT_JSON_HEAD not in stage.prompt:
+        stage = dataclasses.replace(stage, prompt=stage.prompt + TEXT_JSON.format(
+            schema=json.dumps(output_schema(stage.output_model), separators=(",", ":"))))
     options = build_options(stage, cfg, emit)
+    shape = _shape(options)
+    if stage.resume and not stage.role and _SHAPES.get(stage.resume, shape) != shape:
+        # (rv32iv: each test review resumed its writer's session as a task of the verifier — another system prompt — and wrote the
+        # writer's 80–100k tokens to the cache again: 23 % of a day's cache writes)
+        emit("warning", message=f"{stage.name}: continues a session that was started with another system prompt, tool list or result schema — "
+                                f"its whole context is written to the prompt cache again instead of read from it")
+    if stage.shared and not stage.resume and not stage.role:
+        await _stagger(shape)
     emit("stage", name=stage.name, status="llm_start", model=cfg.llm.model)
     try:
-        return await _run_stage(stage, cfg, emit, options)
+        result = await _run_busy(stage, cfg, emit, options)
+        if result.session_id and not stage.role:
+            _SHAPES[result.session_id] = shape
+        return result
     except StageError as exc:
         if stage.resume and not stage.role and LOST_SESSION in str(exc).lower():
             # the session to continue is gone (another machine / config dir, cleaned up): once more, fresh
@@ -480,9 +641,7 @@ async def run_stage(stage: Stage, cfg: Config, emit: StepEmitter) -> StageResult
         # block in the reply — parsed leniently, validated here, asked again on problems
         emit("warning", message=f"{stage.name}: the structured output failed ({str(exc).splitlines()[0][:160]}); "
                                 f"asking for the result as a JSON block instead")
-        retry = dataclasses.replace(stage, text_json=True, prompt=stage.prompt + TEXT_JSON.format(
-            schema=json.dumps(output_schema(stage.output_model), separators=(",", ":"))))
-        result = await run_stage(retry, cfg, emit)
+        result = await run_stage(dataclasses.replace(stage, text_json=True), cfg, emit)
         result.cost_usd += exc.cost_usd
         return result
     except TimeoutError as exc:
@@ -490,6 +649,135 @@ async def run_stage(stage: Stage, cfg: Config, emit: StepEmitter) -> StageResult
 
 
 LOST_SESSION = "no conversation found"
+
+# the provider is busy, not the request wrong: a rate / concurrency limit or an overload (OpenCode Go: 429 "reached the concurrency
+# limit" at peak hours, with several stages in parallel) — waited out and the stage run again, instead of failing the whole step
+BUSY = re.compile(r"\b(429|529)\b|rate.?limit|concurren|overloaded|too many requests", re.I)
+BUSY_WAITS = (20, 40, 80, 160, 300)  # seconds before each new attempt (a little jitter is added)
+# a request that timed out with no status after minutes of silence: the client repeats the same request, not streamed, with a time limit
+# a long answer cannot meet (rv32iv: a test writer's turn of long thinking timed out ten times at 5 min each — an hour — and then failed
+# the step, with nothing in the log). The stage stops at the first such timeout and runs again (the files it read come from the cache).
+STALL_S = 240
+STALL_RERUNS = 2
+
+
+# a subscription's usage limit with the time it resets (Claude Code: "You've hit your session limit · resets 4:10am (Asia/…)"): the stage
+# waits until then and runs again — an unattended run goes on after the reset instead of failing at night (at most LIMIT_WAIT_S)
+LIMIT = re.compile(r"hit your [a-z ]*limit\b.*?resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?", re.I | re.S)
+LIMIT_WAIT_S = 6 * 3600
+
+
+def limit_wait(text: str, now=None) -> float | None:
+    """Seconds until a usage limit named in `text` resets (+1 min), or None when `text` names none (or the reset is too far)."""
+    from datetime import datetime, timedelta
+
+    m = LIMIT.search(text or "")
+    if not m:
+        return None
+    hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    if ampm == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    now = now or datetime.now()
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at <= now:
+        at += timedelta(days=1)
+    wait = (at - now).total_seconds() + 60
+    return wait if wait <= LIMIT_WAIT_S else None
+
+
+async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> StageResult:
+    import random
+
+    spent = 0.0
+    k = 0
+    waits = (*BUSY_WAITS, None)
+    limit_waits = 0
+    stalls = 0
+    while True:
+        wait = waits[min(k, len(waits) - 1)]
+        try:
+            result = await _run_stage(stage, cfg, emit, options)
+            result.cost_usd += spent
+            return result
+        except StageError as exc:
+            if isinstance(exc, StageStalled) and stalls < STALL_RERUNS:
+                stalls += 1
+                spent += exc.cost_usd
+                emit("warning", message=f"{stage.name}: {str(exc)[len(stage.name) + 2:]}; running the stage again ({stalls}/{STALL_RERUNS})")
+                continue
+            reset = limit_wait(str(exc))
+            if reset is not None and limit_waits < 3:
+                limit_waits += 1
+                spent += exc.cost_usd
+                emit("warning", message=f"{stage.name}: the provider's usage limit ({str(exc).splitlines()[0][len(stage.name) + 2:][:120]}); "
+                                        f"waiting {reset / 60:.0f} min for the reset, then trying again")
+                await anyio.sleep(reset)
+                continue
+            if wait is None or not BUSY.search(str(exc)):
+                exc.cost_usd += spent
+                raise
+            k += 1
+            spent += exc.cost_usd
+            emit("warning", message=f"{stage.name}: the provider is busy ({str(exc).splitlines()[0][len(stage.name) + 2:][:120]}); "
+                                    f"trying again in {wait} s ({k}/{len(BUSY_WAITS)})")
+            await anyio.sleep(wait + random.uniform(0, wait / 4))
+
+ARG_LIMIT = 60_000  # bytes; Linux refuses one command-line argument over 128 kB ("Argument list too long")
+
+
+def _long_prompt(text: str):
+    """The system prompt as the SDK takes it: a long one (a spec in `Stage.shared`) goes through a file — the client gets the system
+    prompt on its command line, and rv32iv's triage (155 kB of spec and requirements) could not start. The file is named by its content:
+    the same prompt is the same file, for every session."""
+    import hashlib
+    import tempfile
+
+    raw = text.encode()
+    if len(raw) <= ARG_LIMIT:
+        return text
+    folder = Path(tempfile.gettempdir()) / f"q3tui-prompts-{os.getuid() if hasattr(os, 'getuid') else 0}"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / f"{hashlib.sha256(raw).hexdigest()[:32]}.md"
+    if not path.is_file() or path.stat().st_size != len(raw):
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    return {"type": "file", "path": str(path)}
+
+
+TEXT_JSON_HEAD = "## Your result\nReply with the result as ONE JSON object"
+_SHAPES: dict[str, str] = {}  # session id -> what its cached prefix was built from (this process's sessions)
+
+
+_FIRST: dict[str, float] = {}  # shape -> when the first session with that shared context started (time.monotonic)
+STAGGER_S = 12.0     # how long after it the others of the same shape start
+CACHE_LIFE_S = 3000  # after this long without a start, the next one leads again (the cache entry may be gone)
+
+
+async def _stagger(shape: str) -> None:
+    """Sessions that start at the same moment with the same shared context each write it to the prompt cache — an entry can be read only
+    once the first response has started (four parallel test writers: four writes of the same 50k tokens). The first one goes; the others
+    of the same shape start STAGGER_S after it and read it."""
+    now = time.monotonic()
+    first = _FIRST.get(shape)
+    if first is None or now - first > CACHE_LIFE_S:
+        _FIRST[shape] = now
+    elif (left := first + STAGGER_S - now) > 0:
+        await anyio.sleep(left)
+
+
+def _shape(options) -> str:
+    """What a session's cached prefix starts with: the tool list (the SDK's structured-output tool carries the result schema) and the
+    system prompt. A stage that continues the session with another one reads nothing from the cache."""
+    import hashlib
+
+    return hashlib.sha256(json.dumps([options.system_prompt, sorted(options.tools or []), sorted(options.allowed_tools or []),
+                                      options.output_format], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
 
 TEXT_JSON = """
 
@@ -511,7 +799,10 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
     with anyio.fail_after(stage.timeout_s or cfg.llm.timeout_s):
         for attempt in range(OUTPUT_RETRIES + 1):
             try:
-                result, texts, last_uuid = await _query_once(prompt, options, stage, emit)
+                result, texts, last_uuid, whole = await _query_once(prompt, options, stage, emit)
+            except StageStalled as exc:
+                exc.cost_usd = total_cost
+                raise
             except ClaudeSDKError as exc:  # e.g. max turns reached, CLI process failure
                 raise StageError(f"{stage.name}: {str(exc).splitlines()[0]}", total_cost) from exc
             if result is None:
@@ -536,7 +827,8 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
             if result.is_error:
                 raise StageError(f"{stage.name}: {result.subtype} — {result.result or result.errors}", total_cost)
             if stage.output_model is None or stage.submit_tool:  # (text_json: validated below from the text)
-                return StageResult(result.result or "\n".join(texts), None, total_cost, turns, result.session_id, options.effort,
+                # an answer cut by the output token limit: result.result is only its last part (an HDD lost its title)
+                return StageResult(whole or result.result or "\n".join(texts), None, total_cost, turns, result.session_id, options.effort,
                                    context, last_uuid)
             output, error = _validate(stage, result, texts)
             if output is not None:

@@ -21,11 +21,61 @@ KIND_HELP = {
     "req_gap": "the requirements miss or misstate something (the answer fixes the requirements)",
     "arch_gap": "the architecture's contract (blocks, ports, transactions) is wrong or makes this impossible "
                 "(the answer changes the architecture; usually blocking)",
+    "dv_gap": "the DV spec (the verification plan: strategy, environment, test rules, the test plan groups) misses or misstates something "
+              "this step needs (the answer changes the DV spec; only in a flow that has one)",
     "design_choice": "a decision this step makes itself; the earlier steps rightly leave it open (the answer stays "
-                     "here) — including everything about how this step does its work: how a test is written or rebuilt, "
-                     "how long it runs, which tool or technique it uses (rv32im / elastic_buffer: such testbench notes "
-                     "were filed as spec gaps and rippled through spec → req → arch → model)",
+                     "here) — including everything about how this step does its work: how a test is written or rebuilt, which "
+                     "stimulus values, boundaries, sizes or how many cases a test uses (rv32iv: \"which DMEM row size do the "
+                     "row-boundary cases use\" was filed as a spec gap), "
+                     "how long it runs, which tool or technique it uses, and for a testbench how it reaches the design: the "
+                     "hierarchical paths it probes or forces, internal state encodings only a test reads, how it measures a "
+                     "latency, which input files or plusargs a test loads (rv32im / elastic_buffer / rv32iv: such testbench "
+                     "notes were filed as spec gaps and rippled through spec → req → arch → model, 9 spec updates in rv32iv)",
 }
+
+# a question about how a testbench reaches the design, not about what the design does (code: the LLM still filed these as spec gaps —
+# rv32iv: "hierarchical probe, force and memory-access paths", the hex files a test loads, the FSM encoding a test reads)
+TESTBENCH_INTERNAL = re.compile(
+    r"hierarch\w*\s+(?:path|probe|name|reference)|\bprobe[sd]?\b|\bforc(?:e|ed|ing)\b|\bplusargs?\b|\$readmemh|\bhex files?\b|\btb_top\b"
+    r"|\bdut\.\w|\bu_\w+\.\w|\bbind\b|\bbackdoor\b", re.I)
+
+
+def testbench_kind_for(engine, step: str) -> str:
+    """Where a testbench step's question about how it reaches the design goes: the DV spec when the flow has one before `step` (`dv_gap`),
+    else the step itself (`design_choice`)."""
+    try:
+        return "dv_gap" if engine.gap_target(step, {"kind": "dv_gap"}) else "design_choice"
+    except Exception:  # noqa: BLE001 - no engine / flow: the step's own
+        return "design_choice"
+
+
+def _about_testbench(q) -> bool:
+    """Is the question about how the testbench reaches the design? With options: when an answer is a testbench mechanism (a probe, a force,
+    a plusarg, a file …) — a question about DUT behaviour may name the probe or the force it is observed through, and its answers are
+    behaviour (rv32iv: "how many edges after the forced unused FSM code is released until IDLE" and "do o_halt and o_err_illegal rise
+    together", moved for naming `reg_fsm_…` / `u_cpu_top.o_imem_addr`: their answers never reached the spec, which the RTL is written from).
+    Without options: the question's text."""
+    opts = getattr(q, "options", None) or []
+    if opts:  # (most of its answers: rv32iv's "o_ld_rd_data after a host write" offered one probe among two behaviours)
+        hits = sum(bool(TESTBENCH_INTERNAL.search(f"{getattr(o, 'label', '')} {getattr(o, 'description', '')}")) for o in opts)
+        return hits * 2 > len(opts)
+    return bool(TESTBENCH_INTERNAL.search(getattr(q, "question", "") or ""))
+
+
+def keep_testbench_choices(questions: list, emit=None, to: str = "design_choice") -> list:
+    """A testbench step's questions: one filed as a gap of an earlier step (spec / requirements / architecture) that is about how the
+    testbench reaches the design (TESTBENCH_INTERNAL) is the step's own design_choice — its answer stays with it instead of updating the
+    spec, re-parsing and updating the tests behind it. Changes the questions in place; returns them."""
+    moved = []
+    for q in questions:
+        if getattr(q, "kind", None) in ("spec_gap", "req_gap", "arch_gap") and _about_testbench(q):
+            q.kind = to
+            moved.append((getattr(q, "question", "") or "")[:60])
+    if moved and emit:
+        emit("log", message=f"{len(moved)} question(s) about how the testbench reaches the design: "
+                            + ("for the DV spec (dv_gap)" if to == "dv_gap" else "kept here (design_choice)") + ", not a spec gap: "
+                            + "; ".join(moved[:3]) + (" …" if len(moved) > 3 else ""))
+    return questions
 
 
 IMPACT_HELP = ("How choosing it changes the design compared with the other options, on the axes it touches: area "
@@ -46,8 +96,11 @@ class Question(BaseModel):
     blocking: bool = Field(description="True ONLY if no reasonable default exists — you cannot write a "
                                        "default_assumption a competent engineer would accept. A question with a sound "
                                        "default is NOT blocking: the default is used and the user can still change it")
-    default_assumption: str = Field(description="What was assumed in the meantime (empty if nothing)")
-    kind: Literal["spec_gap", "req_gap", "arch_gap", "design_choice"] = Field(
+    default_assumption: str = Field(description=(
+        "What was assumed in the meantime (empty if nothing). Where the spec leaves the point open, assume what holds whatever the answer — "
+        "a test avoids, or does not check, what the spec leaves unspecified; never a requirement stricter than the spec states (an unattended "
+        "run goes on with the default)"))
+    kind: Literal["spec_gap", "req_gap", "arch_gap", "dv_gap", "design_choice"] = Field(
         "spec_gap",
         description="Where the answer belongs. " + "; ".join(f"{k}: {v}" for k, v in KIND_HELP.items())
         + ". Only use a *_gap kind for a step that comes before the one asking.",
@@ -123,6 +176,13 @@ def _cover(a: str, b: str) -> float:
     added explanation don't hide a repeat)."""
     x, y = _keywords(a), _keywords(b)
     return len(x & y) / min(len(x), len(y)) if x and y else 0.0
+
+
+def closed_as_settled(closed: dict, keep=None) -> list[dict]:
+    """A step's own closed questions (answered, or a default accepted) as settled decisions for its next runs
+    (`engine.state.closed_questions[step]`); `keep(question text)` picks some (one unit's)."""
+    return [{"id": k, "question": v["question"], "answer": v["answer"], "default_assumption": v["answer"]}
+            for k, v in closed.items() if v.get("answer") and (keep is None or keep(v["question"]))]
 
 
 def drop_settled(questions: list[Question], settled: list[dict]) -> tuple[list[Question], list[tuple[Question, str]]]:

@@ -31,10 +31,20 @@ class SpecDraft(BaseModel):
     questions: list[Question]
 
 
-class SpecPatch(BaseModel):
-    """Targeted update: only the sections that change."""
+class SectionEdit(BaseModel):
+    section: str = Field(description="Id of the section the text is in (the `<!-- section: id -->` marker above it)")
+    old_text: str = Field(description="Text copied EXACTLY from that section of the current document: one or more whole "
+                                      "lines, enough to occur only once in the section; empty: new_text is added at the end of the section")
+    new_text: str = Field(description="What replaces old_text (empty: old_text is deleted)")
 
-    sections: list[SectionOut] = Field(description="ONLY the sections whose text changes, each complete (body + fields); unchanged sections are omitted")
+
+class SpecPatch(BaseModel):
+    """Targeted update: edits inside sections (code applies them), whole sections only when new or mostly rewritten."""
+
+    edits: list[SectionEdit] = Field(default_factory=list, description="The changes inside existing sections, as exact "
+                                     "replacements — the usual way: a one-line change is one small edit, never the whole section")
+    sections: list[SectionOut] = Field(default_factory=list, description="ONLY a new section, or one whose text changes "
+                                       "almost entirely, complete (body + fields); everything else goes in edits")
     conflicts: list[Question] = Field(description="Only if an answer/change contradicts another part of the spec and you cannot resolve it; usually empty")
     summary: str = Field(description="One or two lines: what changed and why")
 
@@ -100,7 +110,7 @@ def normalize_section(s: SectionOut, ts) -> SectionOut | None:
     fields = [FieldValue(name=f.name, value=values.get(_norm(f.name)) or TBD) for f in ts.fields
               if f.required or values.get(_norm(f.name))]
     known = {_norm(f.name) for f in ts.fields}
-    content = _strip_heading(s.content, ts.title)
+    content = _cut_foreign(_strip_heading(s.content, ts.title))
     for f in s.fields:
         if _norm(f.name) in known or not f.value.strip():
             continue
@@ -141,7 +151,7 @@ def normalize(draft: SpecDraft, template: SpecTemplate) -> SpecDraft:
     return draft.model_copy(update={"sections": ordered})
 
 
-DIAGRAM_LANGS = ("mermaid", "mmd", "wavedrom", "wavejson")  # = diagrams.LANGS (kept here: no import on the hot path)
+DIAGRAM_LANGS = ("mermaid", "mmd", "wavedrom", "wavejson", "d2", "blocks")  # = diagrams.LANGS (kept here: no import on the hot path)
 _CODE_FENCE = re.compile(r"^\s*(?:`{3,}|~{3,})\s*([\w+-]*)")
 _CAPTION = re.compile(r"^\*?\s*(Table|Figure)\b", re.I)
 
@@ -177,6 +187,19 @@ def uncaptioned(content: str) -> list[str]:
                 found.append(f"{kind}: {label[:50]}")
         i += 1
     return found
+
+
+def _cut_foreign(content: str) -> str:
+    """A section's content ends where another section starts: a `<!-- section: … -->` marker or a `## ` heading outside a
+    code fence (a model copied the next section into this one: joined, it became a second copy of that section)."""
+    out, fence = [], False
+    for line in content.splitlines():
+        if _FENCE.match(line):
+            fence = not fence
+        if not fence and (_MARK.match(line) or re.match(r"^##\s", line)):
+            break
+        out.append(line)
+    return "\n".join(out).rstrip()
 
 
 def _strip_heading(content: str, title: str) -> str:
@@ -265,6 +288,24 @@ def section_id_for(title: str) -> str:
     return sid if sid[0].isalpha() else f"s_{sid}"
 
 
+def template_id_for(sec_id: str, title: str, template) -> str | None:
+    """The template section a patched section with an unknown id means: its id or title made into an id, its title,
+    or its number ("0. Document Control" / "s_0_document_control" in a document numbered from 0). None: no match."""
+    tmpl = template.by_id()
+    if sec_id in tmpl:
+        return sec_id
+    bare = re.sub(r"^\s*\d+(\.\d+)*[.)]?\s*", "", title).strip().lower()
+    for s in template.sections:
+        if section_id_for(s.title) in (sec_id, section_id_for(bare)) or s.title.strip().lower() == bare:
+            return s.id
+    m = re.match(r"^\s*(\d+)\b", title) or re.match(r"^s_(\d+)(_|$)", sec_id)
+    if m and template.documents and len(template.documents) == 1:
+        i = int(m.group(1)) - template.documents[0].number_from
+        if 0 <= i < len(template.sections):
+            return template.sections[i].id
+    return None
+
+
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
@@ -294,12 +335,13 @@ def _split(markdown: str) -> tuple[list[str], list[list]]:
     return preamble, sections
 
 
-def _join(preamble: list[str], sections: list[list]) -> str:
+def _join(preamble: list[str], sections: list[list], start: int = 1, numbers: list[int] | None = None) -> str:
+    """`numbers`: each section's own number (several documents, each numbered from its `number_from`)."""
     out = list(preamble)
     while out and not out[-1].strip():
         out.pop()
     out.append("")
-    for i, (s_id, t, b) in enumerate(sections, 1):
+    for i, (s_id, t, b) in zip(numbers or range(start, start + len(sections)), sections):
         out.append(f"<!-- section: {s_id} -->")  # invisible; lets Q3TUI map sections from now on
         out.append(f"## {i}. {t}")
         while b and not b[-1].strip():
@@ -330,6 +372,60 @@ def upsert_section(markdown: str, sid: str, title: str, body: str, order: list[s
             pos = before[-1] + 1 if before else 0
         sections.insert(pos, entry)
     return _join(preamble, sections)
+
+
+def _find(body: str, old: str) -> tuple[int, int] | None:
+    """Where `old` occurs once in `body`: exactly, else ignoring trailing spaces and blank-line differences."""
+    if body.count(old) == 1:
+        i = body.index(old)
+        return i, i + len(old)
+    if body.count(old) > 1:
+        return None
+    norm = lambda t: "\n".join(l.rstrip() for l in t.strip().splitlines() if l.strip())
+    want = norm(old)
+    if not want:
+        return None
+    lines = body.splitlines(keepends=True)
+    hits = []
+    for i in range(len(lines)):
+        acc = ""
+        for j in range(i, len(lines)):
+            acc += lines[j]
+            got = norm(acc)
+            if got == want:
+                hits.append((sum(map(len, lines[:i])), sum(map(len, lines[:j + 1]))))
+                break
+            if len(got) > len(want) or not want.startswith(got):
+                break
+    return hits[0] if len(hits) == 1 else None
+
+
+def apply_edits(markdown: str, edits: list[SectionEdit], resolve, order: list[str] | None = None) -> tuple[str, list[str], list[str]]:
+    """Apply exact-replacement edits section by section (the Edit tool's rule: old_text once in its section).
+    `resolve(section_id) -> id | None` maps the LLM's id to a section of the document.
+    Returns (markdown, ids of the sections changed, problems: the edits not applied, said so they can be asked again)."""
+    touched: list[str] = []
+    problems: list[str] = []
+    for e in edits:
+        secs = {sid: (t, b) for sid, t, b in parse_sections(markdown)}
+        sid = resolve(e.section)
+        if sid not in secs:
+            problems.append(f"section '{e.section}' is not in the document")
+            continue
+        title, body = secs[sid]
+        if not e.old_text.strip():
+            new = (body.rstrip() + "\n\n" + e.new_text.strip()).strip()
+        elif (at := _find(body, e.old_text)) is None:
+            n = body.count(e.old_text)
+            problems.append(f"section '{sid}': old_text " + ("occurs " + str(n) + " times (add lines to make it unique)" if n > 1
+                            else "not found (copy it exactly from the current text)") + f": {e.old_text.strip()[:120]!r}")
+            continue
+        else:
+            new = body[:at[0]] + e.new_text + body[at[1]:]
+        if new != body:
+            markdown = upsert_section(markdown, sid, title, new, order)
+            touched.append(sid)
+    return markdown, list(dict.fromkeys(touched)), problems
 
 
 def restructure(markdown: str, order: list[str], titles: dict[str, str], remove: set[str]) -> str:

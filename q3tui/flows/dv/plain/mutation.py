@@ -161,8 +161,24 @@ def score(mutants: list[dict], results: dict[str, dict], equivalent: set[str], t
             "na": sum(c["status"] == "n/a" for c in per_req.values())}
 
 
-def run_mutant(tools, project, lay, m: dict, tests: list[dict], rtl: list[Path], stop=None) -> dict:
-    """Compile the testbench with one mutant and run the tests on it until one fails. Never touches src/rtl or src/tb's deliverables."""
+class _Any:
+    """A stop signal that is set when one of its events is (the run was cancelled, or this mutant has its answer)."""
+
+    def __init__(self, *events):
+        self.events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
+
+
+def run_mutant(tools, project, lay, m: dict, tests: list[dict], rtl: list[Path], stop=None, spare=None) -> dict:
+    """Compile the testbench with one mutant and run the tests on it until one fails. Never touches src/rtl or src/tb's deliverables.
+    `spare` (a threading.Semaphore): simulator slots no mutant uses — the next tests in the order run on them at the same time (rv32iv: 18
+    of 20 mutants were caught in 90 s, the two survivors then ran their 358 tests one at a time for 70 min beside 17 idle slots). The
+    answer stays the first test in the order that fails."""
+    import threading
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
     from q3tui.eda.tools import broken, run_role
     from q3tui.flows.dv.plain.simulate import judge
 
@@ -178,19 +194,56 @@ def run_mutant(tools, project, lay, m: dict, tests: list[dict], rtl: list[Path],
         first = next((d.message for d in res.errors), "") or f"rc={res.returncode}"
         return {"status": "not_compiled", "note": first[:300], "log": project.rel(Path(res.log_path)) if res.log_path else ""}
     ok_codes = list(tools.roles["run"].ok_returncodes)
-    ran = []
-    for t in order_tests(m, tests):
+    from q3tui.flows.dv.plain.simulate import _run_args, test_plusargs
+
+    plusargs, in_cmd = test_plusargs(project), "{plusargs}" in tools.roles["run"].cmd
+    answered = threading.Event()
+    halt = _Any(stop, answered)
+
+    def run_test(t: dict) -> tuple[str, str]:
         tc = t["tc_id"]
-        r = run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root}, log_name=f"run_{tc}.log", stop=stop)
+        extra = _run_args(plusargs.get(tc))
+        r = run_role(tools, "run", work, {"tc": tc, "top": "tb_top", "workdir": work, "project": project.root, "plusargs": extra},
+                     log_name=f"run_{tc}.log", stop=halt, extra_args=[] if in_cmd else extra)
         if getattr(r, "stopped", False):
-            return {"status": "not_run", "note": "stopped", "ran": ran}
-        ran.append(tc)
+            return "stopped", ""
         if r.timed_out:
-            return {"status": "caught", "by": tc, "check": "timeout (the mutant hung the test)", "ran": ran}
+            return "caught", "timeout (the mutant hung the test)"
         if bad := broken(r, "run"):
-            return {"status": "error", "note": bad, "ran": ran}
+            return "error", bad
         text = Path(r.log_path).read_text(errors="replace") if r.log_path and Path(r.log_path).is_file() else ""
         status, note = judge(text, r.returncode, ok_codes, tc)
-        if status != "PASS":
-            return {"status": "caught", "by": tc, "check": note[:300], "ran": ran}
-    return {"status": "survived", "ran": ran}
+        return ("pass", "") if status == "PASS" else ("caught", note[:300])
+
+    order = order_tests(m, tests)
+    ran: list[str] = []
+    running: dict = {}  # index in `order` -> its run
+    held = 0            # spare slots this mutant runs tests on, besides its own
+    head = nxt = 0
+    pool = ThreadPoolExecutor(max_workers=256)
+    try:
+        while head < len(order):
+            # (a test that ended ahead of the first one in the order frees its slot at once: its result waits, the next test starts)
+            while nxt < len(order) and (sum(not f.done() for f in running.values()) < 1 + held
+                                        or (spare is not None and spare.acquire(blocking=False) and (held := held + 1))):
+                running[nxt] = pool.submit(run_test, order[nxt])
+                nxt += 1
+            if not running[head].done():
+                wait([f for f in running.values() if not f.done()], return_when=FIRST_COMPLETED)
+            while head in running and running[head].done():
+                status, note = running.pop(head).result()
+                tc = order[head]["tc_id"]
+                head += 1
+                if status == "stopped":
+                    return {"status": "not_run", "note": "stopped", "ran": ran}
+                ran.append(tc)
+                if status == "caught":
+                    return {"status": "caught", "by": tc, "check": note, "ran": ran}
+                if status == "error":
+                    return {"status": "error", "note": note, "ran": ran}
+        return {"status": "survived", "ran": ran}
+    finally:
+        answered.set()  # (the tests started ahead are killed: the mutant has its answer)
+        pool.shutdown(wait=True)
+        for _ in range(held):
+            spare.release()

@@ -132,7 +132,7 @@ async def test_spec_flow_panels_read_the_artifacts(tmp_path, llm):
     _vlsit_project(tmp_path)
     app = Q3TUIApp(Project.open(tmp_path))
     async with app.run_test(size=(180, 50)) as pilot:
-        assert [s.name for s in app.engine.pipeline_steps] == ["spec", "parse", "config"]
+        assert [s.name for s in app.engine.pipeline_steps] == ["spec", "parse", "config", "pdf"]
         assert isinstance(app._panel("parse"), VlsitPanel) and isinstance(app._panel("config"), VlsitPanel)
         app.refresh_all()
         for name in ("parse", "config"):

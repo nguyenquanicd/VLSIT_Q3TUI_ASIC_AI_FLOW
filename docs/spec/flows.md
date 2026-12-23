@@ -202,7 +202,9 @@ words) — e.g. the dv triage's debug role `wave` ([dv-flow.md](dv-flow.md) "Evi
 ```
 
 (its placeholders: those of `run`, plus `{script} {dump} {vcd}` — the files of the debug run —, `{scopes}`, `{depth}`, `{until}` (`<n>ns`, or empty: to the end); the
-command must leave a VCD at `{vcd}`). `supports: ["sva"]` declares a capability; a step that needs one the role lacks reports the check as **N/A**, never as
+command must leave a VCD at `{vcd}`). An optional `sim_debug` role — the `sim` role's compile command with the simulator's debug access — gives
+those debug runs a build of their own (`{workdir}` = `build/sim/<tb>/dbg`, compiled when a triage first needs it), so the `sim` build every
+test runs on needs none ([dv-flow.md](dv-flow.md) "Evidence from a run"). `supports: ["sva"]` declares a capability; a step that needs one the role lacks reports the check as **N/A**, never as
 passed. `q3tui.eda.tools.run_role` runs a role (modules / setup script wrapped like the vendor adapters), keeps the log
 and returns normalised diagnostics; `describe_for_llm` tells a stage which roles exist. Stages that may run a tool
 themselves get only the allow-listed command through `Bash`; anything computable (lint, simulation, mutation) is

@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from q3tui.pipeline.engine import Engine, EngineError
-from q3tui.steps.spec import document
+from q3tui.steps.spec import document, files
 from q3tui.steps.spec.document import FieldValue
 from q3tui.steps.spec.template import (
     SpecTemplate,
@@ -163,11 +163,11 @@ class Ops:
     # -- spec content -----------------------------------------------------------------------
 
     def write_section(self, ref: str, content: str, fields: dict[str, str] | None = None, title: str | None = None) -> str:
-        """Write one section of spec.md directly (create it if missing). Counts as an edit of the spec."""
-        spec = self.project.spec_dir / "spec.md"
-        if not spec.is_file():
-            raise EngineError("spec/spec.md does not exist yet; run the spec step first (or write an intent)")
+        """Write one section of the spec directly (create it if missing). Counts as an edit of the spec."""
         t = self.template()
+        text = files.read(self.project.spec_dir, t)
+        if text is None:
+            raise EngineError("the spec does not exist yet; run the spec step first (or write an intent)")
         try:
             ts = self._find(t, ref)
             sid, sec_title = ts.id, title or ts.title
@@ -178,19 +178,22 @@ class Ops:
         extra = [k for k in given if k not in names]
         field_values = [FieldValue(name=n, value=given[n]) for n in names if n in given] + [FieldValue(name=k, value=given[k]) for k in extra]
         body = document.section_body(field_values, content)
-        self.project.backup([spec])
-        spec.write_text(document.upsert_section(spec.read_text(), sid, sec_title, body, [s.id for s in t.sections]))
+        self._write_spec(t, document.upsert_section(text, sid, sec_title, body, [s.id for s in t.sections]))
         from q3tui.steps.spec.sections import current_sections
 
         assert sid in current_sections(self.engine)
-        return self._log("spec", f"wrote section '{sec_title}' in spec/spec.md (the steps after it are now out of date)")
+        return self._log("spec", f"wrote section '{sec_title}' in the spec (the steps after it are now out of date)")
+
+    def _write_spec(self, t, text: str) -> None:
+        self.project.backup(files.paths(self.project.spec_dir, t))
+        files.write(self.project.spec_dir, t, text)
 
     def set_section_body(self, ref: str, body: str, title: str | None = None) -> str:
-        """Replace one section's Markdown body (fields table included) in spec.md as the user typed it."""
-        spec = self.project.spec_dir / "spec.md"
-        if not spec.is_file():
-            raise EngineError("spec/spec.md does not exist yet")
+        """Replace one section's Markdown body (fields table included) in the spec as the user typed it."""
         t = self.template()
+        text = files.read(self.project.spec_dir, t)
+        if text is None:
+            raise EngineError("the spec does not exist yet")
         from q3tui.steps.spec.sections import current_sections
 
         written = current_sections(self.engine)
@@ -201,8 +204,7 @@ class Ops:
             except EngineError:
                 sid = self.section_id(title or ref)
         sec_title = title or written.get(sid, (None,))[0] or (t.by_id()[sid].title if sid in t.by_id() else ref)
-        self.project.backup([spec])
-        spec.write_text(document.upsert_section(spec.read_text(), sid, sec_title, body, [s.id for s in t.sections]))
+        self._write_spec(t, document.upsert_section(text, sid, sec_title, body, [s.id for s in t.sections]))
         return self._log("spec", f"edited section '{sec_title}' (the steps after it are now out of date)")
 
     def mark_reviewed(self, ref: str | None = None, reviewed: bool = True) -> str:
@@ -215,7 +217,7 @@ class Ops:
             written = current_sections(self.engine)
             sid = ref if ref in written else next((k for k, (title, _) in written.items() if title.lower() == ref.lower()), None)
             if sid is None:
-                raise EngineError(f"section '{ref}' is not in spec/spec.md")
+                raise EngineError(f"section '{ref}' is not in the spec")
         mark_reviewed(self.engine, sid, reviewed)
         what = f"section '{ref}'" if ref else "all sections"
         return self._log("spec", f"marked {what} {'reviewed' if reviewed else 'not reviewed'}")
@@ -540,6 +542,80 @@ class Ops:
     def confirm_parameters(self) -> str:
         """Confirm every parameter still changed from default and not yet reviewed — "approve all" at Gate 2."""
         return self._log("config", self._config_review().confirm_all(self.engine))
+
+    # -- your review of each test of a streamed plan (dv flow, `tb.stream`: flows/dv/plain/review.py) -----------------------------------
+
+    def _all_plan_tests(self) -> list[dict]:
+        from q3tui.flows.spec.lib import artifacts
+
+        return [c for c in (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or [] if c.get("selected", True)]
+
+    def _plan_tests(self, ids: list[str] | None = None, group: str | None = None) -> tuple[str, list[dict]]:
+        from q3tui.flows.spec.lib import artifacts
+
+        name = next((s.name for s in self.engine.pipeline_steps if s.kind == "dv_testplan"), None)
+        if name is None:
+            raise EngineError("this flow has no test plan step (dv flow)")
+        cases = [c for c in (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or [] if c.get("selected", True)]
+        if group is not None:
+            mine = [c for c in cases if c.get("group") == group]
+            if not mine:
+                raise EngineError(f"no test in group {group}")
+            return name, mine
+        by_id = {c["tc_id"]: c for c in cases}
+        unknown = [i for i in ids or [] if i not in by_id]
+        if unknown:
+            raise EngineError(f"no such test in the plan: {', '.join(unknown)}")
+        return name, [by_id[i] for i in ids or []]
+
+    def test_reviews(self) -> dict[str, str]:
+        """tc_id -> your review of it: new, approved, sent_back, dropped, changed (reviewed before, changed since)."""
+        from q3tui.flows.dv.plain import review
+        from q3tui.flows.spec.lib import artifacts
+
+        cases = (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or []
+        entries = review.load(self.project)
+        return {c["tc_id"]: review.status_of(c, entries) for c in cases}
+
+    def approve_tests(self, ids: list[str] | None = None, group: str | None = None, all_waiting: bool = False) -> str:
+        """Streamed plan: approve tests (by id, a whole group's tests not reviewed yet, or with `all_waiting` every test that waits for your
+        review — new or changed, never one you sent back or dropped): they are built and simulated while the plan goes on."""
+        from q3tui.flows.dv.plain import review
+
+        if all_waiting:
+            name, _ = self._plan_tests([], None)
+            entries = review.load(self.project)
+            cases = [c for c in self._all_plan_tests() if review.status_of(c, entries) in ("new", "changed")]
+            if not cases:
+                return self._log(name, "no test waits for your review")
+            done = review.decide(self.project, cases, "approved")
+            return self._log(name, f"approved all {len(done)} test(s) that waited for your review")
+        name, cases = self._plan_tests(ids, group)
+        if group is not None:
+            entries = review.load(self.project)
+            cases = [c for c in cases if review.status_of(c, entries) in ("new", "changed")]
+            if not cases:
+                return self._log(name, f"group {group}: nothing left to approve")
+        done = review.decide(self.project, cases, "approved")
+        return self._log(name, f"approved {len(done)} test(s): {', '.join(done[:8])}{' …' if len(done) > 8 else ''}")
+
+    def send_back_test(self, tc_id: str, comment: str) -> str:
+        """Streamed plan: send a test back to the planner with your comment (what is wrong, what it should do); it is reworked and shown again."""
+        from q3tui.flows.dv.plain import review
+
+        if not comment.strip():
+            raise EngineError("say what is wrong with the test (the comment goes to the planner)")
+        name, cases = self._plan_tests([tc_id])
+        review.decide(self.project, cases, "sent_back", comment)
+        return self._log(name, f"{tc_id} sent back: {comment.strip()[:120]}")
+
+    def drop_test(self, tc_id: str, comment: str = "") -> str:
+        """Streamed plan: drop a test (it leaves the plan; the planner is told not to plan it again the same way)."""
+        from q3tui.flows.dv.plain import review
+
+        name, cases = self._plan_tests([tc_id])
+        review.decide(self.project, cases, "dropped", comment)
+        return self._log(name, f"{tc_id} dropped" + (f": {comment.strip()[:120]}" if comment.strip() else ""))
 
     def set_gate_mode(self, step: str, mode: str, save: bool = False) -> str:
         """A step's review gate: human (stops for you), auto (approves itself unless a blocking question is open),

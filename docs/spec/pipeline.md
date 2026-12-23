@@ -33,8 +33,8 @@ How every step follows it:
    spec file changed outside its sections). It sets `ctx.unchanged`, reports
    *unchanged*, and **your approval is kept**.
 4. **Otherwise a patch.** The LLM gets the current artifact plus exactly what changed,
-   and returns only the parts that change (`spec_update`: sections; rtl: the affected
-   modules). Code applies it.
+   and returns only the parts that change (`spec_update` / `hdd_update`: exact edits inside
+   sections, `old_text` → `new_text`; rtl: the affected modules). Code applies it.
 5. **Decisions stay decisions.** Answers and accepted defaults of earlier steps are
    passed down as *settled decisions* (`engine.settled_questions`); later steps never ask
    them again (repeats are dropped by code, `drop_settled`). Only to steps allowed to see
@@ -94,7 +94,7 @@ Runs only when there is no spec document.
 |---|---|
 | Input | `spec/intent.md` (free text, or the skeleton from `q3tui init`) or `q3tui run --intent "..."`; the **spec template** |
 | Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off; file tools only when `spec/` has reference documents) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
-| Output | `spec/spec.md` (the specification), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
+| Output | `spec/spec.md` (the specification; `spec/has.md` with the v2 template, then one `spec/hdd_<ip>.md` per IP from step `hdd`), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
 | Gate | **spec review**: the user edits `spec.md` or answers the questions, then approves |
 
 **Spec template** defines the document: an ordered list of sections, each with an `id`,
@@ -108,11 +108,31 @@ Specification — purpose and scope, references, requirements, features and conf
 architecture, interfaces and ports, clock/reset/power, parameters, data representation,
 functional behavior, registers (a pointer to the CSR workbook), errors, PPA, RTL contract,
 verification, DFT, physical design, security/safety, traceability, assumptions, glossary;
-a section that does not apply is written "N/A — reason") or the built-in default (Overview, Features, Parameters, Clocks and
+a section that does not apply is written "N/A — reason"; or `template: v2`, below) or the built-in default (Overview, Features, Parameters, Clocks and
 Resets, Interfaces, Functional Behaviour, Registers, Corner Cases, Performance,
 Implementation Constraints, Verification Notes, …). Users add, remove, reorder and toggle
 sections by editing the template, from the TUI's Sections view or with `q3tui init
 --template`. The template is an input of the step, so changing it makes the spec stale.
+
+**A spec in several documents.** A template may list `documents` (`id`, `file` in `spec/`, `title`, `number_from`)
+and give a section a `document` (a section without one is in the document of the section before it; sections are
+listed document by document; one document is numbered from its `number_from` and named by its `file`). The built-in
+`v2` template (`flows/spec/spec/v2_template.yaml`, from hw_spec_template_v2; the flow `spec_v2`, or
+`options: {template: v2}` in a flow of yours) writes the HAS (Hardware Architecture Specification, §0 Document
+Control … §8 Integration, verification intent with the requirement table REQ-<AREA>-<NNN>, open issues; at SoC level
+for a SoC; the IP-to-IP connections §3.5, the integration conventions §2.5, the address map and the register needs §5)
+to `spec/has.md`, numbered from 0, with the VLSIT naming and RTL rules. Its field "IPs with their own HDD" (§2) names
+every module instantiated in the top module: the `spec_v2` flow's next step `hdd` (kind `spec_hdd`) writes one HDD (Hardware Detailed Design, §0 Traceability and HAS deviations … §4 software reset and
+CDC/RDC … §10 Signoff checklist; `v2_hdd_template.yaml`, `spec/hdd_template.yaml` overrides it) per IP to
+`spec/hdd_<ip>.md` — one LLM task per IP (option `parallel`), the HAS as its parent; afterwards each IP's HDD is
+patched only for the HAS sections that changed, its answers and its change requests (`[hdd:<ip>] …`), and an IP the
+HAS drops loses its HDD (`flows/spec_v2/hdd/step.py`; gate auto; without the field: nothing to do); each new or
+changed HDD is checked by code and by a fresh reviewer and fixed in one patch. Then `csr` drafts one register map per
+IP (`spec/csr/<ip>.json`) and `soc_review` checks that the set agrees, handing blocker / major findings back to their
+owner (docs/spec/spec-flow.md). With several documents the writer still replies with one;
+everything that reads or edits the spec's sections (the step's updates, `Ops.write_section`, the TUI) works on the files
+joined into one text (`steps/spec/files.py`: `read` joins them, `write` puts each section back into its file). Later
+steps read both files like any spec document.
 
 The writer returns structured sections, not free Markdown. Deterministic checks enforce
 the template: every required section is present and non-empty, and every required field
@@ -137,6 +157,13 @@ exactly which sections changed. The full draft + self-review (`spec_write` +
 `spec_review`, no cap on the number of questions) runs only for the first draft or with
 `--regenerate spec`. An intent change is an update too: the old and new intent go to
 `spec_update`, which revises only the sections the change affects.
+
+A step whose flow options set `decisions_later: true` (spec_v2: `hdd`, `csr`) does not send its decisions for earlier
+steps back at once: they wait for the next step without the option (spec_v2: `soc_review`), so the earlier step is
+updated once with all of them. This is for `pipeline.decisions_upstream: at_once`; with the default, `end_of_run`, every
+step's decisions wait for the end of the run (below). The restarts of one run are bounded by the number of steps (what is still going
+upstream after that is left for the next run). spec_v2's `parse` has `ambiguity_to: parse`: an ambiguous requirement
+is a question answered on the requirements, not sent back to `spec` (the HAS and HDDs are reviewed already).
 
 The agent describes observable behaviour and does **not** decide microarchitecture here.
 
@@ -195,7 +222,11 @@ step.
 ## Questions and approval
 
 Every step that can ask questions writes the conventional default into its output
-(marked *Assumption:*) and lists the question with that `default_assumption`.
+(marked *Assumption:*) and lists the question with that `default_assumption`. Where the
+spec leaves the point open, the default is what holds whatever the answer — a test avoids, or does
+not check, the unspecified part — never a requirement stricter than the spec (`steps.common.Question`;
+rv32iv: tb's default "a start request at the first edge after reset release must be honoured", where
+the spec leaves the release edges open, kept a test that failed on a correct DUT under `--auto-approve`).
 
 - **Answer**: `q3tui answer ID "..."` (TUI: Questions tab). The answer is an input
   of the step, so the step becomes out of date and is updated on the next run.
@@ -242,7 +273,11 @@ The answer becomes a `[decision]` change request on the owner step, which update
 - A gap can only point **back** (a step never hands work to a later one); a gap toward
   the asking step itself or a later step, or toward a step whose output you provided, is
   treated as a design choice (code-checked, `engine.gap_target`). A testbench question
-  without a kind is a design choice; any other step's is a spec gap.
+  without a kind is a design choice; any other step's is a spec gap. A testbench question about
+  how it reaches the design — hierarchical paths it probes or forces, a bind or backdoor,
+  plusargs, the hex files a test loads, tb_top — is its own `design_choice` even when the LLM
+  filed it as a gap (code: `steps/common.keep_testbench_choices`, dv testplan and tb; rv32iv: such
+  answers updated the spec, re-parsed it and updated the tests behind it).
 - **Answering** a gap question queues the decision on the target step. The next run
   updates the target (targeted, as always) and everything after it follows — including
   the step that asked.
@@ -251,11 +286,19 @@ The answer becomes a `[decision]` change request on the owner step, which update
   target absorbs them instead of re-running (rebase; `StepDef.rebase_problems` can refuse).
   A default that is not in the documents yet is handed to its owner as a change request
   (`StepDef.default_to_apply`).
-- **At once, in every mode** (you, `--yes`, auto-approve, auto-answer, a step without a
-  review): a decision is a change request on its target the moment it is made, and the run
-  goes back to update that step (an LLM patch of only the affected sections) before it
-  continues — the documents always say what was decided. Unchanged steps in between are
-  skipped; the asking step is rebased, not rebuilt.
+- **Once per run** (`pipeline.decisions_upstream`, default `end_of_run`; every mode: you,
+  `--yes`, auto-approve, auto-answer, a step without a review): a decision is a change request
+  on its target the moment it is made, but the run does not go back for it — the decisions
+  made while the run does its work (the fix loop included: each of its passes starts again
+  from the first step, and a step out of date *only* for decisions of later steps is skipped
+  until then, `Engine._held`) are applied once at its end: the target updates (an LLM patch of
+  only the affected sections) for all of them, and the steps behind it update once
+  (rv32iv: 9 spec updates, one per answer, each re-parsing and updating the tests behind it).
+  Decisions the asking steps make meanwhile reach them as settled decisions. A run that ends
+  at a gate or an error leaves them queued: the next run applies them first. What the last pass
+  decides again waits for the next run. `at_once`: the run goes back for every decision before
+  it continues, as before. Unchanged steps in between are skipped; the asking step is rebased,
+  not rebuilt.
 - **Blocking** gap questions cannot be approved away with a default: answer them, or
   approve with force.
 - **Review kept.** When a run of the target step is caused only by such decisions, its

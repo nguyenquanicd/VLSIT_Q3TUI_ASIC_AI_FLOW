@@ -118,6 +118,8 @@ class StepView:
     edited: list[str]
     open_questions: int
     detail: str = ""
+    partial: str = ""  # (a done step whose result is only part of it: StepDef.partial)
+    notice: str = ""  # (what it waits for outside the run: StepDef.notice)
 
     @property
     def ready(self) -> bool:
@@ -426,6 +428,8 @@ class Engine:
             status = "user" if rec.origin == "user" else "done"
             if rec.inputs_hash != self.inputs_hash(step) or self.state.feedback.get(step.name):
                 status = "stale"  # (change requests queued for it are never in its result: it runs for them)
+            elif (more := step.more_to_do(self)) is not None:
+                status, detail = "stale", more  # (work it left for its next run: tb's next batch)
             current = self._hash_files(step.outputs(self))
             edited = sorted(p for p, h in rec.outputs.items() if current.get(p) not in (None, h))
         elif rec and rec.status == "failed":
@@ -449,7 +453,13 @@ class Engine:
             gate = "none" if gate == "none" else "approved"  # your own artifacts need no review
         if status in ("pending", "missing_input", "unavailable", "failed") and gate == "open":
             gate = "none" if not rec else gate
-        return StepView(step.name, step.title, status, gate, edited, self.open_question_count(step.name) if status in ("done", "user", "stale") else 0, detail)
+        part = (step.partial(self) or "") if status == "done" else ""
+        try:
+            note = step.notice(self) or ""
+        except Exception:  # (a note is never worth a broken view)
+            note = ""
+        return StepView(step.name, step.title, status, gate, edited, self.open_question_count(step.name) if status in ("done", "user", "stale") else 0, detail,
+                        part, note)
 
     def view_files(self, name: str) -> list[Path]:
         """Extra files the flow file wants shown for a step (its `view` globs)."""
@@ -685,8 +695,8 @@ class Engine:
 
     def _push_decision(self, origin: str, target: str, q: dict, answer: str, rebase: bool, defer: bool = False) -> None:
         """A gap found by a later step was decided (answered, or its default accepted): a change request on the step
-        it belongs to, applied at once — the run goes back and updates that step (the documents always say what was
-        decided). `defer` is ignored (decisions used to wait for the step's next run)."""
+        it belongs to — applied once at the end of the run (pipeline.decisions_upstream end_of_run), or at once (at_once).
+        `defer` is ignored (decisions used to wait for the step's next run)."""
         text = f"From {origin} question {q['id']} ({q['question']}): {answer}. " + self._GAP_HINT.get(target, "")
         text = text.rstrip()
         self.push_decision(target, origin, text, rebase)
@@ -832,6 +842,18 @@ class Engine:
             files += [notes] if notes.is_file() else []
             roles.team(self.project).reset("flow")
             self.bus.emit("log", name, message="reset the flow's LLM session too (it would remember the old design)")
+        if self.project.cfg.team.enabled and self.session_mode() != "flow":
+            # a team role that worked for any step being reset (the verifier, after a reset of the DV spec): its session and notes
+            # remember that step's old work — a later step would describe the old testbench from memory
+            from q3tui.llm import roles
+
+            team = roles.team(self.project)
+            for r in team.stale_roles(set(plan)):
+                notes = roles.notes_path(self.project, r)
+                files += [notes] if notes.is_file() else []
+                team.reset(r)
+                self.bus.emit("log", name, message=f"reset the {r}'s LLM session too (it worked on the steps reset here and would "
+                                                   "remember their old work; backed up with the files)")
         backup = self.project.backup(files)
         for f in files:
             f.unlink(missing_ok=True)
@@ -1110,7 +1132,8 @@ class Engine:
         # inputs another run changed while this one ran (the RTL fixed during a synthesis): the result is for what it read, so it stays stale
         files = self._hash_files(step.inputs(self))
         moved = sorted(k for k in set(before) | set(files) if before.get(k) != files.get(k) and k not in rec.outputs)
-        if moved and (others or self.other_runs()):
+        # (or another step of this run still going: a streamed plan builds and runs its approved tests while it grows)
+        if moved and (others or self.other_runs() or self._running):
             files = {k: v for k, v in {**files, **{k: before.get(k) for k in moved}}.items() if v is not None}
             emit("warning", message=f"{', '.join(moved[:4])}{' …' if len(moved) > 4 else ''} changed in another run while {step.name} ran: it stays out of date")
         # change requests that arrived DURING the run are not in its result yet: it stays stale for them
@@ -1134,12 +1157,21 @@ class Engine:
             elif ctx.unchanged and prev_gate and prev_gate.status == "approved":
                 self.state.gates[step.name] = prev_gate
                 emit("log", message="result unchanged; your approval is kept")
+            elif step.reviewed_by_user(self) and not blocking:  # (a blocking question still needs your answer at the gate)
+                # you reviewed every item of the result while the step ran (a streamed test plan: each test approved or dropped)
+                self.state.gates[step.name] = GateRecord(status="approved", approved_at=datetime.now().isoformat(timespec="seconds"))
+                step.on_approve(self)
+                rec.outputs = self._hash_files(step.outputs(self))  # (the step's own writes at approval are not user edits)
+                emit("log", message="every item reviewed by you while it ran: approved")
             else:
                 self.state.gates[step.name] = GateRecord(status="open")
         names = [s.name for s in self.steps]
         for origin in self.state.step_meta.get(step.name, {}).pop("rebase", []):
             o_rec, o_step = self.state.steps.get(origin), self.by_name.get(origin)
-            if o_rec and o_step and o_rec.status == "done" and self._rebase_ok(o_step, emit):
+            # only when everything applied was the origin's own decisions: other change requests (a review's findings,
+            # another step's decisions) changed the target in ways the origin has not seen, so it updates for them
+            only_its_own = all(f.startswith(f"{DECISION_PREFIX} From {origin} ") for f in feedback)
+            if only_its_own and o_rec and o_step and o_rec.status == "done" and self._rebase_ok(o_step, emit):
                 o_step.on_rebase(self)
                 # it already contains the decision — not the change requests queued for it meanwhile (a simulation's RTL fixes): it runs for those
                 o_rec.inputs_hash = self._inputs_hash_without_feedback(o_step, self.state.feedback.get(origin, []))
@@ -1290,8 +1322,32 @@ class Engine:
         self.bus.emit("log", origin, message=f"fix loop: the {name} flow ended '{outcome}'")
         return outcome
 
+    def _held(self, step: StepDef) -> bool:
+        """pipeline.decisions_upstream end_of_run, during the run's own work: a step out of date only for decisions of later steps (its
+        inputs unchanged, nothing else asked of it) waits for the end of the run — every pass of the fix loop starts again from the first step,
+        and would update it for each one."""
+        if not getattr(self, "_hold_decisions", False) or step.name in getattr(self, "_decided_before", set()):
+            return False  # (decisions queued before this run — one that ended at a gate or an error — update it now, at its start)
+        fb = self.state.feedback.get(step.name) or []
+        rec = self.state.steps.get(step.name)
+        return bool(fb) and all(f.startswith(DECISION_PREFIX) for f in fb) and rec is not None and rec.status == "done" \
+            and rec.inputs_hash == self._inputs_hash_without_feedback(step, fb) and step.more_to_do(self) is None
+
     async def _drive(self, selected: list[str], yes: bool, regenerate: set[str]) -> Outcome:
         """Run the selected steps, the decisions they send upstream and the fix loop, until done, a gate or an error."""
+        self._hold_decisions = self.project.cfg.pipeline.decisions_upstream == "end_of_run"
+        self._decided_before = set(self._decisions_waiting(selected))
+        try:
+            outcome = await self._drive_held(selected, yes, regenerate)
+            if outcome != "complete" and (left := self._decisions_waiting(selected)):
+                self.bus.emit("log", left[0], message=f"decisions for {', '.join(left)} collected in this run: the next run updates "
+                                                      f"{'it' if len(left) == 1 else 'them'} first")
+            return outcome
+        finally:
+            self._hold_decisions = False
+            self._decided_before = set()
+
+    async def _drive_held(self, selected: list[str], yes: bool, regenerate: set[str]) -> Outcome:
         outcome = await self._run(selected, yes, regenerate)
         for _ in range(len(self.steps)):  # a gate sent decisions to an earlier step: update it, then go on
             if outcome != "restart":
@@ -1317,9 +1373,37 @@ class Engine:
                 if ended not in ("complete",):
                     return "failed" if ended == "failed" else ended  # (it stopped at a gate / a missing input / an error: yours to look at)
             outcome = await self._run(selected, yes, set())
-            while outcome == "restart":
+            for _ in range(len(self.steps)):  # as above: bounded (live run: decisions sent upstream after every pass looped on)
+                if outcome != "restart":
+                    break
                 outcome = await self._run(selected, yes, set())
+            if outcome == "restart":
+                self.bus.emit("log", message="decisions still going upstream after every step ran again: left for the next run")
+                outcome = "complete"
+        # decisions for earlier steps, collected while the run did its work (pipeline.decisions_upstream: end_of_run): applied once now — the
+        # earlier step updates, and the steps behind it update once for all of them (rv32iv: 9 spec updates, one per answer, each re-parsing
+        # and updating the tests behind it). What this last pass decides again waits for the next run.
+        if outcome == "complete" and (earlier := self._decisions_waiting(selected)):
+            n = sum(f.startswith(DECISION_PREFIX) for s in earlier for f in self.state.feedback.get(s, []))
+            self.bus.emit("log", earlier[0], message=f"{n} decision(s) for {', '.join(earlier)} collected in this run: updating "
+                                                     f"{'it' if len(earlier) == 1 else 'them'} once now, then the steps behind")
+            self._hold_decisions = False
+            outcome = await self._run(selected, yes, set())
+            for _ in range(len(self.steps)):
+                if outcome != "restart":
+                    break
+                outcome = await self._run(selected, yes, set())
+            if outcome == "restart":
+                outcome = "complete"
+            if outcome == "complete" and (left := self._decisions_waiting(selected)):
+                self.bus.emit("log", left[0], message=f"decisions for {', '.join(left)} made in the last pass: they wait for the next run")
         return outcome
+
+    def _decisions_waiting(self, selected: list[str], before: StepDef | None = None) -> list[str]:
+        """The selected steps (before `before`) with a decision of a later step waiting for them."""
+        upto = self.steps.index(before) if before is not None else len(self.steps)
+        return [s.name for s in self.steps[:upto] if s.name in selected
+                and any(f.startswith(DECISION_PREFIX) for f in self.state.feedback.get(s.name, []))]
 
     async def _run_locked(self, start, stop, only, yes, regenerate) -> Outcome:
         self._yes = bool(yes)
@@ -1385,6 +1469,8 @@ class Engine:
                 self.bus.emit("step_skipped", step.name, reason="user-provided")
             elif view.status == "done" and not regen:
                 self.bus.emit("step_skipped", step.name, reason="up to date")
+            elif view.status == "stale" and not regen and self._held(step):
+                self.bus.emit("step_skipped", step.name, reason="decisions for it wait for the end of the run")
             elif view.status == "unavailable":
                 done = [s.name for s in self.steps[: self.steps.index(step)]]
                 self.bus.emit("log", step.name, message=f"everything up to {done[-1] if done else 'here'} is done; "
@@ -1404,8 +1490,14 @@ class Engine:
                 return "gate"
             if await self._unattended(step):
                 return "restart"
-            earlier = [s.name for s in self.steps[: self.steps.index(step)] if s.name in selected
-                       and any(f.startswith(DECISION_PREFIX) for f in self.state.feedback.get(s.name, []))]
+            earlier = self._decisions_waiting(selected, before=step)
+            if self.project.cfg.pipeline.decisions_upstream != "at_once":
+                earlier = []  # (collected: applied once at the end of the run, _drive_held)
+            # step option `decisions_later`: its decisions for earlier steps wait for the next step without it, so they
+            # update those steps in one pass (spec_v2: hdd and csr each sent 1-3 to spec, and every one re-ran hdd)
+            if earlier and (getattr(step, "options", None) or {}).get("decisions_later") and step is not self.steps[-1]:
+                self.bus.emit("log", step.name, message=f"decisions for {', '.join(earlier)}: applied after the next steps, all at once")
+                earlier = []
             if earlier:
                 self.bus.emit("log", step.name, message=f"decisions for {', '.join(earlier)}: updating "
                                                         f"{'it' if len(earlier) == 1 else 'them'} first, then going on")

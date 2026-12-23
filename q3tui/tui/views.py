@@ -36,6 +36,18 @@ class ResultBanner(Static):
 
 
 def banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
+    """The step's banner; what it waits for outside this run (StepDef.notice: RTL fixes handed to the rtl flow) is added to it, whatever its state."""
+    text, kind = _banner_for(app, step)
+    try:
+        note = app.engine.by_name[step].notice(app.engine)
+    except Exception:
+        note = None
+    if note:
+        return text + f"  [b][magenta]↗ {note}[/magenta][/b] (Hand-offs tab)", ("warn" if kind in ("ok", "info") else kind)
+    return text, kind
+
+
+def _banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
     """(markup, css class) describing the state of a step's current result."""
     eng = app.engine
     v = eng.evaluate(eng.by_name[step])
@@ -78,6 +90,8 @@ def banner_for(app: "Q3TUIApp", step: str) -> tuple[str, str]:
         return (f"[b]{I('review')} {t('banner.not_reviewed')}[/b]{when} — {t('banner.review_or_change')}{q}{edited}", "warn")
     approved = f" {gate.approved_at.replace('T', ' ')}" if gate and gate.approved_at else ""
     label = f"{I('approved')} {t('banner.approved')}{approved}" if v.gate == "approved" else f"{I('done')} {t('banner.done')}"
+    if v.partial:  # (done, but only part of it: a streamed plan's tests not all approved / built)
+        return (f"[b]{label}[/b]{when} — [b]{v.partial}[/b] (testplan → Tests: ctrl+a approves the rest){q}{edited}", "warn")
     return (f"[b]{label}[/b]{when}{q}{edited}", "ok")
 
 
@@ -667,12 +681,9 @@ class SectionsPanel(Horizontal):
         return self.app  # type: ignore[return-value]
 
     def _spec_sections(self) -> dict[str, tuple[str, str]]:
-        from q3tui.steps.spec.document import parse_sections
+        from q3tui.steps.spec.sections import current_sections
 
-        path = self.capp.project.spec_dir / "spec.md"
-        if not path.is_file():
-            return {}
-        return {sid: (title, body) for sid, title, body in parse_sections(path.read_text())}
+        return current_sections(self.capp.engine)
 
     def refresh_view(self) -> None:
         from q3tui.steps.spec.template import load_template
@@ -701,7 +712,16 @@ class SectionsPanel(Horizontal):
         if sid is None:
             return None
         title, body = self._spec_sections().get(sid, (sid, ""))
-        return f'`spec/spec.md`, section "{title}" ({sid})', body.strip()
+        return f'`{self.capp.project.rel(self.spec_file(sid))}`, section "{title}" ({sid})', body.strip()
+
+    def spec_file(self, sid: str | None = None) -> Path:
+        """The file that holds section `sid` (the spec's first file for the others): spec/spec.md, or spec/has.md (v2)."""
+        from q3tui.steps.spec import files
+
+        t = files.template_of(self.capp.project.spec_dir, self.capp.engine.spec_template())
+        docs = files.paths(self.capp.project.spec_dir, t)
+        where = t.section_documents() if t is not None and t.documents else {}
+        return docs[[d.id for d in t.documents].index(where[sid])] if sid in where else docs[0]
 
     def _selected(self) -> str | None:
         table = self.query_one(DataTable)

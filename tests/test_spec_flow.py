@@ -82,7 +82,7 @@ def statuses(eng):
 
 def test_the_spec_flow_end_to_end(tmp_path, llm):
     eng = make_engine(tmp_path)
-    assert [s.name for s in eng.pipeline_steps] == ["spec", "parse", "config"]
+    assert [s.name for s in eng.pipeline_steps] == ["spec", "parse", "config", "pdf"]
     assert eng.gate_modes() == {"spec": "human", "parse": "human", "config": "auto"}
     p = eng.project
 

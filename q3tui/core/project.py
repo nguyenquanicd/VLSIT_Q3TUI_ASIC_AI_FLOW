@@ -155,6 +155,10 @@ class Project:
         return self._dir("build_dir")
 
     @property
+    def tools_dir(self) -> Path:
+        return self._dir("tools_dir")
+
+    @property
     def syn_dir(self) -> Path:
         return self._dir("syn_dir")
 
