@@ -1,5 +1,5 @@
 import { useRenderer } from '@opentui/react'
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
   Dialog,
@@ -17,6 +17,7 @@ import {
   ToastViewport,
 } from '@tui/components/ui/toast'
 import { useOverlayFocus } from '@tui/hooks/use-focus-info'
+import type { ProjectClient } from '../../../../api/client'
 import type { EndSessionRequest } from '../../../../api/project'
 import type { Phase } from '../hooks/use-connection'
 import { useProject } from '../lib/client'
@@ -74,61 +75,103 @@ export function ConnectionNotice({
   )
 }
 
+interface EndSessionScope {
+  client: ProjectClient
+  sessionId: EndSessionRequest['sessionId']
+  busy: boolean
+  target?: EndSessionRequest
+}
+
+interface EndSessionView {
+  scope: EndSessionScope
+  target?: EndSessionRequest
+  error?: string
+  busy?: boolean
+}
+
 export function useEndSession() {
   const client = useProject()
-  const [target, setTarget] = useState<EndSessionRequest>()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const available =
-    client.info.access === 'manager' && client.connectionState === 'connected'
-  useEffect(
-    () =>
-      client.subscribe((event) => {
-        if (
-          event.type === 'connection.changed' ||
-          event.type === 'session.ended'
-        ) {
-          setTarget(undefined)
-          setError('')
-        }
-      }),
-    [client],
-  )
+  const live = useRef<EndSessionScope | undefined>(undefined)
+  const [view, setView] = useState<EndSessionView>()
+  useLayoutEffect(() => {
+    // The same client view can survive an ordinary reconnect, but its
+    // confirmation and pending operations must not survive that boundary.
+    function renew(connected: boolean) {
+      const scope =
+        connected && client.info.access === 'manager'
+          ? { client, sessionId: client.project.session.id, busy: false }
+          : undefined
+      live.current = scope
+      setView(scope ? { scope } : undefined)
+    }
+    renew(client.connectionState === 'connected')
+    const stop = client.subscribe((event) => {
+      if (event.type === 'connection.changed')
+        renew(event.state === 'connected')
+      else if (event.type === 'session.ended') renew(false)
+    })
+    return () => {
+      live.current = undefined
+      stop()
+    }
+  }, [client])
+  function owns(scope: EndSessionScope) {
+    return (
+      live.current === scope &&
+      scope.client === client &&
+      scope.sessionId === client.project.session.id &&
+      client.info.access === 'manager' &&
+      client.connectionState === 'connected'
+    )
+  }
+  const currentView = view && owns(view.scope) ? view : undefined
+  const scope = currentView?.scope
+  const target = currentView?.target
+  const error = currentView?.error
+  const busy = currentView?.busy
   async function run(request?: EndSessionRequest) {
-    if (!available || busy) return
-    setBusy(true)
+    if (!scope || !owns(scope) || scope.busy || request !== scope.target) return
+    scope.busy = true
+    setView({ scope, target: request, busy: true })
+    let result: EndSessionView = { scope }
     try {
       if (request) await client.project.endSession(request)
       else {
         const current = await client.getSnapshot()
+        if (!owns(scope)) return
         const execution = current.execution?.execution
-        const sessionId = client.project.session.id
+        const { sessionId } = scope
         if (current.access !== 'manager' || current.session.id !== sessionId)
           throw Error('Project access changed.')
         if (
           execution &&
           ['running', 'waiting', 'blocked'].includes(execution.status)
         )
-          setTarget({ sessionId, pauseExecutionId: execution.id })
+          result.target = { sessionId, pauseExecutionId: execution.id }
         else await client.project.endSession({ sessionId })
       }
     } catch (cause) {
-      setTarget(undefined)
-      setError(
-        cause instanceof Error ? cause.message : 'Could not end the session.',
-      )
+      result = {
+        scope,
+        error:
+          cause instanceof Error ? cause.message : 'Could not end the session.',
+      }
     } finally {
-      setBusy(false)
+      if (owns(scope)) {
+        scope.busy = false
+        scope.target = result.target
+        setView(result)
+      }
     }
   }
   function close() {
-    if (busy) return
-    setTarget(undefined)
-    setError('')
+    if (!scope || !owns(scope) || scope.busy) return
+    scope.target = undefined
+    setView({ scope })
   }
   useOverlayFocus(target || error ? projectFocus.end : null)
   return {
-    end: available && !busy ? () => void run() : undefined,
+    end: scope && !busy ? () => void run() : undefined,
     dialog: (target || error) && (
       <Dialog
         open

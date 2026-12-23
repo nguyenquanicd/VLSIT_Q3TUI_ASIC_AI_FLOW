@@ -145,6 +145,92 @@ async function exerciseEndSession(client: ProjectClient, id: ExecutionId) {
   }
 }
 
+test('End Session discards old preflight and pause results across reconnects', async () => {
+  const project = await setup('/bin/sleep 60')
+  try {
+    await project.trust()
+    const id = await project.start()
+    const client = project.c
+    const running = await client.getSnapshot()
+    const oldPreflight = Promise.withResolvers<typeof running>()
+    const oldPause = Promise.withResolvers<void>()
+    const end = spyOn(client.project, 'endSession').mockImplementation(
+      () => oldPause.promise,
+    )
+    let access: typeof running.access = 'manager'
+    let emit: (event: ClientEvent) => void = () => {}
+    const source: ProjectClient = {
+      ...client,
+      async getSnapshot() {
+        return { ...running, access }
+      },
+      subscribe(listener) {
+        emit = listener
+        return () => {}
+      },
+    }
+    const reads = spyOn(source, 'getSnapshot')
+    const s = await render(source)
+    const connection = (state: 'reconnecting' | 'connected') =>
+      s.frame(() => emit({ type: 'connection.changed', state }))
+    try {
+      await s.click('File')
+      reads.mockClear()
+      reads.mockImplementationOnce(() => oldPreflight.promise)
+      await s.click('End Session')
+      expect(reads).toHaveBeenCalledTimes(1)
+      expect(s.screen()).not.toContain('Pause and Exit')
+      expect(end).not.toHaveBeenCalled()
+
+      await connection('reconnecting')
+      await s.waitFor('Reconnecting to project')
+      await connection('connected')
+      await s.click('File')
+      await s.click('End Session')
+      await s.click('Pause and Exit')
+      expect(end.mock.calls).toEqual([
+        [{ sessionId: client.project.session.id, pauseExecutionId: id }],
+      ])
+
+      // The old snapshot settles while the new confirmation is sending.
+      await s.frame(() => oldPreflight.resolve(running))
+      expect(s.screen()).not.toContain('Project connection changed.')
+      await s.click('Pause and Exit')
+      expect(end).toHaveBeenCalledTimes(1)
+
+      await connection('reconnecting')
+      access = 'read_only'
+      await connection('connected')
+      await s.waitFor('Read-only project')
+      await s.frame(() => oldPause.reject(Error('Obsolete pause failure')))
+      expect(s.screen()).not.toContain('Obsolete pause failure')
+      expect(s.screen()).not.toContain('End Session')
+      expect(s.screen()).not.toContain('Pause and Exit')
+      await s.click('Dismiss')
+      expect(s.screen()).not.toContain('Another client manages')
+      await s.click('View')
+      await s.click('Flow execution')
+      await s.waitFor('Flow Tree')
+      await s.frame(() => s.ui.mockInput.pressKey('p', { ctrl: true }))
+      await s.waitFor('Search commands')
+      expect(s.screen()).not.toContain('End Session')
+      expect(s.screen()).not.toContain('Pause')
+      expect(s.screen()).not.toContain('Execute')
+      expect(end).toHaveBeenCalledTimes(1)
+      expect(s.ui.renderer.isDestroyed).toBe(false)
+      expect((await client.getSnapshot()).execution?.execution.status).toBe(
+        'running',
+      )
+    } finally {
+      oldPreflight.resolve(running)
+      oldPause.resolve()
+      await s.close()
+    }
+  } finally {
+    await project.close()
+  }
+})
+
 test('Quit closes the renderer without requesting a session end', async () => {
   await using project = await openTestProject()
   const { client } = project
