@@ -457,8 +457,13 @@ class Q3TUIApp(App):
             if v.gate == "open" and v.status in ("done", "user"):
                 icon, color = I("review"), "yellow"  # has a result, not reviewed yet
                 extra.append("[yellow]review[/]")
+            if v.partial:
+                color = "yellow"  # (done, but only part of it: a streamed plan's tests not all approved / built)
+                extra.append(f"[yellow]{v.partial.split(' tests')[0]}[/]")
             if v.open_questions:
                 extra.append(f"[yellow]{v.open_questions}?[/]")
+            if v.notice:  # (waits for something outside this run: RTL fixes handed to the rtl flow)
+                extra.append(f"[magenta]↗{v.notice.split(' ')[0]}[/]")
             if v.status == "stale":
                 extra.append("[yellow]stale[/]")
             if v.status == "user":
@@ -1390,6 +1395,9 @@ class Q3TUIApp(App):
         if isinstance(panel, SpecPanel) and active == "spec-sections":
             return panel.query_one(SectionsPanel).comment_target()
         pane = panel.query_one(f"#{active}") if active else panel
+        secs = list(pane.query(SectionsPanel))  # (a flow's own sections tab: the DV spec's)
+        if secs:
+            return secs[0].comment_target()
         tables = [t for t in pane.query(DataTable) if t.display and t.row_count]
         table = next((t for t in tables if t.has_focus), tables[0] if tables else None)
         if table is None:

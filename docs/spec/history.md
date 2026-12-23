@@ -14,7 +14,7 @@ Each version says which flow, step and run made it (`flow:`, `step:`, `run:` lin
 
 It lives in `.q3tui/history/`: a git repository of its own whose files are the project folder. It is Q3TUI's, not yours: it is never pushed and
 has no remote. Your own git of the project folder (to push it somewhere) works as before, side by side: the history has its own folder and
-index, reads none of your git settings or hooks, and never touches your `.git`. It leaves out `build/` and `.q3tui/`, and what the project's
+index, reads none of your git settings or hooks, and never touches your `.git`. It leaves out `build/`, `tools/` (installed programs) and `.q3tui/`, and what the project's
 `.gitignore` leaves out. Runs of several flows that finish steps at the same time take turns (a lock). Off: `pipeline.history: false`;
 without git installed there is no history (nothing else changes). A history that cannot be written is a warning, never a failed run.
 

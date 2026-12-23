@@ -434,3 +434,70 @@ def test_spec_template_option(engine):
     assert spec_step.inputs(engine)[-1].name == "template.yaml"  # the project's own template still wins
     with pytest.raises(ValueError):
         load_template(engine.project.spec_dir.parent, "nope")
+
+
+def test_the_parser_is_told_what_changed_in_the_spec(engine, llm):
+    """rv32iv: a decision added one sentence to REQ-FUNC-012; given the whole spec and the old requirements, the parser found "no
+    requirement changes in meaning". The update prompt now carries the diff since the last parse (by code)."""
+    run(engine, only="parse")
+    engine.approve("parse")
+    spec = engine.project.spec_dir / "spec.md"
+    spec.write_text(spec.read_text() + "\nBetween the send write and the start bit, busy or send reads 1.\n")
+    llm.vf.parsed = [_spec()]
+    run(engine, only="parse")
+    p = [c for c in llm.calls if c.name == "parse_spec"][-1].prompt
+    assert "What changed in the spec since the last parse" in p and "+Between the send write and the start bit, busy or send reads 1." in p
+
+
+def test_without_a_copy_from_the_last_parse_the_newest_backup_gives_the_diff(engine, llm):
+    """A project parsed before the copies were kept: the spec step backs the spec up before it updates it — that copy is the old text."""
+    run(engine, only="parse")
+    engine.approve("parse")
+    import shutil
+    shutil.rmtree(engine.project.state_dir / "parse")
+    spec = engine.project.spec_dir / "spec.md"
+    engine.project.backup([spec])
+    spec.write_text(spec.read_text().replace("\n", "\nA new line.\n", 1))
+    llm.vf.parsed = [_spec()]
+    run(engine, only="parse")
+    p = [c for c in llm.calls if c.name == "parse_spec"][-1].prompt
+    assert "+A new line." in p
+
+
+def test_the_parser_maps_a_requirement_the_feature_table_does_not_list_to_its_feature():
+    """rv32iv: the spec's feature table lists only each feature's main requirements; 48 of 97 got no feature, so the DV spec's
+    traceability (feature → requirement → group) had a hole in every other row."""
+    from q3tui.flows.spec.parse import step
+    from pathlib import Path
+    assert "whose scope covers it" in step.ParsedReq.model_fields["feature_id"].description
+    skill = (Path(step.__file__).parent / "md" / "skill.md").read_text()
+    assert "requirement không có trong bảng nhận feature mà phạm vi của nó bao gồm" in skill
+
+
+def test_an_update_that_touches_no_feature_keeps_the_features_of_unchanged_requirements(engine, llm):
+    """rv32iv: an update for two decisions re-mapped 7 requirements whose text did not change (3 to no feature)."""
+    run(engine, only="parse")
+    engine.approve("parse")
+    before = {r["req_id"]: r["feature_id"] for r in parsed(engine)["requirements"]}
+    spec = engine.project.spec_dir / "spec.md"
+    spec.write_text(spec.read_text() + "\nA decision that changes no feature.\n")
+    drift = _spec()
+    for r in drift["requirements"]:
+        r["feature_id"] = "F99"  # (the LLM re-mapped everything)
+    llm.vf.parsed = [drift]
+    run(engine, only="parse")
+    assert {r["req_id"]: r["feature_id"] for r in parsed(engine)["requirements"]} == before
+
+
+def test_a_change_request_about_something_else_keeps_the_features(engine, llm):
+    """rv32iv: an answer about a latency limit reached the parser as a change request, and 11 untouched requirements moved feature."""
+    run(engine, only="parse")
+    engine.approve("parse")
+    before = {r["req_id"]: r["feature_id"] for r in parsed(engine)["requirements"]}
+    engine.request_change("parse", "The latency limit is a hard pass/fail check.")
+    drift = _spec()
+    for r in drift["requirements"]:
+        r["feature_id"] = "F99"
+    llm.vf.parsed = [drift]
+    run(engine, only="parse")
+    assert {r["req_id"]: r["feature_id"] for r in parsed(engine)["requirements"]} == before

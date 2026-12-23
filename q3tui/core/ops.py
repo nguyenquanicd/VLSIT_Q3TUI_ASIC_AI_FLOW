@@ -543,6 +543,80 @@ class Ops:
         """Confirm every parameter still changed from default and not yet reviewed — "approve all" at Gate 2."""
         return self._log("config", self._config_review().confirm_all(self.engine))
 
+    # -- your review of each test of a streamed plan (dv flow, `tb.stream`: flows/dv/plain/review.py) -----------------------------------
+
+    def _all_plan_tests(self) -> list[dict]:
+        from q3tui.flows.spec.lib import artifacts
+
+        return [c for c in (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or [] if c.get("selected", True)]
+
+    def _plan_tests(self, ids: list[str] | None = None, group: str | None = None) -> tuple[str, list[dict]]:
+        from q3tui.flows.spec.lib import artifacts
+
+        name = next((s.name for s in self.engine.pipeline_steps if s.kind == "dv_testplan"), None)
+        if name is None:
+            raise EngineError("this flow has no test plan step (dv flow)")
+        cases = [c for c in (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or [] if c.get("selected", True)]
+        if group is not None:
+            mine = [c for c in cases if c.get("group") == group]
+            if not mine:
+                raise EngineError(f"no test in group {group}")
+            return name, mine
+        by_id = {c["tc_id"]: c for c in cases}
+        unknown = [i for i in ids or [] if i not in by_id]
+        if unknown:
+            raise EngineError(f"no such test in the plan: {', '.join(unknown)}")
+        return name, [by_id[i] for i in ids or []]
+
+    def test_reviews(self) -> dict[str, str]:
+        """tc_id -> your review of it: new, approved, sent_back, dropped, changed (reviewed before, changed since)."""
+        from q3tui.flows.dv.plain import review
+        from q3tui.flows.spec.lib import artifacts
+
+        cases = (artifacts.read(self.project, "test_plan.json") or {}).get("test_cases") or []
+        entries = review.load(self.project)
+        return {c["tc_id"]: review.status_of(c, entries) for c in cases}
+
+    def approve_tests(self, ids: list[str] | None = None, group: str | None = None, all_waiting: bool = False) -> str:
+        """Streamed plan: approve tests (by id, a whole group's tests not reviewed yet, or with `all_waiting` every test that waits for your
+        review — new or changed, never one you sent back or dropped): they are built and simulated while the plan goes on."""
+        from q3tui.flows.dv.plain import review
+
+        if all_waiting:
+            name, _ = self._plan_tests([], None)
+            entries = review.load(self.project)
+            cases = [c for c in self._all_plan_tests() if review.status_of(c, entries) in ("new", "changed")]
+            if not cases:
+                return self._log(name, "no test waits for your review")
+            done = review.decide(self.project, cases, "approved")
+            return self._log(name, f"approved all {len(done)} test(s) that waited for your review")
+        name, cases = self._plan_tests(ids, group)
+        if group is not None:
+            entries = review.load(self.project)
+            cases = [c for c in cases if review.status_of(c, entries) in ("new", "changed")]
+            if not cases:
+                return self._log(name, f"group {group}: nothing left to approve")
+        done = review.decide(self.project, cases, "approved")
+        return self._log(name, f"approved {len(done)} test(s): {', '.join(done[:8])}{' …' if len(done) > 8 else ''}")
+
+    def send_back_test(self, tc_id: str, comment: str) -> str:
+        """Streamed plan: send a test back to the planner with your comment (what is wrong, what it should do); it is reworked and shown again."""
+        from q3tui.flows.dv.plain import review
+
+        if not comment.strip():
+            raise EngineError("say what is wrong with the test (the comment goes to the planner)")
+        name, cases = self._plan_tests([tc_id])
+        review.decide(self.project, cases, "sent_back", comment)
+        return self._log(name, f"{tc_id} sent back: {comment.strip()[:120]}")
+
+    def drop_test(self, tc_id: str, comment: str = "") -> str:
+        """Streamed plan: drop a test (it leaves the plan; the planner is told not to plan it again the same way)."""
+        from q3tui.flows.dv.plain import review
+
+        name, cases = self._plan_tests([tc_id])
+        review.decide(self.project, cases, "dropped", comment)
+        return self._log(name, f"{tc_id} dropped" + (f": {comment.strip()[:120]}" if comment.strip() else ""))
+
     def set_gate_mode(self, step: str, mode: str, save: bool = False) -> str:
         """A step's review gate: human (stops for you), auto (approves itself unless a blocking question is open),
         auto_answer (unattended: also takes every default), none (no gate). `step` = "all": every gated step."""

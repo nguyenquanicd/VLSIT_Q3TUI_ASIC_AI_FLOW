@@ -160,7 +160,8 @@ exactly which sections changed. The full draft + self-review (`spec_write` +
 
 A step whose flow options set `decisions_later: true` (spec_v2: `hdd`, `csr`) does not send its decisions for earlier
 steps back at once: they wait for the next step without the option (spec_v2: `soc_review`), so the earlier step is
-updated once with all of them. The restarts of one run are bounded by the number of steps (what is still going
+updated once with all of them. This is for `pipeline.decisions_upstream: at_once`; with the default, `end_of_run`, every
+step's decisions wait for the end of the run (below). The restarts of one run are bounded by the number of steps (what is still going
 upstream after that is left for the next run). spec_v2's `parse` has `ambiguity_to: parse`: an ambiguous requirement
 is a question answered on the requirements, not sent back to `spec` (the HAS and HDDs are reviewed already).
 
@@ -221,7 +222,11 @@ step.
 ## Questions and approval
 
 Every step that can ask questions writes the conventional default into its output
-(marked *Assumption:*) and lists the question with that `default_assumption`.
+(marked *Assumption:*) and lists the question with that `default_assumption`. Where the
+spec leaves the point open, the default is what holds whatever the answer — a test avoids, or does
+not check, the unspecified part — never a requirement stricter than the spec (`steps.common.Question`;
+rv32iv: tb's default "a start request at the first edge after reset release must be honoured", where
+the spec leaves the release edges open, kept a test that failed on a correct DUT under `--auto-approve`).
 
 - **Answer**: `q3tui answer ID "..."` (TUI: Questions tab). The answer is an input
   of the step, so the step becomes out of date and is updated on the next run.
@@ -268,7 +273,11 @@ The answer becomes a `[decision]` change request on the owner step, which update
 - A gap can only point **back** (a step never hands work to a later one); a gap toward
   the asking step itself or a later step, or toward a step whose output you provided, is
   treated as a design choice (code-checked, `engine.gap_target`). A testbench question
-  without a kind is a design choice; any other step's is a spec gap.
+  without a kind is a design choice; any other step's is a spec gap. A testbench question about
+  how it reaches the design — hierarchical paths it probes or forces, a bind or backdoor,
+  plusargs, the hex files a test loads, tb_top — is its own `design_choice` even when the LLM
+  filed it as a gap (code: `steps/common.keep_testbench_choices`, dv testplan and tb; rv32iv: such
+  answers updated the spec, re-parsed it and updated the tests behind it).
 - **Answering** a gap question queues the decision on the target step. The next run
   updates the target (targeted, as always) and everything after it follows — including
   the step that asked.
@@ -277,11 +286,19 @@ The answer becomes a `[decision]` change request on the owner step, which update
   target absorbs them instead of re-running (rebase; `StepDef.rebase_problems` can refuse).
   A default that is not in the documents yet is handed to its owner as a change request
   (`StepDef.default_to_apply`).
-- **At once, in every mode** (you, `--yes`, auto-approve, auto-answer, a step without a
-  review): a decision is a change request on its target the moment it is made, and the run
-  goes back to update that step (an LLM patch of only the affected sections) before it
-  continues — the documents always say what was decided. Unchanged steps in between are
-  skipped; the asking step is rebased, not rebuilt.
+- **Once per run** (`pipeline.decisions_upstream`, default `end_of_run`; every mode: you,
+  `--yes`, auto-approve, auto-answer, a step without a review): a decision is a change request
+  on its target the moment it is made, but the run does not go back for it — the decisions
+  made while the run does its work (the fix loop included: each of its passes starts again
+  from the first step, and a step out of date *only* for decisions of later steps is skipped
+  until then, `Engine._held`) are applied once at its end: the target updates (an LLM patch of
+  only the affected sections) for all of them, and the steps behind it update once
+  (rv32iv: 9 spec updates, one per answer, each re-parsing and updating the tests behind it).
+  Decisions the asking steps make meanwhile reach them as settled decisions. A run that ends
+  at a gate or an error leaves them queued: the next run applies them first. What the last pass
+  decides again waits for the next run. `at_once`: the run goes back for every decision before
+  it continues, as before. Unchanged steps in between are skipped; the asking step is rebased,
+  not rebuilt.
 - **Blocking** gap questions cannot be approved away with a default: answer them, or
   approve with force.
 - **Review kept.** When a run of the target step is caused only by such decisions, its

@@ -123,7 +123,7 @@ def test_claude_api_needs_its_key_and_takes_the_api_base():
         provider.stage_env(cfg, "claude-sonnet-5-5")
     keys.set_key("ANTHROPIC_API_KEY", "sk-ant")
     env = provider.stage_env(cfg, "claude-sonnet-5-5")
-    assert env == {"ANTHROPIC_API_KEY": "sk-ant", "ANTHROPIC_BASE_URL": "https://claude.example/v1"}
+    assert env == {"ANTHROPIC_API_KEY": "sk-ant", "ANTHROPIC_BASE_URL": "https://claude.example/v1", "ANTHROPIC_AUTH_TOKEN": "sk-ant"}
     other = provider.stage_env(cfg, "kimi-k3")  # another model behind a Claude-compatible endpoint: it serves the small calls too
     assert other["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "kimi-k3" and other["ANTHROPIC_SMALL_FAST_MODEL"] == "kimi-k3"
 
@@ -201,7 +201,7 @@ def test_provider_settings_keys_never_reach_q3tui_yaml(ops, home):
     msg = ops.apply_settings({"llm.provider": "openai_api", "llm.api_base": "http://vllm:8000/v1",
                               "keys.OPENAI_API_KEY": "sk-secret-1"}, save=True)
     assert cfg.llm.provider == "openai_api" and cfg.llm.api_base == "http://vllm:8000/v1"
-    assert cfg.llm.model == provider.MODEL_HINTS["openai_api"][0] and cfg.llm.effort == "high"  # the Claude model left behind
+    assert cfg.llm.model == provider.MODEL_HINTS["openai_api"][0] and cfg.llm.effort == "medium"  # the Claude model left behind
     assert keys.get("OPENAI_API_KEY") == "sk-secret-1" and "OPENAI_API_KEY" in msg
     saved = (ops.project.root / "q3tui.yaml").read_text()
     assert "sk-secret-1" not in saved and "keys" not in saved and "openai_api" in saved

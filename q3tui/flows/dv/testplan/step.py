@@ -65,8 +65,20 @@ class PlanStep(VlsitStep):
 
         return [*uvm.testplan_files(self, engine), *(f for f in (self._q_paths(engine)[2],) if f.is_file())]
 
+    def more_to_do(self, engine) -> str | None:
+        return plain.more_to_do(engine) if (plain := self._plain(engine)) is not None else None
+
     def reset_files(self, engine) -> list[Path]:
+        if (plain := self._plain(engine)) is not None:  # (its own: your review of the streamed tests, schemas/test_review.json, goes too)
+            return plain.reset_files(engine)
         return [*self.outputs(engine), *super().reset_files(engine)]
+
+    def on_reset(self, engine) -> None:
+        """The tests are gone: what they handed to others (an RTL bug for the rtl flow, a fix for tb) is withdrawn (handoff.withdraw)."""
+        super().on_reset(engine)
+        from q3tui.flows.dv import handoff
+
+        handoff.withdraw(engine, "the test plan was reset")
 
     def on_approve(self, engine) -> None:
         if (plain := self._plain(engine)) is not None:
@@ -75,6 +87,29 @@ class PlanStep(VlsitStep):
         from q3tui.flows.dv import uvm
 
         uvm.refresh_review_from_disk(self, engine)  # (defaults accepted by this approval show in the review report)
+
+    def pending_reviews(self, engine) -> list[str]:
+        """Streaming: the tests that wait for your review — approving the plan's gate with them waiting is refused (approve the tests:
+        testplan → Tests, ctrl+a all), since the gate then said the plan was reviewed while tb built a few groups of it."""
+        if self._plain(engine) is None or not engine.project.cfg.tb.stream:
+            return []
+        from q3tui.flows.dv.plain import review
+
+        return review.waiting(engine.project)
+
+    def partial(self, engine) -> str | None:
+        n = len(self.pending_reviews(engine))
+        if not n:
+            return None
+        from q3tui.flows.spec.lib import artifacts
+
+        total = len((artifacts.read(engine.project, "test_plan.json") or {}).get("test_cases") or [])
+        return f"{total - n}/{total} tests approved"  # (done / total, as tb's "built" and simulate's "run")
+
+    def reviewed_by_user(self, engine) -> bool:
+        if (plain := self._plain(engine)) is not None:
+            return plain.reviewed_by_user(engine)
+        return False
 
     def missing_input(self, engine) -> str | None:
         if (plain := self._plain(engine)) is not None:

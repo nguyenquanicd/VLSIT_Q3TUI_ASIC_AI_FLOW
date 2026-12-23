@@ -16,6 +16,7 @@ KINDS: dict[str, str] = {
     "spec_csr": "q3tui.flows.spec_v2.csr.step:Step",
     "spec_soc_review": "q3tui.flows.spec_v2.soc_review.step:Step",
     # the dv flow (docs/spec/dv-flow.md)
+    "dv_spec": "q3tui.flows.dv.plain.dvspec:DvSpecStep",
     "dv_testplan": "q3tui.flows.dv.testplan.step:PlanStep",
     "dv_tb": "q3tui.flows.dv.tb.step:TbStep",
     "dv_prepare": "q3tui.flows.dv.prepare.step:PrepareStep",

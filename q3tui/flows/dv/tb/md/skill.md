@@ -1,6 +1,6 @@
 ---
 kind: dv_tb
-label: '4'
+label: '5'
 deps:
 - testplan
 gate: auto

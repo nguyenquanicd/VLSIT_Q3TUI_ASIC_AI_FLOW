@@ -33,6 +33,11 @@ class Header:
 _HEADERS: dict[tuple[str, float], Header] = {}
 
 
+def _t(t: float) -> str:
+    """A time as plain decimal ns (`:g` keeps 6 digits: 1548353 became 1.54835e+06, a few cycles off)."""
+    return f"{t:.3f}".rstrip("0").rstrip(".")
+
+
 def _timescale(text: str) -> float:
     m = re.match(r"\s*(\d+)\s*([munpf]?s)", text)
     return int(m.group(1)) * _UNITS[m.group(2)] if m else 1.0
@@ -184,14 +189,14 @@ def values(path: Path, names: list[str], start_ns: float = 0.0, end_ns: float | 
     ns = h.ns_per_tick
     for v in picked:
         changes = seen[v.code]
-        line = f"{v.name} [{v.width}]: {show(at_start.get(v.code, '?'), v.width)} at {start_ns:g} ns"
+        line = f"{v.name} [{v.width}]: {show(at_start.get(v.code, '?'), v.width)} at {_t(start_ns)} ns"
         if changes:
             shown = changes[:max_changes]
-            line += "; then " + ", ".join(f"{t * ns:g}: {show(val, v.width)}" for t, val in shown)
+            line += "; then " + ", ".join(f"{_t(t * ns)}: {show(val, v.width)}" for t, val in shown)
             if len(changes) > len(shown):
                 line += f" … (+{len(changes) - len(shown)} more changes: narrow the window)"
         else:
-            line += "; no change" + (f" up to {end_ns:g} ns" if end_ns is not None else "")
+            line += "; no change" + (f" up to {_t(end_ns)} ns" if end_ns is not None else "")
         out.append(line)
     return "\n".join(out)
 
@@ -212,5 +217,5 @@ def find(path: Path, name: str, value: str, after_ns: float = 0.0, nth: int = 1)
         if _as(val) == want:
             count += 1
             if count >= max(1, nth):
-                return f"{var.name} = {show(val, var.width)} at {tick * h.ns_per_tick:g} ns" + (f" (time #{count} after {after_ns:g} ns)" if nth > 1 else "")
-    return f"{var.name} never becomes {value} after {after_ns:g} ns" + (f" ({count} time(s) found, {nth} asked)" if count else "") + f" (the dump ends at {h.end_ns():g} ns)"
+                return f"{var.name} = {show(val, var.width)} at {_t(tick * h.ns_per_tick)} ns" + (f" (time #{count} after {_t(after_ns)} ns)" if nth > 1 else "")
+    return f"{var.name} never becomes {value} after {_t(after_ns)} ns" + (f" ({count} time(s) found, {nth} asked)" if count else "") + f" (the dump ends at {_t(h.end_ns())} ns)"

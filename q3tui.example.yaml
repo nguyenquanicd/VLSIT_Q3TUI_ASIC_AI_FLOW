@@ -9,7 +9,7 @@
 #   auto_answer: false   # true: unattended — approve gates, confirm assertions, sign the ready requirements
 
 llm:
-  model: claude-sonnet-5-5
+  model: claude-sonnet-5-6
   effort: high
 
 tools:

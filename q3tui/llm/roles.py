@@ -38,10 +38,10 @@ ROLES = ("architect", "modeler", "designer", "verifier", "reviewer", "flow")
 ROLE_BUILTINS = {"architect": ["Read", "Grep", "Glob"], "modeler": ["Read", "Grep", "Glob", "Write", "Edit"],
                  "designer": ["Read", "Grep", "Glob", "Write", "Edit"], "verifier": ["Read", "Grep", "Glob", "Write", "Edit"],  # (the dv flow's tb_* write src/tb/)
                  "reviewer": ["Read", "Grep", "Glob"], "flow": ["Read", "Grep", "Glob", "Write", "Edit"]}
-_FRESH = re.compile(r"review|_section_|^arch_block_|_group_|^triage_(rtl|tb|model)$|_init$")
+_FRESH = re.compile(r"review|_verify_|_section_|^arch_block_|_group_|^triage_(rtl|tb|model)$|_init$")
 # in a `session: flow` run too, reviewers get a fresh session: fresh eyes, and the flow's session does not grow by the
 # whole document they re-read (spec_review compacted the flow session at its first step)
-FLOW_FRESH = re.compile(r"review")
+FLOW_FRESH = re.compile(r"review|_verify_")
 
 
 # unit-level work (one module's RTL, one block's model, one unit's plan / testbench): its own small session, resumed
@@ -50,7 +50,11 @@ FLOW_FRESH = re.compile(r"review")
 # The plain dv testbench too: tb_plan (its prompt carries the previous plan, the answers, the findings), tb_top, each
 # group of test cases and their fixes — on rv32iv they resumed the verifier's session (500–700k tokens of earlier
 # planning) and every turn of 11 group writers re-read it: 81M cached tokens, $31 for one tb step, the usage limit hit
-UNIT_LEVEL = re.compile(r"^(unit_|rtl_(?!review)|model_|tb_(stimulus|checker)$|vplan_|tb_plan(_questions(_\d+)?)?$|tb_top|tb_g\d|tb_fix_)")
+# Their updates (tb_upd_g<k>) and the review in the writer's session (tb_qa_g<k>) too: as tasks of the verifier they got its charter as the
+# system prompt — a review resumed its writer's session under another system prompt and wrote the whole conversation (80–100k tokens) to
+# the cache again instead of reading it, an update forked the verifier's 150–190k-token session (four at once, each writing all of it
+# after an hour's pause): 23 % of a day's cache writes
+UNIT_LEVEL = re.compile(r"^(unit_|rtl_(?!review)|model_|tb_(stimulus|checker)$|vplan_|tb_plan(_questions(_\d+)?|_g\d+(_w\d+)?(_c\d+)?)?$|tb_top|tb_(g|upd_g|qa_g)\d|tb_fix_)")
 
 
 def unit_level(stage_name: str) -> bool:
@@ -201,6 +205,8 @@ class RoleState:
     totals: dict | None = None  # the main session's running totals as the SDK reports them (costs are the difference)
     rotations: int = 0  # sessions closed for size (team.max_context)
     idle_at: str | None = None  # the main session's last message after its last finished task: forks branch there
+    steps: list[str] = field(default_factory=list)  # the pipeline steps that gave it tasks: resetting any of them clears it (Engine.reset)
+    context: int = 0  # the main session's context after its last task (tokens; 0: unknown, or just compacted)
 
 
 class Team:
@@ -215,10 +221,48 @@ class Team:
         for st in self.roles.values():  # a restarted process: the session's totals so far are not counted again
             runtime.seed_totals(st.session, st.totals)
         self.busy: dict[str, bool] = dict.fromkeys(ROLES, False)
+        self.stamp = _stamp(self.path)  # (roles.json as this process last read / wrote it: `team` reads it again when it changed)
         self.tools: dict[str, dict[str, object]] = {r: {} for r in ROLES}  # name -> latest SdkMcpTool of the role
 
     def save(self) -> None:
         write_json(self.path, {r: dataclasses.asdict(s) for r, s in self.roles.items()})
+        self.stamp = _stamp(self.path)
+
+    def used_by(self, role: str, step: str | None) -> None:
+        """Remember that `step` gave this role a task (saved with the role's next save)."""
+        st = self.roles[role]
+        if step and step not in st.steps:
+            st.steps.append(step)
+            self.save()
+
+    def _steps_from_runs(self, role: str) -> set[str]:
+        """A session from before the steps were recorded: the steps whose stages went to this role, from the run logs."""
+        import json
+
+        out: set[str] = set()
+        for f in (self.project.state_dir / "runs").glob("*/events.jsonl"):
+            try:
+                for line in f.open(errors="replace"):
+                    if '"kind": "stage"' not in line:
+                        continue
+                    e = json.loads(line)
+                    if e.get("step") and e.get("name") and role_of(e["name"]) == role:
+                        out.add(e["step"])
+            except (OSError, ValueError):
+                continue
+        return out
+
+    def stale_roles(self, reset_steps: set[str]) -> list[str]:
+        """Roles that worked for any step being reset: their sessions remember that step's old work (a later step would rely on it —
+        the DV spec described the reset testbench's tasks from the verifier's memory)."""
+        out = []
+        for r, st in self.roles.items():
+            if r == "flow" or not st.session:
+                continue
+            steps = set(st.steps) or self._steps_from_runs(r)
+            if steps & reset_steps:
+                out.append(r)
+        return out
 
     def reset(self, role: str | None = None) -> list[str]:
         names = [role] if role else list(ROLES)
@@ -241,9 +285,16 @@ class Team:
         # team.fork: parallel tasks (independent units of one level) fork the session at its last idle point — they know
         # everything the role knew then, never an unfinished task; without a known idle point they queue
         # (the flow's one engineer works one task at a time, like one conversation: parallel tasks queue)
-        if on_main and not nested and (role == "flow" or not cfg.team.fork or st.idle_at is None):
-            while self.busy[role]:
-                await anyio.sleep(0.2)
+        # (with team.max_context, a session of unknown size — saved before its size was kept, or just compacted — is not forked either: its
+        # next main task reports the size first)
+        while on_main and not nested and self.busy[role] and (role == "flow" or not cfg.team.fork or st.idle_at is None or self._too_big(st, cfg)
+                                                               or bool(cfg.team.max_context and st.session and not st.context)):
+            await anyio.sleep(0.2)
+        # a session past team.max_context is compacted before a task runs on it — also before tasks fork it (rv32iv: parallel tb fixes forked
+        # the verifier at 830k tokens while it compacted after its first task: every fork wrote the whole context to the cache again, $11)
+        if on_main and not nested and self._too_big(st, cfg) and st.session:
+            await self._compact(role, stage.cwd, st.context, cfg, emit)
+            target = st.session
         fork = on_main and self.busy[role]
         main = on_main and not fork
         sent = set(st.sent) if on_main else set()
@@ -273,6 +324,8 @@ class Team:
             parts.append(note)
         # (the flow's one engineer gets every task's prompt in full: a task's facts — a failing test's log, a diagnostic —
         # are what it must read, and a stub "as sent to you earlier" for text it saw in another context hid exactly that)
+        if stage.shared:  # (a fresh session has it in its system prompt; the role's is its charter: in the message, once per session)
+            parts.append(stage.shared if role == "flow" else self._dedupe(stage.shared, sent, cfg))
         parts.append(stage.prompt if role == "flow" else self._dedupe(stage.prompt, sent, cfg))
         model = stage.output_model
         if model is not None:  # the result goes through the one `submit` tool: the tool list stays the same
@@ -325,6 +378,7 @@ class Team:
             st.idle_at = result.last_uuid or st.idle_at
             self._register_products(role, st, cfg)
             st.totals = runtime.session_totals(st.session) or st.totals
+            st.context = result.context_tokens or st.context
             if cfg.team.max_context and result.context_tokens > cfg.team.max_context:  # opted in: compact it now
                 await self._compact(role, stage.cwd, result.context_tokens, cfg, emit)
         elif fork:
@@ -367,13 +421,18 @@ class Team:
             st.totals = runtime.session_totals(st.session) or st.totals
             st.needs_brief, st.sent = True, []
             st.idle_at = None  # (the next main task sets the new one; forks queue until then)
+            st.context = 0
         except runtime.StageError as exc:
             emit("warning", message=f"{role}: compacting failed ({str(exc)[:160]}); the next task starts a fresh session")
-            st.session, st.sent, st.totals, st.pending, st.idle_at = None, [], None, [], None
+            st.session, st.sent, st.totals, st.pending, st.idle_at, st.context = None, [], None, [], None, 0
             st.rotations += 1
         finally:
             self.busy[role] = False
         self.save()
+
+    @staticmethod
+    def _too_big(st: RoleState, cfg) -> bool:
+        return bool(cfg.team.max_context and st.context > cfg.team.max_context)
 
     def _compacted(self, role: str) -> None:
         st = self.roles[role]
@@ -415,9 +474,12 @@ class Team:
                 first = block.strip().splitlines()[0][:100]
                 out.append(f"[unchanged, as sent to you earlier in this session: «{first}» …]")
                 continue
+            # its paragraphs first, then the block: a block of one paragraph (a requirement list, one line each, no blank line) is
+            # that paragraph — recorded first, it matched itself and went out as "[unchanged …]" the first time it was sent
+            # (rv32iv: a fresh verifier never saw the requirement ids and grouped the spec's own names, all dropped)
+            out.append(paragraphs(block))
             if len(block) >= limit:
                 sent.add(h)
-            out.append(paragraphs(block))
         return "\n".join(out)
 
     def _register_products(self, role: str, st: "RoleState", cfg) -> None:
@@ -545,11 +607,23 @@ _TEAMS: dict[Path, Team] = {}
 _ACTIVE: contextvars.ContextVar[frozenset] = contextvars.ContextVar("q3tui_active_roles", default=frozenset())
 
 
+def _stamp(path) -> tuple | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def team(project) -> Team:
+    """The project's team, read again when roles.json changed on disk since this process last read or wrote it (the TUI runs steps in
+    a background process: rv32iv's TUI kept the verifier's state from before a run, so its reset of the DV spec saw no session to clear
+    and the next run resumed the old one — whose Q&A then asked nothing, its five questions being in that session already)."""
     key = project.root.resolve()
-    if key not in _TEAMS:
-        _TEAMS[key] = Team(project)
-    return _TEAMS[key]
+    t = _TEAMS.get(key)
+    if t is None or (not any(t.busy.values()) and _stamp(t.path) != t.stamp):
+        t = _TEAMS[key] = Team(project)
+    return t
 
 
 def forget(project) -> None:

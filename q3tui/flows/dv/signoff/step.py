@@ -71,6 +71,22 @@ class SignoffStep(VlsitStep):
             return "the testbench is not built yet (step tb: schemas/selected_testplan.json)"
         if not (self.lay(engine).schemas / "dv_test_results.json").is_file():
             return "the tests have not run yet (step simulate)"
+        # (the sign-off is of the whole testbench: never of the groups built so far — a streamed plan's tests you have not approved, or
+        # approved tests tb left for its next batch)
+        from q3tui.flows.dv.plain import review
+
+        part = review.built_part(p)
+        if part:
+            tcs = (artifacts.read(p, "selected_testplan.json") or {}).get("test_cases") or []
+            queued = sum(c.get("compile_status") == "queued" and not c.get("selected") for c in tcs)
+            cases = (artifacts.read(p, "test_plan.json") or {}).get("test_cases") or []
+            entries = review.load(p)
+            waiting = review.open_count(cases, entries)
+            back = len(review.sent_back(cases, entries))  # (rv32iv: a test the test review sent back read "1 wait for your review", and there was none)
+            return (f"not every planned test is built yet ({part[0]}/{part[1]}): " + "; ".join(
+                [*([f"{waiting} wait for your review (testplan → Tests: a / A / ctrl+a)"] if waiting else []),
+                 *([f"{back} sent back to the planner: the next run reworks them (testplan), then they wait for your review"] if back else []),
+                 *([f"{queued} approved, not built yet (step tb)"] if queued else [])] or ["run tb"]))
         return None
 
     # -- run -------------------------------------------------------------------------------------------
@@ -83,6 +99,16 @@ class SignoffStep(VlsitStep):
             write_json(lay.schemas / MUTATION, {"status": "n/a", "note": "the UVM testbench: mutation and this report are not supported yet", "at": artifacts.now()})
             ctx.emit("log", message="signoff: the UVM testbench — mutation N/A (see reports/dv_test_results.md)")
             return
+        try:
+            await self._run_plain(ctx, lay)
+        finally:
+            from q3tui.flows.dv.plain import dvspec as dvspec_doc
+
+            dvspec_doc.refresh(ctx.engine)  # (the DV spec's mutation and "not verified" follow the sign-off)
+
+    async def _run_plain(self, ctx: StepContext, lay) -> None:
+        from q3tui.flows.dv.plain import report
+
         before = read_json(lay.schemas / MUTATION, default={}) or {}
         mutation = await self._mutation(ctx, lay, before)
         kept = mutation.pop("_unchanged", False)
@@ -161,12 +187,22 @@ class SignoffStep(VlsitStep):
                 todo.append(m)
         if todo:
             ctx.emit("log", message=f"signoff: running {len(todo)} mutant(s) ({len(passing)} passing test(s), {cfg.tb.sim_jobs()} at once) …")
-        limiter = anyio.CapacityLimiter(cfg.tb.sim_jobs())
+        jobs = cfg.tb.sim_jobs()
+        limiter = anyio.CapacityLimiter(jobs)
         abort = threading.Event()
+        # the simulator slots no mutant uses: a mutant runs its next tests on them (the survivors run every test — one at a time before)
+        spare = threading.Semaphore(max(0, jobs - len(todo)))
+        queued = len(todo)
 
         async def one(m: dict) -> None:
+            nonlocal queued
             async with limiter:
-                r = await anyio.to_thread.run_sync(lambda: M.run_mutant(tools, project, lay, m, passing, rtl, stop=abort))
+                queued -= 1
+                try:
+                    r = await anyio.to_thread.run_sync(lambda: M.run_mutant(tools, project, lay, m, passing, rtl, stop=abort, spare=spare))
+                finally:
+                    if queued <= 0:
+                        spare.release()  # (no mutant waits for this slot: the ones still running use it)
             res[m["id"]] = r
             ctx.emit("log", message=f"mutant {m['id']} ({', '.join(m.get('req_ids') or []) or '–'}): {r['status']}"
                                     + (f" by {r['by']}" if r.get("by") else "") + f" [{len(res)}/{len(keep)}]")

@@ -19,6 +19,7 @@ class NoteStep(StepDef):
 
     name = "note"
     title = "Note"
+    writes_feedback = True  # (a change request changes its note)
 
     def inputs(self, engine):
         return [engine.project.root / "notes" / f"{d}.txt" for d in self.deps]
@@ -31,7 +32,7 @@ class NoteStep(StepDef):
         d = ctx.project.root / "notes"
         d.mkdir(exist_ok=True)
         before = "".join((d / f"{x}.txt").read_text() for x in self.deps if (d / f"{x}.txt").is_file())
-        (d / f"{self.name}.txt").write_text(before + str(self.options.get("text", self.name)) + "\n" + "".join(f"{f}\n" for f in ctx.feedback))
+        (d / f"{self.name}.txt").write_text(before + str(self.options.get("text", self.name)) + "\n" + "".join(f"{f}\n" for f in ctx.feedback if self.writes_feedback))
         meta = ctx.engine.state.step_meta.setdefault(self.name, {})
         if (target := self.options.get("decide")) and not meta.get("decided"):  # (once: a decision for an earlier step)
             meta["decided"] = True
@@ -342,7 +343,7 @@ def test_decisions_for_an_earlier_step_wait_for_the_next_step_with_option_decisi
         {"id": "c", "kind": "note", "deps": ["b"], "gate": "none"},
         {"id": "d", "kind": "note", "deps": ["c"], "gate": "none"},
     ]}))
-    eng = engine_for(tmp_path)
+    eng = engine_for(tmp_path, extra_cfg=", decisions_upstream: at_once")
     started = []
     eng.bus.subscribe(lambda e: started.append(e.step) if e.kind == "step_started" else None)
     errs = []
@@ -366,3 +367,86 @@ def test_a_step_whose_decision_an_earlier_step_took_is_kept_only_when_nothing_el
     eng.bus.subscribe(lambda e: started.append(e.step) if e.kind == "step_started" else None)
     run(eng, yes=True)
     assert ("b" in started) == review_too
+
+
+class DeciderStep(NoteStep):
+    """Like a testbench step that asks questions owned by the spec: each run sends a decision to step `a` and, twice, asks the fix loop
+    to come back (as simulate does with a fix)."""
+
+    async def run(self, ctx: StepContext) -> None:
+        await super().run(ctx)
+        meta = ctx.engine.state.step_meta.setdefault(self.name, {})
+        meta["n"] = int(meta.get("n", 0)) + 1
+        ctx.engine.push_decision("a", self.name, f"decision {meta['n']}", rebase=False)
+        meta["loop"] = meta["n"] < 3
+
+    def more_to_do(self, engine):
+        return "again" if int((engine.state.step_meta.get(self.name) or {}).get("n", 0)) < 3 else None
+
+
+class CountingNote(NoteStep):
+    writes_feedback = False  # (its note stays the same: the steps behind it do not run again for a decision)
+
+    async def run(self, ctx: StepContext) -> None:
+        await super().run(ctx)
+        meta = ctx.engine.state.step_meta.setdefault(self.name, {})
+        meta["runs"] = int(meta.get("runs", 0)) + 1
+
+
+@pytest.mark.parametrize("mode,runs_of_a", [("end_of_run", 2), ("at_once", 4)])
+def test_decisions_for_an_earlier_step_update_it_once_at_the_end_of_the_run(tmp_path, mode, runs_of_a):
+    """rv32iv: the spec updated 9 times, each answer of a later step sending the run back to update it and re-parse and update the tests
+    behind it. pipeline.decisions_upstream end_of_run (the default): collected while the run does its work and applied once at its end."""
+    register_kind("counting", "tests.test_flows:CountingNote")
+    register_kind("decider", "tests.test_flows:DeciderStep")
+    try:
+        (tmp_path / "flows").mkdir(exist_ok=True)
+        (tmp_path / "flows" / "mine.yaml").write_text(yaml.safe_dump({"name": "mine", "title": "t", "steps": [
+            {"id": "a", "kind": "counting", "gate": "none"}, {"id": "b", "kind": "note", "deps": ["a"], "gate": "none"},
+            {"id": "c", "kind": "decider", "deps": ["b"], "gate": "none"}]}))
+        (tmp_path / "q3tui.yaml").write_text(f"pipeline: {{flow: mine, decisions_upstream: {mode}}}\n")
+        eng = Engine(Project.open(tmp_path))
+        logs: list[str] = []
+        eng.bus.subscribe(lambda e: logs.append(e.data.get("message", "")) if e.kind == "log" else None)
+        run(eng, yes=True)
+        assert eng.state.step_meta["a"]["runs"] == runs_of_a  # (end_of_run: its first run, then once for the 3 decisions — not once each)
+        if mode == "end_of_run":
+            assert any("3 decision(s) for a collected in this run: updating it once now" in m for m in logs)
+            assert not eng.state.feedback.get("a")  # (all three applied in that one update)
+    finally:
+        KINDS.pop("counting", None)
+        KINDS.pop("decider", None)
+
+
+def test_a_testbench_question_about_how_it_reaches_the_design_is_its_own_choice_not_a_spec_gap():
+    """rv32iv: "hierarchical probe, force and memory-access paths" and the hex files a test loads were filed as spec gaps — each answer
+    updated the spec, re-parsed it and updated the tests behind it. They stay with the testbench step; a question about the design does not."""
+    from q3tui.steps.common import Question, keep_testbench_choices
+
+    def q(text, kind="spec_gap"):
+        return Question(id="", question=text, blocking=False, default_assumption="", kind=kind)
+
+    qs = [q("Hierarchical probe and force paths for the FSM state (dut.u_ctrl.state)?"), q("Which hex files does TC-034 load?"),
+          q("What is the halt latency after an illegal instruction?"), q("Probe for the busy flag?", kind="design_choice")]
+    logs = []
+    keep_testbench_choices(qs, lambda kind, message: logs.append(message))
+    assert [x.kind for x in qs] == ["design_choice", "design_choice", "spec_gap", "design_choice"]
+    assert logs and logs[0].startswith("2 question(s) about how the testbench reaches the design: kept here")
+
+
+def test_a_question_about_dut_behaviour_that_names_a_probe_stays_a_spec_gap():
+    """rv32iv: the FSM recovery and the halt flags were asked about behaviour, but named the forced register / the probed fetch address —
+    code made them the DV spec's own choices, so the answers never reached the spec. With options, the answers decide."""
+    from q3tui.steps.common import Question, QuestionOption, keep_testbench_choices
+
+    def q(text, opts):
+        return Question(id="", question=text, blocking=False, default_assumption="", kind="spec_gap",
+                        options=[QuestionOption(label=o) for o in opts])
+
+    qs = [q("FSM unused-code recovery, forced via `reg_fsm_vctrl_current_state`: edges until IDLE?", ["IDLE after exactly 1 edge", "within 2 edges"]),
+          q("From when must `u_cpu_top.o_imem_addr` be constant?", ["from the first cycle with o_halt = 1", "2 cycles after"]),
+          q("How does the testbench inspect IMEM?", ["Read-only probe of dut.u_imem.o_rd_data", "Hierarchical read of dut.u_imem.mem",
+                                                       "Execute and observe via the host port"]),
+          q("o_ld_rd_data after a host write?", ["Unspecified; REQ-061 checked by a probe of dut.u_dmem", "the old word", "0"])]
+    keep_testbench_choices(qs)
+    assert [x.kind for x in qs] == ["spec_gap", "spec_gap", "design_choice", "spec_gap"]
