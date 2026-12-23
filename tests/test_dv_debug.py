@@ -149,6 +149,52 @@ def test_without_the_wave_role_the_triage_has_no_debug_tools_and_works_as_before
     assert not stage.sdk_tools and "Debug runs" not in stage.prompt
 
 
+def test_with_a_sim_debug_role_the_debug_runs_use_a_build_of_their_own_made_when_first_needed(tmp_path, tools_dir, llm):
+    """rv32iv (VCS): the regression ran on the build with debug access — 2.3× the CPU time of the regression, the longest test 43 minutes instead of 17 — for the few
+    debug runs of a triage. With the role, the regression's build needs none: the debug build is compiled at the first dump, once, and again
+    when the sources the regression's build was compiled from changed."""
+    import json
+
+    from q3tui.eda.tools import load_tools
+    from q3tui.flows.dv.plain import gen as tb_gen
+
+    eng = make_engine(tmp_path, tools_dir, run_mode="failtc2")
+    llm.vlsit_triage_verdicts = [{"id": "TC-002", "verdict": "unsure", "summary": "open"}]
+    run_all(eng)
+    (tools_dir / "wave.vcd").write_text(VCD)
+    (tools_dir / "wave2.py").write_text("import sys\ntc, out, work = sys.argv[1:4]\nopen(out, 'w').write(open(sys.argv[0].replace('wave2.py', 'wave.vcd')).read())\n"
+                                        "print('BUILD ' + work); print(f'TC_RESULT {tc} FAIL')\n")
+    (tools_dir / "dbg.py").write_text("import sys, os\nopen(os.path.join(sys.argv[1], 'built.txt'), 'a').write(sys.argv[2] + '\\n')\n")
+    y = tmp_path / "q3tui.yaml"
+    y.write_text(y.read_text().replace("  roles:\n", f"  roles:\n    wave: {{cmd: '{sys.executable} {tools_dir}/wave2.py {{tc}} {{vcd}} {{workdir}} {{scopes}}', parse: vcs}}\n"
+                                                         f"    sim_debug: {{cmd: '{sys.executable} {tools_dir}/dbg.py {{workdir}} {{filelist}}', parse: vcs}}\n", 1))
+    project = Project.open(tmp_path)
+    work = tmp_path / "build/sim/tb"
+    assert tb_gen.read_stamp(work) and not (work / "dbg").exists()                       # (the regression's build; no debug build until a dump is asked for)
+
+    def probe():
+        return debug.for_triage(project, load_tools(project.cfg, project.root), work, "plain", {"TC-002"})
+
+    p = probe()
+    assert p.run("TC-002", ["tb_top.u_dut"]).startswith("D1: TC-002 ran") and p.run("TC-002", ["tb_top.u_dut"]).startswith("D2:")
+    built = (work / "dbg" / "built.txt").read_text().splitlines()
+    assert built == [str(work / "filelist_tb_abs.f")]                                    # (compiled once, from the regression's filelist)
+    assert f"BUILD {work / 'dbg'}" in (work / "debug" / "D1.log").read_text()            # (the dump ran on the debug build)
+    assert probe().run("TC-002", ["tb_top.u_dut"]).startswith("D1:") and len((work / "dbg" / "built.txt").read_text().splitlines()) == 1
+    tb_gen.write_stamp(work, "other-sources", tb_gen.read_stamp_cmd(work) or "")         # (the regression's build was compiled again from changed sources)
+    assert probe().run("TC-002", ["tb_top.u_dut"]).startswith("D1:") and len((work / "dbg" / "built.txt").read_text().splitlines()) == 2
+    preset = json.loads((Path(debug.__file__).parents[2] / "eda" / "presets" / "synopsys.json").read_text())["roles"]
+    assert "debug_access" not in preset["sim"]["cmd"] and "debug_access" in preset["sim_debug"]["cmd"] and "{workdir}/simv" in preset["sim_debug"]["cmd"]
+    # (a project whose tools file predates the role is told once, when a preset has the role for its simulator)
+    from types import SimpleNamespace as NS
+
+    old = NS(roles={"run": NS(parse="vcs"), "wave": NS(parse="vcs")})
+    hint = debug.build_hint(NS(root=tmp_path / "p1"), old)
+    assert "roles.sim_debug" in hint and "synopsys" in hint and debug.build_hint(NS(root=tmp_path / "p1"), old) == ""
+    assert debug.build_hint(NS(root=tmp_path / "p2"), NS(roles={"run": NS(parse="vcs"), "wave": NS(parse="vcs"), "sim_debug": NS()})) == ""
+    assert debug.build_hint(NS(root=tmp_path / "p3"), NS(roles={"run": NS(parse="other"), "wave": NS(parse="other")})) == ""
+
+
 def test_a_late_window_runs_to_from_ns_without_a_dump_and_an_old_script_says_how_to_get_it(tmp_path):
     """rv32iv: a fault in round 97 of a long random test lay past 1 ms; a dump from 0 was too much and the failure stayed a question."""
     import json

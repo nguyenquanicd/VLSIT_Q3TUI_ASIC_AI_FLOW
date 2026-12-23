@@ -1340,6 +1340,13 @@ def test_simulate_compiles_again_when_the_simv_is_older_than_the_rtl(tmp_path, t
     leaf.write_text(leaf.read_text() + "// changed by hand\n")
     run_step(eng, "simulate")
     assert (work / "compile.log").is_file() and tb_gen.read_stamp(work) == tb_gen.sources_hash(tmp_path, tmp_path / "src/tb", tmp_path / "src/rtl")
+    # (a changed compile command — the `sim` role's debug option dropped for a `sim_debug` role — is another build: the tests never run on the old one)
+    (work / "compile.log").unlink()
+    y = tmp_path / "q3tui.yaml"
+    y.write_text(y.read_text().replace("sim.py {filelist}'", "sim.py {filelist} {top}'", 1))
+    eng = Engine(Project.open(tmp_path))
+    run_step(eng, "simulate")
+    assert (work / "compile.log").is_file() and tb_gen.read_stamp_cmd(work).endswith("{filelist} {top}")
     leaf.write_text(leaf.read_text() + "RTL_ERR\n")
     with pytest.raises(StepFailed, match="no longer compiles with the RTL"):
         run_step(eng, "simulate")

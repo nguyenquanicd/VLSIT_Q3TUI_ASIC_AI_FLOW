@@ -244,11 +244,22 @@ def sources_hash(project_root: Path, tb_dir: Path, rtl_dir: Path) -> str:
     return h.hexdigest()[:16]
 
 
-def write_stamp(work: Path, digest: str) -> None:
+def write_stamp(work: Path, digest: str, cmd: str = "") -> None:
+    """`cmd`: the compile command the build was made with (the role's template): a build made with another one is not this build."""
     import json
 
     work.mkdir(parents=True, exist_ok=True)
-    (work / STAMP).write_text(json.dumps({"sources": digest}))
+    (work / STAMP).write_text(json.dumps({"sources": digest, "cmd": cmd}))
+
+
+def read_stamp_cmd(work: Path) -> str | None:
+    """The compile command the build was made with (None: no stamp, or one written before the command was kept)."""
+    import json
+
+    try:
+        return json.loads((work / STAMP).read_text()).get("cmd")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def read_stamp(work: Path) -> str | None:

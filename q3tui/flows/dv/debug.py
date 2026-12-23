@@ -7,7 +7,12 @@ reached the core, and the guessed module was handed a fix it could not find). Wi
   test with the dump; the answer is the test's result lines and the dump's id (D1, D2, …) with its signals.
 - `wave_list(dump, pattern)`, `wave_values(dump, signals, start_ns, end_ns)`, `wave_find(dump, signal, value, after_ns)`: read the VCD by code (`eda/vcd.py`).
 
-Every dump made is recorded (`Probe.runs`): a verdict that hands a fix over cites one as its evidence (`cites`). The files are in build/sim/<tb>/debug/ (disposable)."""
+Every dump made is recorded (`Probe.runs`): a verdict that hands a fix over cites one as its evidence (`cites`). The files are in build/sim/<tb>/debug/ (disposable).
+
+The build the debug runs use: with a `sim_debug` role (the compile command with the simulator's debug access) they run a second build,
+`build/sim/<tb>/dbg/`, compiled the first time a triage makes a dump and again when the sources changed — so the regression's own build (`sim`)
+needs no debug access (rv32iv, VCS, the same 341 tests with the same results: 182 CPU minutes on a build with `-debug_access+all`, 81 without; the longest test 43 → 17 minutes).
+Without the role the debug runs use the regression's build, as before."""
 
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ import re
 from pathlib import Path
 
 ROLE = "wave"
+BUILD_ROLE = "sim_debug"  # (optional) the compile command of the build the debug runs use
 _STR_LIST = {"type": "array", "items": {"type": "string"}}
 _RESULT = re.compile(r"\b(TC_RESULT|TC_DETAIL|UVM_(ERROR|FATAL)|Error-\[|Fatal|\$finish|SMOKE_RESULT)", re.I)
 
@@ -48,6 +54,38 @@ class Probe:
         self.tests = tests  # the tests that may be run (None: any)
         self.dir = work / "debug"
         self.runs: dict[str, dict] = {}  # D1 → {test, scopes, vcd, log, ok, signals}
+        self.build_dir: Path | None = None  # the debug build's folder, once it is known to be up to date
+
+    def _debug_build(self) -> tuple[Path, str | None]:
+        """(the folder of the build the debug runs use, why it could not be made). With a `sim_debug` role: `<work>/dbg`, compiled from the
+        regression's filelist when it is not the sources the regression's build was compiled from (the stamp); else the regression's build."""
+        from q3tui.eda.tools import available, run_role
+        from q3tui.flows.dv.plain import gen as tb_gen
+
+        if BUILD_ROLE not in self.tools.roles or not available(self.tools, BUILD_ROLE):
+            return self.work, None
+        if self.build_dir is not None:
+            return self.build_dir, None
+        dbg, filelist = self.work / "dbg", self.work / "filelist_tb_abs.f"
+        want, cmd = tb_gen.read_stamp(self.work), self.tools.roles[BUILD_ROLE].cmd
+        if want is None or tb_gen.read_stamp(dbg) != want or tb_gen.read_stamp_cmd(dbg) != cmd:
+            if not filelist.is_file():
+                return dbg, f"the regression's filelist ({self.project.rel(filelist)}) is missing: run step simulate first"
+            files = [x.strip() for x in filelist.read_text().splitlines() if x.strip() and not x.lstrip().startswith(("+", "-", "//", "#"))]
+            dbg.mkdir(parents=True, exist_ok=True)
+            try:
+                res = run_role(self.tools, BUILD_ROLE, dbg, {**self.run_vars(""), "filelist": filelist, "files": files, "workdir": dbg,
+                                                             "incdirs": [x.strip() for x in filelist.read_text().splitlines() if x.strip().startswith("+incdir+")]},
+                               log_name="compile.log")
+            except Exception as exc:  # noqa: BLE001 - a tool that cannot start: said, not raised
+                return dbg, f"the debug build (`{BUILD_ROLE}`) could not start: {exc}"
+            if not res.ok or res.errors:
+                errs = "; ".join(f"{d.code} {d.message}".strip() for d in res.errors[:5]) or res.summary
+                return dbg, f"the debug build (`{BUILD_ROLE}`) failed: {errs} ({self.project.rel(Path(res.log_path)) if res.log_path else 'no log'})"
+            if want is not None:
+                tb_gen.write_stamp(dbg, want, cmd)
+        self.build_dir = dbg
+        return dbg, None
 
     def can_run(self, test: str) -> bool:
         """False for a test whose run needs plusargs the `wave` role cannot pass (no {plusargs}): no debug run can show its failure."""
@@ -76,12 +114,15 @@ class Probe:
                     "placeholder): add it after +TC={tc} in roles.wave of config/tools.json (the preset has it: q3tui/eda/presets/)")
         if start and until_ns and float(until_ns) <= start:
             return f"until_ns ({until_ns:g}) must be after from_ns ({start:g})"
+        build, why = self._debug_build()
+        if why:
+            return f"{test}: no debug run — {why}"
         did = f"D{len(self.runs) + 1}"
         self.dir.mkdir(parents=True, exist_ok=True)
         for old in self.dir.glob(f"{did}.*"):
             old.unlink()
         files = {"script": self.dir / f"{did}.script", "dump": self.dir / f"{did}.dump", "vcd": self.dir / f"{did}.vcd"}
-        variables = {**self.run_vars(test), **files, "scopes": scopes, "depth": max(0, int(depth)),
+        variables = {**self.run_vars(test), "workdir": build, **files, "scopes": scopes, "depth": max(0, int(depth)),
                      "start": f"run {_ns(start)}" if start else "", "until": _ns(float(until_ns) - start) if until_ns else ""}
         if role.script:
             files["script"].write_text(fill(role.script, variables))
@@ -181,20 +222,37 @@ class Probe:
         return [probe_tool, list_tool, values_tool, find_tool]
 
 
-def preset_hint(tools) -> str:
-    """How to add the `wave` role when a tools preset has one for the simulator the project's `run` role uses ("" otherwise)."""
+def preset_hint(tools, role_name: str = ROLE) -> str:
+    """How to add the `wave` role (or `role_name`) when a tools preset has one for the simulator the project's `run` role uses ("" otherwise)."""
     from q3tui.eda.tools import PRESET_DIR, presets
     import json
 
     parse = getattr(tools.roles.get("run"), "parse", None)
     for name in presets():
         try:
-            role = (json.loads((PRESET_DIR / f"{name}.json").read_text()).get("roles") or {}).get(ROLE)
+            role = (json.loads((PRESET_DIR / f"{name}.json").read_text()).get("roles") or {}).get(role_name)
         except Exception:  # noqa: BLE001 - a hint only
             continue
         if role and role.get("parse") == parse:
-            return f" — the {name} preset has one: copy `roles.{ROLE}` of q3tui/eda/presets/{name}.json into config/tools.json (with your modules)"
+            return f" — the {name} preset has one: copy `roles.{role_name}` of q3tui/eda/presets/{name}.json into config/tools.json (with your modules)"
     return ""
+
+
+_HINTED: set[str] = set()
+
+
+def build_hint(project, tools) -> str:
+    """Once per run of Q3TUI, for a project whose debug runs (`wave`) use the regression's own build: what a `sim_debug` role is for, when a
+    preset has one for the project's simulator ("" otherwise). rv32iv's tools.json predated the role: every test ran on the debug build."""
+    if ROLE not in tools.roles or BUILD_ROLE in tools.roles or str(project.root) in _HINTED:
+        return ""
+    how = preset_hint(tools, BUILD_ROLE)
+    if not how:
+        return ""
+    _HINTED.add(str(project.root))
+    return ("simulate: the debug runs (the `wave` role) use the build every test runs on, so that build is compiled with the simulator's debug access "
+            f"and every test pays for it (rv32iv, VCS: 2.3× the CPU time of a whole regression). A `{BUILD_ROLE}` role gives the debug runs a build of their own, and the "
+            f"`sim` role's command can drop the debug option{how}")
 
 
 def for_triage(project, tools, work: Path, kind: str, tests: set[str]) -> Probe | None:

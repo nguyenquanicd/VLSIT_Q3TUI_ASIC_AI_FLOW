@@ -980,5 +980,5 @@ def compile_simv(tools, project, lay, selected: list[dict]):
                    log_name="compile.log")
     check_broken(res, "sim")
     if res.ok and not res.errors:
-        tb_gen.write_stamp(work, tb_gen.sources_hash(project.root, lay.tb, lay.rtl))
+        tb_gen.write_stamp(work, tb_gen.sources_hash(project.root, lay.tb, lay.rtl), tools.roles["sim"].cmd)
     return res

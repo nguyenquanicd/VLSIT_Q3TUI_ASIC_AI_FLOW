@@ -142,7 +142,7 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
     man = artifacts.read(project, "sw_manifest.json") or {}
     shared.update(str(man.get("prog_dir") or "").encode())  # (only what a run reads: the summary, notes and statuses are prepare's words — rv32iv:
     # each prepare rewrote its summary and every test ran again; the built files and the sources are hashed themselves)
-    for r in ("compile", "run"):
+    for r in ("sim", "run"):  # (the compile role is `sim`: it was looked up as "compile", so a changed compile command kept every result)
         if r in tools.roles:
             shared.update(r.encode() + tools.roles[r].model_dump_json().encode())
     base = shared.hexdigest()
@@ -411,10 +411,13 @@ async def _fresh_simv(ctx, tools, lay, cases: list[dict]) -> None:
     project, work = ctx.project, lay.sim / "tb"
     now = tb_gen.sources_hash(project.root, lay.tb, lay.rtl)
     built = tb_gen.read_stamp(work)
-    if built == now:
+    # (also the compile command: a `sim` role changed in config/tools.json — its debug option dropped for a `sim_debug` role — is another build)
+    same_cmd = tb_gen.read_stamp_cmd(work) == tools.roles["sim"].cmd
+    if built == now and same_cmd:
         return
-    ctx.emit("log", message="simulate: the simv " + ("was compiled from other sources than the RTL and testbench now" if built else "has no record of what it was compiled from")
-                            + ": compiling it again")
+    ctx.emit("log", message="simulate: the simv " + ("was compiled with another compile command than the `sim` role's now" if built == now else
+                                                     "was compiled from other sources than the RTL and testbench now" if built else
+                                                     "has no record of what it was compiled from") + ": compiling it again")
     res = await anyio.to_thread.run_sync(lambda: compile_simv(tools, project, lay, cases))
     if not res.ok or res.errors:
         errs = "; ".join(f"{d.file}:{d.line}: {d.message}" if d.file else d.message for d in res.errors[:5])
@@ -473,6 +476,10 @@ async def run(step, ctx) -> None:
     fps = fingerprints(project, lay, cases, tools, prep.sw_dir(engine) if prep is not None else None)
     keep = _unchanged(lay.schemas / LIVE, fps) if not ctx.cfg.tb.rerun_passed and not ctx.regenerate else set()
     if len(keep) < len(cases):  # (every test kept: nothing to run, no compile)
+        from q3tui.flows.dv import debug
+
+        if hint := debug.build_hint(project, tools):
+            ctx.emit("log", message=hint)
         await _fresh_simv(ctx, tools, lay, cases)
     if keep:
         ctx.emit("log", message=f"simulate: {len(keep)} test(s) passed before and nothing their run depends on changed since (RTL, testbench, their "
