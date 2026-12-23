@@ -37,11 +37,15 @@ export function RepairDialog({
 }) {
   const { width, height } = useTerminalDimensions()
   const theme = useTheme()
-  const [choice, setChoice] = useState<ConfirmRepairRequest['affectedRuns']>()
+  const [selected, setSelected] = useState<{
+    id: string
+    choice: NonNullable<ConfirmRepairRequest['affectedRuns']>
+  }>()
   useOverlayFocus(ticketFocus.repair)
   const ticket = r.dialog?.ticket
   const proposal = ticket?.proposal
   const plan = r.preview
+  const choice = selected?.id === plan?.id ? selected?.choice : undefined
   const checkout = plan?.source === 'invocation'
   const repair = plan?.repair
   const blocked = repair?.kind === 'blocked'
@@ -161,9 +165,10 @@ export function RepairDialog({
                 <Select
                   disabled={r.busy}
                   value={choice ?? ''}
-                  onValueChange={(value) =>
-                    setChoice(value === 'stop' ? 'stop' : 'keep_running')
-                  }
+                  onValueChange={(value) => {
+                    if (plan && (value === 'stop' || value === 'keep_running'))
+                      setSelected({ id: plan.id, choice: value })
+                  }}
                 >
                   <SelectTrigger label="Affected runs">{`${choice === 'stop' ? 'Stop' : choice ? 'Keep running' : 'Choose action'} ${cod.chevron_down}`}</SelectTrigger>
                   <SelectContent>
@@ -201,7 +206,7 @@ export function RepairDialog({
             <Button
               disabled={r.busy}
               onPress={() => {
-                setChoice(undefined)
+                setSelected(undefined)
                 r.retry()
               }}
             >

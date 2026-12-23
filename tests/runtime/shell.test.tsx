@@ -7449,8 +7449,8 @@ async function resolutionFixture(
   })
   const s = await renderShell(
     projectManifest(overrides?.(client) ?? client),
-    overrides ? 78 : 120,
-    overrides ? 23 : 32,
+    overrides && !affected ? 78 : 120,
+    overrides && !affected ? 23 : 32,
   )
   return {
     s,
@@ -7624,6 +7624,304 @@ test('Group Chat saves the repair decision, then requires preview and affected r
     ).toBeTruthy()
   } finally {
     s.close()
+    await client.close()
+  }
+})
+
+for (const invalidation of ['reconnect', 'context'] as const) {
+  test(`Group Chat drops a held feedback decision preflight after ${invalidation}`, async () => {
+    const captured = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+    let hold = false
+    let changed = false
+    const decide = mock(async () => {
+      throw Error('Unexpected feedback write')
+    })
+    const { s, client, ticket, open } = await resolutionFixture(
+      'discuss',
+      (c) => ({
+        ...c,
+        subscribe(listener) {
+          emit = listener
+          return c.subscribe(listener)
+        },
+        tickets: {
+          ...c.tickets,
+          decideFeedback: decide,
+          async getTicket(id, options) {
+            const current = await c.tickets.getTicket(id, options)
+            if (!options?.signal && hold) {
+              hold = false
+              captured.resolve()
+              await release.promise
+              return current
+            }
+            return changed
+              ? {
+                  ...current,
+                  context: { ...current.context, workId: 'different-checkout' },
+                }
+              : current
+          },
+        },
+      }),
+    )
+    try {
+      await open()
+      await s.click('Explain the decision')
+      await s.key('x')
+      hold = true
+      await s.click('Close ticket')
+      await captured.promise
+      expect(s.screen()).toContain('Resolve ticket')
+      if (invalidation === 'reconnect') {
+        await act(async () =>
+          emit({ type: 'connection.changed', state: 'reconnecting' }),
+        )
+        await s.waitFor('Reconnecting to project')
+        await s.waitFor('Resolve ticket', false)
+        await act(async () =>
+          emit({ type: 'connection.changed', state: 'connected' }),
+        )
+      } else {
+        changed = true
+        const { revision } = await client.getSnapshot()
+        await act(async () =>
+          emit({ type: 'project.changed', revision, areas: ['tickets'] }),
+        )
+      }
+      await s.waitFor('Resolve ticket', false)
+      await act(async () => release.resolve())
+      await s.frame()
+      expect(decide).not.toHaveBeenCalled()
+      expect(
+        (await client.tickets.getTicket(ticket.id)).feedback?.decision,
+      ).toBeUndefined()
+    } finally {
+      release.resolve()
+      await s.close()
+      await client.close()
+    }
+  })
+}
+
+test('Group Chat discards a held repair preview and requires a fresh affected choice after reconnect', async () => {
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  const held = Promise.withResolvers<void>()
+  const previewed = Promise.withResolvers<void>()
+  const heldRun = Promise.withResolvers<void>()
+  const runRead = Promise.withResolvers<void>()
+  let holdRun = false
+  const plans: Awaited<ReturnType<ProjectClient['review']['previewRepair']>>[] =
+    []
+  const decisions: Parameters<ProjectClient['tickets']['decideFeedback']>[0][] =
+    []
+  const confirmations: Parameters<
+    ProjectClient['review']['confirmRepair']
+  >[0][] = []
+  const { s, client, ticket, open } = await resolutionFixture(
+    'discuss',
+    (c) => ({
+      ...c,
+      subscribe(listener) {
+        emit = listener
+        return c.subscribe(listener)
+      },
+      tickets: {
+        ...c.tickets,
+        decideFeedback(request) {
+          decisions.push(request)
+          return c.tickets.decideFeedback(request)
+        },
+      },
+      execution: {
+        ...c.execution,
+        async getStepRun(id, options) {
+          const run = await c.execution.getStepRun(id, options)
+          if (
+            holdRun &&
+            !options?.signal &&
+            id === plans[1]?.result.stepRunId
+          ) {
+            holdRun = false
+            runRead.resolve()
+            await heldRun.promise
+          }
+          return run
+        },
+      },
+      review: {
+        ...c.review,
+        async previewRepair(id) {
+          const plan = await c.review.previewRepair(id)
+          plans.push(plan)
+          if (plans.length === 1) {
+            previewed.resolve()
+            await held.promise
+          }
+          return plan
+        },
+        confirmRepair(request) {
+          confirmations.push(request)
+          return c.review.confirmRepair(request)
+        },
+      },
+    }),
+    true,
+  )
+  async function reconnect() {
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'reconnecting' }),
+    )
+    await s.waitFor('Reconnecting to project')
+    await s.waitFor('Start repair', false)
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'connected' }),
+    )
+    await s.waitFor('Reconnecting to project', false)
+    await s.waitFor('Refreshing project', false)
+  }
+  const readyToPreview = () =>
+    s.ui.renderer.root.findDescendantById('ticket-resolution')?.focusable ===
+    true
+  try {
+    await open()
+    await s.click('No change')
+    await s.click('Repair')
+    await s.click('Explain the decision')
+    await s.key('x')
+    await s.click('Save and preview')
+    await previewed.promise
+    await reconnect()
+    await act(async () => held.resolve())
+    await s.waitFor('Preview repair')
+    await s.waitFor(readyToPreview)
+    expect(s.screen()).not.toContain('Start repair')
+    expect(plans).toHaveLength(1)
+    expect(confirmations).toEqual([])
+    expect(decisions).toEqual([
+      {
+        ticketId: ticket.id,
+        context: ticket.context,
+        outcome: 'repair',
+        reason: 'x',
+      },
+    ])
+    expect((await client.tickets.getTicket(ticket.id)).feedback).toMatchObject({
+      decision: decisions[0],
+    })
+
+    await s.click('Preview repair')
+    await s.waitFor('Choose action')
+    await s.click('Choose action')
+    await s.click('Stop')
+    expect(s.screen()).toContain('Starting repair will stop the listed runs.')
+    holdRun = true
+    await s.click('Start repair')
+    await runRead.promise
+    await reconnect()
+    await act(async () => heldRun.resolve())
+    expect(confirmations).toEqual([])
+    await s.waitFor('Preview repair')
+    await s.waitFor(readyToPreview)
+    await s.click('Preview repair')
+    await s.waitFor('Choose action')
+    await s.click('Start repair')
+    expect(confirmations).toEqual([])
+    await s.click('Choose action')
+    await s.click('Keep running')
+    await s.click('Start repair')
+    await s.waitFor('Start repair', false)
+    expect(plans).toHaveLength(3)
+    expect(new Set(plans.map((plan) => plan.id)).size).toBe(3)
+    const freshPlan = plans[2]
+    if (!freshPlan) throw Error('Missing third repair preview')
+    expect(confirmations).toEqual([
+      { previewId: freshPlan.id, affectedRuns: 'keep_running' },
+    ])
+    expect(decisions).toHaveLength(1)
+    expect(
+      (await client.tickets.getTicket(ticket.id)).feedback?.repairRunId,
+    ).toBeTruthy()
+  } finally {
+    held.resolve()
+    heldRun.resolve()
+    await s.close()
+    await client.close()
+  }
+})
+
+test('A late accepted feedback decision does not open a preview after leaving Group Chat', async () => {
+  const persisted = Promise.withResolvers<void>()
+  const acknowledgement = Promise.withResolvers<void>()
+  let forwardEvents = true
+  let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
+  const preview = mock(async () => {
+    throw Error('Unexpected repair preview')
+  })
+  const { s, client, ticket, open } = await resolutionFixture(
+    'discuss',
+    (c) => ({
+      ...c,
+      subscribe(listener) {
+        emit = listener
+        return c.subscribe((event) => {
+          if (forwardEvents) listener(event)
+        })
+      },
+      review: { ...c.review, previewRepair: preview },
+      tickets: {
+        ...c.tickets,
+        async decideFeedback(request) {
+          // Deliver the durable change through the reconnect snapshot instead.
+          forwardEvents = false
+          const updated = await c.tickets.decideFeedback(request)
+          persisted.resolve()
+          await acknowledgement.promise
+          return updated
+        },
+      },
+    }),
+  )
+  try {
+    await open()
+    await s.click('No change')
+    await s.click('Repair')
+    await s.click('Explain the decision')
+    await s.key('x')
+    await s.click('Save and preview')
+    await persisted.promise
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'reconnecting' }),
+    )
+    await s.waitFor('Reconnecting to project')
+    await s.waitFor('Save and preview', false)
+    await act(async () =>
+      emit({ type: 'connection.changed', state: 'connected' }),
+    )
+    await s.waitFor('Reconnecting to project', false)
+    await s.waitFor('Refreshing project', false)
+    await s.waitFor('Preview repair')
+    const updated = await client.tickets.getTicket(ticket.id)
+    expect(updated.feedback?.decision?.outcome).toBe('repair')
+    expect(updated.feedback?.repairRunId).toBeUndefined()
+    forwardEvents = true
+    await s.click('View')
+    await s.click('Task Manager')
+    expect(s.store.getState().pathname).toBe('/task-manager')
+    const focus = s.ui.renderer.currentFocusedRenderable
+    await act(async () => acknowledgement.resolve())
+    await s.frame()
+    expect(s.store.getState().pathname).toBe('/task-manager')
+    expect(s.ui.renderer.currentFocusedRenderable).toBe(focus)
+    expect(preview).not.toHaveBeenCalled()
+    const settled = await client.tickets.getTicket(ticket.id)
+    expect(settled.feedback?.decision?.outcome).toBe('repair')
+    expect(settled.feedback?.repairRunId).toBeUndefined()
+  } finally {
+    acknowledgement.resolve()
+    await s.close()
     await client.close()
   }
 })

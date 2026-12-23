@@ -72,6 +72,7 @@ export function useGroupChat(initial?: string) {
       connectionRevision: 0,
       intervention: undefined as string | undefined,
       interventionRevision: 0,
+      resolutionTicket: undefined as Ticket | undefined,
     }),
     [client, initial],
   )
@@ -136,6 +137,7 @@ export function useGroupChat(initial?: string) {
           owner.known = true
           owner.flow = flow
           owner.scope = {}
+          owner.resolutionTicket = undefined
           setView({ owner, scope: owner.scope })
           if (hadFlow && wanted !== undefined) {
             select(undefined)
@@ -155,6 +157,7 @@ export function useGroupChat(initial?: string) {
         )
         if (!current() || selection !== owner.selection) return
         if (wanted && !tickets.some((t) => t.id === wanted)) {
+          owner.resolutionTicket = undefined
           setView({ owner, scope, data: { flow, tickets, messages: [] } })
           select(undefined)
           return
@@ -201,10 +204,13 @@ export function useGroupChat(initial?: string) {
             ? interventionKey(data)
             : undefined,
         )
+        owner.resolutionTicket =
+          owner.connected && snapshot.access === 'manager' ? ticket : undefined
         setView({ owner, scope, data })
       } catch {
         if (current() && selection === owner.selection) {
           updateIntervention()
+          owner.resolutionTicket = undefined
           const scope = owner.scope
           setView((previous) => ({
             owner,
@@ -238,6 +244,7 @@ export function useGroupChat(initial?: string) {
           event.state === 'connected'
         owner.connectionRevision++
         updateIntervention()
+        owner.resolutionTicket = undefined
         controller?.abort()
         controller = undefined
         again = false
@@ -271,20 +278,29 @@ export function useGroupChat(initial?: string) {
     selected === owner.selection &&
     ticketId === owner.id &&
     ticketId === visible?.ticket?.id
+  const ownsConnection = (ticketId: string) =>
+    ownsTicket(ticketId) &&
+    owner.connected &&
+    connectionRevision === owner.connectionRevision &&
+    client.project.session.id === owner.sessionId &&
+    client.info.access === 'manager' &&
+    client.connectionState === 'connected'
   function reserveIntervention(ticketId: string) {
-    const sameConnection = () =>
-      ownsTicket(ticketId) &&
-      owner.connected &&
-      connectionRevision === owner.connectionRevision &&
-      client.project.session.id === owner.sessionId &&
-      client.info.access === 'manager' &&
-      client.connectionState === 'connected'
+    const sameConnection = () => ownsConnection(ticketId)
     const current = () =>
       !!key &&
       sameConnection() &&
       interventionRevision === owner.interventionRevision &&
       key === owner.intervention
     return current() ? { current, sameConnection } : undefined
+  }
+  function reserveResolution(ticketId: string) {
+    const read = () =>
+      ownsConnection(ticketId) && owner.resolutionTicket?.id === ticketId
+        ? owner.resolutionTicket
+        : undefined
+    const ticket = read()
+    return ticket && ticket === visible?.ticket ? read : undefined
   }
   return {
     id,
@@ -300,6 +316,8 @@ export function useGroupChat(initial?: string) {
     ownsTicket,
     reserveIntervention,
     interventionsReady: !!id && !!reserveIntervention(id),
+    reserveResolution,
+    resolutionReady: !!id && !!reserveResolution(id),
     messages: visible?.messages,
     questions: visible?.questions ?? [],
     participants: visible?.participants ?? [],

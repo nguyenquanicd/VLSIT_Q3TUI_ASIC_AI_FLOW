@@ -56,10 +56,10 @@ export default function GroupChatPage() {
   const writable = !!ticket && !chat.observer && ticket.status !== 'done'
   const { setFocusInfo } = useFocusInfo()
   const completed = useRef(false)
-  const resolution = useTicketResolution(chat.reload, () => {
+  const resolution = useTicketResolution(chat, () => {
     completed.current = true
   })
-  const action = writable && resolutionAction(ticket)
+  const action = writable && chat.resolutionReady && resolutionAction(ticket)
   useEffect(() => {
     if (!completed.current || resolution.dialog || action) return
     completed.current = false
@@ -179,6 +179,7 @@ export default function GroupChatPage() {
                   variant="ghost"
                   id="ticket-resolution"
                   focusRing={false}
+                  disabled={resolution.busy}
                   icon={action === 'Resolve' ? cod.check : cod.tools}
                   onPress={() => resolution.open(ticket)}
                 >
