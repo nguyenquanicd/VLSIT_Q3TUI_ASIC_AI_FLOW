@@ -26,7 +26,7 @@ still carry: they are dropped on load (`config._legacy`). Strings expand `~` and
 llm:
   provider: claude                # where the requests go ("Providers" below): claude | claude_api | openai | openai_api
   api_base: null                  # claude_api / openai_api: the endpoint (null = the official API)
-  model: claude-sonnet-5-5          # any model id the provider knows (gpt-5.3-codex, … for the OpenAI providers)
+  model: claude-sonnet-5-6          # any model id the provider knows (gpt-5.3-codex, … for the OpenAI providers)
   fallback_model: null
   effort: medium                  # (default medium) low | medium | high | xhigh | max | null (Haiku 4.5, other providers' models). Like Claude Code: thinking
                                   # is never cut short and the effort never lowered (runaway_thinking_tokens /
@@ -38,7 +38,7 @@ llm:
   stage_token_budget: 1000000     # warn when one stage reads more input tokens (cache included); null = never
   steps:                          # per-step model / effort (Settings → "Models per step"); unset = the values above,
                                   # (every step at the global effort, medium by default, unless set here)
-    rtl:    {model: claude-sonnet-5-5, effort: high}
+    rtl:    {model: claude-sonnet-5-6, effort: high}
     parse:  {model: claude-haiku-4-5}               # effort: default | none | low … max ("none" for Haiku)
     # keys: spec parse config rtl assistant (any other flow's step ids are accepted too)
   timeout_s: null                 # per LLM stage: null = no limit (like Claude Code); a number only if you want one

@@ -58,7 +58,7 @@ class LLMConfig(_Strict):
     # endpoint that speaks it; openai = a ChatGPT subscription; openai_api = the OpenAI API or an endpoint that speaks it
     provider: Literal["claude", "claude_api", "openai", "openai_api"] = "claude"
     api_base: str | None = None  # claude_api / openai_api: the endpoint (null = the official API); keys: ~/.q3tui/keys.env
-    model: str = "claude-sonnet-5-5"
+    model: str = "claude-sonnet-5-6"
     fallback_model: str | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = "medium"  # null for models without effort (Haiku 4.5); medium by default
     # (user decision: rv32iv's tb at high thought 3.25M of its 5.06M output tokens)

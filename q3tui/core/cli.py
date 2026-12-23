@@ -77,7 +77,7 @@ pass_ctx = click.make_pass_decorator(Ctx)
 @click.version_option(__version__, prog_name="q3tui")
 @click.option("--config", "config_path", type=ExistingFile, help="Path to q3tui.yaml.")
 @click.option("-C", "--project", "project_dir", type=click.Path(file_okay=False, path_type=Path), help="Project directory (default: nearest with .q3tui/ or cwd).")
-@click.option("-m", "--model", "llm_model", help="LLM model for this invocation (overrides llm.model), e.g. claude-sonnet-5-5.")
+@click.option("-m", "--model", "llm_model", help="LLM model for this invocation (overrides llm.model), e.g. claude-sonnet-5-6.")
 @click.option("--effort", type=click.Choice(["low", "medium", "high", "xhigh", "max", "none"]), help="Reasoning effort for this invocation.")
 @click.option("--flow", "flow_ref", help="Flow for this invocation (overrides pipeline.flow): a name or a flow file; see `q3tui flow list`.")
 @click.pass_context

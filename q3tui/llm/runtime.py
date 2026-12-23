@@ -439,7 +439,8 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
     except provider.ProviderError as exc:
         raise StageError(f"{stage.name}: {exc}", 0.0) from None
     thinking = None
-    if llm.effort is None and llm.thinking_budget is not None:  # effort steers thinking when it is set
+    # effort steers thinking: a budget only for the models that take none (Haiku 4.5) — Sonnet 5.6 answers a budget, or "disabled", with an error
+    if llm.effort is None and llm.thinking_budget is not None and not efforts_for(cfg.llm.provider, llm.model)[0]:
         budget = llm.thinking_budget
         thinking = {"type": "disabled"} if budget == 0 else {"type": "enabled", "budget_tokens": max(1024, budget)}
 

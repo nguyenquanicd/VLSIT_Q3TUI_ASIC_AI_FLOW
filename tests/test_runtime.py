@@ -185,7 +185,11 @@ def test_thinking_is_capped_only_without_effort(tmp_path):
     st = Stage(name="s", system_prompt="", prompt="", cwd=tmp_path)
     cfg = Config()
     assert build_options(st, cfg).thinking is None                       # effort (Opus/Sonnet) steers thinking
-    cfg.llm.effort = None                                                # Haiku 4.5: no effort setting
+    cfg.llm.effort = None
+    for budget in (6000, 0):                                             # (Sonnet 5.6 answers a budget or "disabled" with an error)
+        cfg.llm.thinking_budget = budget
+        assert build_options(st, cfg).thinking is None
+    cfg.llm.model, cfg.llm.thinking_budget = "claude-haiku-4-5", 6000    # Haiku 4.5: no effort setting
     assert build_options(st, cfg).thinking == {"type": "enabled", "budget_tokens": 6000}
     cfg.llm.thinking_budget = 0
     assert build_options(st, cfg).thinking == {"type": "disabled"}
