@@ -1518,6 +1518,234 @@ stages: [{chip: {as: rtl}}]
 )
 
 linux(
+  'Assistant compares exact DV and Lint report bytes and refuses a file outside their evidence',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const dvReport = 'DV count: 7\n'
+    const lintReport = 'Lint count: 2\n'
+    const unrelated = 'unrelated-file-ochre'
+    const compareRequest = 'Compare the DV and Lint report counts.'
+    const outsideRequest = 'Read the unrelated file through the Lint report.'
+    const operation = 'artifacts/getFileContent'
+    const action = (input: unknown) =>
+      `Q3_ACTION ${JSON.stringify({ operation, input })}`
+    const prompts: string[] = []
+    const comparison = 'DV reports 7; Lint reports 2; difference: 5.'
+    let reads: unknown[] = []
+    let outside: unknown
+    const t = await setup(
+      '/bin/sh -c \'echo "DV count: 7" > dv.txt\'',
+      `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'echo Lint count: 2 > lint.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+outputs: {dv_report: {paths: [dv.txt]}}
+tasks:
+  - report: {type: tool, tool: lint, write: [dv_report]}
+pass: [{kind: exists, artifact: dv_report}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        const { user, observations } = JSON.parse(prompt)
+        let text: string
+        if (user === outsideRequest) text = action(outside)
+        else if (user === compareRequest) {
+          if (observations.length < reads.length)
+            text = action(reads[observations.length])
+          else {
+            const count = (label: string, index: number) => {
+              const value = observations[index]?.result?.content
+              const match =
+                typeof value === 'string'
+                  ? new RegExp(`^${label} count: (\\d+)\\n$`).exec(value)
+                  : null
+              if (!match?.[1]) throw Error(`Missing observed ${label} count.`)
+              return Number(match[1])
+            }
+            const dv = count('DV', 0)
+            const lint = count('Lint', 1)
+            text = `DV reports ${dv}; Lint reports ${lint}; difference: ${dv - lint}.`
+          }
+        } else throw Error('Unexpected Assistant comparison request.')
+        return { text, tokens: { input: 2, output: 1 } }
+      },
+    )
+    const { c, observer, git, root, state } = t
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    function turnState(turn: AssistantTurn) {
+      return state.assistant
+        .messages(turn.sessionId)
+        .find((message) => message.turnId === turn.turnId)?.state
+    }
+    try {
+      writeFileSync(join(root, 'unrelated.txt'), unrelated)
+      git('add', 'unrelated.txt')
+      git('commit', '-qm', 'test: track unrelated file outside report evidence')
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'lint' },
+        content: `${header}gate: manual
+outputs: {lint_report: {paths: [lint.txt]}}
+tasks:
+  - report: {type: tool, tool: report, write: [lint_report]}
+pass: [{kind: exists, artifact: lint_report}]
+---
+`,
+      })
+      const stageKey = { ...flow, kind: 'stage' } as const
+      const stage = await c.workflow.getDefinition(stageKey)
+      await c.workflow.saveDefinition({
+        key: stageKey,
+        revision: stage.revision,
+        content: `${header}steps: [chip, lint]\n---\n`,
+      })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `${header}stages: [{chip: {as: dv}}]\n---\n`,
+      })
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const executionId = await t.start()
+      const execution = () => state.executions.get(executionId)
+      async function publish(stepId: string, artifactId: string, path: string) {
+        const waiting = () =>
+          execution().runs.find(
+            (run) => run.stepId === stepId && run.status === 'waiting',
+          )
+        await until(() => !!waiting())
+        const run = waiting()
+        if (!run) throw Error(`Missing ${stepId} report run.`)
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        const output = result.outputs.find(
+          (ref) => ref.artifactId === artifactId,
+        )
+        if (!output) throw Error(`Missing ${artifactId} report evidence.`)
+        const approval = await c.review.approve(result.ref)
+        return { run, result, approval, file: { ...output, path } }
+      }
+      const dv = await publish('dv.chip', 'dv_report', 'dv.txt')
+      const lint = await publish('dv.lint', 'lint_report', 'lint.txt')
+      expect(dv.file.revision).not.toBe(lint.file.revision)
+      const completed = await observer.execution.getState(executionId)
+      expect(completed.execution.status).toBe('completed')
+      const target = head()
+      reads = [dv.file, lint.file]
+      outside = { ...lint.file, path: 'unrelated.txt' }
+      expect(await observer.artifacts.getFileContent(dv.file)).toEqual({
+        encoding: 'utf8',
+        content: dvReport,
+      })
+      expect(await observer.artifacts.getFileContent(lint.file)).toEqual({
+        encoding: 'utf8',
+        content: lintReport,
+      })
+      await expect(
+        observer.artifacts.getFileContent({
+          ...lint.file,
+          path: 'unrelated.txt',
+        }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      const calls = await observer.tools.listHistory()
+      const tickets = await observer.tickets.listTickets({ flow })
+      expect(tickets.items).toEqual([])
+      const { id: sessionId } = await c.assistant.setModel('team/vendor/model')
+      const binding = {
+        workbench: 'execution',
+        executionId,
+        stepRunId: lint.run.id,
+        revision: lint.result.ref.revision,
+      } as const
+      const send = (message: string) =>
+        c.assistant.send({ sessionId, message, context: binding })
+      async function reply(turn: AssistantTurn) {
+        const { items } = await observer.assistant.listMessages(sessionId)
+        return items.find(
+          (message) =>
+            message.turnId === turn.turnId && message.role === 'assistant',
+        )
+      }
+
+      const compared = await send(compareRequest)
+      await until(() => turnState(compared)?.status === 'completed')
+      expect(prompts).toHaveLength(3)
+      const [start, afterDv, afterLint] = prompts.map((p) => JSON.parse(p))
+      expect(start.binding).toMatchObject({
+        binding,
+        run: {
+          id: lint.run.id,
+          workId: lint.run.workId,
+          revision: lint.run.revision,
+        },
+        result: { ref: lint.result.ref },
+      })
+      expect(start.observations).toEqual([])
+      const dvObservation = {
+        request: action(dv.file),
+        result: { encoding: 'utf8', content: dvReport },
+      }
+      const lintObservation = {
+        request: action(lint.file),
+        result: { encoding: 'utf8', content: lintReport },
+      }
+      expect(afterDv.observations).toEqual([dvObservation])
+      expect(afterLint.observations).toEqual([dvObservation, lintObservation])
+      expect(await reply(compared)).toMatchObject({
+        text: comparison,
+        operations: [{ status: 'completed' }, { status: 'completed' }],
+      })
+
+      const refused = await send(outsideRequest)
+      await until(() => turnState(refused)?.status === 'rejected')
+      expect(prompts).toHaveLength(4)
+      expect(JSON.parse(prompts[3] ?? '{}').observations).toEqual([])
+      expect(await reply(refused)).toMatchObject({
+        state: { status: 'rejected' },
+        operations: [{ status: 'failed' }],
+      })
+      expect(JSON.stringify(prompts)).not.toContain(unrelated)
+      expect(
+        JSON.stringify(await observer.assistant.listMessages(sessionId)),
+      ).not.toContain(unrelated)
+      expect(await observer.execution.getState(executionId)).toEqual(completed)
+      const executions = await observer.execution.listExecutions({ flow })
+      expect(executions.items.map(({ id }) => id)).toEqual([executionId])
+      expect(await observer.tools.listHistory()).toEqual(calls)
+      expect(await observer.tickets.listTickets({ flow })).toEqual(tickets)
+      for (const { result, approval } of [dv, lint])
+        expect(await observer.review.getResult(result.ref)).toMatchObject({
+          ref: result.ref,
+          approval,
+          repairStarted: false,
+        })
+      expect(head()).toBe(target)
+      expect(
+        git(
+          'diff',
+          '--name-only',
+          'HEAD',
+          '--',
+          'dv.txt',
+          'lint.txt',
+          'unrelated.txt',
+        ).toString(),
+      ).toBe('')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'Assistant checks tools after a Project edit and waits for separate authorization before changing User',
   async () => {
     const t = await fixture(({ prompt }) => {
