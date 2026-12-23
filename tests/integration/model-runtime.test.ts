@@ -1,5 +1,11 @@
 import { expect, spyOn, test } from 'bun:test'
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import type { ConnectionInfo } from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
@@ -8,7 +14,7 @@ import {
   type ModelSend,
 } from '../../src/server/runtime/models/types'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
-import { setup, until } from './runtime-fixture'
+import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const step = `---
@@ -133,6 +139,124 @@ linux(
       ).toBe(1)
       await t.c.review.approve(result.ref)
       expect(t.git('show', 'HEAD:report.md').toString().trim()).toBe('# Report')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a model validates its selected supplied output and publishes only the report',
+  async () => {
+    const selected = 'module supplied;\nendmodule\n'
+    const excluded = 'module excluded;\nendmodule\n'
+    const report = '# Validated supplied RTL\n'
+    const prompts: string[] = []
+    const t = await setup(
+      '/bin/true',
+      '',
+      step
+        .replace('outputs:\n', 'outputs:\n  rtl: {paths: [generated.sv]}\n')
+        .replace('      write:\n', '      read: [rtl]\n      write:\n')
+        .replace('pass:\n', 'pass:\n  - {kind: exists, artifact: rtl}\n'),
+      false,
+      '',
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        return { ...reply, text: report }
+      },
+    )
+    try {
+      const { c, git, root, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      mkdirSync(join(root, 'selected'))
+      writeFileSync(join(root, 'selected', 'chip.sv'), selected)
+      writeFileSync(join(root, 'selected', 'excluded.sv'), excluded)
+      git('add', 'selected')
+      git('commit', '-qm', 'Supply selected RTL')
+      const head = git('rev-parse', 'HEAD').toString()
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          '\nsources:\n  rtl: {paths: ["selected/*.sv"], excludes: [selected/excluded.sv]}\n---\n',
+        ),
+      })
+
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      await until(() => current().state.execution.status !== 'running')
+      const [run] = current().runs
+      if (!run) throw Error('Missing validation run.')
+      expect(run.status).toBe('waiting')
+      const [effective] = current().flow.stages.flatMap(({ steps }) => steps)
+      expect(effective).toMatchObject({
+        inputs: [],
+        outputs: ['rtl', 'report'],
+      })
+      const calls = state.tools.invocations(run.id)
+      expect(calls).toMatchObject([
+        { taskId: 'draft', type: 'llm', status: 'completed', toolCallIds: [] },
+      ])
+      expect(prompts).toHaveLength(1)
+      const [prompt] = prompts
+      if (!prompt) throw Error('Missing model validation prompt.')
+      expect(JSON.parse(prompt)).toMatchObject({
+        access: { read: ['rtl'] },
+        assignment: {
+          invocation_id: calls[0]?.id,
+          inputs: [
+            {
+              artifact_id: 'rtl',
+              files: [{ path: 'selected/chip.sv', content: selected }],
+            },
+          ],
+        },
+      })
+      expect(prompt).not.toContain('excluded.sv')
+      expect(prompt).not.toContain('generated.sv')
+      expect(git('rev-parse', 'HEAD').toString()).toBe(head)
+      expect(existsSync(join(root, 'report.md'))).toBe(false)
+      expect(readFileSync(join(run.worktree, 'report.md'), 'utf8')).toBe(report)
+      expect(readFileSync(join(run.worktree, 'selected/chip.sv'), 'utf8')).toBe(
+        selected,
+      )
+      const { ref, canApprove } = await c.review.getResult({
+        stepRunId: run.id,
+      })
+      expect(canApprove).toBe(true)
+      expect(await c.review.getChecks(ref)).toMatchObject([
+        { status: 'passed', evidence: [{ kind: 'artifact', id: 'rtl' }] },
+        { status: 'passed', evidence: [{ kind: 'artifact', id: 'report' }] },
+      ])
+      expect((await c.review.approve(ref)).actor).toBe('user')
+      expect(
+        git(
+          'diff-tree',
+          '--no-commit-id',
+          '--name-only',
+          '-r',
+          'HEAD',
+        ).toString(),
+      ).toBe('report.md\n')
+      expect(readFileSync(join(root, 'report.md'), 'utf8')).toBe(report)
+      expect(readFileSync(join(root, 'selected', 'chip.sv'), 'utf8')).toBe(
+        selected,
+      )
+      expect(readFileSync(join(root, 'selected', 'excluded.sv'), 'utf8')).toBe(
+        excluded,
+      )
+      expect(existsSync(join(root, 'generated.sv'))).toBe(false)
+      expect(existsSync(join(run.worktree, 'generated.sv'))).toBe(false)
     } finally {
       await t.close()
     }

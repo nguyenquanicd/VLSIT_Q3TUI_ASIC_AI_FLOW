@@ -160,7 +160,12 @@ export function grant(
   if (mode === 'read') {
     if (
       !task.read.includes(id) ||
-      !(step.inputs.some((i) => i.id === id) || output || modifier)
+      !(
+        step.inputs.some((i) => i.id === id) ||
+        output ||
+        modifier ||
+        (artifact.source.kind === 'supplied' && step.outputs.includes(id))
+      )
     )
       deny()
   } else if (

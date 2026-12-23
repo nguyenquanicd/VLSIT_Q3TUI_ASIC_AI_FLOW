@@ -708,6 +708,86 @@ test('plugin lists and searches only permitted inputs and writes only direct gra
   expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
 })
 
+test('a selected supplied output is readable only in the effective task scope', async () => {
+  ctx.step.inputs = ctx.step.inputs.filter(({ id }) => id !== 'reports')
+  ctx.step.outputs.push('reports')
+  const prompt = JSON.parse(await buildPrompt(ctx))
+  expect(prompt.assignment.inputs).toEqual([
+    {
+      artifact_id: 'reports',
+      files: [{ path: input, content: 'lint: warning' }],
+    },
+  ])
+  expect(prompt.access.read).toEqual(['reports'])
+  const plugin = createTaskPlugin(ctx)
+  expect(plugin.list()).toEqual([input])
+  expect(plugin.read(input)).toBe('lint: warning')
+  expect(plugin.search('warning')).toEqual([
+    { path: input, line: 1, text: 'lint: warning' },
+  ])
+  for (const name of ['reports/excluded.txt', 'private.txt', 'absent.txt'])
+    expect(() => plugin.read(name)).toThrow(
+      /^Operation outside the task scope\.$/,
+    )
+
+  // A narrowed assignment cannot recover a grant from the original flow step.
+  const scoped = {
+    ...ctx,
+    step: {
+      ...ctx.step,
+      outputs: ctx.step.outputs.filter((id) => id !== 'reports'),
+    },
+  }
+  expect(ctx.record.flow.stages[0]?.steps[0]?.outputs).toContain('reports')
+  await expect(buildPrompt(scoped)).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+    message: 'Operation outside the task scope.',
+  })
+  expect(() => createTaskPlugin(scoped).list()).toThrow(
+    /^Operation outside the task scope\.$/,
+  )
+  ctx.task.read = []
+  expect(JSON.parse(await buildPrompt(ctx)).assignment.inputs).toEqual([])
+  expect(plugin.list()).toEqual([])
+  expect(plugin.search('warning')).toEqual([])
+  expect(() => plugin.read(input)).toThrow(
+    /^Operation outside the task scope\.$/,
+  )
+})
+
+test.each([false, true])(
+  'reading a supplied output never grants writes (writable %s)',
+  async (writable) => {
+    const reports = ctx.record.flow.artifacts.find(({ id }) => id === 'reports')
+    if (!reports) throw Error('Missing supplied artifact fixture.')
+    reports.source = { kind: 'supplied', writable }
+    reports.paths = [input]
+    ctx.step.inputs = ctx.step.inputs.filter(({ id }) => id !== 'reports')
+    ctx.step.outputs.push('reports')
+    const plugin = createTaskPlugin(ctx)
+    expect(plugin.read(input)).toBe('lint: warning')
+    ctx.task.write = [{ artifactId: 'reports', from: 'direct' }]
+    expect(() => plugin.write(input, 'amended')).toThrow(
+      /^Operation outside the task scope\.$/,
+    )
+    ctx.task.write = [{ artifactId: 'reports', from: 'response' }]
+    await expect(applyResponse(ctx, returned)).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+      message: 'Operation outside the task scope.',
+    })
+    expect(readFileSync(join(work, input), 'utf8')).toBe('lint: warning')
+    if (writable) {
+      ctx.step.modifies.push('reports')
+      reports.modifiers.push(ctx.step.id)
+      expect(await applyResponse(ctx, returned)).toBe('fix')
+      expect(plugin.read(input)).toBe('{"errors":3}')
+      ctx.task.write = [{ artifactId: 'reports', from: 'direct' }]
+      plugin.write(input, 'amended')
+      expect(plugin.read(input)).toBe('amended')
+    }
+  },
+)
+
 test('branch and schema validation precede every response write', async () => {
   for (const response of [
     '',
