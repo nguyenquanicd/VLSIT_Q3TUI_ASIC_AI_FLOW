@@ -5780,26 +5780,33 @@ test('Group Chat preserves the answer when one selected revision changes', async
   const { client } = project
   const q = await client.tickets.getQuestion(project.questionId)
   const submitAnswer = mock(client.tickets.submitAnswer)
+  const sendMessage = mock(client.tickets.sendMessage)
   let changed = false
+  let closed = false
   const s = await renderShell(
     projectManifest({
       ...client,
       tickets: {
         ...client.tickets,
         submitAnswer,
+        sendMessage,
         async getTicket(id, options) {
           const ticket = await client.tickets.getTicket(id, options)
           return { ...ticket, openQuestions: [...ticket.openQuestions, 'q2'] }
         },
         async getQuestion(id, options) {
+          if (id === q.id && closed) return { ...q, status: 'closed' }
           if (id !== 'q2') return client.tickets.getQuestion(id, options)
           return {
             ...q,
             id,
             content: 'Confirm baud rate?',
             context: {
-              ...q.context,
-              revision: changed ? 'new' : q.context.revision,
+              stepRunId: 'dv-run',
+              workId: 'dv-worktree',
+              revision: changed
+                ? 'changed-dv-revision'
+                : 'original-dv-revision',
             },
           }
         },
@@ -5820,6 +5827,8 @@ test('Group Chat preserves the answer when one selected revision changes', async
     await s.click('Confirm baud rate')
     await s.frame()
     expect(s.screen()).toContain('Answering 2 questions')
+    expect(s.screen()).toContain('Worktree dv-worktree')
+    expect(s.screen()).toContain('Revision original-dv-revision')
     await s.click('Your answer')
     for (const k of 'yes') await s.key(k)
     changed = true
@@ -5827,9 +5836,140 @@ test('Group Chat preserves the answer when one selected revision changes', async
     await s.waitFor('A question changed')
     expect(submitAnswer).not.toHaveBeenCalled()
     expect(s.screen()).toContain('Answering 1 question')
+    expect(s.screen()).toContain('Excluded: Confirm baud rate?')
+    expect(s.screen()).toContain('Revision original-dv-revision')
+    expect(s.screen()).toContain(`Worktree ${q.context.workId}`)
+    expect(s.screen()).toContain(`Revision ${q.context.revision}`)
     expect(s.screen()).toContain('yes')
+    closed = true
+    await s.click('Confirm answer')
+    await s.waitFor('No eligible questions remain.')
+    expect(s.screen()).toContain('Excluded: Should the UART enable parity?')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('yes')
+    await s.key('RETURN')
+    expect(submitAnswer).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
   } finally {
     s.close()
+    await client.close()
+  }
+})
+
+test('Group Chat reviews an atomic answer conflict before confirming the open survivor', async () => {
+  await using project = await openTicketProject('UART parity', true)
+  const { client, state, ticketId, questionId } = project
+  const ticket = await client.tickets.getTicket(ticketId)
+  const primary = await client.tickets.getQuestion(questionId)
+  const related = await client.tickets.createFeedback({
+    context: ticket.context,
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content: 'UART baud rate',
+  })
+  const other = askQuestion(state, related.id, {
+    asker: ticket.recipient,
+    recipient: ticket.requester,
+    content: 'Confirm baud rate?',
+    blocking: false,
+  })
+  const target = (q: typeof primary) => ({
+    questionId: q.id,
+    workId: q.context.workId,
+    revision: q.context.revision,
+  })
+  const draft = 'Use even parity and 115200.'
+  const prior = 'Already decided: use 9600.'
+  const late = 'Historical note, not a decision.'
+  const submitAnswer = mock(client.tickets.submitAnswer).mockImplementationOnce(
+    async (request) => {
+      // Simulate a decision arriving after the UI preflight but before the
+      // atomic request checks its selected questions.
+      recordAnswer(state, { questions: [target(other)], content: prior })
+      return client.tickets.submitAnswer(request)
+    },
+  )
+  const sendMessage = mock(client.tickets.sendMessage)
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      tickets: { ...client.tickets, submitAnswer, sendMessage },
+    }),
+    135,
+    42,
+  )
+  try {
+    await s.click('View')
+    await s.click('Group Chat')
+    await s.click('  UART parity', 3)
+    async function replyTo(content: string) {
+      await s.waitFor(content)
+      const row = s
+        .screen()
+        .split('\n')
+        .findIndex((line) => line.includes(content))
+      await s.click('Reply', 1, row - 1)
+    }
+    await replyTo(primary.content)
+    await s.click('Add question')
+    await s.click(other.content)
+    await s.waitFor('Answering 2 questions')
+    await s.click('Your answer')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(draft)
+    })
+    await s.key('RETURN')
+    await s.waitFor('Confirm answer')
+    expect(s.screen()).toContain(
+      `Excluded: ${other.content} · Already answered`,
+    )
+    expect(s.screen()).toContain(`Worktree ${primary.context.workId}`)
+    expect(s.screen()).toContain(`Revision ${primary.context.revision}`)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(draft)
+    expect((await client.tickets.getQuestion(primary.id)).status).toBe('open')
+    const settled = (await client.tickets.getQuestion(other.id)).answer
+    expect(settled?.content).toBe(prior)
+    expect(submitAnswer.mock.calls).toEqual([
+      [{ content: draft, questions: [target(primary), target(other)] }],
+    ])
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await s.key('END')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText('!')
+    })
+    const revisedDraft = `${draft}!`
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(revisedDraft)
+    await s.click('Confirm answer')
+    await s.waitFor('Answering 1 question', false)
+    expect(submitAnswer.mock.calls).toEqual([
+      [{ content: draft, questions: [target(primary), target(other)] }],
+      [{ content: revisedDraft, questions: [target(primary)] }],
+    ])
+    expect((await client.tickets.getQuestion(primary.id)).answer?.content).toBe(
+      revisedDraft,
+    )
+    await s.click('  UART baud rate', 3)
+    await s.waitFor(prior)
+    await replyTo(other.content)
+    await s.waitFor(`Reply to rtl.spec · ${other.content}`)
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(late)
+    })
+    await s.key('RETURN')
+    await s.waitFor('Reply to rtl.spec', false)
+    expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
+      ticketId: related.id,
+      replyTo: other.messageId,
+      content: late,
+    })
+    const history = await client.tickets.listMessages({ ticketId: related.id })
+    expect(history.items).toContainEqual(
+      expect.objectContaining({ replyTo: other.messageId, content: late }),
+    )
+    expect(submitAnswer).toHaveBeenCalledTimes(2)
+    expect((await client.tickets.getQuestion(other.id)).answer).toEqual(settled)
+  } finally {
+    await s.close()
     await client.close()
   }
 })

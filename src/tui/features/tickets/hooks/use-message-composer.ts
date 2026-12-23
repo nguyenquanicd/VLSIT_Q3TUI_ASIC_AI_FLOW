@@ -2,10 +2,12 @@ import { useRef, useState } from 'react'
 import type { TextareaHandle } from '@tui/components/ui/textarea'
 import { useProject } from '@tui/features/project/lib/client'
 import { useProjectSwitchGuard } from '@tui/features/project/lib/project-switch'
+import { ApiError } from '../../../../api/error'
 import type {
   AnswerTarget,
   Message,
   Question,
+  Ticket,
   TicketIntervention,
 } from '../../../../api/tickets'
 import { canAnswer, mentioned } from '../utils/ticket'
@@ -15,9 +17,15 @@ interface Draft {
   text: string
   reply?: Message
   questions: Question[]
+  excluded?: ExcludedQuestion[]
   choices: Record<string, string>
   error?: string
   busy?: boolean
+}
+
+interface ExcludedQuestion {
+  question: Question
+  reason: string
 }
 
 const empty: Draft = { text: '', questions: [], choices: {} }
@@ -66,7 +74,7 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
     )
   }
   const targets = draft.questions
-  const answering = targets.length > 0
+  const answering = targets.length > 0 || !!draft.excluded
   const mentions = answering
     ? []
     : mentioned(
@@ -104,12 +112,13 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
     update({
       reply: question ? undefined : message,
       questions: question ? [question] : [],
+      excluded: undefined,
       text: option ?? draft.text,
     })
     input.current?.focus()
   }
   function cancel() {
-    update({ reply: undefined, questions: [] })
+    update({ reply: undefined, questions: [], excluded: undefined })
     input.current?.focus()
   }
   function remove(question: Question) {
@@ -183,7 +192,77 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
       if (chat.ownsTicket(id)) chat.reload()
     }
   }
-  async function send() {
+  async function checkTargets() {
+    const tickets = new Map<string, Promise<Ticket>>()
+    const checked = await Promise.all(
+      targets.map(async (question) => {
+        const { ticketId } = question
+        const omit = (reason: string): ExcludedQuestion => ({
+          question,
+          reason,
+        })
+        try {
+          let thread = tickets.get(ticketId)
+          if (!thread) {
+            thread = client.tickets.getTicket(ticketId)
+            tickets.set(ticketId, thread)
+          }
+          const [q, ticket] = await Promise.all([
+            client.tickets.getQuestion(question.id),
+            thread,
+          ])
+          if (q.status === 'answered') return omit('Already answered')
+          if (q.status === 'closed') return omit('Question closed')
+          if (ticket.id !== ticketId || ticket.status === 'done')
+            return omit('Ticket no longer open')
+          if (!canAnswer(q) || !ticket.openQuestions.includes(q.id))
+            return omit('No longer an open question for User')
+          if (
+            q.id !== question.id ||
+            q.ticketId !== ticketId ||
+            q.messageId !== question.messageId ||
+            q.context.stepRunId !== question.context.stepRunId ||
+            q.context.workId !== question.context.workId ||
+            q.context.revision !== question.context.revision
+          )
+            return omit('Question or work context changed')
+          return { question, reason: undefined }
+        } catch (cause) {
+          if (cause instanceof ApiError && cause.code === 'NOT_FOUND')
+            return omit('Question unavailable')
+          throw cause
+        }
+      }),
+    )
+    const valid: Question[] = []
+    const excluded: ExcludedQuestion[] = []
+    for (const result of checked) {
+      if (result.reason !== undefined)
+        excluded.push({ question: result.question, reason: result.reason })
+      else valid.push(result.question)
+    }
+    return { valid, excluded }
+  }
+  function review({
+    valid,
+    excluded,
+  }: Awaited<ReturnType<typeof checkTargets>>) {
+    if (!excluded.length || !chat.ownsTicket(id)) return false
+    const removed = new Map(
+      [...(draft.excluded ?? []), ...excluded].map((entry) => [
+        entry.question.id,
+        entry,
+      ]),
+    )
+    for (const q of valid) removed.delete(q.id)
+    update({
+      questions: valid,
+      excluded: [...removed.values()],
+    })
+    chat.reload()
+    return true
+  }
+  async function send(confirm = false) {
     const content = draft.text.trim()
     if (
       !ticket ||
@@ -191,6 +270,8 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
       sending.current.has(id) ||
       chat.observer ||
       !chat.ownsTicket(id) ||
+      (draft.excluded && !confirm) ||
+      (answering && !targets.length) ||
       unresolved
     )
       return
@@ -199,34 +280,15 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
     let dispatched = false
     try {
       if (answering) {
-        const current = await Promise.all(
-          targets.map((q) => client.tickets.getQuestion(q.id)),
-        )
+        const selection = await checkTargets()
         if (!chat.ownsTicket(id)) return
-        const valid = current.filter(
-          (q, i) =>
-            canAnswer(q) &&
-            q.ticketId === targets[i]?.ticketId &&
-            q.context.workId === targets[i]?.context.workId &&
-            q.context.revision === targets[i]?.context.revision,
-        )
-        if (valid.length !== targets.length) {
-          update({
-            busy: false,
-            questions: valid.length ? valid : targets,
-            error: !valid.length
-              ? 'Question changed. Cancel this answer or select a new question.'
-              : 'A question changed. Review the remaining questions before sending.',
-          })
-          chat.reload()
-          return
-        }
+        if (review(selection)) return
         const toTarget = (q: Question): AnswerTarget => ({
           questionId: q.id,
           workId: q.context.workId,
           revision: q.context.revision,
         })
-        const [first, ...other] = valid
+        const [first, ...other] = selection.valid
         if (!first) return
         dispatched = true
         await client.tickets.submitAnswer({
@@ -255,6 +317,19 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
       if (chat.ownsTicket(id)) chat.reload()
     } catch (cause) {
       if (!dispatched && !chat.ownsTicket(id)) return
+      if (
+        answering &&
+        dispatched &&
+        chat.ownsTicket(id) &&
+        cause instanceof ApiError &&
+        cause.code === 'CONFLICT'
+      ) {
+        // The atomic request did not record anything. Only revise the selection
+        // if fresh reads prove what changed, and never retry automatically.
+        const fresh = await checkTargets().catch(() => undefined)
+        if (!chat.ownsTicket(id)) return
+        if (fresh && review(fresh)) return
+      }
       write({
         busy: false,
         error:

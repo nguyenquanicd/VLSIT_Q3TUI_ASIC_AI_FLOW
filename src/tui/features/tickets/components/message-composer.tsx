@@ -1,4 +1,4 @@
-import { useRenderer } from '@opentui/react'
+import { useRenderer, useTerminalDimensions } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import { ScrollArea } from '@tui/components/ui/scroll-area'
@@ -28,10 +28,12 @@ export function MessageComposer({
   composer: ReturnType<typeof useMessageComposer>
 }) {
   const renderer = useRenderer()
+  const { height } = useTerminalDimensions()
   const theme = useTheme()
   const { setFocusInfo, hints } = useFocusInfo()
   const { draft, answering, input, update } = c
-  const { text, questions, reply, busy } = draft
+  const { text, questions, reply, busy, excluded } = draft
+  const canSubmit = !!text.trim() && (!answering || questions.length > 0)
   const [adding, setAdding] = useState(false)
   const [token, setToken] = useState<{
     start: number
@@ -104,7 +106,7 @@ export function MessageComposer({
     if (active) choose(participant(active.participant))
     else {
       setToken(undefined)
-      void c.send()
+      void c.send(!!excluded)
     }
   }
   useShortcuts(
@@ -165,6 +167,13 @@ export function MessageComposer({
       )}
       {answering && (
         <>
+          {excluded && (
+            <text fg={theme.chart1}>
+              {questions.length
+                ? 'A question changed. Review the remaining questions.'
+                : 'No eligible questions remain. Select a new question or cancel this answer.'}
+            </text>
+          )}
           <box flexDirection="row" justifyContent="space-between">
             <text>
               Answering {questions.length}{' '}
@@ -181,28 +190,48 @@ export function MessageComposer({
               </Button>
             )}
           </box>
-          <ScrollArea
-            height={Math.min(questions.length, 4)}
-            label="Selected questions"
-            focusable={false}
-          >
-            <box flexShrink={0}>
-              {questions.map((q) => (
-                <box key={q.id} flexDirection="row" gap={1} height={1}>
-                  <text flexGrow={1} minWidth={0} truncate wrapMode="none">
-                    {participant(q.asker)} · {q.content} · {q.context.revision}
-                  </text>
-                  <Button
-                    variant="ghost"
-                    icon={cod.close}
-                    label="Remove question"
-                    disabled={busy}
-                    onPress={() => c.remove(q)}
-                  />
-                </box>
-              ))}
-            </box>
-          </ScrollArea>
+          {(questions.length > 0 || excluded?.length) && (
+            <ScrollArea
+              height={Math.min(
+                Math.max(3, height - 17),
+                7,
+                (questions.length + (excluded?.length ?? 0)) * 3,
+              )}
+              label="Answer question references"
+            >
+              <box flexShrink={0}>
+                {questions.map((q) => (
+                  <box key={q.id} flexShrink={0}>
+                    <box flexDirection="row" gap={1}>
+                      <text flexGrow={1} minWidth={0}>
+                        {participant(q.asker)} · {q.content}
+                      </text>
+                      <Button
+                        variant="ghost"
+                        icon={cod.close}
+                        label="Remove question"
+                        disabled={busy}
+                        onPress={() => c.remove(q)}
+                      />
+                    </box>
+                    <text fg={theme.mutedForeground} wrapMode="char">
+                      {`Worktree ${q.context.workId}\nRevision ${q.context.revision}`}
+                    </text>
+                  </box>
+                ))}
+                {excluded?.map(({ question: q, reason }) => (
+                  <box key={`excluded:${q.id}`} flexShrink={0}>
+                    <text fg={theme.mutedForeground}>
+                      {`Excluded: ${q.content} · ${reason}`}
+                    </text>
+                    <text fg={theme.mutedForeground} wrapMode="char">
+                      {`Worktree ${q.context.workId}\nRevision ${q.context.revision}`}
+                    </text>
+                  </box>
+                ))}
+              </box>
+            </ScrollArea>
+          )}
         </>
       )}
       {active && <MentionPicker items={items} index={index} choose={choose} />}
@@ -262,13 +291,13 @@ export function MessageComposer({
           </text>
         )}
         <Button
-          disabled={busy || !text.trim() || c.unresolved}
+          disabled={busy || !canSubmit || c.unresolved}
           onPress={() => {
             input.current?.focus()
-            void c.send()
+            void c.send(!!excluded)
           }}
         >
-          {answering ? 'Answer' : 'Send'}
+          {excluded ? 'Confirm answer' : answering ? 'Answer' : 'Send'}
         </Button>
       </box>
       {c.dialog && (
