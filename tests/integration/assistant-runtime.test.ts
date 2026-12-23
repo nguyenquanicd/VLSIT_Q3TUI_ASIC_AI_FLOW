@@ -856,6 +856,260 @@ linux(
 )
 
 linux(
+  'Assistant Execute to Lint matches the direct scoped preview and uses the same prerequisite gate',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const input = { flow, scope: { type: 'to', to: 'dv.lint' } } as const
+    const replies = {
+      blocked: 'Check out a local branch before executing.',
+      accepted: 'Execution accepted; the work has not completed.',
+    }
+    const observations: unknown[] = []
+    const t = await setup(
+      "/bin/sh -c 'echo approved-rtl > source.sv'",
+      `    cwd: .
+  inspect:
+    cmd: /bin/cat source.sv
+    cwd: .
+`,
+      `${header}gate: manual
+outputs: {rtl: {paths: [source.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        const [observation] = request.observations
+        if (observation) observations.push(observation)
+        const text = observation
+          ? request.user === 'Try Execute to Lint on detached HEAD'
+            ? replies.blocked
+            : replies.accepted
+          : `Q3_ACTION ${JSON.stringify({ operation: 'execution/execute', input })}`
+        return { text, tokens: { input: 2, output: 1 } }
+      },
+    )
+    const { c, observer, git, state } = t
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    const producer = 'chip.chip'
+    const lint = input.scope.to
+    function turnState(turn: AssistantTurn) {
+      return state.assistant
+        .messages(turn.sessionId)
+        .find((message) => message.turnId === turn.turnId)?.state
+    }
+    try {
+      const files = [
+        {
+          kind: 'step',
+          id: 'lint',
+          fields: `inputs: [rtl]
+tasks:
+  - inspect: {type: tool, tool: inspect, read: [rtl]}
+`,
+        },
+        {
+          kind: 'step',
+          id: 'sibling',
+          fields: `inputs: [rtl]
+tasks:
+  - inspect: {type: tool, tool: inspect, read: [rtl]}
+`,
+        },
+        {
+          kind: 'step',
+          id: 'downstream',
+          fields: 'tasks: [{unexpected: {type: tool, tool: inspect}}]\n',
+        },
+        { kind: 'stage', id: 'dv', fields: 'steps: [lint, downstream]\n' },
+        { kind: 'stage', id: 'side', fields: 'steps: [sibling]\n' },
+      ] as const
+      for (const { kind, id, fields } of files)
+        await c.workflow.createDefinition({
+          key: { ...flow, kind, id },
+          content: `${header}${fields}---\n`,
+        })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `${header}stages: [chip, dv, side]\n---\n`,
+      })
+      const graph = await c.workflow.resolveFlow(flow)
+      expect(graph.dependencies).toEqual(
+        expect.arrayContaining([
+          { from: producer, to: lint, reason: 'artifact', artifactId: 'rtl' },
+          {
+            from: producer,
+            to: 'side.sibling',
+            reason: 'artifact',
+            artifactId: 'rtl',
+          },
+          { from: lint, to: 'dv.downstream', reason: 'stage_order' },
+        ]),
+      )
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const sessionId = (await c.assistant.setModel('team/vendor/model')).id
+      const send = (message: string) =>
+        c.assistant.send({ sessionId, message, context: home })
+      const executions = async () =>
+        (await observer.execution.listExecutions({ flow })).items
+      const calls = async () => (await observer.tools.listHistory()).items
+      const noDispatch = async () => {
+        expect(await executions()).toEqual([])
+        expect(await calls()).toEqual([])
+      }
+
+      const initialHead = head()
+      git('switch', '--detach', initialHead)
+      const blocked = await c.execution.preview(input)
+      const blocker = blocked.blockers.find(
+        ({ severity }) => severity === 'error',
+      )
+      if (!blocker) throw Error('Expected a real Git target blocker.')
+      expect(blocker.code).toBe('GIT_HEAD_DETACHED')
+      await expect(
+        c.execution.execute({ previewId: blocked.id }),
+      ).rejects.toMatchObject({ code: 'BLOCKED' })
+      const negative = await send('Try Execute to Lint on detached HEAD')
+      await until(() => turnState(negative)?.status === 'completed')
+      const rejected = (
+        await observer.assistant.listMessages(sessionId)
+      ).items.find(
+        (m) => m.turnId === negative.turnId && m.role === 'assistant',
+      )
+      expect(rejected).toMatchObject({
+        text: replies.blocked,
+        operations: [{ status: 'failed', reason: blocker.message }],
+      })
+      const { id: blockedPreviewId, ...blockedPlan } = blocked
+      expect(observations).toHaveLength(1)
+      const observed = observations[0] as { result: { id: unknown } }
+      const { id: observedId, ...observedPlan } = observed.result
+      expect(typeof observedId).toBe('string')
+      expect(observedId).not.toBe('')
+      expect(observedId).not.toBe(blockedPreviewId)
+      expect(observedPlan).toEqual(blockedPlan)
+      await noDispatch()
+
+      git('switch', 'main')
+      const { id: directId, ...direct } = await c.execution.preview(input)
+      expect(direct).toMatchObject({
+        flow,
+        scope: input.scope,
+        mode: 'default',
+        force: false,
+        blockers: [],
+        steps: [
+          { stepId: producer, action: 'run', gate: 'manual' },
+          { stepId: lint, action: 'run', gate: 'manual' },
+        ],
+      })
+      const positive = await send('Execute to Lint')
+      await until(() => turnState(positive)?.status === 'confirmation')
+      const pending = turnState(positive)
+      if (pending?.status !== 'confirmation')
+        throw Error('Missing confirmation.')
+      expect(pending).toMatchObject({
+        confirmLabel: 'Execute',
+        destructive: false,
+        target: { kind: 'execution_preview' },
+        description: `Run project/chip in default mode. Steps: ${direct.steps
+          .map(({ stepId, action, gate }) => `${stepId} (${action}, ${gate})`)
+          .join(', ')}.`,
+      })
+      expect(pending.target.id).not.toBe(directId)
+      await noDispatch()
+      await c.assistant.confirm(pending.confirmationId, 'confirm')
+      await expect(
+        c.assistant.confirm(pending.confirmationId, 'confirm'),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await until(() => turnState(positive)?.status === 'completed')
+      const [started] = await executions()
+      if (!started) throw Error('Missing Assistant execution.')
+      const executionId = started.id
+      expect(await executions()).toHaveLength(1)
+      const current = () => state.executions.get(executionId)
+      expect(current().preview).toEqual({ ...direct, id: pending.target.id })
+      expect(started.scope).toEqual(input.scope)
+      expect(observations[1]).toMatchObject({
+        confirmed: pending.target,
+        result: { executionId, outcome: 'started' },
+      })
+      const accepted = (
+        await observer.assistant.listMessages(sessionId)
+      ).items.find(
+        (m) => m.turnId === positive.turnId && m.role === 'assistant',
+      )
+      expect(accepted).toMatchObject({
+        text: replies.accepted,
+        operations: [{ status: 'completed' }],
+      })
+      await until(() => current().state.steps[producer]?.status === 'waiting')
+      const [generated] = current().runs
+      if (!generated) throw Error('Missing prerequisite.')
+      const result = await observer.review.getResult({
+        stepRunId: generated.id,
+      })
+      const [output] = result.outputs
+      if (!output) throw Error('Missing generated RTL.')
+      expect(result).toMatchObject({
+        gate: 'manual',
+        approval: null,
+        canApprove: true,
+      })
+      expect(await observer.review.getChecks(result.ref)).toMatchObject([
+        { check: { kind: 'exists', artifact: 'rtl' }, status: 'passed' },
+      ])
+      expect(current().runs.map(({ stepId }) => stepId)).toEqual([producer])
+      expect((await calls()).map(({ stepId }) => stepId)).toEqual([producer])
+      expect(head()).toBe(initialHead)
+      await c.review.approve(result.ref)
+      await until(() => current().state.steps[lint]?.status === 'waiting')
+      const lintRun = current().runs.find(({ stepId }) => stepId === lint)
+      const lintCall = (await calls()).find(({ stepId }) => stepId === lint)
+      if (!lintRun || !lintCall) throw Error('Lint did not consume its input.')
+      expect(head()).not.toBe(initialHead)
+      expect(lintRun.revision).toBe(head())
+      expect((await observer.tools.readLog(lintCall.id)).text).toBe(
+        'approved-rtl\n',
+      )
+      expect(
+        (await observer.tools.getCall(lintCall.id)).inputRevisions,
+      ).toEqual({ rtl: output.revision })
+      const lintResult = await observer.review.getResult({
+        stepRunId: lintRun.id,
+      })
+      await c.review.approve(lintResult.ref)
+      expect(
+        (await observer.execution.getState(executionId)).execution.status,
+      ).toBe('completed')
+      expect(
+        current()
+          .runs.map(({ stepId }) => stepId)
+          .sort(),
+      ).toEqual([producer, lint])
+      expect((await calls()).map(({ stepId }) => stepId).sort()).toEqual([
+        producer,
+        lint,
+      ])
+      expect(await executions()).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'auto approval records the Assistant and charges only the Assistant budget',
   async () => {
     const t = await fixture(() => JSON.stringify({ decision: 'approve' }))

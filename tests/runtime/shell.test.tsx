@@ -9066,3 +9066,161 @@ test.skipIf(process.platform !== 'linux')(
   },
   30000,
 )
+
+test.skipIf(process.platform !== 'linux')(
+  'Assistant Execute to Lint uses the scope and gates shown in the UART Execute dialog',
+  async () => {
+    const flow = { id: 'uart', source: { kind: 'project' } } as const
+    const scope = { type: 'to', to: 'dv.lint' } as const
+    const request = 'Execute to Lint using the default gates.'
+    const reply = 'Execution accepted.'
+    const action = `Q3_ACTION ${JSON.stringify({
+      operation: 'execution/execute',
+      input: { flow, scope, mode: 'default', force: false },
+    })}`
+    let dispatches = 0
+    await using project = await openUartAuthoringProject(
+      'unstarted',
+      async () => {
+        if (++dispatches === 1) return { text: action, tokens: {} }
+        if (dispatches === 2) return { text: reply, tokens: {} }
+        throw Error('Unexpected offline model dispatch')
+      },
+    )
+    const { client } = project
+    const preview = client.execution.preview
+    let dialogPlan: Awaited<ReturnType<typeof preview>> | undefined
+    const observed = spyOn(client.execution, 'preview').mockImplementation(
+      async (request, options) => {
+        const result = await preview(request, options)
+        if (result.scope.type === 'to' && result.scope.to === scope.to)
+          dialogPlan = result
+        return result
+      },
+    )
+    const session = await client.assistant.getSession()
+    await client.assistant.saveDraft(request, session.id)
+    const listExecutions = () => client.execution.listExecutions({ flow })
+    const assistantReply = async () =>
+      (await client.assistant.listMessages(session.id)).items.find(
+        (message) => message.role === 'assistant',
+      )
+    const s = await renderShell(projectRoutes(client), 155, 44)
+    try {
+      expect((await listExecutions()).items).toEqual([])
+      await s.click('View')
+      await s.click('Flow execution')
+      await s.waitFor('By Flow')
+      await s.key('p', true)
+      await s.waitFor('Search commands')
+      for (const key of 'execute') await s.key(key)
+      await s.key('RETURN')
+      const title = 'Execute — UART Design Flow · Default'
+      await s.waitFor(title)
+      await s.waitFor('7 steps · 7 to run · 0 reused')
+      await s.click('To  All')
+      await s.key('l')
+      await s.key('RETURN')
+      await s.waitFor('To  Lint')
+      await s.waitFor('3 steps · 3 to run · 0 reused')
+      for (const name of ['Specification', 'RTL Generation', 'Lint'])
+        await s.waitFor(new RegExp(`${name} +[^\\n]*Run +[^\\n]*Manual`))
+      const plan = dialogPlan
+      if (!plan) throw Error('Missing the actual To Lint preview response')
+      expect(plan).toMatchObject({
+        flow,
+        scope,
+        mode: 'default',
+        force: false,
+        blockers: [],
+      })
+      expect(plan.steps.map(({ stepId }) => stepId)).toEqual([
+        'rtl.spec',
+        'rtl.generate',
+        'dv.lint',
+      ])
+      expect(plan.steps.every((step) => step.action === 'run')).toBe(true)
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          flow: { ...flow, kind: 'flow' },
+          scope,
+          mode: 'default',
+          force: false,
+        }),
+      )
+      await s.click('Cancel')
+      await s.waitFor(title, false)
+      expect((await listExecutions()).items).toEqual([])
+      expect(dispatches).toBe(0)
+
+      await s.key('F7')
+      await s.waitFor(() => {
+        const editor = s.ui.renderer.currentFocusedEditor
+        return editor?.id === 'assistant-prompt' && editor.plainText === request
+      })
+      await s.key('RETURN')
+      await s.waitFor('Run project/uart in default mode.', true, 5000)
+      const proposal = (await assistantReply())?.state
+      expect(proposal).toMatchObject({
+        status: 'confirmation',
+        confirmLabel: 'Execute',
+        destructive: false,
+        description: `Run project/uart in default mode. Steps: ${plan.steps
+          .map(({ stepId, action, gate }) => `${stepId} (${action}, ${gate})`)
+          .join(', ')}.`,
+      })
+      expect((await listExecutions()).items).toEqual([])
+      expect(dispatches).toBe(1)
+      await s.waitFor(/Cancel[^\n]*Execute/)
+
+      // Skip the "Execute flow" operation label; select the inline action row.
+      const actionRow = s
+        .screen()
+        .split('\n')
+        .findIndex((row) => row.includes('Cancel') && row.includes('Execute'))
+      if (actionRow < 0) throw Error(s.screen())
+      await s.click('Execute', 1, actionRow)
+      await s.waitFor(reply, true, 5000)
+      await s.waitFor('Waiting 0/3', true, 5000)
+      const { items: executions } = await listExecutions()
+      expect(executions).toHaveLength(1)
+      const [execution] = executions
+      if (!execution) throw Error('Missing accepted execution')
+      const state = await client.execution.getState(execution.id)
+      expect(state.execution).toMatchObject({
+        flow,
+        scope,
+        mode: plan.mode,
+        status: 'waiting',
+        progress: { total: 3, waiting: 1, pending: 2 },
+      })
+      const gates = (steps: typeof state.delegation) =>
+        steps.map(({ stepId, gate, approval, questions }) => ({
+          stepId,
+          gate,
+          approval,
+          questions,
+        }))
+      expect(gates(state.delegation)).toEqual(gates(plan.steps))
+      expect(Object.keys(state.steps).sort()).toEqual(
+        plan.steps.map(({ stepId }) => stepId).sort(),
+      )
+      expect(state.steps).toMatchObject({
+        'rtl.spec': { status: 'waiting', reused: false },
+        'rtl.generate': { status: 'pending', currentRunId: null },
+        'dv.lint': { status: 'pending', currentRunId: null },
+      })
+      const { items: runs } = await client.execution.listStepRuns({
+        executionId: execution.id,
+      })
+      expect(runs.map(({ stepId, status }) => ({ stepId, status }))).toEqual([
+        { stepId: 'rtl.spec', status: 'waiting' },
+      ])
+      expect(dispatches).toBe(2)
+    } finally {
+      observed.mockRestore()
+      await s.close()
+    }
+  },
+  45000,
+)
