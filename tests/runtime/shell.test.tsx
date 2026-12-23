@@ -1564,7 +1564,13 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
       )
       reply.finish()
     })
-    await s.waitFor('uart_clk')
+    await s.waitFor(
+      (frame) =>
+        frame.includes('Host') &&
+        frame.includes('uart_clk') &&
+        !frame.includes('flowchart LR') &&
+        !frame.includes('{signal:'),
+    )
     expect(s.screen()).toContain('Host')
     expect(s.screen()).not.toContain('flowchart LR')
     expect(s.screen()).toContain('uart_clk')
@@ -3596,6 +3602,214 @@ test('Settings edits one layer at a time and limits connections to User', async 
     await s.close()
   }
 })
+
+test('Settings refreshes all layers after removing an override without resaving or losing drafts', async () => {
+  await using project = await openSettingsProject()
+  const client = project.client
+  const path = ['execution', 'max_parallel_worktrees'] as const
+  for (const [layer, value] of [
+    ['user', 2],
+    ['project', 1],
+    ['session', 4],
+  ] as const) {
+    await client.settings.apply({
+      layer,
+      revision: (await client.settings.get(layer)).revision,
+      edits: [{ op: 'set', path: [...path], value }],
+    })
+  }
+  const oldProject = await client.settings.get('project')
+  const get = client.settings.get
+  const apply = client.settings.apply
+  const hold = Promise.withResolvers<typeof oldProject>()
+  const requests: Parameters<typeof apply>[0][] = []
+  let refreshes = 0
+  const uiClient: ProjectClient = {
+    ...client,
+    settings: {
+      ...client.settings,
+      async apply(request) {
+        requests.push(request)
+        return apply(request)
+      },
+      async get(layer, options) {
+        if (requests.length && layer === 'project') {
+          refreshes++
+          if (refreshes === 1) return hold.promise
+          if (refreshes === 2) return oldProject
+        }
+        return get(layer, options)
+      },
+    },
+  }
+  const s = await renderShell(projectManifest(uiClient), 135, 42)
+  async function chooseLayer(name: string, expanded = false) {
+    const root = `${expanded ? cod.chevron_down : cod.chevron_right} ${name}${expanded ? ' *' : ''}`
+    await s.waitFor(root)
+    if (!expanded) await s.click(root)
+    const row = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => line.includes(`${cod.chevron_down} ${name}`))
+    expect(row, s.screen()).toBeGreaterThanOrEqual(0)
+    await s.click(`${cod.play} Execution`, 1, row + 1)
+    await s.waitFor(`${name} / Execution`)
+  }
+  async function replace(value: string, next: string) {
+    await s.click(`  ${value}  `, 2)
+    await s.key('HOME')
+    await s.key('DELETE')
+    await s.key(next)
+  }
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.waitFor('Overridden by This session · 4')
+    await replace('2', '7')
+    await s.waitFor('User *')
+    await chooseLayer('Project')
+    await replace('1', '3')
+    await s.waitFor('Project *')
+    await chooseLayer('This session')
+    await s.click('Use inherited value')
+    await s.click('Apply')
+    await s.waitFor(() => refreshes === 1)
+    await s.waitFor('Loading settings...')
+    expect(s.screen()).not.toContain('Overridden by This session')
+    expect(requests).toEqual([
+      {
+        layer: 'session',
+        revision: oldProject.revision,
+        edits: [{ op: 'remove', path: [...path] }],
+      },
+    ])
+
+    // The operation committed; failed or mixed reads must not resubmit it.
+    await act(async () => hold.reject(Error('Failed to read the saved views')))
+    await s.waitFor('Unable to load settings. Retry.')
+    await s.click('Retry ')
+    await s.waitFor(() => refreshes === 2)
+    await s.waitFor('Unable to load settings. Retry.')
+    expect(s.screen()).not.toContain('Overridden by This session')
+    await s.click('Retry ')
+    await s.waitFor('Inherited from Project')
+    expect(requests).toHaveLength(1)
+
+    await chooseLayer('User', true)
+    await s.waitFor('Overridden by Project · 1')
+    expect(s.screen()).toContain('  7  ')
+    await s.click('Discard')
+    expect(s.screen()).toContain('  2  ')
+    await chooseLayer('Project', true)
+    expect(s.screen()).toContain('  3  ')
+    expect(s.screen()).not.toContain('Overridden by This session')
+    await s.click('Discard')
+    expect(s.screen()).toContain('  1  ')
+    const views = await Promise.all([
+      get('user'),
+      get('project'),
+      get('session'),
+    ])
+    expect(new Set(views.map(({ revision }) => revision)).size).toBe(1)
+    expect(
+      views.map(
+        (view) => view.fields.find((field) => field.path[1] === path[1])?.value,
+      ),
+    ).toEqual([2, 1, undefined])
+    expect(requests).toHaveLength(1)
+  } finally {
+    await s.close()
+  }
+})
+
+for (const siblingDraft of [false, true]) {
+  test(`Settings recovers after external file restoration ${siblingDraft ? 'with' : 'without'} another layer draft`, async () => {
+    await using project = await openSettingsProject()
+    const client = project.client
+    const path = ['execution', 'max_parallel_worktrees'] as const
+    for (const [layer, value] of [
+      ['user', 2],
+      ['project', 1],
+    ] as const) {
+      await client.settings.apply({
+        layer,
+        revision: (await client.settings.get(layer)).revision,
+        edits: [{ op: 'set', path: [...path], value }],
+      })
+    }
+    const configPath = join(project.root, '.q3studio', 'config.yaml')
+    const originalBytes = await Bun.file(configPath).bytes()
+    const original = await client.settings.get('project')
+    const get = client.settings.get
+    const apply = client.settings.apply
+    const writes: Parameters<typeof apply>[0][] = []
+    let failReads = false
+    const uiClient: ProjectClient = {
+      ...client,
+      settings: {
+        ...client.settings,
+        async apply(request) {
+          writes.push(request)
+          const saved = await apply(request)
+          failReads = true
+          return saved
+        },
+        async get(layer, options) {
+          if (failReads && layer === 'project')
+            throw Error('Unable to refresh after Apply')
+          return get(layer, options)
+        },
+      },
+    }
+    const s = await renderShell(projectManifest(uiClient), 135, 42)
+    async function replace(value: string, next: string) {
+      await s.click(`  ${value}  `, 2)
+      await s.key('HOME')
+      await s.key('DELETE')
+      await s.key(next)
+    }
+    try {
+      await s.click('Edit')
+      await s.click('Settings')
+      await s.waitFor('Overridden by Project · 1')
+      if (siblingDraft) {
+        await replace('2', '7')
+        await s.waitFor('User *')
+      }
+      await s.click(`${cod.chevron_right} Project`)
+      await s.key('ARROW_RIGHT')
+      await s.waitFor('Project / Execution')
+      await replace('1', '3')
+      await s.click('Apply')
+      await s.waitFor('Unable to load settings. Retry.')
+      expect((await get('project')).revision).not.toBe(original.revision)
+      await Bun.write(configPath, originalBytes)
+      expect((await get('project')).revision).toBe(original.revision)
+      failReads = false
+      await s.click('Retry ')
+      if (siblingDraft) {
+        await s.waitFor('Settings changed. Reload discards all drafts.')
+        expect(s.screen()).toContain('User *')
+        await s.click('Reload all')
+      }
+      await s.waitFor('Loading settings...', false)
+      await s.waitFor('  1  ')
+      expect(s.screen()).not.toContain('Settings changed.')
+      expect(s.screen()).not.toContain('User *')
+      expect(s.screen()).not.toContain('Unable to load settings.')
+      expect(writes).toEqual([
+        {
+          layer: 'project',
+          revision: original.revision,
+          edits: [{ op: 'set', path: [...path], value: 3 }],
+        },
+      ])
+      expect((await get('project')).revision).toBe(original.revision)
+    } finally {
+      await s.close()
+    }
+  })
+}
 
 test('Settings keeps ticket descriptions and budget errors visible across focus changes', async () => {
   const s = await renderShell(routeManifest, 135, 36)

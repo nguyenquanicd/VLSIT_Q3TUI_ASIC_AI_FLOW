@@ -70,6 +70,10 @@ export function useSettings(destination?: SettingDestination) {
   })
   const [version, reload] = useState(0)
   const [conflict, setConflict] = useState(false)
+  const [refreshRequired, setRefreshRequired] = useState(false)
+  const [refreshFailed, setRefreshFailed] = useState(false)
+  const savedRevision = useRef<string>(undefined)
+  const readGeneration = useRef(0)
   const user = views.find((v) => v.layer === 'user')
   const connectionIds = Object.keys(user?.connections ?? {})
   const [login, setLogin] = useState<AuthenticationResult>()
@@ -120,7 +124,9 @@ export function useSettings(destination?: SettingDestination) {
     ]
   }
   const drafts = pending[layer]
-  const view = views.find((v) => v.layer === layer)
+  const view = refreshRequired
+    ? undefined
+    : views.find((v) => v.layer === layer)
   const browseModels = group === 'Models'
   const inspectConnection = group === 'Connections' ? connection : ''
   const currentDrafts = useRef(pending)
@@ -129,32 +135,48 @@ export function useSettings(destination?: SettingDestination) {
   useEffect(() => {
     const controller = new AbortController()
     const options = { signal: controller.signal }
-    let live = true
+    const generation = ++readGeneration.current
+    const live = () =>
+      !controller.signal.aborted && readGeneration.current === generation
+    let settingsLoaded = false
     async function load() {
       try {
-        const [user, project, session, list] = await Promise.all([
+        const [user, project, session] = await Promise.all([
           client.settings.get('user', options),
           client.settings.get('project', options),
           client.settings.get('session', options),
-          client.connections.list(options),
         ])
-        if (!live) return
+        if (!live()) return
         const loaded = [user, project, session]
+        const committed = savedRevision.current
+        if (loaded.some((next) => next.revision !== user.revision)) {
+          setRefreshRequired(true)
+          setRefreshFailed(true)
+          return
+        }
         if (
           loaded.some(
             (next) =>
               currentDrafts.current[next.layer].length &&
-              views.some(
-                (previous) =>
-                  previous.layer === next.layer &&
-                  previous.revision !== next.revision,
-              ),
+              (committed !== undefined
+                ? next.revision !== committed
+                : views.some(
+                    (previous) =>
+                      previous.layer === next.layer &&
+                      previous.revision !== next.revision,
+                  )),
           )
         ) {
           setConflict(true)
           return
         }
         setViews(loaded)
+        savedRevision.current = undefined
+        setRefreshRequired(false)
+        setRefreshFailed(false)
+        settingsLoaded = true
+        const list = await client.connections.list(options)
+        if (!live()) return
         setConnections(list)
         setLogin((prev) =>
           list.some((c) => c.id === prev?.id && c.status === 'connecting')
@@ -172,31 +194,34 @@ export function useSettings(destination?: SettingDestination) {
           targets.map(async (c) => {
             try {
               const refs = await client.connections.listModels(c.id, options)
-              if (live) setModels((old) => [...old, ...refs])
+              if (live()) setModels((old) => [...old, ...refs])
             } catch {
-              if (live) setFailedModels((old) => [...old, c.id])
+              if (live()) setFailedModels((old) => [...old, c.id])
             }
           }),
         )
         // SDK discovery can restore stored API keys after a server restart.
         if (
-          live &&
+          live() &&
           targets.some(
             (c) => c.method === 'api_key' && c.status === 'unauthenticated',
           )
         ) {
           const refreshed = await client.connections.list(options)
-          if (live) setConnections(refreshed)
+          if (live()) setConnections(refreshed)
         }
       } catch {
-        if (live) setNotice('Unable to load settings.')
+        if (!live()) return
+        if (!settingsLoaded) {
+          setRefreshRequired(true)
+          setRefreshFailed(true)
+        } else setNotice('Unable to load connections.')
       } finally {
-        if (live) setLoadingModels(false)
+        if (live()) setLoadingModels(false)
       }
     }
     void load()
     return () => {
-      live = false
       controller.abort()
     }
   }, [client, version, browseModels, inspectConnection])
@@ -205,12 +230,15 @@ export function useSettings(destination?: SettingDestination) {
       client.subscribe((e) => {
         if (saving.current) return
         if (e.type === 'connection.changed' && e.state === 'connected') {
+          readGeneration.current++
           reload((v) => v + 1)
           return
         }
         if (e.type !== 'project.changed') return
-        if (e.areas.includes('settings') || e.areas.includes('connections'))
+        if (e.areas.includes('settings') || e.areas.includes('connections')) {
+          readGeneration.current++
           reload((v) => v + 1)
+        }
       }),
     [client],
   )
@@ -218,7 +246,7 @@ export function useSettings(destination?: SettingDestination) {
     return drafts.find((d) => key(d.path) === key(path))
   }
   function edit(path: FieldPath, value: Draft['value']) {
-    if (observer || busy) return
+    if (observer || busy || refreshRequired || savedRevision.current) return
     const fieldKey = key(path)
     const resetDraft =
       (path[0] === 'tools' || (path[0] === 'llm' && path[1] === 'model')) &&
@@ -253,12 +281,16 @@ export function useSettings(destination?: SettingDestination) {
       .join(' ')
   }
   function discard() {
-    if (!view && !conflict) reload((v) => v + 1)
     if (conflict) {
+      savedRevision.current = undefined
+      setRefreshFailed(false)
       setViews([])
       reload((v) => v + 1)
       setPending({ user: [], project: [], session: [] })
       setConflict(false)
+    } else if (!view) {
+      setRefreshFailed(false)
+      reload((v) => v + 1)
     } else setPending((old) => ({ ...old, [layer]: [] }))
     setIssues([])
     setNotice('')
@@ -273,6 +305,8 @@ export function useSettings(destination?: SettingDestination) {
       !id ||
       !user ||
       observer ||
+      refreshRequired ||
+      savedRevision.current ||
       conflict ||
       saving.current ||
       layer !== 'user'
@@ -375,7 +409,16 @@ export function useSettings(destination?: SettingDestination) {
     }
   }
   async function apply() {
-    if (!view || busy || observer || conflict || !drafts.length) return
+    if (
+      !view ||
+      busy ||
+      observer ||
+      conflict ||
+      saving.current ||
+      savedRevision.current ||
+      !drafts.length
+    )
+      return
     saving.current = true
     setBusy(true)
     function report(items: SettingDiagnostic[]) {
@@ -396,14 +439,11 @@ export function useSettings(destination?: SettingDestination) {
       const check = await client.settings.validate(r)
       if (report(check.diagnostics)) return
       const saved = await client.settings.apply(r)
+      readGeneration.current++
+      savedRevision.current = saved.settings.revision
+      setRefreshRequired(true)
+      setRefreshFailed(false)
       setPending((old) => ({ ...old, [layer]: [] }))
-      setViews((old) =>
-        old.map((v) =>
-          v.layer === layer
-            ? saved.settings
-            : { ...v, revision: saved.settings.revision },
-        ),
-      )
       reload((v) => v + 1)
       const changed = saved.staleExecutions.flatMap((s) =>
         s.changed.map((p) => p.join('.')),
@@ -454,11 +494,11 @@ export function useSettings(destination?: SettingDestination) {
     errors,
     apply,
     discard,
-    notice,
+    notice: refreshFailed ? 'Unable to load settings. Retry.' : notice,
     setNotice,
     busy,
     conflict,
-    disabled: observer || busy || conflict,
+    disabled: observer || busy || conflict || refreshRequired,
     select(scope: SettingsLayer, next: Group, id = '') {
       if (busy) return
       setFocusPath(undefined)
