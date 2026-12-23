@@ -548,6 +548,14 @@ def excluded(project) -> set[str]:
     return {b for e in (artifacts.read(project, EXCLUDED) or {}).get("excluded") or [] for b in qualify(e.get("bins") or [], groups)}
 
 
+def hit_bins(project) -> set[str]:
+    """The bins some passing test hit (`<group>.<item> <bin>`): whatever anybody said, a test can reach them."""
+    from q3tui.flows.spec.lib import artifacts
+
+    return {f"{where} {b}" for t in ((artifacts.read(project, RESULTS) or {}).get("tests") or {}).values()
+            for where, d in (t.get("bins") or {}).items() for b, n in d.items() if n}
+
+
 def store(project, cases: list[dict], runs: dict[str, dict]) -> None:
     """Keep each test's coverage of this run (`runs`: tc → `parse`), and of the earlier runs for the tests still selected that did not run now: the
     merge is over the whole regression, not only the tests a round re-ran."""
@@ -568,9 +576,10 @@ def current(project) -> dict | None:
     if not groups:
         return None
     data = artifacts.read(project, RESULTS) or {}
-    out = merge(groups, data.get("tests") or {}, float(getattr(project.cfg.tb, "coverage_goal", 100.0)), excluded(project))
+    left_out = excluded(project) - hit_bins(project)  # (a bin left out as unreachable that a test hit since counts again)
+    out = merge(groups, data.get("tests") or {}, float(getattr(project.cfg.tb, "coverage_goal", 100.0)), left_out)
     out["at"] = data.get("at")
-    out["excluded"] = sorted(excluded(project))
+    out["excluded"] = sorted(left_out)
     return out
 
 

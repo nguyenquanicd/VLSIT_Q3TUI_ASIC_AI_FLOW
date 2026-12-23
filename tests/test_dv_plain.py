@@ -3150,6 +3150,42 @@ def test_functional_coverage_from_the_dv_spec_model_to_the_holes_handed_to_the_t
     assert artifacts.read(eng.project, coverage.EXCLUDED)["excluded"][0]["bins"] == ["main.cp_len mid"]
     cur = coverage.current(eng.project)
     assert cur["score"] == 100.0 and cur["excluded"] == ["main.cp_len mid"]
+    ids = [q["id"] for q in json.loads((tmp_path / "schemas/questions/testplan.json").read_text())]
+    for _ in range(2):  # (rv32iv: an answered question was written twice as often by every run — 32 times after five)
+        eng.regenerate = False
+        eng.state.steps["testplan"].inputs_hash = ""
+        run_step(eng, "testplan")
+    assert [q["id"] for q in json.loads((tmp_path / "schemas/questions/testplan.json").read_text())] == ids and len(set(ids)) == len(ids)
+    # a test hits it after all: it is not unreachable, and counts again
+    data = artifacts.read(eng.project, coverage.RESULTS)
+    data["tests"]["TC-001"]["bins"]["main.cp_len"]["mid"] = 1
+    artifacts.write(eng.project, coverage.RESULTS, data, check=False)
+    cur = coverage.current(eng.project)
+    assert cur["excluded"] == [] and cur["groups"][0]["items"][0]["hit"] == 3
+
+
+def test_an_unreachable_claim_is_dropped_when_a_test_hit_the_bin_and_each_bin_is_asked_once():
+    from q3tui.flows.dv.plain.planning import tidy_cov_questions
+
+    def q(i, bins, code="cov_unreachable"):
+        return {"id": i, "code": code, "bins": bins, "reason": "why.", "question": f"old text {i}"}
+
+    entries = [q("Q-TP1", ["g.a x"]), q("Q-TP2", ["g.a x", "g.a y", "g.a z"]), q("Q-TP3", ["g.a z", "g.a y"]), {"id": "Q-TP4", "question": "other"},
+               q("Q-TP1", ["g.a x"]), q("Q-TP5", ["g.a hit"])]
+    out = tidy_cov_questions(entries, {"Q-TP1": "Leave them out of the coverage"}, {"g.a hit"})
+    assert {e["id"]: e.get("bins") for e in out} == {"Q-TP1": ["g.a x"], "Q-TP2": ["g.a y", "g.a z"], "Q-TP4": None} and len(out) == 3
+    two = next(e for e in out if e["id"] == "Q-TP2")
+    assert "group g" in two["question"] and "g.a y, g.a z" in two["question"] and "g.a x" not in two["question"] and "why." in two["question"]
+
+
+def test_an_answer_can_leave_out_some_of_a_questions_bins():
+    from q3tui.flows.dv.plain.planning import COV_EXCLUDE, left_out
+
+    q = {"bins": ["g.cp_lat over", "g.x_lat add,five", "g.x_lat add,over", "g.x_lat sub,five"]}
+    assert left_out(q, COV_EXCLUDE) == q["bins"] and left_out(q, "Keep them: a test must reach them") == [] and left_out(q, "") == []
+    assert left_out(q, COV_EXCLUDE + " except *,five") == ["g.cp_lat over", "g.x_lat add,over"]
+    assert left_out(q, COV_EXCLUDE + ", except: x_lat add,five; g.cp_lat over.") == ["g.x_lat add,over", "g.x_lat sub,five"]
+    assert left_out(q, COV_EXCLUDE + " — the spec rules them out") == q["bins"]                                             # (a reason is no exception)
 
 
 def test_the_coverage_rounds_go_on_until_the_goal_or_the_last_round_even_when_a_round_raises_nothing(tmp_path, tools_dir, llm):

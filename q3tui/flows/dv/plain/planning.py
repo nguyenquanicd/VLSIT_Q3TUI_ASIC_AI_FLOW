@@ -17,19 +17,59 @@ from q3tui.core.project import read_json, sha256_json, write_json
 from q3tui.flows.dv.plain import plan as tb_plan
 from q3tui.flows.dv.plain import task as tb_prompts
 from q3tui.flows.dv.plain.plan import QuestionSweep, TbGroupPlan, TbMatrix, TbPlan, TbPlanPatch
-from q3tui.steps.common import QuestionOption
-
-COV_EXCLUDE = "Leave them out of the coverage"
 from q3tui.flows.dv.plain.specqa import QA_ROUNDS, SpecReview  # noqa: F401 - QA_ROUNDS: re-exported
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import (Question, assign_question_ids, drop_settled, keep_testbench_choices, load_answers, render_questions, settled_block,
+from q3tui.steps.common import (Question, QuestionOption, assign_question_ids, drop_settled, keep_testbench_choices, load_answers, render_questions, settled_block,
                                 split_feedback, testbench_kind_for)
 
 PLAN = "test_plan.json"
 GAP_CELLS = 60  # the most missing matrix cells one group call is asked for (more: several calls in parallel)
+COV_EXCLUDE = "Leave them out of the coverage"
+
+
+def cov_question(bins: list[str], reason: str) -> str:
+    """The text of a `cov_unreachable` question (bins as `<group>.<item> <bin>`)."""
+    return (f"Functional coverage of group {bins[0].split('.', 1)[0]}: the planner says no test can reach {', '.join(bins[:12])}"
+            f"{' …' if len(bins) > 12 else ''} through the DUT's ports — {reason} Leave them out of the coverage?")
+
+
+def left_out(q: dict, answer: str) -> list[str]:
+    """The bins of a `cov_unreachable` question its answer leaves out of the coverage: all of them, or — "Leave them out of the coverage except
+    *,five; x_len_kind max,*" — all but those a pattern names (`<item> <bin>` or the bin alone, `;` between patterns)."""
+    from fnmatch import fnmatchcase
+
+    answer = " ".join((answer or "").split())
+    if not answer.startswith(COV_EXCLUDE):
+        return []
+    rest = answer[len(COV_EXCLUDE):].lstrip(" ,:.")
+    pats = [p.strip(" .") for p in rest[len("except"):].lstrip(" :").split(";") if p.strip(" .")] if rest.lower().startswith("except") else []
+
+    def named(b: str) -> bool:
+        item = b.split(".", 1)[-1]
+        return any(fnmatchcase(x, p) for p in pats for x in (b, item, item.rsplit(" ", 1)[-1]))
+    return [b for b in q.get("bins") or [] if not named(b)]
+
+
+def tidy_cov_questions(entries: list[dict], answers: dict, hit: set[str]) -> list[dict]:
+    """Each question once, and each coverage bin in one `cov_unreachable` question: an open one loses the bins a test hit (they can be reached) and
+    the ones another question has (answered ones first); one with no bin left goes. (rv32iv: 65 bins asked two or three times, four answered questions
+    32 times each in the file.)"""
+    entries = list({q["id"]: q for q in reversed(entries)}.values())[::-1]
+    seen = {b for q in entries if q.get("code") == "cov_unreachable" and q["id"] in answers for b in q.get("bins") or []}
+    out = []
+    for q in entries:
+        if q.get("code") == "cov_unreachable" and q["id"] not in answers:
+            bins = [b for b in q.get("bins") or [] if b not in hit and b not in seen]
+            seen |= set(bins)
+            if not bins:
+                continue
+            if bins != q["bins"]:
+                q = {**q, "bins": bins, "question": cov_question(bins, q.get("reason", ""))}
+        out.append(q)
+    return out
 
 
 DV_SPEC = "dv_spec.json"  # the DV spec's data (step kind `dv_spec`): the review of the spec and the test plan groups are its own
@@ -468,14 +508,20 @@ class PlainPlan(SpecReview, VlsitStep):
                     from q3tui.flows.dv.plain import coverage as fcov
 
                     cov_model = fcov.model(engine.project)
+                    hit = fcov.hit_bins(engine.project)
+                    asked_bins = {b for q in [*(read_json(q_json, default=[]) or []), *(x for _, x in cov_asks)] if q.get("code") == "cov_unreachable"
+                                  for b in q.get("bins") or []}
                     for u in plan.coverage_unreachable:
-                        u.bins = fcov.qualify(list(u.bins), cov_model, group)  # (`<group>.<item> <bin>`: what the merge matches)
-                        if u.bins and not any(set(u.bins) == set(x.get("bins") or []) for _, x in cov_asks):
-                            text = (f"Functional coverage of group {group}: the planner says no test can reach {', '.join(u.bins[:12])}"
-                                    f"{' …' if len(u.bins) > 12 else ''} through the DUT's ports — {u.reason} Leave them out of the coverage?")
-                            cov_asks.append((Question(id="", question=text, blocking=False, kind="design_choice", default_assumption=
+                        said = fcov.qualify(list(u.bins), cov_model, group)  # (`<group>.<item> <bin>`: what the merge matches)
+                        if wrong := [b for b in said if b in hit]:  # (a claim the results disprove is no question)
+                            ctx.emit("log", message=f"coverage: the planner calls {', '.join(wrong[:6])}{' …' if len(wrong) > 6 else ''} unreachable, "
+                                                    "but a test hit it: dropped")
+                        u.bins = [b for b in dict.fromkeys(said) if b not in hit and b not in asked_bins]  # (each bin is asked about once)
+                        asked_bins |= set(u.bins)
+                        if u.bins:
+                            cov_asks.append((Question(id="", question=cov_question(u.bins, u.reason), blocking=False, kind="design_choice", default_assumption=
                                                       "they stay in the coverage, as holes", options=[
-                                                          QuestionOption(label=COV_EXCLUDE, description="the coverage counts without them (the report lists them, with the reason)"),
+                                                          QuestionOption(label=COV_EXCLUDE, description="the coverage counts without them (the report lists them, with the reason); some stay: add `except <bin>; <bin>`, `*` allowed"),
                                                           QuestionOption(label="Keep them: a test must reach them", description="say how in your answer; the planner tries again")]),
                                              {"code": "cov_unreachable", "bins": list(u.bins), "reason": u.reason}))
                     return
@@ -945,8 +991,8 @@ class PlainPlan(SpecReview, VlsitStep):
         """The functional coverage bins you left out (your answer to a `cov_unreachable` question): simulate's merge does not count them."""
         q_json, answers_path, _ = self._q_paths(engine)
         answers = load_answers(answers_path)
-        return [{"bins": q.get("bins") or [], "reason": q.get("reason", ""), "question": q["id"]} for q in read_json(q_json, default=[]) or []
-                if q.get("code") == "cov_unreachable" and (answers.get(q["id"]) or "").strip().startswith(COV_EXCLUDE)]
+        return [{"bins": bins, "reason": q.get("reason", ""), "question": q["id"]} for q in read_json(q_json, default=[]) or []
+                if q.get("code") == "cov_unreachable" and (bins := left_out(q, answers.get(q["id"]) or ""))]
 
     def _write_questions(self, ctx: StepContext, q_json: Path, answers_path: Path, q_md: Path, answers: dict, asked: list[Question], cov: dict, wrote: bool,
                          cov_asks: list[tuple[Question, dict]] = ()) -> None:
@@ -964,11 +1010,17 @@ class PlainPlan(SpecReview, VlsitStep):
                 ctx.emit("log", message="dropped question(s) already settled: " + ", ".join(sid for _, sid in dropped))
         new += [(q, {"code": "uncovered", "uncovered": list(cov["uncovered_req_ids"])}) for q in self._uncovered_question(cov, answers, prev_raw)]
         new += [(q, x) for q, x in cov_asks if q.question not in {k["question"] for k in kept}]
-        old_code = [q for q in prev_raw if q.get("code") not in (None, "qa") and q["id"] in answers]
-        ided = assign_question_ids([q for q, _ in new], [Question.model_validate(q) for q in prev_raw], "Q-TP")
-        kept_ids = {q["id"] for q in kept} | {q["id"] for q in old_code}
+        kept_ids = {q["id"] for q in kept}
+        old_code = [q for q in prev_raw if q.get("code") not in (None, "qa") and q["id"] in answers and q["id"] not in kept_ids]
+        # (`taken`: an id whose question left the list keeps its answer or accepted default on file — never given to another question)
+        ided = assign_question_ids([q for q, _ in new], [Question.model_validate(q) for q in prev_raw], "Q-TP",
+                                   taken={i for i in [*answers, *engine.state.accepted_defaults.get(self.name, {})] if i.startswith("Q-TP")})
+        kept_ids |= {q["id"] for q in old_code}
         entries = kept + [q for q in old_code if q["id"] not in {n.id for n in ided}] + [
             {**q.model_dump(), **extra} for (_, extra), q in zip(new, ided) if q.id not in kept_ids]
+        from q3tui.flows.dv.plain import coverage as fcov
+
+        entries = tidy_cov_questions(entries, answers, fcov.hit_bins(engine.project))
         q_json.parent.mkdir(parents=True, exist_ok=True)
         write_json(q_json, entries)
         qs = [Question.model_validate(q) for q in entries]
