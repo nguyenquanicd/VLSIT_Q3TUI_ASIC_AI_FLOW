@@ -1129,6 +1129,217 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
   }
 })
 
+test('Reopened Home recovers its durable draft after restored connections without replacing newer edits', async () => {
+  await using project = await openTestProject()
+  const original = 'Inspect UART\nKeep exact spacing'
+  const session = await project.client.assistant.getSession()
+  await project.client.assistant.saveDraft('Inspect UART', session.id)
+  const firstSave = Promise.withResolvers<void>()
+  const saveFirst = project.client.assistant.saveDraft
+  project.client.assistant.saveDraft = async (text, id) => {
+    await saveFirst(text, id)
+    if (text === original) firstSave.resolve()
+  }
+  const first = await renderShell(projectManifest(project.client), 120, 32)
+  try {
+    await first.waitFor('Inspect UART')
+    await first.key('END')
+    await act(async () => {
+      await first.ui.mockInput.pasteBracketedText('\nKeep exact spacing')
+    })
+    await first.waitFor('Keep exact spacing')
+    await firstSave.promise
+    expect(await project.client.assistant.getDraft()).toBe(original)
+  } finally {
+    await first.close()
+    await project.client.close()
+  }
+
+  const client = await project.connect()
+  const oldSession = Promise.withResolvers<typeof session>()
+  const oldDraft = Promise.withResolvers<string>()
+  const listeners = new Set<Parameters<ProjectClient['subscribe']>[0]>()
+  let sessionReads = 0
+  let draftReads = 0
+  let staleSignal: AbortSignal | undefined
+  const send = mock(client.assistant.send)
+  const latest = `${original}x`
+  const latestSaved = Promise.withResolvers<void>()
+  const uiClient: ProjectClient = {
+    ...client,
+    subscribe(listener) {
+      listeners.add(listener)
+      const stop = client.subscribe(listener)
+      return () => {
+        listeners.delete(listener)
+        stop()
+      }
+    },
+    assistant: {
+      ...client.assistant,
+      send,
+      async saveDraft(text, id) {
+        await client.assistant.saveDraft(text, id)
+        if (text === latest) latestSaved.resolve()
+      },
+      async getSession(options) {
+        if (++sessionReads === 1) return oldSession.promise
+        return client.assistant.getSession(options)
+      },
+      async getDraft(options) {
+        if (++draftReads === 1) throw Error('Initial restore failed')
+        if (draftReads === 2) {
+          staleSignal = options?.signal
+          return oldDraft.promise
+        }
+        return client.assistant.getDraft(options)
+      },
+    },
+  }
+  const restored = () =>
+    act(async () => {
+      for (const listener of listeners)
+        listener({ type: 'connection.changed', state: 'connected' })
+    })
+  const s = await renderShell(projectManifest(uiClient), 120, 32)
+  try {
+    await s.waitFor(() => sessionReads === 1)
+    await restored()
+    await s.waitFor('Unable to restore the conversation draft.')
+    await restored()
+    await s.waitFor(() => draftReads === 2)
+    await restored()
+    await s.waitFor('Keep exact spacing')
+    await s.waitFor('Home › Assistant')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(original)
+    expect(staleSignal?.aborted).toBe(true)
+    expect(draftReads).toBe(3)
+    await s.key('END')
+    await s.key('x')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(latest)
+    await latestSaved.promise
+    await act(async () => {
+      oldSession.reject(Error('Superseded session read'))
+      oldDraft.resolve('Obsolete draft content')
+    })
+    await restored()
+    await s.frame()
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(latest)
+    expect(await client.assistant.getDraft()).toBe(latest)
+    expect(draftReads).toBe(3)
+    expect(s.screen()).not.toContain(
+      'Unable to restore the conversation draft.',
+    )
+    expect(s.screen()).not.toContain('Unable to load conversation.')
+    expect((await client.assistant.getSession()).id).toBe(session.id)
+    expect((await client.getSnapshot()).hasExecutionHistory).toBe(false)
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+    await client.close()
+  }
+})
+
+test('Home waits for the active conversation after access changes on reconnect', async () => {
+  await using project = await openTestProject()
+  const { client } = project
+  const first = await client.assistant.getSession()
+  const firstText = 'Original observer draft'
+  const secondText = 'New manager conversation'
+  const editedText = `${secondText}x`
+  await client.assistant.saveDraft(firstText, first.id)
+  const listeners = new Set<Parameters<ProjectClient['subscribe']>[0]>()
+  const historyReady = Promise.withResolvers<void>()
+  const edited = Promise.withResolvers<void>()
+  const writes = mock(async (text: string, id?: string) => {
+    await client.assistant.saveDraft(text, id)
+    if (text === editedText) edited.resolve()
+  })
+  const send = mock(client.assistant.send)
+  let access: ProjectClient['info']['access'] = 'read_only'
+  let secondId: string | undefined
+  let heldHistory = 0
+  let draftReads = 0
+  const uiClient: ProjectClient = {
+    ...client,
+    info: { ...client.info, access },
+    async getSnapshot(options) {
+      return { ...(await client.getSnapshot(options)), access }
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    assistant: {
+      ...client.assistant,
+      send,
+      saveDraft: writes,
+      async getDraft(options) {
+        draftReads++
+        return client.assistant.getDraft(options)
+      },
+      async listMessages(id, request, options) {
+        if (id === secondId) {
+          heldHistory++
+          await historyReady.promise
+        }
+        return client.assistant.listMessages(id, request, options)
+      },
+    },
+  }
+  async function connection(state: 'reconnecting' | 'connected') {
+    await act(async () => {
+      for (const listener of listeners)
+        listener({ type: 'connection.changed', state })
+    })
+  }
+  const s = await renderShell(projectManifest(uiClient), 120, 32)
+  try {
+    await s.waitFor(firstText)
+    expect(draftReads).toBe(1)
+    await connection('reconnecting')
+    const second = await client.assistant.newSession()
+    secondId = second.id
+    await client.assistant.saveDraft(secondText, second.id)
+    access = 'manager'
+    await connection('connected')
+    await s.waitFor(() => heldHistory > 0)
+    await s.waitFor(firstText, false)
+    expect(s.screen()).not.toContain(secondText)
+    expect(draftReads).toBe(1)
+    await s.key('x')
+    await s.key('RETURN')
+    expect(writes).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => historyReady.resolve())
+    await s.waitFor(secondText)
+    await s.waitFor('Home › Assistant')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(secondText)
+    await s.key('END')
+    await s.key('x')
+    await edited.promise
+    expect(writes.mock.calls).toEqual([[editedText, second.id]])
+
+    await connection('reconnecting')
+    access = 'read_only'
+    const readsBeforeDowngrade = draftReads
+    await connection('connected')
+    await s.waitFor(() => draftReads > readsBeforeDowngrade)
+    await s.waitFor(editedText)
+    await s.key('END')
+    await s.key('y')
+    await s.key('RETURN')
+    expect(writes.mock.calls).toEqual([[editedText, second.id]])
+    expect(send).not.toHaveBeenCalled()
+    expect(await client.assistant.getDraft()).toBe(editedText)
+    await client.assistant.switchSession(first.id)
+    expect(await client.assistant.getDraft()).toBe(firstText)
+  } finally {
+    historyReady.resolve()
+    await s.close()
+  }
+})
+
 test('Home restores a running turn and SidePanel steers, queues and stops it', async () => {
   const stream = modelStream()
   await using project = await openSettingsProject(false, stream.send)

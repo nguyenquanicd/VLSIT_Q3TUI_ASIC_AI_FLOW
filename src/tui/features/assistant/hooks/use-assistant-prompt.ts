@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { usePathname, useRouter } from 'tcn-router/navigation'
 import { rememberDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
@@ -98,13 +98,27 @@ export function useAssistantPrompt(
   const [value, setValue] = useState('')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
-  const [session, setSession] = useState<AssistantSession>()
-  const [draftId, setDraftId] = useState<string>()
+  type BoundSession = { client: ProjectClient; session: AssistantSession }
+  const [resolvedSession, setResolvedSession] = useState<BoundSession>()
+  const session =
+    resolvedSession?.client === client ? resolvedSession.session : undefined
+  const [restoredDraft, setRestoredDraft] = useState<{
+    client: ProjectClient
+    id: string
+  }>()
   const [modelOpen, setModelOpen] = useState(false)
-  const [selected, setSelected] = useState<AssistantSession>()
-  const restoring = !session || session.id !== draftId
+  const [selection, setSelection] = useState<BoundSession>()
+  const selected = selection?.client === client ? selection.session : undefined
+  const restoring =
+    !session ||
+    restoredDraft?.id !== session.id ||
+    restoredDraft.client !== client
   const busy = useRef(false)
-  const mounted = useRef(false)
+  const owner = useRef<ProjectClient>(null)
+  const displayed = useRef<string>(undefined)
+  const id = session?.id
+  const ownsClient = () => owner.current === client
+  const ownsSession = () => ownsClient() && displayed.current === id
   const work = draftWork(client)
   const observer = client.info.access === 'read_only'
   const [messages, setMessages] = useState<AssistantMessage[]>([])
@@ -116,6 +130,7 @@ export function useAssistantPrompt(
       { type: 'assistant.delta' | 'assistant.operation' }
     >
     let disposed = false
+    let generation = 0
     let sessionId: string | undefined
     let history: AssistantMessage[] = []
     let loading: Delta[] | undefined
@@ -159,12 +174,14 @@ export function useAssistantPrompt(
         reload = true
         return
       }
+      const request = ++generation
+      const current = () => !disposed && request === generation
       loading = []
       try {
         const session = initial ?? (await client.assistant.getSession())
-        if (disposed) return
+        if (!current()) return
         if (checkSessionOnly && sessionId === session.id && !loading.length) {
-          setSession(session)
+          setResolvedSession({ client, session })
           return
         }
         const next: AssistantMessage[] = []
@@ -173,11 +190,11 @@ export function useAssistantPrompt(
           const page = await client.assistant.listMessages(session.id, {
             cursor,
           })
-          if (disposed) return
+          if (!current()) return
           next.push(...page.items)
           cursor = page.nextCursor
         } while (cursor)
-        setSession(session)
+        setResolvedSession({ client, session })
         sessionId = session.id
         // Preserve completed message identities across turn updates and reconnects.
         history = next.map((message, index) => {
@@ -193,17 +210,24 @@ export function useAssistantPrompt(
         setMessages(history)
         setHistoryError('')
       } catch {
-        if (!disposed) setHistoryError('Unable to load conversation.')
+        if (current()) setHistoryError('Unable to load conversation.')
       } finally {
-        loading = undefined
-        if (!disposed && reload) {
-          reload = false
-          void refresh()
+        if (current()) {
+          loading = undefined
+          if (reload) {
+            reload = false
+            void refresh()
+          }
         }
       }
     }
     const unsubscribe = client.subscribe((event) => {
-      if (event.type === 'assistant.updated') {
+      if (event.type === 'connection.changed' && event.state === 'connected') {
+        // A read from the previous connection can still be pending.
+        loading = undefined
+        reload = false
+        void refresh()
+      } else if (event.type === 'assistant.updated') {
         if (!sessionId || sessionId === event.turn.sessionId) void refresh()
       } else if (
         event.type === 'project.changed' &&
@@ -228,40 +252,85 @@ export function useAssistantPrompt(
       unsubscribe()
     }
   }, [client, home, selected, work])
-  useEffect(() => {
-    mounted.current = true
+  useLayoutEffect(() => {
+    owner.current = client
+    busy.current = false
+    setPending(false)
+    setError('')
+    setHistoryError('')
     return () => {
-      mounted.current = false
+      owner.current = null
     }
-  }, [])
-  const id = session?.id
-  useEffect(() => {
+  }, [client])
+  useLayoutEffect(() => {
+    displayed.current = id
+    return () => {
+      displayed.current = undefined
+    }
+  }, [id])
+  useLayoutEffect(() => {
     if (!id) return
-    let live = true
+    let generation = 0
+    let restored = false
+    let pending: AbortController | undefined
+    setRestoredDraft(undefined)
     setError('')
     setValue('')
     setModelOpen(false)
-    Promise.all(work.submitting)
-      .then(() => work.saves)
-      .then(() => work.failed.get(id)?.text ?? client.assistant.getDraft())
-      .then(
-        (text) => {
-          if (live) {
-            setValue(text)
-            setDraftId(id)
-            if (work.failed.has(id)) setError(draftSaveError)
-          }
-        },
-        () => {
-          if (live) setError('Unable to restore the conversation draft.')
-        },
+    async function restore(sessionId: string, reconnect = false) {
+      const request = ++generation
+      pending?.abort()
+      const controller = new AbortController()
+      pending = controller
+      const { signal } = controller
+      const current = () => request === generation && !signal.aborted
+      try {
+        await Promise.all(work.submitting)
+        await work.saves
+        if (!current()) return
+        const failed = work.failed.get(sessionId)
+        const text =
+          failed?.text ?? (await client.assistant.getDraft({ signal }))
+        if (!current()) return
+        // A reconnect can restore a different active session while this
+        // prompt still displays the prior session. getDraft is active-only.
+        if (reconnect && !failed) {
+          const active = await client.assistant.getSession({ signal })
+          if (!current() || active.id !== sessionId) return
+        }
+        restored = true
+        setValue(text)
+        setRestoredDraft({ client, id: sessionId })
+        setError(failed ? draftSaveError : '')
+      } catch {
+        if (current()) setError('Unable to restore the conversation draft.')
+      }
+    }
+    const stop = client.subscribe((event) => {
+      if (
+        !restored &&
+        event.type === 'connection.changed' &&
+        event.state === 'connected'
       )
+        void restore(id, true)
+    })
+    void restore(id)
     return () => {
-      live = false
+      generation++
+      pending?.abort()
+      stop()
     }
   }, [client, id, work])
   function onChange(text: string) {
-    if (observer || busy.current || pending || !id || restoring) return
+    if (
+      observer ||
+      busy.current ||
+      pending ||
+      !id ||
+      restoring ||
+      !ownsSession()
+    )
+      return
     const edit = { text }
     work.latest.set(id, edit)
     setValue(text)
@@ -271,24 +340,34 @@ export function useAssistantPrompt(
       .then(async () => {
         await client.assistant.saveDraft(text, id)
         work.failed.delete(id)
-        setError((error) => (error === draftSaveError ? '' : error))
+        if (ownsSession())
+          setError((error) => (error === draftSaveError ? '' : error))
       })
       .catch(() => {
         work.failed.set(id, edit)
-        setError(draftSaveError)
+        if (ownsSession()) setError(draftSaveError)
       })
       .finally(() => {
         work.saving--
       })
   }
   async function changeSession(next?: string, command = false) {
-    if (observer || busy.current || !id || restoring || next === id) return
+    if (
+      observer ||
+      busy.current ||
+      !id ||
+      restoring ||
+      next === id ||
+      !ownsSession()
+    )
+      return
     const finish = submitting(work)
     busy.current = true
     setPending(true)
     setError('')
     try {
       await work.saves
+      if (!ownsSession()) return
       // A failed autosave must not discard the editor when switching.
       if (command || work.failed.has(id)) {
         const text = command ? '' : value
@@ -300,43 +379,60 @@ export function useAssistantPrompt(
           throw cause
         }
       }
+      if (!ownsSession()) return
       const selected = next
         ? await client.assistant.switchSession(next)
         : await client.assistant.newSession()
+      if (!ownsSession()) return
       setMessages([])
-      setSession(selected)
-      setSelected(selected)
+      const bound = { client, session: selected }
+      setResolvedSession(bound)
+      setSelection(bound)
     } catch (cause) {
+      if (!ownsSession()) return
       setError(
         cause instanceof Error
           ? cause.message
           : 'Could not switch conversation.',
       )
     } finally {
-      busy.current = false
-      setPending(false)
+      if (ownsClient()) {
+        busy.current = false
+        setPending(false)
+      }
       finish()
     }
   }
   async function selectModel(model: string | null) {
-    if (observer || busy.current || !session) return
+    if (observer || busy.current || !session || restoring || !ownsSession())
+      return
     busy.current = true
     setPending(true)
     setError('')
     try {
       setModelOpen(false)
-      setSession(await client.assistant.setModel(model))
+      const selected = await client.assistant.setModel(model)
+      if (ownsSession()) setResolvedSession({ client, session: selected })
     } catch (cause) {
+      if (!ownsSession()) return
       setError(
         cause instanceof Error ? cause.message : 'Could not change model.',
       )
     } finally {
-      busy.current = false
-      setPending(false)
+      if (ownsClient()) {
+        busy.current = false
+        setPending(false)
+      }
     }
   }
   async function recover(request: HeldModelRequest) {
-    if (observer || busy.current || restoring || request.action === 'wait')
+    if (
+      observer ||
+      busy.current ||
+      restoring ||
+      !ownsSession() ||
+      request.action === 'wait'
+    )
       return
     if (request.action === 'select_model') {
       setModelOpen(true)
@@ -357,28 +453,42 @@ export function useAssistantPrompt(
     try {
       await client.connections.retryRequest(request.requestId)
     } catch (cause) {
+      if (!ownsSession()) return
       setError(
         cause instanceof Error ? cause.message : 'Could not retry request.',
       )
     } finally {
-      busy.current = false
-      setPending(false)
+      if (ownsClient()) {
+        busy.current = false
+        setPending(false)
+      }
     }
   }
   async function onStop() {
-    if (!active || observer || busy.current || pending) return
+    if (
+      !active ||
+      observer ||
+      busy.current ||
+      pending ||
+      restoring ||
+      !ownsSession()
+    )
+      return
     busy.current = true
     setPending(true)
     setError('')
     try {
       await client.assistant.stop(active.turnId)
     } catch (cause) {
+      if (!ownsSession()) return
       setError(
         cause instanceof Error ? cause.message : 'Unable to stop Assistant.',
       )
     } finally {
-      busy.current = false
-      setPending(false)
+      if (ownsClient()) {
+        busy.current = false
+        setPending(false)
+      }
     }
   }
   async function onSend(delivery: 'steer' | 'queue' = 'steer') {
@@ -388,7 +498,8 @@ export function useAssistantPrompt(
       busy.current ||
       !value.trim() ||
       !id ||
-      restoring
+      restoring ||
+      !ownsSession()
     )
       return
     if (value.trim() === '/new') return changeSession(undefined, true)
@@ -404,6 +515,7 @@ export function useAssistantPrompt(
     setError('')
     try {
       await work.saves
+      if (!ownsSession()) return
       const failed = work.failed.get(id)
       if (failed && failed.text === value && work.latest.get(id) === edit) {
         try {
@@ -415,6 +527,7 @@ export function useAssistantPrompt(
         }
       }
       const snapshot = await client.getSnapshot()
+      if (!ownsSession()) return
       const turn = await client.assistant.send({
         sessionId: id,
         message: value,
@@ -422,23 +535,26 @@ export function useAssistantPrompt(
         context: context ?? assistantContext(pathname, snapshot, run),
       })
       if (turn.state.status === 'failed' || turn.state.status === 'rejected') {
-        setError(turn.state.reason)
+        if (ownsSession()) setError(turn.state.reason)
         return
       }
       if (failed?.text === value && work.failed.get(id) === failed)
         work.failed.delete(id)
       if (work.latest.get(id) === edit) {
         work.latest.delete(id)
-        setValue('')
+        if (ownsSession()) setValue('')
       }
-      if (mounted.current) onAccepted?.()
+      if (ownsSession()) onAccepted?.()
     } catch (cause) {
+      if (!ownsSession()) return
       setError(
         cause instanceof Error ? cause.message : 'Unable to send message.',
       )
     } finally {
-      busy.current = false
-      setPending(false)
+      if (ownsClient()) {
+        busy.current = false
+        setPending(false)
+      }
       finish()
     }
   }
@@ -446,15 +562,15 @@ export function useAssistantPrompt(
     home,
     session,
     changeSession,
-    modelOpen,
+    modelOpen: !!session && modelOpen,
     setModelOpen,
     selectModel,
     recover,
-    messages,
+    messages: session ? messages : [],
     historyError,
-    running: Boolean(active),
+    running: !!session && Boolean(active),
     onStop,
-    value,
+    value: restoring ? '' : value,
     onChange,
     onSend,
     error:
