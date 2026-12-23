@@ -880,11 +880,8 @@ export function previewFlow(
     const validators = new Map<string, StepInstanceId>()
     for (const step of steps) {
       checkPartialSubstitution(step, artifacts, stepFiles.get(step.id))
-      // A partial run validates these supplied bytes without owning their writes.
-      if (
-        step.taskFlow.runner === 'builtin' &&
-        step.outputs.some((id) => artifacts.get(id)?.source.kind === 'output')
-      )
+      // The builtin validates these supplied bytes without owning their writes.
+      if (step.taskFlow.runner === 'builtin')
         for (const id of step.outputs)
           if (
             artifacts.get(id)?.source.kind === 'supplied' &&
@@ -988,7 +985,7 @@ function orderModifiers(
     const last = modifiers.at(-1)
     if (!last) continue
     for (const to of consumers) {
-      // A partial output's validator reads the selection before modification.
+      // A supplied output's validator reads the selection before modification.
       if (to !== validators.get(id) && !modifiers.includes(to))
         edges.push({ from: last, to, reason: 'artifact', artifactId: id })
     }

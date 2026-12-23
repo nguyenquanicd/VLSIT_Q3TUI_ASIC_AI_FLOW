@@ -621,6 +621,326 @@ tasks:
 )
 
 linux(
+  'Fully supplied builtin results use real checks and an exact no-write approval',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const owner = 'chip.chip'
+    const reader = 'verify.verify'
+    const modifier = 'patch.patch'
+    const rtl = 'module supplied;\nendmodule\n'
+    const report = 'Supplied report\n'
+    const updated = `${rtl}// approved update\n`
+    const missingCheck =
+      '  - {kind: tool, call: generate_outputs, select: $.exit_code, operator: eq, value: 0}\n'
+    for (const mode of [
+      'declarative',
+      'tool',
+      'missing',
+      'drift',
+      'mixed',
+    ] as const) {
+      const ownerDefinition = `${header}gate: manual
+outputs:
+  rtl: {paths: [generated.sv]}
+  report: {paths: [report.md]}
+${mode === 'mixed' ? 'modifies: [external]\n' : ''}tasks:
+  - generate: {type: tool, tool: lint, write: [rtl, report${mode === 'mixed' ? ', external' : ''}]}
+${mode === 'tool' ? '  - lint_source: {type: tool, tool: validate, read: [rtl]}\n' : ''}run: [{generate: {as: generate_outputs}}${mode === 'tool' ? ', {lint_source: {as: checked_source}}' : ''}]
+pass:
+  - {kind: exists, artifact: rtl}
+  - {kind: exists, artifact: report}
+${
+  mode === 'tool'
+    ? '  - {kind: tool, call: checked_source, select: $.exit_code, operator: eq, value: 0}\n'
+    : ''
+}---
+`
+      const t = await setup(
+        "/bin/sh -c 'echo overwritten > chip.sv; exit 17'",
+        `    cwd: .
+    parse: unused_generator_parser
+  validate:
+    cmd: "/bin/grep -Fx 'module supplied;' chip.sv"
+    cwd: .
+  read:
+    cmd: "/bin/cat chip.sv"
+    cwd: .
+  patch:
+    cmd: "/bin/cp replacement.sv chip.sv"
+    cwd: .
+`,
+        mode === 'mixed'
+          ? ownerDefinition
+              .replace('modifies: [external]\n', '')
+              .replace('write: [rtl, report, external]', 'write: [rtl, report]')
+          : ownerDefinition,
+        `${header}gate: manual
+inputs: [rtl]
+tasks:
+  - read: {type: tool, tool: read, read: [rtl]}
+---
+`,
+      )
+      const { c, git, root, state } = t
+      const snapshot = () => ({
+        head: git('rev-parse', 'HEAD').toString(),
+        count: git('rev-list', '--count', 'HEAD').toString(),
+        rtl: readFileSync(join(root, 'chip.sv'), 'utf8'),
+        report: existsSync(join(root, 'prebuilt.md'))
+          ? readFileSync(join(root, 'prebuilt.md'), 'utf8')
+          : undefined,
+      })
+      const current = (id: string) => state.executions.get(id)
+      const fromReader = () =>
+        c.execution.preview({ flow, scope: { type: 'from', from: reader } })
+      const toOwner = () =>
+        c.execution.preview({ flow, scope: { type: 'to', to: owner } })
+      const begin = async (previewId: string) =>
+        (await c.execution.execute({ previewId })).executionId
+      const stepKey = { ...flow, kind: 'step' } as const
+      async function ownerContent(content: string) {
+        const { revision } = await c.workflow.getDefinition(stepKey)
+        await c.workflow.saveDefinition({ key: stepKey, revision, content })
+      }
+      async function at(
+        id: string,
+        step: StepInstanceId,
+        status: 'waiting' | 'failed' | 'blocked',
+      ) {
+        const find = () => current(id).runs.find((run) => run.stepId === step)
+        try {
+          await until(() => find()?.status === status)
+        } catch (cause) {
+          const observed = current(id).state.steps[step]
+          throw Error(
+            `${mode}: ${step} expected ${status}, observed ${observed?.status ?? 'missing'} (${observed?.reason ?? 'no reason'})`,
+            { cause },
+          )
+        }
+        const run = find()
+        if (!run) throw Error(`Missing ${step} run.`)
+        return run
+      }
+      function expectHeld(id: string) {
+        expect(current(id).state.steps[reader]?.currentRunId).toBeNull()
+        expect(current(id).runs.some((run) => run.stepId === reader)).toBe(
+          false,
+        )
+        expect(
+          state.tools
+            .calls()
+            .some((call) => call.executionId === id && call.tool === 'read'),
+        ).toBe(false)
+      }
+      try {
+        writeFileSync(join(root, 'chip.sv'), rtl)
+        git('add', 'chip.sv')
+        if (mode !== 'missing') {
+          writeFileSync(join(root, 'prebuilt.md'), report)
+          git('add', 'prebuilt.md')
+        }
+        if (mode === 'tool') {
+          writeFileSync(join(root, 'replacement.sv'), updated)
+          git('add', 'replacement.sv')
+          await c.workflow.createDefinition({
+            key: { ...flow, kind: 'step', id: 'patch' },
+            content: `${header}gate: manual
+modifies: [rtl]
+tasks:
+  - patch: {type: tool, tool: patch, read: [rtl], write: [rtl]}
+---
+`,
+          })
+          await c.workflow.createDefinition({
+            key: { ...flow, kind: 'stage', id: 'patch' },
+            content: `${header}steps: [patch]\n---\n`,
+          })
+        }
+        if (mode === 'mixed') {
+          writeFileSync(join(root, 'external.txt'), 'external\n')
+          git('add', 'external.txt')
+        }
+        git('commit', '-qm', 'Supplied results')
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            `${mode === 'tool' ? '\n  - patch' : ''}
+sources:
+  rtl: {paths: ["chip*.sv"], writable: ${mode === 'tool'}}
+  report: {paths: [prebuilt.md]}
+${mode === 'mixed' ? '  external: {paths: [external.txt], writable: true}\n' : ''}---
+`,
+          ),
+        })
+        if (mode === 'mixed') await ownerContent(ownerDefinition)
+        for (const item of await c.tools.check())
+          if (item.status === 'untrusted')
+            await c.workspace.trustExternalSource(item.source, item.revision)
+
+        const before = snapshot()
+        const plan = await fromReader()
+        expect(plan.steps.find(({ stepId }) => stepId === owner)).toMatchObject(
+          {
+            action: 'run',
+            gate: 'manual',
+            reason: 'Required prerequisite outside the requested range.',
+          },
+        )
+        const id = await begin(plan.id)
+        if (mode === 'missing' || mode === 'mixed') {
+          await at(id, owner, 'blocked')
+          expect(current(id).state.steps[owner]?.reason).toContain(
+            mode === 'missing'
+              ? 'Supplied output is missing: report'
+              : 'run.generate_outputs: Cannot safely skip a write to supplied artifact rtl.',
+          )
+          expectHeld(id)
+          expect(state.tools.calls()).toEqual([])
+          expect(snapshot()).toEqual(before)
+          continue
+        }
+        const proof = await at(id, owner, 'waiting')
+        const ref = (await c.review.getResult({ stepRunId: proof.id })).ref
+        const invocations = state.tools.invocations(proof.id)
+        const checks = await c.review.getChecks(ref)
+        expect(checks.map(({ status }) => status)).toEqual(
+          mode === 'tool'
+            ? ['passed', 'passed', 'passed']
+            : ['passed', 'passed'],
+        )
+        if (mode === 'tool') {
+          const [call] = state.tools.calls()
+          expect(state.tools.calls()).toHaveLength(1)
+          if (!call) throw Error('Missing read-only validation call.')
+          expect(call.tool).toBe('validate')
+          expect(invocations).toMatchObject([
+            { declarationId: 'checked_source', toolCallIds: [call.id] },
+          ])
+          expect(checks[2]?.evidence).toContainEqual({
+            kind: 'tool_call',
+            id: call.id,
+          })
+        } else {
+          expect(state.tools.calls()).toEqual([])
+          expect(invocations).toEqual([])
+        }
+        expectHeld(id)
+        if (mode === 'drift') {
+          writeFileSync(join(root, 'chip_extra.sv'), 'module extra;\n')
+          await expect(c.review.approve(ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: 'Supplied output changed: rtl',
+          })
+          expectHeld(id)
+          expect(snapshot()).toEqual(before)
+          continue
+        }
+
+        function setBaseline(paths: string[]) {
+          const record = current(id)
+          if (!record.outputPaths) throw Error('Missing saved output baseline.')
+          record.outputPaths[proof.id] = paths
+          state.executions.save(record)
+        }
+        if (mode === 'declarative') {
+          // Model the pre-validation checkpoint: supplied paths classified as writes.
+          setBaseline(['chip.sv', 'prebuilt.md'])
+          await expect(c.review.approve(ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: expect.stringContaining('validation snapshot'),
+          })
+          expectHeld(id)
+          setBaseline([])
+        } else {
+          expect(current(id).runs.some((run) => run.stepId === modifier)).toBe(
+            false,
+          )
+        }
+        expect((await c.review.approve(ref)).actor).toBe('user')
+        expect(state.results.get(proof.id).commit).toBe(before.head.trim())
+        expect(snapshot()).toEqual(before)
+        if (mode === 'tool') {
+          const update = await at(id, modifier, 'waiting')
+          expectHeld(id)
+          const result = await c.review.getResult({ stepRunId: update.id })
+          await c.review.approve(result.ref)
+        }
+        const consumed = await at(id, reader, 'waiting')
+        if (mode === 'declarative')
+          expect(consumed.revision).toBe(before.head.trim())
+        const read = state.tools.calls().find(({ tool }) => tool === 'read')
+        if (!read) throw Error('Missing source reader call.')
+        expect((await c.tools.readLog(read.id)).text).toBe(
+          mode === 'tool' ? updated : rtl,
+        )
+        const result = await c.review.getResult({ stepRunId: consumed.id })
+        await c.review.approve(result.ref)
+        expect(current(id).state.execution.status).toBe('completed')
+        expect(state.tools.calls().some(({ tool }) => tool === 'lint')).toBe(
+          false,
+        )
+        const warm = await c.execution.preview({ flow })
+        expect(warm.steps.map(({ action }) => action)).toEqual(
+          mode === 'tool' ? ['reuse', 'reuse', 'reuse'] : ['reuse', 'reuse'],
+        )
+        if (mode === 'tool') continue
+        expect(snapshot()).toEqual(before)
+        setBaseline(['chip.sv', 'prebuilt.md'])
+        expect((await fromReader()).steps.map(({ action }) => action)).toEqual([
+          'run',
+          'run',
+        ])
+        await ownerContent(
+          ownerDefinition.replace('\n---\n', `\n${missingCheck}---\n`),
+        )
+        const failing = await fromReader()
+        const failId = await begin(failing.id)
+        const failed = await at(failId, owner, 'failed')
+        await until(() => current(failId).state.execution.status === 'failed')
+        const rejected = await c.review.getResult({ stepRunId: failed.id })
+        expect(await c.review.getChecks(rejected.ref)).toContainEqual(
+          expect.objectContaining({
+            status: 'failed',
+            reason: 'Missing evidence.',
+          }),
+        )
+        await expect(c.review.approve(rejected.ref)).rejects.toMatchObject({
+          code: 'CONFLICT',
+        })
+        expect(state.tools.invocations(failed.id)).toEqual([])
+        expectHeld(failId)
+        expect(snapshot()).toEqual(before)
+        await ownerContent(ownerDefinition)
+        const validation = await begin((await toOwner()).id)
+        const next = await at(validation, owner, 'waiting')
+        const exact = await c.review.getResult({ stepRunId: next.id })
+        await c.review.approve(exact.ref)
+        const replay = await fromReader()
+        expect(
+          replay.steps.map(({ stepId, action }) => [stepId, action]),
+        ).toEqual([[reader, 'reuse']])
+        const callCount = state.tools.calls().length
+        const reused = await begin(replay.id)
+        expect(current(reused).runs).toEqual([])
+        expect(current(reused).state.steps[reader]?.currentRunId).toBe(
+          consumed.id,
+        )
+        expect(state.tools.calls()).toHaveLength(callCount)
+        expect(snapshot()).toEqual(before)
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  60000,
+)
+
+linux(
   'Cached descendants require current partial supplied-source validation',
   async () => {
     const header =

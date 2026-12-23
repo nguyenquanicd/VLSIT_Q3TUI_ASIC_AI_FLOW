@@ -31,19 +31,18 @@ export function artifact(flow: ResolvedFlow, id: string) {
   return found
 }
 
-/** Supplied outputs are read-only evidence for an ordinary partial run. */
-export function partialSuppliedOutputs(
+/** Supplied outputs are read-only evidence unless explicitly modified. */
+export function protectedSuppliedOutputs(
   record: ExecutionRecord,
-  run: StepRun,
+  runId: StepRun['id'],
   step: ResolvedStep,
 ): string[] {
-  if (step.taskFlow.runner !== 'builtin' || record.repairs?.[run.id]) return []
-  const supplied = step.outputs.filter(
-    (id) => artifact(record.flow, id).source.kind === 'supplied',
+  if (step.taskFlow.runner !== 'builtin' || record.repairs?.[runId]) return []
+  return step.outputs.filter(
+    (id) =>
+      artifact(record.flow, id).source.kind === 'supplied' &&
+      !step.modifies.includes(id),
   )
-  return supplied.length < step.outputs.length
-    ? supplied.filter((id) => !step.modifies.includes(id))
-    : []
 }
 
 export function checkSuppliedOutputs(
@@ -80,7 +79,7 @@ export function recordInputs(
   step: ResolvedStep,
 ) {
   const inputs: Record<string, string> = Object.create(null)
-  const supplied = partialSuppliedOutputs(record, run, step)
+  const supplied = protectedSuppliedOutputs(record, run.id, step)
   for (const id of step.modifies) {
     inputs[id] = capture(root, run.worktree, artifact(record.flow, id)).revision
   }
@@ -208,7 +207,7 @@ export function finishResult(
     : applicableTools(state, run, record.flow, step, inputs)
   const files = new Map<string, ArtifactFile[]>()
   const declarations: ResolvedArtifact[] = []
-  const supplied = partialSuppliedOutputs(record, run, step)
+  const supplied = protectedSuppliedOutputs(record, run.id, step)
   const protectedPaths = new Set<string>()
   try {
     for (const id of new Set([...step.outputs, ...step.modifies])) {

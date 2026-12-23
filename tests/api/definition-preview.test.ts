@@ -632,6 +632,7 @@ outputs:
   }
   const full = await preview('[verify, rtl]', true, true)
   expect(full.diagnostics).toEqual([])
+  expect(full.resolved?.dependencies).toEqual(active.resolved?.dependencies)
   expect(full.resolved?.artifacts.find(({ id }) => id === 'rtl_files')).toEqual(
     supplied,
   )
@@ -646,7 +647,7 @@ outputs:
 test('partial supplied validation precedes ordered modifiers without a back-edge to the validator', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client
-  const preview = (writable: boolean, ordered: boolean) => {
+  const preview = (writable: boolean, ordered: boolean, full = false) => {
     const format = ordered
       ? '{format: {overrides: {format: {run_after: [patch.patch]}}}}'
       : 'format'
@@ -658,7 +659,7 @@ test('partial supplied validation precedes ordered modifiers without a back-edge
           content: definition(
             `stages: [rtl, patch, ${format}, inspect]
 sources:
-  rtl_files: {paths: [supplied.sv], writable: ${writable}}`,
+  rtl_files: {paths: [supplied.sv], writable: ${writable}}${full ? '\n  report: {paths: [report.md]}' : ''}`,
           ),
         },
         { key: stage, content: definition('steps: [generate]') },
@@ -706,6 +707,9 @@ sources:
   expect(
     ordered.resolved?.artifacts.find(({ id }) => id === 'rtl_files')?.modifiers,
   ).toEqual(['patch.patch', 'format.format'])
+  const full = await preview(true, true, true)
+  expect(full.diagnostics).toEqual([])
+  expect(full.resolved?.dependencies).toEqual(ordered.resolved?.dependencies)
   const unordered = await preview(true, false)
   expect(unordered.resolved).toBeNull()
   expect(unordered.diagnostics[0]?.message).toContain('Unordered modifiers')

@@ -6,7 +6,7 @@ import type { ResolvedInvocation, ResolvedStep } from '../../../api/workflow'
 import {
   captureToolInputs,
   finishResult,
-  partialSuppliedOutputs,
+  protectedSuppliedOutputs,
   recordInputs,
 } from '../../artifacts/results'
 import { allowLoop } from '../../engine/loop-limit'
@@ -230,11 +230,22 @@ export function tools(
     if (!original) return blocked('Step definition is unavailable.')
     const extension = original.taskFlow.runner === 'extension'
     const configs = bindings(record.toolFields ?? [], root, home)
+    const supplied = protectedSuppliedOutputs(record, run.id, original)
+    const writesSupplied = ({ artifactId }: { artifactId: string }) =>
+      supplied.includes(artifactId)
+    // Unavailable parsers on skipped generators must not block real validation.
     const addon = await prepareAddon(
       state,
       record,
       run,
-      original,
+      supplied.length
+        ? {
+            ...original,
+            tasks: original.tasks.filter(
+              (task) => !task.write.some(writesSupplied),
+            ),
+          }
+        : original,
       configs,
       signal,
     )
@@ -284,7 +295,6 @@ export function tools(
         planEntries = plan.declarations
       }
     }
-    const supplied = partialSuppliedOutputs(record, run, step)
     const inputs = recordInputs(root, state, run, record, step)
     const execute = async (
       declarations: ResolvedInvocation[],
@@ -341,9 +351,7 @@ export function tools(
             : declaration
         const task = step.tasks.find((t) => t.id === current.taskId)
         if (!task) return blocked('Task definition is unavailable.')
-        const replaced = task.write.find(({ artifactId }) =>
-          supplied.includes(artifactId),
-        )
+        const replaced = task.write.find(writesSupplied)
         if (replaced) {
           if (
             task.write.some(

@@ -15,6 +15,7 @@ import type { SettingsView } from '../../api/settings'
 import type {
   DefinitionDocument,
   ResolvedFlow,
+  ResolvedStep,
   StepInstanceId,
 } from '../../api/workflow'
 import { signature } from '../engine/definition-update'
@@ -25,6 +26,7 @@ import {
   type scheduler,
 } from '../engine/scheduler'
 import { resourcesFresh, type ToolResources } from '../engine/tool-resources'
+import type { ExecutionRecord } from '../persistence/execution-store'
 import type { ApprovalParty } from '../persistence/integration-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
@@ -50,7 +52,7 @@ import {
   checkSuppliedOutputs,
   finishResult,
   fresh,
-  partialSuppliedOutputs,
+  protectedSuppliedOutputs,
   reader,
   recordInputs,
 } from './results'
@@ -79,6 +81,43 @@ function paginate(view: OutputView, request: PageRequest): OutputView {
       return view
   }
 }
+
+function hasSuppliedSnapshot(
+  record: ExecutionRecord,
+  data: StoredResult,
+  step: ResolvedStep,
+  supplied: string[],
+) {
+  if (
+    !supplied.length ||
+    step.outputs.some(
+      (id) => artifact(record.flow, id).source.kind === 'output',
+    )
+  )
+    return true
+  // Older fully supplied runs treated the selection as a write. Identical
+  // bytes alone cannot prove that their generation was skipped.
+  const runId = data.result.ref.stepRunId
+  const baseline = record.outputPaths?.[runId]
+  const inputs = record.inputs?.[runId]
+  return (
+    baseline !== undefined &&
+    inputs !== undefined &&
+    supplied.every((id) => {
+      const snapshot = inputs[id]
+      return (
+        Object.hasOwn(inputs, id) &&
+        Object.hasOwn(data.inputs, id) &&
+        snapshot === data.inputs[id] &&
+        data.result.outputs.some(
+          (output) => output.artifactId === id && output.revision === snapshot,
+        ) &&
+        !baseline.some(matchesArtifact(artifact(record.flow, id)))
+      )
+    })
+  )
+}
+
 export function reusable(
   root: string,
   state: ProjectState,
@@ -121,6 +160,16 @@ export function reusable(
     )
       continue
     const step = steps.get(stepId)
+    if (
+      step &&
+      !hasSuppliedSnapshot(
+        record,
+        data,
+        step,
+        protectedSuppliedOutputs(record, ref.stepRunId, step),
+      )
+    )
+      continue
     const gate =
       request.mode && request.mode !== 'default' ? request.mode : step?.gate
     if (
@@ -130,7 +179,7 @@ export function reusable(
       continue
     if (fresh(root, flow, data, history)) runs.set(stepId, ref.stepRunId)
   }
-  // For a supplied artifact, the resolver emits edges from its partial output
+  // For a supplied artifact, the resolver emits edges from its output
   // validator and from its last modifier. Only validator edges seed withholding.
   const supplied = new Set(
     flow.artifacts
@@ -493,7 +542,12 @@ export function resultService(
     const step = record.flow.stages
       .flatMap((s) => s.steps)
       .find((s) => s.id === run.stepId)
-    const supplied = step ? partialSuppliedOutputs(record, run, step) : []
+    const supplied = step ? protectedSuppliedOutputs(record, run.id, step) : []
+    if (step && !hasSuppliedSnapshot(record, data, step, supplied))
+      throw new ApiError(
+        'CONFLICT',
+        'Supplied output validation snapshot is missing or invalid. Run the step again.',
+      )
     checkSuppliedOutputs(run.worktree, record.flow, supplied, data.inputs)
     const protectedSelectors = supplied.map((id) =>
       matchesArtifact(artifact(record.flow, id)),
