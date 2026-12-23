@@ -3,9 +3,14 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { ProjectLauncher } from '../api/client'
 import { ApiError } from '../api/error'
 import { connectProject } from '../api/transport/project-client'
-import { discoverProject, initializeProject } from '../server/workspace/project'
+import {
+  createProject,
+  discoverProject,
+  initializeProject,
+} from '../server/workspace/project'
 
 export async function projectEndpoint(root: string) {
   const uid = process.getuid?.()
@@ -83,4 +88,9 @@ async function openProject(path: string) {
     'Unable to start project server. Check flock and project state permissions.',
   )
 }
-export const launcher = { initializeProject, discoverProject, openProject }
+export const launcher: ProjectLauncher = {
+  createProject,
+  initializeProject,
+  discoverProject,
+  openProject,
+}

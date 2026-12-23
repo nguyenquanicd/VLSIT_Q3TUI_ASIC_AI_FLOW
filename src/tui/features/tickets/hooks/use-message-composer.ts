@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import type { TextareaHandle } from '@tui/components/ui/textarea'
 import { useProject } from '@tui/features/project/lib/client'
+import { useProjectSwitchGuard } from '@tui/features/project/lib/project-switch'
 import type {
   AnswerTarget,
   Message,
@@ -26,6 +27,20 @@ export function useMessageComposer(chat: ReturnType<typeof useGroupChat>) {
   const input = useRef<TextareaHandle>(null)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const sending = useRef(new Set<string>())
+  useProjectSwitchGuard(() => {
+    if (sending.current.size)
+      throw Error(
+        'Wait for Group Chat to finish sending before switching projects.',
+      )
+    if (
+      Object.values(drafts).some(
+        ({ text, reply, questions }) => text || reply || questions.length,
+      )
+    )
+      throw Error(
+        'Send or clear unsent Group Chat drafts before switching projects.',
+      )
+  })
   const [dialog, setDialog] = useState<{
     question: Question
     kind: TicketIntervention['kind']

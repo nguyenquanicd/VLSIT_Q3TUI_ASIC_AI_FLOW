@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { join } from 'node:path'
 import { RGBA } from '@opentui/core'
 import type { PropsWithChildren } from 'react'
 import { act, useState } from 'react'
@@ -8,7 +9,7 @@ import {
   RouterView,
 } from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
-import type { ProjectClient } from '../../src/api/client'
+import type { ProjectClient, ProjectLauncher } from '../../src/api/client'
 import type { AgentActivity } from '../../src/api/tickets'
 import {
   askQuestion,
@@ -17,6 +18,10 @@ import {
   save,
 } from '../../src/server/tickets/questions'
 import { Input } from '../../src/tui/components/ui/input'
+import {
+  createProjectSwitch,
+  type ProjectSwitch,
+} from '../../src/tui/features/project/lib/project-switch'
 import { AppShell } from '../../src/tui/features/shell/components/app-shell'
 import { clipboard } from '../../src/tui/features/shell/lib/clipboard'
 import { resolutionAction } from '../../src/tui/features/tickets/utils/ticket'
@@ -24,7 +29,7 @@ import { useOverlayFocus } from '../../src/tui/hooks/use-focus-info'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
-import { projectRoutes } from '../../src/tui/start'
+import { ProjectWorkspace, projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { modelStream } from '../fixtures/model-stream'
@@ -49,19 +54,24 @@ async function renderShell(
   manifest: RouteManifest = routeManifest,
   width = 92,
   height = 30,
+  owner?: ProjectSwitch,
 ) {
-  const useProjectServer = manifest.root.layout === routeManifest.root.layout
+  const useProjectServer =
+    !owner && manifest.root.layout === routeManifest.root.layout
   if (useProjectServer) shellProject ??= await openTestProject()
   const routes =
     shellProject && useProjectServer
       ? { ...manifest, root: projectRoutes(shellProject.client).root }
       : manifest
   const store = createNavigationStore('/')
-  const ui = await renderTui(<RouterView store={store} manifest={routes} />, {
-    width,
-    height,
-    kittyKeyboard: true,
-  })
+  const ui = await renderTui(
+    owner ? (
+      <ProjectWorkspace owner={owner} />
+    ) : (
+      <RouterView store={store} manifest={routes} />
+    ),
+    { width, height, kittyKeyboard: true },
+  )
   const frame = async () => {
     await act(async () => {
       await Bun.sleep(15)
@@ -132,6 +142,541 @@ async function renderShell(
     close: () => act(() => ui.renderer.destroy()),
   }
 }
+
+function fixtureLauncher(overrides: Partial<ProjectLauncher>): ProjectLauncher {
+  async function unexpected(): Promise<never> {
+    throw Error('Unexpected launcher call')
+  }
+  return {
+    createProject: unexpected,
+    initializeProject: unexpected,
+    discoverProject: unexpected,
+    openProject: unexpected,
+    ...overrides,
+  }
+}
+
+async function renderProjectSwitch(owner: ProjectSwitch, width = 105) {
+  await owner.prepare()
+  const s = await renderShell(routeManifest, width, 32, owner)
+  return {
+    ...s,
+    async path(value: string) {
+      expect(s.ui.renderer.currentFocusedEditor?.id).toBe('project-directory')
+      await act(async () => {
+        s.ui.renderer.currentFocusedEditor?.insertText(value)
+      })
+      await s.frame()
+    },
+    async close() {
+      try {
+        await s.close()
+      } finally {
+        await owner.close()
+      }
+    },
+  }
+}
+
+test('File opens a canonical project with execution history and starts a new route history', async () => {
+  await using first = await openTestProject()
+  await using next = await openLiveToolProject()
+  await next.c.execution.pause(next.id)
+  const root = first.client.project.info.path
+  const discover = mock(async (path: string) =>
+    path.startsWith(root) ? first.client.project.info : next.c.project.info,
+  )
+  const open = mock(async () => next.c)
+  const close = spyOn(first.client, 'close')
+  const end = spyOn(first.client.project, 'endSession')
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({ discoverProject: discover, openProject: open }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    const original = owner.getView().store
+    await s.click('View')
+    await s.click('Task Manager')
+    expect(original.getState().pathname).toBe('/task-manager')
+    const raw = `${root}/link/../chip`
+    for (const entered of ['link/../chip', raw]) {
+      await s.click('File')
+      await s.click('Open Project…')
+      await s.path(entered)
+      await s.key('RETURN')
+      await s.waitFor('Titlebar › Menubar › File')
+    }
+    expect(discover.mock.calls).toEqual([[raw], [raw]])
+    expect(open).not.toHaveBeenCalled()
+    expect(close).not.toHaveBeenCalled()
+    expect(owner.getView().store).toBe(original)
+    expect(original.getState().pathname).toBe('/task-manager')
+
+    await s.click('File')
+    await s.click('Open Project…')
+    await s.path('/chosen/child')
+    await s.key('RETURN')
+    await s.waitFor('By Flow')
+    expect(discover).toHaveBeenCalledWith('/chosen/child')
+    expect(open).toHaveBeenCalledWith(next.c.project.info.path)
+    const switched = owner.getView()
+    expect(switched.client).toBe(next.c)
+    expect(switched.store).not.toBe(original)
+    expect(switched.store.getState().entries).toEqual(['/execution'])
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(end).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+    close.mockRestore()
+    end.mockRestore()
+  }
+})
+
+test('File creates at the entered directory only after confirmation and opens Home', async () => {
+  await using first = await openTestProject()
+  await using next = await openTestProject()
+  await next.client.assistant.saveDraft('Destination draft')
+  const create = mock(async () => next.client.project.info)
+  const open = mock(async () => next.client)
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({ createProject: create, openProject: open }),
+  )
+  const s = await renderProjectSwitch(owner, 72)
+  try {
+    await s.key('F10')
+    await s.key('RETURN')
+    await s.key('n')
+    await s.key('RETURN')
+    await s.waitFor('Project directory')
+    await s.key('RETURN')
+    expect(create).not.toHaveBeenCalled()
+    await s.path('nested project')
+    await s.key('ESCAPE')
+    await s.waitFor('Titlebar › Menubar › File')
+    expect(create).not.toHaveBeenCalled()
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('nested project')
+    await s.click('Create Project')
+    await s.waitFor('Destination draft')
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create).toHaveBeenCalledWith(join(first.root, 'nested project'))
+    expect(open).toHaveBeenCalledWith(next.root)
+    expect(owner.getView().client).toBe(next.client)
+    expect(owner.getView().store.getState().entries).toEqual(['/'])
+    expect(s.ui.renderer.currentFocusedEditor?.id).toBe('assistant-prompt')
+  } finally {
+    await s.close()
+  }
+})
+
+test('File shows project conflicts and partial creation failure without leaving the current project', async () => {
+  await using first = await openTestProject()
+  await using next = await openTestProject()
+  const candidate = {
+    ...next.client,
+    getSnapshot: async () => {
+      throw Error('Snapshot unavailable.')
+    },
+    close: mock(async () => next.client.close()),
+  }
+  const create = mock(async (path: string) => {
+    if (path === `${first.root}/.`)
+      throw Error('A project already exists here.')
+    return next.client.project.info
+  })
+  const open = mock(async () => candidate)
+  const discover = mock(async () => {
+    throw Error('No project found in that directory.')
+  })
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({
+      createProject: create,
+      discoverProject: discover,
+      openProject: open,
+    }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.click('File')
+    await s.click('Open Project…')
+    await s.path('missing')
+    await s.key('RETURN')
+    await s.waitFor('No project found in that directory.')
+    expect(open).not.toHaveBeenCalled()
+    expect(owner.getView().client).toBe(first.client)
+    await s.key('ESCAPE')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('.')
+    await s.key('RETURN')
+    await s.waitFor('A project already exists here.')
+    expect(open).not.toHaveBeenCalled()
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('.')
+    await s.key('ESCAPE')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('new')
+    await s.key('RETURN')
+    await s.waitFor('but could not open it')
+    expect(s.screen()).toContain('Snapshot unavailable.')
+    expect(candidate.close).toHaveBeenCalledTimes(1)
+    expect(owner.getView().client).toBe(first.client)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('new')
+  } finally {
+    await s.close()
+  }
+})
+
+test('Project switch closes a late attachment without mounting it after shutdown', async () => {
+  await using first = await openTestProject()
+  await using next = await openTestProject()
+  const opened = Promise.withResolvers<void>()
+  const attach = Promise.withResolvers<ProjectClient>()
+  const close = spyOn(first.client, 'close')
+  const lateClose = spyOn(next.client, 'close')
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({
+      discoverProject: async () => next.client.project.info,
+      openProject: () => {
+        opened.resolve()
+        return attach.promise
+      },
+    }),
+  )
+  try {
+    await owner.prepare()
+    const switching = owner.open('open', next.root)
+    await opened.promise
+    const closing = owner.close()
+    attach.resolve(next.client)
+    await switching
+    await closing
+    expect(owner.getView().client).toBe(first.client)
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(lateClose).toHaveBeenCalledTimes(1)
+  } finally {
+    attach.resolve(next.client)
+    await owner.close()
+    close.mockRestore()
+    lateClose.mockRestore()
+  }
+})
+
+test('File waits for the latest Assistant autosave and never sends the draft', async () => {
+  await using first = await openTestProject()
+  await using next = await openTestProject()
+  await next.client.assistant.saveDraft('Destination draft')
+  const requested = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const saves = first.client.assistant.saveDraft
+  await saves('start')
+  const send = spyOn(first.client.assistant, 'send')
+  const create = mock(async () => next.client.project.info)
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({
+      createProject: create,
+      openProject: async () => next.client,
+    }),
+  )
+  first.client.assistant.saveDraft = async (...args) => {
+    if (args[0] === 'starta') throw Error('Save rejected')
+    requested.resolve()
+    await release.promise
+    return saves(...args)
+  }
+  const observer = await first.connect()
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.waitFor('start')
+    await s.key('END')
+    await s.key('a')
+    await s.waitFor('Could not save draft.')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('An Assistant draft could not be saved.')
+    expect(create).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    await s.key('F7')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('starta')
+    await s.key('b')
+    await requested.promise
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Working…')
+    expect(create).not.toHaveBeenCalled()
+    release.resolve()
+    await s.waitFor('Destination draft')
+    expect(owner.getView().client).toBe(next.client)
+    expect(await observer.assistant.getDraft()).toBe('startab')
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    release.resolve()
+    await s.close()
+    send.mockRestore()
+  }
+})
+
+test('A failed Assistant edit survives leaving Home and blocks File until saved', async () => {
+  await using project = await openTestProject()
+  const { client } = project
+  const saveDraft = client.assistant.saveDraft
+  const exact = 'Latest unsaved text'
+  await saveDraft('z')
+  let reject = true
+  client.assistant.saveDraft = async (...args) => {
+    if (reject) throw Error('Save rejected')
+    return saveDraft(...args)
+  }
+  const create = mock(async () => {
+    throw Error('Expected deliberate creation rejection.')
+  })
+  const owner = createProjectSwitch(
+    client,
+    fixtureLauncher({ createProject: create }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.waitFor(/│ z +│/)
+    await s.key('END')
+    await s.key('BACKSPACE')
+    await s.waitFor('Could not save draft.')
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('An Assistant draft could not be saved.')
+    expect(create).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    await s.key('p', true)
+    await s.click('Home')
+    await s.waitFor('Could not save draft.')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(exact)
+    })
+    await s.frame()
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.key('p', true)
+    await s.click('Home')
+    await s.waitFor(exact)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(exact)
+    expect(await client.assistant.getDraft()).toBe('z')
+    reject = false
+    await s.key('END')
+    await s.key('x')
+    await s.key('BACKSPACE')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Expected deliberate creation rejection.')
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(await client.assistant.getDraft()).toBe(exact)
+  } finally {
+    await s.close()
+  }
+})
+
+test('Only an accepted Assistant send clears the matching failed draft', async () => {
+  await using project = await openSettingsProject(false, async () => ({
+    text: 'Acknowledged.',
+    tokens: {},
+  }))
+  await using next = await openTestProject()
+  await next.client.assistant.saveDraft('Destination draft')
+  const { client } = project
+  const send = client.assistant.send
+  const create = mock(async () => next.client.project.info)
+  let reject = true
+  client.assistant.saveDraft = async () => {
+    throw Error('Save rejected')
+  }
+  client.assistant.send = async (request) => {
+    if (reject) throw Error('Submission rejected.')
+    return send(request)
+  }
+  const owner = createProjectSwitch(
+    client,
+    fixtureLauncher({
+      createProject: create,
+      openProject: async () => next.client,
+    }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.waitFor('Ask Assistant…')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText('Submit this draft')
+    })
+    await s.waitFor('Could not save draft.')
+    await s.key('RETURN')
+    await s.waitFor('Submission rejected.')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('An Assistant draft could not be saved.')
+    expect(create).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    await s.key('F7')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(
+      'Submit this draft',
+    )
+    reject = false
+    await s.key('RETURN')
+    await s.waitFor('SidePanel › Assistant › Prompt')
+    const session = await client.assistant.getSession()
+    const { items } = await client.assistant.listMessages(session.id)
+    expect(
+      items.filter((item) => item.role === 'user').map((item) => item.text),
+    ).toEqual(['Submit this draft'])
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Destination draft')
+    expect(owner.getView().client).toBe(next.client)
+  } finally {
+    await s.close()
+  }
+})
+
+test('File waits for an already submitted Assistant request before switching', async () => {
+  await using first = await openTestProject()
+  await using next = await openTestProject()
+  await next.client.assistant.saveDraft('Destination draft')
+  await first.client.assistant.saveDraft('draft before switch')
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const create = mock(async () => next.client.project.info)
+  first.client.assistant.send = async () => {
+    started.resolve()
+    await release.promise
+    throw Error('Submission rejected.')
+  }
+  const owner = createProjectSwitch(
+    first.client,
+    fixtureLauncher({
+      createProject: create,
+      openProject: async () => next.client,
+    }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.waitFor('draft before switch')
+    await s.key('RETURN')
+    await started.promise
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Working…')
+    expect(create).not.toHaveBeenCalled()
+    release.resolve()
+    await s.waitFor('Destination draft')
+    expect(owner.getView().client).toBe(next.client)
+  } finally {
+    release.resolve()
+    await s.close()
+  }
+})
+
+test('File blocks changing project with an unsaved definition from another workbench', async () => {
+  await using project = await openUartAuthoringProject()
+  const create = mock(async () => project.client.project.info)
+  const owner = createProjectSwitch(
+    project.client,
+    fixtureLauncher({ createProject: create }),
+  )
+  const s = await renderProjectSwitch(owner, 160)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('name: UART')
+    await s.key('x')
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Save or discard unsaved definitions')
+    expect(create).not.toHaveBeenCalled()
+    expect(owner.getView().store.getState().pathname).toBe('/task-manager')
+  } finally {
+    await s.close()
+  }
+})
+
+test('File blocks project creation with unapplied settings', async () => {
+  await using project = await openSettingsProject(true)
+  const create = mock(async () => project.client.project.info)
+  const owner = createProjectSwitch(
+    project.client,
+    fixtureLauncher({ createProject: create }),
+  )
+  const s = await renderProjectSwitch(owner)
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.waitFor('Overridden by This session')
+    await s.click('  4  ', 2)
+    await s.click('Use inherited value')
+    await s.waitFor('User *')
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Apply or discard unapplied Settings changes')
+    expect(create).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    expect(s.screen()).toContain('User *')
+  } finally {
+    await s.close()
+  }
+})
+
+test('File blocks project creation without discarding an unsent Group Chat draft', async () => {
+  await using project = await openTicketProject('Project switch ticket')
+  const create = mock(async () => project.client.project.info)
+  const owner = createProjectSwitch(
+    project.client,
+    fixtureLauncher({ createProject: create }),
+  )
+  const s = await renderProjectSwitch(owner, 135)
+  try {
+    expect(owner.getView().store.getState().pathname).toBe('/execution')
+    await s.click('View')
+    await s.click('Group Chat')
+    await s.click('  Project switch ticket', 3)
+    await s.click('Message or @mention')
+    for (const key of 'draft') await s.key(key)
+    await s.click('File')
+    await s.click('New Project…')
+    await s.path('other')
+    await s.key('RETURN')
+    await s.waitFor('Send or clear unsent Group Chat drafts')
+    expect(create).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    expect(s.screen()).toContain('draft')
+  } finally {
+    await s.close()
+  }
+})
 
 test('Assistant visibility is independent across workbenches', async () => {
   const s = await renderShell()

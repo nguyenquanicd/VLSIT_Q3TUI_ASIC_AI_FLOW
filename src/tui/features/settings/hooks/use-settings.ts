@@ -2,6 +2,7 @@ import { useTerminalDimensions } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
 import type { SettingDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
+import { useProjectSwitchGuard } from '@tui/features/project/lib/project-switch'
 import { ApiError } from '../../../../api/error'
 import type {
   AuthenticationResult,
@@ -57,6 +58,16 @@ export function useSettings(destination?: SettingDestination) {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const saving = useRef(false)
+  useProjectSwitchGuard(() => {
+    if (busy || saving.current)
+      throw Error(
+        'Wait for the current Settings operation before switching projects.',
+      )
+    if (Object.values(pending).some((drafts) => drafts.length))
+      throw Error(
+        'Apply or discard unapplied Settings changes before switching projects.',
+      )
+  })
   const [version, reload] = useState(0)
   const [conflict, setConflict] = useState(false)
   const user = views.find((v) => v.layer === 'user')

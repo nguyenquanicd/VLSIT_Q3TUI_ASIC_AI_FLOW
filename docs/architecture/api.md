@@ -21,6 +21,8 @@ flow. Mark fields optional when the sender can omit them.
 
 Use [ProjectLauncher](../../src/api/client.ts) before attachment. Initialization
 targets the exact directory and returns project information without opening a client.
+Use `createProject` for File → New Project. It rejects an existing project at
+that directory with `CONFLICT`. CLI `initializeProject` remains idempotent.
 Discovery searches upward under the [workspace rules](../../spec/workspace.md#discovery-and-initialization).
 Missing projects reject with NOT_FOUND. Opening performs discovery and attaches
 to the resolved project. Use its root directory name as the default display name.
@@ -28,8 +30,11 @@ to the resolved project. Use its root directory name as the default display name
 After opening, read client identity and access from `client.info`, project identity
 from `client.project.info` and the shared session from `client.project.session`.
 The first opener manages the project. Other clients receive `read_only` access.
-To switch projects, resolve the destination, close the current client and open
-the destination. Closing releases management without promoting existing observers.
+Follow the [File menu draft rules](../../spec/tui.md#file-menu) before switching.
+Keep the current client when discovery resolves to its own project. Otherwise
+attach to the destination and read its initial state before closing the old client.
+If preparation fails, close only the new attachment. Closing releases management
+without promoting existing observers.
 
 | User intent | Call | Expected outcome |
 | --- | --- | --- |

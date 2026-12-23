@@ -64,9 +64,16 @@ estimates as calculated at API rates.
 
 | Action | Behavior |
 | --- | --- |
-| New Project… | Choose a directory and explicitly initialize it under the [project initialization rules](workspace.md#discovery-and-initialization). Open Home when initialization succeeds. |
-| Open Project… | Open an existing project from the chosen directory using the [project discovery rules](workspace.md#discovery-and-initialization). Open its default view for the recorded execution state. |
+| New Project… | Enter an absolute directory path or one relative to the current project root. [Initialize](workspace.md#discovery-and-initialization) that exact directory, even within another project, and open Home. If it already contains a project or lies in a managed worktree, block creation with a clear error and leave it unchanged. |
+| Open Project… | Enter an absolute directory path or one relative to the current project root. Use [project discovery](workspace.md#discovery-and-initialization) and open the default view for the recorded execution state. Opening the current project keeps its existing view and connection. |
 | Quit | Close the TUI with the same behavior as `Ctrl+C`. |
+
+Before creating or switching projects, finish saving the current Assistant prompt without
+sending it. If saving fails or there are unsaved workflow definitions, unapplied settings
+or unsent Group Chat drafts, block the switch and explain what needs attention. Do not
+discard drafts or apply changes automatically. Keep the current project on cancellation
+or failure. If creation succeeded but opening failed, say so. Detach the previous client
+only after the new project is ready. Switching does not end the previous session.
 
 ### Edit menu
 

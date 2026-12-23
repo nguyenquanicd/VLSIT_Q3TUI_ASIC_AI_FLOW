@@ -14,6 +14,8 @@ import type { WorkflowApi } from './workflow'
 
 /** Available before a project server connection exists. */
 export interface ProjectLauncher {
+  /** File → New: reject an existing project at this exact path without modifying it. */
+  createProject(path: string): Promise<ProjectInfo>
   /** Target exactly this directory, even inside another project. */
   initializeProject(path: string): Promise<ProjectInfo>
   /** Search this directory and its ancestors without modifying them. */

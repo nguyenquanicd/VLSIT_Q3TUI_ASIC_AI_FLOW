@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { usePathname, useRouter } from 'tcn-router/navigation'
 import {
   Menubar,
@@ -12,7 +12,12 @@ import {
   MenubarTrigger,
 } from '@tui/components/ui/menubar'
 import { useExecutionCommands } from '@tui/features/execution/hooks/use-execution-controls'
+import { ProjectLaunchDialog } from '@tui/features/project/components/project-launch-dialog'
 import { useEndSession } from '@tui/features/project/components/session'
+import {
+  type ProjectAction,
+  useProjectSwitch,
+} from '@tui/features/project/lib/project-switch'
 import { useCheckToolsLaunch } from '@tui/features/tools/components/check-tools-dialog'
 import { useOverlayFocus } from '@tui/hooks/use-focus-info'
 import { useEditActions } from '../hooks/use-edit-actions'
@@ -26,6 +31,8 @@ import { CommandPalette } from './command-palette'
 import { MenuCommand } from './menu-command'
 
 export function MenuBar({ openFlow }: { openFlow: () => void }) {
+  const switcher = useProjectSwitch()
+  const [projectAction, setProjectAction] = useState<ProjectAction>()
   const { menu, setMenu, dialog, close, about, palette, showAssistant, quit } =
     useShellShortcuts(openFlow)
   const commands = useExecutionCommands()
@@ -57,8 +64,18 @@ export function MenuBar({ openFlow }: { openFlow: () => void }) {
           <MenubarMenu value="file">
             <MenubarTrigger>File</MenubarTrigger>
             <MenubarContent width={24}>
-              <MenubarItem disabled>New Project…</MenubarItem>
-              <MenubarItem disabled>Open Project…</MenubarItem>
+              <MenubarItem
+                disabled={!switcher}
+                onSelect={() => setProjectAction('new')}
+              >
+                New Project…
+              </MenubarItem>
+              <MenubarItem
+                disabled={!switcher}
+                onSelect={() => setProjectAction('open')}
+              >
+                Open Project…
+              </MenubarItem>
               {session.end && (
                 <MenubarItem onSelect={session.end}>End Session</MenubarItem>
               )}
@@ -182,6 +199,12 @@ export function MenuBar({ openFlow }: { openFlow: () => void }) {
           </MenubarMenu>
         </Menubar>
       </box>
+      {projectAction && (
+        <ProjectLaunchDialog
+          action={projectAction}
+          onClose={() => setProjectAction(undefined)}
+        />
+      )}
       {dialog === 'about' && <AboutDialog onClose={close} />}
       {session.dialog}
       {dialog === 'palette' && (

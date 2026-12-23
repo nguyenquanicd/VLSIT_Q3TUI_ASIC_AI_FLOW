@@ -8,9 +8,18 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { lstat, mkdir, open, realpath, stat } from 'node:fs/promises'
+import { lstat, mkdir, open, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from 'node:path'
 import { promisify } from 'node:util'
 import { ApiError } from '../../api/error'
 import type { ProjectInfo } from '../../api/project'
@@ -42,9 +51,49 @@ async function canonical(path: string): Promise<string> {
   return join(await canonical(parent), basename(path))
 }
 
+async function canonicalCreatePath(path: string) {
+  const { root } = parse(path)
+  if (root && !isAbsolute(path))
+    throw new ApiError('VALIDATION_ERROR', 'Invalid project path.')
+  let current = await realpath(root || process.cwd())
+  let missing = false
+  const components = path.slice(root.length).split(sep === '\\' ? /[\\/]/ : '/')
+  for (const component of components) {
+    if (!component || component === '.') continue
+    if (component === '..') {
+      if (missing)
+        throw new ApiError(
+          'VALIDATION_ERROR',
+          'Cannot traverse a parent of a missing directory.',
+        )
+      current = dirname(current)
+      continue
+    }
+    const next = join(current, component)
+    if (!missing) {
+      // Resolve each existing component before interpreting the next "..".
+      const actual = await optional(realpath(next))
+      if (actual) {
+        if (!(await stat(actual)).isDirectory())
+          throw new ApiError('VALIDATION_ERROR', 'Expected a directory.')
+        current = actual
+        continue
+      }
+      if (await optional(lstat(next)))
+        throw new ApiError(
+          'VALIDATION_ERROR',
+          'Project path contains an unresolved entry.',
+        )
+      missing = true
+    }
+    current = next
+  }
+  return current
+}
+
 async function projectOperation(
   path: string,
-  initialize: boolean,
+  operation: 'discover' | 'initialize' | 'create',
 ): Promise<ProjectInfo> {
   if (typeof path !== 'string' || !path.trim() || path.includes('\0')) {
     throw new ApiError('VALIDATION_ERROR', 'A directory path is required.')
@@ -53,13 +102,21 @@ async function projectOperation(
     const home = await canonical(
       resolve(process.env.Q3STUDIO_HOME || join(homedir(), marker)),
     )
-    const root = initialize
-      ? await canonical(resolve(path))
-      : await realpath(path)
+    if (operation === 'create') {
+      return await createAtPath(await canonicalCreatePath(path), home)
+    }
+    const root =
+      operation === 'discover'
+        ? await realpath(path)
+        : await canonical(resolve(path))
     const entry = await optional(stat(root))
     if (entry && !entry.isDirectory())
       throw new ApiError('VALIDATION_ERROR', 'Expected a directory.')
-    if (!initialize) return await discover(root, home)
+    if (operation === 'discover') {
+      const project = await findProject(root, home)
+      if (project) return project
+      throw new ApiError('NOT_FOUND', 'No Q3 Studio project found.')
+    }
     const local = join(root, marker)
     if (!relative(home, local) || !relative(home, root)) {
       throw new ApiError(
@@ -107,6 +164,67 @@ async function projectOperation(
   }
 }
 
+async function createAtPath(root: string, home: string) {
+  const local = join(root, marker)
+  const homePrefix = home.endsWith(sep) ? home : home + sep
+  if (home === local || home === root || root.startsWith(homePrefix))
+    throw new ApiError(
+      'CONFLICT',
+      'The user-wide directory cannot be used as a project.',
+    )
+  const owner = await findProject(root, home, { managedOnly: true })
+  if (owner)
+    throw new ApiError(
+      'CONFLICT',
+      `This directory is inside a managed worktree. Choose a directory outside the worktree or open its owning project at ${owner.path}.`,
+    )
+  return await createExact(root, local)
+}
+
+async function requireUnoccupiedMarker(local: string) {
+  const entry = await optional(lstat(local))
+  if (entry)
+    throw new ApiError(
+      'CONFLICT',
+      entry.isDirectory()
+        ? 'A project already exists at this directory.'
+        : 'The project marker is already occupied by an unsafe entry.',
+    )
+}
+
+async function createExact(root: string, local: string) {
+  await requireUnoccupiedMarker(local)
+  await mkdir(root, { recursive: true })
+  if ((await realpath(root)) !== root)
+    throw new ApiError(
+      'CONFLICT',
+      'The project directory changed during creation.',
+    )
+
+  // Reserve this root without making it discoverable. The marker is published
+  // only after the ignore file is ready and is never created recursively.
+  const reservation = `${local}-create`
+  try {
+    await mkdir(reservation, { mode: 0o700 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    await requireUnoccupiedMarker(local)
+    throw new ApiError(
+      'CONFLICT',
+      'Project creation is already reserved at this directory.',
+    )
+  }
+  try {
+    await requireUnoccupiedMarker(local)
+    await updateIgnores(join(root, '.gitignore'))
+    await mkdir(local)
+    return info(root)
+  } finally {
+    // Do not remove project contents or a directory that is no longer empty.
+    await rmdir(reservation).catch(() => {})
+  }
+}
+
 async function updateIgnores(path: string) {
   const entry = await optional(lstat(path))
   if (entry && (!entry.isFile() || entry.nlink !== 1)) {
@@ -120,9 +238,16 @@ async function updateIgnores(path: string) {
     constants.O_RDWR |
       constants.O_APPEND |
       constants.O_CREAT |
+      constants.O_NONBLOCK |
       (constants.O_NOFOLLOW ?? 0),
   )
   try {
+    const opened = await file.stat()
+    if (!opened.isFile() || opened.nlink !== 1)
+      throw new ApiError(
+        'CONFLICT',
+        'Expected a regular, unlinked .gitignore file.',
+      )
     const contents = await file.readFile('utf8')
     const lines = new Set(
       contents.split(/\r?\n/).map((line) => line.replace(/^\//, '').trimEnd()),
@@ -137,35 +262,33 @@ async function updateIgnores(path: string) {
   }
 }
 
-async function discover(start: string, home: string) {
+async function findProject(
+  start: string,
+  home: string,
+  { managedOnly = false } = {},
+) {
   let nearest: string | undefined
   for (let root = start; ; root = dirname(root)) {
     const local = join(root, marker)
-    if (
-      !nearest ||
-      relative(local, start).startsWith(join('state', 'worktrees') + sep)
-    ) {
+    const [state, worktrees, name] = relative(local, start).split(sep)
+    const checkout =
+      state === 'state' && worktrees === 'worktrees' && name
+        ? join(local, 'state', 'worktrees', name)
+        : undefined
+    if (checkout || (!managedOnly && !nearest)) {
       const actual = await optional(realpath(local))
       if (
         actual &&
         relative(home, actual) &&
         (await stat(actual)).isDirectory()
       ) {
-        const parts = relative(local, start).split(sep)
-        if (
-          parts[0] === 'state' &&
-          parts[1] === 'worktrees' &&
-          parts[2] &&
-          (await registered(root, join(local, 'state', 'worktrees', parts[2])))
-        )
-          return info(root)
-        nearest ??= root
+        if (checkout && (await registered(root, checkout))) return info(root)
+        if (!managedOnly) nearest ??= root
       }
     }
     if (dirname(root) === root) break
   }
   if (nearest) return info(nearest)
-  throw new ApiError('NOT_FOUND', 'No Q3 Studio project found.')
 }
 
 async function registered(root: string, checkout: string) {
@@ -190,11 +313,15 @@ async function registered(root: string, checkout: string) {
 }
 
 export async function initializeProject(path: string): Promise<ProjectInfo> {
-  return projectOperation(path, true)
+  return projectOperation(path, 'initialize')
+}
+
+export async function createProject(path: string): Promise<ProjectInfo> {
+  return projectOperation(path, 'create')
 }
 
 export async function discoverProject(path: string): Promise<ProjectInfo> {
-  return projectOperation(path, false)
+  return projectOperation(path, 'discover')
 }
 
 export function updateSiteIgnores(base: string, sites: Pick<Site, 'links'>[]) {

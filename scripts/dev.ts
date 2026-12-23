@@ -4,7 +4,7 @@ import { createConnection } from 'node:net'
 import { join, resolve } from 'node:path'
 import { generate } from 'tcn-router/tooling'
 import { connectProject } from '../src/api/transport/project-client'
-import { projectEndpoint } from '../src/cli/launcher'
+import { launcher, projectEndpoint } from '../src/cli/launcher'
 import { initializeProject } from '../src/server/workspace/project'
 import tcnConfig from '../tcn.json'
 
@@ -155,13 +155,9 @@ async function runDev() {
 }
 
 async function openUi(socket: string) {
+  const { openTui } = await import('../src/tui/start')
   const client = await connectProject(socket)
-  try {
-    const { openTui } = await import('../src/tui/start')
-    await openTui(client)
-  } finally {
-    await client.close()
-  }
+  await openTui(client, launcher)
 }
 
 const [socket] = process.argv.slice(2)

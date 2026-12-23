@@ -21,13 +21,9 @@ export async function main(args: string[]) {
     return
   }
   if (command === '--open-tui' && args.length === 1) {
+    const { openTui } = await import('../tui/start')
     const client = await launcher.openProject(process.cwd())
-    try {
-      const { openTui } = await import('../tui/start')
-      await openTui(client)
-    } finally {
-      await client.close()
-    }
+    await openTui(client, launcher)
     return
   }
   if (command === '--internal-server' && path && args.length === 2) {

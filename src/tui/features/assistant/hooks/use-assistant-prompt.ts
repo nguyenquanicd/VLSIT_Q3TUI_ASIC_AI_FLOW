@@ -8,9 +8,57 @@ import type {
   AssistantMessage,
   AssistantSession,
 } from '../../../../api/assistant'
+import type { ProjectClient } from '../../../../api/client'
 import type { StepRun } from '../../../../api/execution'
 import type { HeldModelRequest } from '../../../../api/settings'
 import type { ProjectSnapshot } from '../../../../api/sync'
+
+type DraftEdit = { text: string }
+const draftSaveError = 'Could not save draft. Edit the prompt to save it again.'
+
+function createDraftWork() {
+  return {
+    saves: Promise.resolve(),
+    saving: 0,
+    latest: new Map<string, DraftEdit>(),
+    failed: new Map<string, DraftEdit>(),
+    submitting: new Set<Promise<void>>(),
+  }
+}
+
+const drafts = new WeakMap<
+  ProjectClient['project'],
+  ReturnType<typeof createDraftWork>
+>()
+
+function draftWork(client: ProjectClient) {
+  let work = drafts.get(client.project)
+  if (!work) {
+    work = createDraftWork()
+    drafts.set(client.project, work)
+  }
+  return work
+}
+
+function submitting(work: ReturnType<typeof draftWork>) {
+  const done = Promise.withResolvers<void>()
+  work.submitting.add(done.promise)
+  return () => {
+    work.submitting.delete(done.promise)
+    done.resolve()
+  }
+}
+
+export async function finishAssistantDrafts(client: ProjectClient) {
+  const work = drafts.get(client.project)
+  if (!work) return
+  await Promise.all(work.submitting)
+  await work.saves
+  if (work.failed.size)
+    throw Error(
+      'An Assistant draft could not be saved. Edit the affected prompt to save it again before switching projects.',
+    )
+}
 
 function assistantContext(
   path: string,
@@ -57,9 +105,7 @@ export function useAssistantPrompt(
   const restoring = !session || session.id !== draftId
   const busy = useRef(false)
   const mounted = useRef(false)
-  const saves = useRef(Promise.resolve())
-  const saving = useRef(0)
-  const saveFailed = useRef(false)
+  const work = draftWork(client)
   const observer = client.info.access === 'read_only'
   const [messages, setMessages] = useState<AssistantMessage[]>([])
   const [historyError, setHistoryError] = useState('')
@@ -164,7 +210,7 @@ export function useAssistantPrompt(
         event.areas.includes('assistant')
       ) {
         // Draft writes invalidate the Assistant area without changing history.
-        void refresh(home || saving.current > 0)
+        void refresh(home || work.saving > 0)
       } else if (
         !home &&
         (event.type === 'assistant.delta' ||
@@ -181,7 +227,7 @@ export function useAssistantPrompt(
       disposed = true
       unsubscribe()
     }
-  }, [client, home, selected])
+  }, [client, home, selected, work])
   useEffect(() => {
     mounted.current = true
     return () => {
@@ -195,13 +241,15 @@ export function useAssistantPrompt(
     setError('')
     setValue('')
     setModelOpen(false)
-    saves.current
-      .then(() => client.assistant.getDraft())
+    Promise.all(work.submitting)
+      .then(() => work.saves)
+      .then(() => work.failed.get(id)?.text ?? client.assistant.getDraft())
       .then(
         (text) => {
           if (live) {
             setValue(text)
             setDraftId(id)
+            if (work.failed.has(id)) setError(draftSaveError)
           }
         },
         () => {
@@ -211,36 +259,46 @@ export function useAssistantPrompt(
     return () => {
       live = false
     }
-  }, [client, id])
+  }, [client, id, work])
   function onChange(text: string) {
     if (observer || busy.current || pending || !id || restoring) return
+    const edit = { text }
+    work.latest.set(id, edit)
     setValue(text)
-    setError('')
-    saving.current++
-    saves.current = saves.current
+    setError(work.failed.has(id) ? draftSaveError : '')
+    work.saving++
+    work.saves = work.saves
       .then(async () => {
         await client.assistant.saveDraft(text, id)
-        saveFailed.current = false
+        work.failed.delete(id)
+        setError((error) => (error === draftSaveError ? '' : error))
       })
       .catch(() => {
-        saveFailed.current = true
-        setError('Could not save draft.')
+        work.failed.set(id, edit)
+        setError(draftSaveError)
       })
       .finally(() => {
-        saving.current--
+        work.saving--
       })
   }
   async function changeSession(next?: string, command = false) {
     if (observer || busy.current || !id || restoring || next === id) return
+    const finish = submitting(work)
     busy.current = true
     setPending(true)
     setError('')
     try {
-      await saves.current
+      await work.saves
       // A failed autosave must not discard the editor when switching.
-      if (command || saveFailed.current) {
-        await client.assistant.saveDraft(command ? '' : value, id)
-        saveFailed.current = false
+      if (command || work.failed.has(id)) {
+        const text = command ? '' : value
+        try {
+          await client.assistant.saveDraft(text, id)
+          work.failed.delete(id)
+        } catch (cause) {
+          work.failed.set(id, { text: value })
+          throw cause
+        }
       }
       const selected = next
         ? await client.assistant.switchSession(next)
@@ -257,6 +315,7 @@ export function useAssistantPrompt(
     } finally {
       busy.current = false
       setPending(false)
+      finish()
     }
   }
   async function selectModel(model: string | null) {
@@ -338,11 +397,23 @@ export function useAssistantPrompt(
       setModelOpen(true)
       return
     }
+    const finish = submitting(work)
+    const edit = work.latest.get(id)
     busy.current = true
     setPending(true)
     setError('')
     try {
-      await saves.current
+      await work.saves
+      const failed = work.failed.get(id)
+      if (failed && failed.text === value && work.latest.get(id) === edit) {
+        try {
+          // Let the server clear the matching durable draft on acceptance.
+          await client.assistant.saveDraft(value, id)
+          if (work.failed.get(id) === failed) work.failed.delete(id)
+        } catch {
+          // The unsaved text remains recoverable if submission is rejected.
+        }
+      }
       const snapshot = await client.getSnapshot()
       const turn = await client.assistant.send({
         sessionId: id,
@@ -354,7 +425,12 @@ export function useAssistantPrompt(
         setError(turn.state.reason)
         return
       }
-      setValue('')
+      if (failed?.text === value && work.failed.get(id) === failed)
+        work.failed.delete(id)
+      if (work.latest.get(id) === edit) {
+        work.latest.delete(id)
+        setValue('')
+      }
       if (mounted.current) onAccepted?.()
     } catch (cause) {
       setError(
@@ -363,6 +439,7 @@ export function useAssistantPrompt(
     } finally {
       busy.current = false
       setPending(false)
+      finish()
     }
   }
   return {
@@ -380,7 +457,10 @@ export function useAssistantPrompt(
     value,
     onChange,
     onSend,
-    error: error || (home ? historyError : ''),
+    error:
+      error ||
+      (id && work.failed.has(id) ? draftSaveError : '') ||
+      (home ? historyError : ''),
     readOnly: observer || pending || restoring,
   }
 }
