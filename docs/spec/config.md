@@ -157,6 +157,11 @@ A provider that is busy — a rate or concurrency limit, an overload (HTTP 429 /
 concurrency limit at peak hours) — is waited out: the stage runs again after 20, 40, 80, 160, 300 s (`runtime.BUSY_WAITS`), then the error
 stands. Any other error fails the stage at once. Fewer stages at once (`tb.parallel`, `rtl.parallel`) avoid the limit.
 
+A request that gets no answer — the client reports a retry with no HTTP status after `runtime.STALL_S` (240 s) of silence: the request timed
+out — ends the stage's query at once and the stage runs again, at most `runtime.STALL_RERUNS` (2) times. The client would repeat the same
+request, not streamed, under a time limit a long answer cannot meet (rv32iv: ten timeouts of 5 min for one test writer's turn, then the
+step failed). Every retry the client reports is a warning in the log.
+
 Every LLM stage runs on the Claude Agent SDK; `llm.provider` decides where its requests go (`q3tui/llm/provider.py`):
 
 | `llm.provider` | Requests go to | Needs |

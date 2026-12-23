@@ -460,6 +460,37 @@ def test_a_busy_provider_is_waited_out_and_a_real_error_is_not(monkeypatch, tmp_
         run(stage(tmp_path))
 
 
+def test_a_request_that_times_out_stops_the_stage_at_once_and_the_stage_runs_again(monkeypatch, tmp_path):
+    """rv32iv: one turn of a test writer timed out; the client repeated the request ten times at 5 min each — an hour with nothing in the
+    log — then the step failed. The first timeout after minutes of silence ends the query and the stage runs again; a quick retry with a
+    status (an overload) is the client's own business and only logged."""
+    from claude_agent_sdk import SystemMessage
+
+    runs, closed = [], []
+    monkeypatch.setattr(runtime, "STALL_S", 0.0)
+
+    async def query(prompt, options):
+        runs.append(1)
+        try:
+            yield SystemMessage(subtype="api_retry", data={"attempt": 1, "max_retries": 10, "error_status": 529, "error": "overloaded"})
+            if len(runs) == 1:
+                yield SystemMessage(subtype="api_retry", data={"attempt": 2, "max_retries": 10, "error_status": None, "error": "unknown"})
+                raise AssertionError("the query was not stopped")
+            yield result({"title": "x", "n": 1})
+        finally:
+            closed.append(1)
+
+    monkeypatch.setattr(runtime, "query", query)
+    res, warnings = run(stage(tmp_path))
+    said = [w.data["message"] for w in warnings]
+    assert res.output == Out(title="x", n=1) and len(runs) == 2 and len(closed) == 2
+    assert sum("did not answer a request (529" in m for m in said) == 2 and sum("running the stage again (1/2)" in m for m in said) == 1
+    monkeypatch.setattr(runtime, "STALL_RERUNS", 0)
+    runs.clear()
+    with pytest.raises(StageError, match="got no answer"):
+        run(stage(tmp_path))
+
+
 def test_a_long_system_prompt_reaches_the_client_through_a_file(tmp_path):
     """rv32iv: the triage's spec and requirements (155 kB) moved to `Stage.shared` — the system prompt, an argument of the client's command
     line — and the stage could not start ("Argument list too long": Linux allows 128 kB for one argument)."""

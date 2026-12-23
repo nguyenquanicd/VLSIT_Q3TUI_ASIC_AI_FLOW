@@ -41,6 +41,10 @@ class StageError(RuntimeError):
         self.cost_usd = cost_usd
 
 
+class StageStalled(StageError):
+    """The provider did not answer one request of the stage (see `STALL_S`): `_run_busy` runs the stage again."""
+
+
 OUTPUT_RETRIES = 2  # re-ask (same session) when structured output fails schema validation
 
 
@@ -460,30 +464,44 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
     texts: list[str] = []
     last_progress = 0.0
     last_uuid: str | None = None
-    async for message in query(prompt=prompt, options=options):
-        if isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
-            emit("log", message=f"{stage.name}: the session's context was compacted")
-            if stage.on_compact:
-                stage.on_compact()
-        if isinstance(message, SystemMessage) and message.subtype == "thinking_tokens":
-            now = time.monotonic()
-            if now - last_progress >= 1.0:  # front ends show it; not written to the log
-                last_progress = now
-                emit("progress", stage=stage.name, thinking_tokens=(message.data or {}).get("estimated_tokens"))
-            continue
-        emit("sdk", stage=stage.name, message=_jsonable(message))
-        if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
-            emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
-        if isinstance(message, AssistantMessage):
-            last_uuid = getattr(message, "uuid", None) or last_uuid
-            for block in message.content:
-                if isinstance(block, TextBlock) and block.text.strip():
-                    texts.append(block.text)
-                    emit("llm_text", stage=stage.name, text=block.text.strip())
-                elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
-                    emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
-        elif isinstance(message, ResultMessage):
-            result = message
+    heard = time.monotonic()
+    stalled: StageStalled | None = None
+    with anyio.CancelScope() as scope:  # (a stall cancels the query like the time limit does: the SDK closes its client process)
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, SystemMessage) and message.subtype == "api_retry":
+                data, silent = message.data or {}, time.monotonic() - heard
+                emit("warning", message=f"{stage.name}: the provider did not answer a request ({data.get('error_status') or data.get('error') or 'no answer'}"
+                                        f", {silent / 60:.0f} min); the client tries it again ({data.get('attempt')}/{data.get('max_retries')})")
+                if not data.get("error_status") and silent >= STALL_S:
+                    stalled = StageStalled(f"{stage.name}: a request got no answer for {silent / 60:.0f} min (request timed out)", 0.0)
+                    scope.cancel()
+                    await anyio.sleep(0)  # (cancelled here)
+            heard = time.monotonic()
+            if isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
+                emit("log", message=f"{stage.name}: the session's context was compacted")
+                if stage.on_compact:
+                    stage.on_compact()
+            if isinstance(message, SystemMessage) and message.subtype == "thinking_tokens":
+                now = time.monotonic()
+                if now - last_progress >= 1.0:  # front ends show it; not written to the log
+                    last_progress = now
+                    emit("progress", stage=stage.name, thinking_tokens=(message.data or {}).get("estimated_tokens"))
+                continue
+            emit("sdk", stage=stage.name, message=_jsonable(message))
+            if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
+                emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
+            if isinstance(message, AssistantMessage):
+                last_uuid = getattr(message, "uuid", None) or last_uuid
+                for block in message.content:
+                    if isinstance(block, TextBlock) and block.text.strip():
+                        texts.append(block.text)
+                        emit("llm_text", stage=stage.name, text=block.text.strip())
+                    elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
+                        emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
+            elif isinstance(message, ResultMessage):
+                result = message
+    if stalled:
+        raise stalled
     return result, texts, last_uuid
 
 
@@ -608,6 +626,11 @@ LOST_SESSION = "no conversation found"
 # limit" at peak hours, with several stages in parallel) — waited out and the stage run again, instead of failing the whole step
 BUSY = re.compile(r"\b(429|529)\b|rate.?limit|concurren|overloaded|too many requests", re.I)
 BUSY_WAITS = (20, 40, 80, 160, 300)  # seconds before each new attempt (a little jitter is added)
+# a request that timed out with no status after minutes of silence: the client repeats the same request, not streamed, with a time limit
+# a long answer cannot meet (rv32iv: a test writer's turn of long thinking timed out ten times at 5 min each — an hour — and then failed
+# the step, with nothing in the log). The stage stops at the first such timeout and runs again (the files it read come from the cache).
+STALL_S = 240
+STALL_RERUNS = 2
 
 
 # a subscription's usage limit with the time it resets (Claude Code: "You've hit your session limit · resets 4:10am (Asia/…)"): the stage
@@ -645,6 +668,7 @@ async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> St
     k = 0
     waits = (*BUSY_WAITS, None)
     limit_waits = 0
+    stalls = 0
     while True:
         wait = waits[min(k, len(waits) - 1)]
         try:
@@ -652,6 +676,11 @@ async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> St
             result.cost_usd += spent
             return result
         except StageError as exc:
+            if isinstance(exc, StageStalled) and stalls < STALL_RERUNS:
+                stalls += 1
+                spent += exc.cost_usd
+                emit("warning", message=f"{stage.name}: {str(exc)[len(stage.name) + 2:]}; running the stage again ({stalls}/{STALL_RERUNS})")
+                continue
             reset = limit_wait(str(exc))
             if reset is not None and limit_waits < 3:
                 limit_waits += 1
@@ -743,6 +772,9 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
         for attempt in range(OUTPUT_RETRIES + 1):
             try:
                 result, texts, last_uuid = await _query_once(prompt, options, stage, emit)
+            except StageStalled as exc:
+                exc.cost_usd = total_cost
+                raise
             except ClaudeSDKError as exc:  # e.g. max turns reached, CLI process failure
                 raise StageError(f"{stage.name}: {str(exc).splitlines()[0]}", total_cost) from exc
             if result is None:
