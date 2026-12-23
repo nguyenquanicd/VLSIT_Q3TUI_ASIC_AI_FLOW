@@ -65,6 +65,9 @@ class PlanStep(VlsitStep):
 
         return [*uvm.testplan_files(self, engine), *(f for f in (self._q_paths(engine)[2],) if f.is_file())]
 
+    def more_to_do(self, engine) -> str | None:
+        return plain.more_to_do(engine) if (plain := self._plain(engine)) is not None else None
+
     def reset_files(self, engine) -> list[Path]:
         if (plain := self._plain(engine)) is not None:  # (its own: your review of the streamed tests, schemas/test_review.json, goes too)
             return plain.reset_files(engine)

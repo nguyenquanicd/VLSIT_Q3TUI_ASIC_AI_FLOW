@@ -2479,6 +2479,13 @@ def test_review_findings_go_to_who_fixes_them_and_the_second_review_only_verifie
     verify = calls(llm, "tb_review_g1_2")[0]
     assert "kiểm tra bản sửa" in verify.prompt and "no upper bound" in verify.prompt and "```diff" in verify.prompt
     assert "## tb_top" not in verify.prompt  # (not the whole review again)
+    # (rv32iv: the review ran while the plan step's streamed run was still going — the step ended with the rework file already among its
+    # inputs, "up to date", and the tests sent back waited for a rework no run made)
+    eng2 = Engine(Project.open(tmp_path))
+    plan = eng2.by_name["testplan"]
+    eng2.state.steps["testplan"].inputs_hash = eng2.inputs_hash(plan)
+    ev = eng2.evaluate(plan)
+    assert ev.status == "stale" and "1 test(s) sent back" in ev.detail
 
 
 def test_a_test_that_fails_again_after_its_fix_stops_the_others_only_when_that_saves_real_time(tmp_path, tools_dir, llm, monkeypatch):

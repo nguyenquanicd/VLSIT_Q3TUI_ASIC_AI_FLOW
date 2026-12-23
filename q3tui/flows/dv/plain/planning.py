@@ -92,6 +92,19 @@ class PlainPlan(SpecReview, VlsitStep):
         entries = tc_review.load(engine.project)
         return bool(sel) and all(tc_review.status_of(c, entries) == "approved" for c in sel)
 
+    def more_to_do(self, engine) -> str | None:
+        """Streaming: tests sent back or dropped that the planner was not given yet. The rework file is an input, but the test review of tb
+        writes it while this step's streamed run is still going: the step then ends with the file already among its inputs, up to date
+        (rv32iv: three tests the review sent back waited for a rework that no run made, and signoff never ran)."""
+        from q3tui.flows.dv.plain import review as tc_review
+
+        p = engine.project
+        old = (engine.state.step_meta.get(self.name) or {}).get("plan") or {}
+        if not (p.cfg.tb.stream and old.get("cases")):
+            return None
+        left = tc_review.rework_keys(old["cases"], tc_review.load(p)) - {tuple(k) for k in old.get("tried") or []}
+        return f"{len(left)} test(s) sent back or dropped: the planner reworks them" if left else None
+
     def missing_input(self, engine) -> str | None:
         p = engine.project
         if not artifacts.path(p, "structured_spec.json").is_file():
