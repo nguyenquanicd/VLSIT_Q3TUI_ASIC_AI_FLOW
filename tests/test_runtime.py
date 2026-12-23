@@ -140,6 +140,45 @@ def test_state_dir_hidden_from_llm(tmp_path, monkeypatch):
     assert ".q3tui" in build_options(seen[0], Config()).system_prompt
 
 
+def test_a_stages_shared_context_ends_its_system_prompt_so_the_next_session_reads_it_from_the_cache(tmp_path):
+    from q3tui.llm.runtime import build_options
+
+    a = build_options(Stage(name="t1", system_prompt="rules", shared="## Specification\nthe spec", prompt="first failure", cwd=tmp_path), Config())
+    b = build_options(Stage(name="t2", system_prompt="rules", shared="## Specification\nthe spec", prompt="another failure", cwd=tmp_path), Config())
+    assert a.system_prompt == b.system_prompt and a.system_prompt.startswith("rules") and a.system_prompt.endswith("## Specification\nthe spec")
+    assert runtime._shape(a) == runtime._shape(b)
+
+
+def test_parallel_sessions_with_the_same_shared_context_start_after_the_first_one(monkeypatch, tmp_path):
+    """A cache entry can be read once the first response has started: of sessions started together, only the first writes the shared context."""
+    import time
+
+    starts = []
+
+    async def query(prompt, options):
+        starts.append((prompt, time.monotonic()))
+        yield result({"title": "x", "n": 1}, session=f"s{len(starts)}")
+
+    monkeypatch.setattr(runtime, "query", query)
+    monkeypatch.setattr(runtime, "STAGGER_S", 0.4)
+    monkeypatch.setattr(runtime, "_FIRST", {})
+
+    async def both():
+        bus = EventBus()
+        async with anyio.create_task_group() as tg:
+            for name in ("a", "b", "c"):
+                tg.start_soon(runtime.run_stage, Stage(name=name, system_prompt="s", shared="the same context", prompt=name, cwd=tmp_path, output_model=Out),
+                              Config(), bus.scoped("t"))
+
+    anyio.run(both)
+    times = sorted(t for _, t in starts)
+    assert times[1] - times[0] >= 0.35 and times[2] - times[0] >= 0.35 and times[2] - times[1] < 0.2   # (the first leads; the others follow together)
+    t0 = time.monotonic()
+    anyio.run(lambda: runtime.run_stage(Stage(name="d", system_prompt="s", shared="another context", prompt="d", cwd=tmp_path, output_model=Out),
+                                        Config(), EventBus().scoped("t")))
+    assert time.monotonic() - t0 < 0.3                                                                   # (another shape: its own first)
+
+
 def test_thinking_is_capped_only_without_effort(tmp_path):
     from q3tui.llm.runtime import build_options
 
@@ -363,6 +402,39 @@ def test_when_the_structured_output_gives_up_the_result_comes_as_a_json_block(mo
     assert any("asking for the result as a JSON block" in w.data["message"] for w in warnings)
 
 
+def test_a_stage_can_ask_for_its_result_as_a_json_block_so_its_session_keeps_one_tool_list(monkeypatch, tmp_path):
+    """The SDK's structured output is a tool whose schema is part of the cached prefix: stages that continue one session with different
+    results (a writer, then its review) take the result from the reply instead — no output format, the schema in the message."""
+    seen = []
+
+    async def query(prompt, options):
+        seen.append((prompt, options.output_format))
+        yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="w1",
+                            total_cost_usd=0.02, structured_output=None, result='Done.\n```json\n{"title": "t", "n": 2}\n```')
+
+    monkeypatch.setattr(runtime, "query", query)
+    st = stage(tmp_path)
+    st.text_json = True
+    res, warnings = run(st)
+    assert res.output == Out(title="t", n=2) and seen[0][1] is None
+    assert seen[0][0].count(runtime.TEXT_JSON_HEAD) == 1 and '"title"' in seen[0][0]
+    assert not [w for w in warnings if "continues a session" in w.data["message"]]
+
+
+def test_a_stage_that_continues_a_session_in_another_shape_is_warned_about(monkeypatch, tmp_path):
+    async def query(prompt, options):
+        yield result({"title": "x", "n": 1}, session="shape1", cost=0.1)
+
+    monkeypatch.setattr(runtime, "query", query)
+    run(stage(tmp_path))
+    same = stage(tmp_path)
+    same.resume = "shape1"
+    assert not [w for w in run(same)[1] if "continues a session" in w.data["message"]]
+    other = stage(tmp_path)
+    other.resume, other.system_prompt = "shape1", "another system prompt"
+    assert [w for w in run(other)[1] if "written to the prompt cache again" in w.data["message"]]
+
+
 def test_a_busy_provider_is_waited_out_and_a_real_error_is_not(monkeypatch, tmp_path):
     """A 429 / concurrency limit (OpenCode Go at peak hours): the stage runs again after a wait; any other error fails at once."""
     calls = []
@@ -386,3 +458,19 @@ def test_a_busy_provider_is_waited_out_and_a_real_error_is_not(monkeypatch, tmp_
     errors[:] = ["t: 429"] * 5
     with pytest.raises(StageError, match="429"):  # (it gives up after the waits)
         run(stage(tmp_path))
+
+
+def test_a_long_system_prompt_reaches_the_client_through_a_file(tmp_path):
+    """rv32iv: the triage's spec and requirements (155 kB) moved to `Stage.shared` — the system prompt, an argument of the client's command
+    line — and the stage could not start ("Argument list too long": Linux allows 128 kB for one argument)."""
+    from pathlib import Path
+
+    short = runtime.build_options(Stage(name="t", system_prompt="s", shared="spec " * 100, prompt="go", cwd=tmp_path), Config(), EventBus().scoped("t"))
+    assert isinstance(short.system_prompt, str) and short.system_prompt.endswith("spec " * 100)
+    big = Stage(name="t", system_prompt="s", shared="spec é " * 30_000, prompt="go", cwd=tmp_path)
+    a = runtime.build_options(big, Config(), EventBus().scoped("t"))
+    b = runtime.build_options(big, Config(), EventBus().scoped("t"))
+    assert a.system_prompt["type"] == "file" and a.system_prompt == b.system_prompt  # (one file per prompt: the sessions share its cache entry)
+    text = Path(a.system_prompt["path"]).read_text()
+    assert text.startswith("s") and text.endswith("spec é " * 30_000)
+    assert runtime._shape(a) == runtime._shape(b) != runtime._shape(short)

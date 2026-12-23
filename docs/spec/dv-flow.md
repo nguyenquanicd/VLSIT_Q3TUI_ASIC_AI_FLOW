@@ -149,7 +149,8 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   the DUT runs), `random_domains` (large stimulus spaces) and `shares` (resources other groups use: a bus, an interrupt line, a buffer). Code makes
   the matrix from it (`plan.matrix`): every function × `normal` / `boundary` / `error`; per group `reset` (mid-operation) and `stress`; `idle` per
   control; `live_change` per live setting; `random` per random domain; `interaction` per pair of groups sharing a resource. A cell no test needs is
-  `not_applicable` with its spec reason. Stage 2 plans each group in its own small session (`tb_plan_g<k>`, `tb.parallel` at once) with only its
+  `not_applicable` with its spec reason. Stage 2 plans each group in its own small session (`tb_plan_g<k>`, `tb.parallel` at once; of the other
+  groups it gets a line each — title, requirements, features, shares — not their strategy and n/a lists) with only its
   requirements, functions and cells. A **test is one scenario with a case table** (`rows`: id, function, kind, stimulus, expect — each row one
   matrix cell) and an optional **random part** (`random`: the domain, its oracle — a reference model from the spec or a self-check — and the default
   case count); the plan also has a `stress` test mixing groups' scenarios with resets between them. Code checks every cell (and every requirement in
@@ -172,9 +173,10 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   testbench writers work one plan group per writer (split past `tb.tests_per_agent`). The tb option `groups` (`pipeline.step_options.tb.groups: [<group>, …]`)
   writes only those groups' tests (a pilot before the whole plan; the others stay unselected, their files kept); an unknown group fails the step.
   **What a writer is given** (`flows/dv/plain/context.py`, by code — rv32iv's writers fetched it themselves: one ran 48 tool calls, 9 spec reads
-  and 4 of tb_top, 5.48M input tokens): the run's shared part right after the tb_top digest, the same text for every writer so the prompt cache
-  shares it (the bodies of the tb_top tasks the tests written so far call most, the `tc-quality` skill, one test written and reviewed as an
-  example), then its own part (the spec sections its tests' requirements come from — `source_section` of the structured spec, and the sections
+  and 4 of tb_top, 5.48M input tokens): the run's shared part — the tb_top digest, the bodies of the tb_top tasks the tests written so far
+  call most, one test written and reviewed as an example, the parameters, the `tc-quality` skill and the DV spec's rules: the same text for
+  every writer, sent as the stage's shared context (`Stage.shared`, the end of the system prompt: the next writer reads it from the prompt
+  cache; writers started together start 12 s after the first for that) —, then in its message its own part (the spec sections its tests' requirements come from — `source_section` of the structured spec, and the sections
   the tests' text names; a reference with an id, `§3 REQ-FUNC-011`, is that id's line with its table's header, not the whole section — the
   lines that define the ids its tests use, and the bodies of the other tasks they name). Its stage (`Stage.context_lines`) refuses a `Read` of
   lines it holds (the prompt, an earlier Read), saying where they are; soft limits (no turn limit: a stage cut short loses its work): after 8
@@ -222,8 +224,11 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   affected part (rv32iv: a decision that changed two requirements sent 16 tests back to full writers, ~$1.30 a group). An update that leaves
   the file as it was is not reviewed again. Then a **read-only reviewer** (the skill, the spec, the requirements, tb_top and the test cases,
   not the RTL) reads the test cases just written or updated: a fresh session (`tb_review_g<k>`), or **in team mode** (`team.enabled`) a turn of
-  the writer's own session (`tb_qa_g<k>`: the writer's system prompt and tools, nothing writable, its context read from the prompt cache instead of
-  a fresh reviewer reading tb_top, the spec and the tests again; its fixes go on in that session too). The reviewer does not grade: each finding (`TcFinding`) says whether a plausible DUT bug passes the test as written
+  the writer's own session (`tb_qa_g<k>`: the writer's system prompt, shared context and tool list, nothing writable, its context read from the
+  prompt cache instead of a fresh reviewer reading tb_top, the spec and the tests again; its fixes go on in that session too. Every stage of
+  such a session answers with a JSON block in its reply (`Stage.text_json`), not through the SDK's structured output — that is a tool with the
+  result's schema, and a review resuming a writer would have another tool list; and their names are unit-level (`roles.UNIT_LEVEL`): rv32iv's
+  reviews ran as tasks of the verifier, under its charter, and each wrote its writer's 80–100k tokens to the cache again). The reviewer does not grade: each finding (`TcFinding`) says whether a plausible DUT bug passes the test as written
   (`bug_passes`, and that `bug`); code makes those `must`, the rest `should` (rv32iv: the reviewer called "cannot catch FM9" a `should`, so it was
   never fixed). Each finding also says who fixes it (`owner`): `test` (the file) goes to a fix session (`tb_fix_g<k>_q<r>`, musts first, the
   first round the should ones too); `plan` (the plan row itself is wrong or short: an input class missing, an expected value or size the spec
@@ -516,6 +521,7 @@ spec, by the playbook skill `sim-triage` (`flows/dv/skills/`; yours in `config/s
 | `rtl_bug` | a change request for the `rtl` step of the flow that owns the RTL (`handoff_flow`, default `rtl`), scoped to the module (`[rtl:<module>] …`). In an unattended run (`pipeline.auto_approve` / `auto_answer`, or `--yes`) the fix loop runs that flow within the run (`engine.hand_to_flow`, same process, lock and event log), then `tb` and `simulate` on the new RTL; bounded by the fix rounds, a fix that keeps coming back (`escalate_after_repeats`, counted only once the RTL changed after it) becomes a question, and a round after which the RTL did not change or the failures did not go down stops with the hand-off for you. Otherwise `simulate` stays failed until you run that flow |
 | `prepare_bug` | the program or data the test loads (`src/sw/`, the `prepare` step's: firmware, test programs, golden values) is wrong: a change request for `prepare`, scoped to the test (`[prepare:TC-050] …`); `simulate` marks its loop: the engine updates `prepare` (it changes the sources and builds them again), then runs `simulate` again. Bounded and escalated like `tb_bug` (the wider try: the shared startup code, linker script, Makefile and common routines). Plain testbench with a `prepare` step only, else a question |
 | `spec_issue` / `unsure` | a blocking question for you (`spec_gap` / `design_choice`); nothing is changed |
+| (the prompt) | the specification and the requirements are the stage's shared context (`Stage.shared`: the same for every triage of the project, read from the prompt cache by the next one — rv32iv: 155k of a 174k-character prompt); the message has the failing tests, what changed and what was handed over |
 
 **Evidence from a run before a hand-over** (`flows/dv/debug.py`, plain testbench). Reading the code is where the triage starts, not its proof: on rv32iv_sm it read
 the whole path of an illegal flag, found "no wrong gate", and still named a module, which was handed a fix it could not find, round after round. With the tool role

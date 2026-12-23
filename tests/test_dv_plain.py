@@ -1064,7 +1064,9 @@ def test_the_triage_method_is_the_sim_triage_skill_and_yours_wins(tmp_path, tool
     run_step(eng, "simulate")
     (stage,) = [c for c in llm.calls if c.name == "dv_triage"]
     assert "Read the skill `sim-triage`" in stage.system_prompt and "sim-triage" in stage.prompt and "flows/dv/skills/sim-triage/SKILL.md" in stage.prompt.replace("\\", "/")
-    assert "demo spec" in stage.prompt and "TC-002" in stage.prompt and "log " in stage.prompt  # (the spec, the failing test and the end of its log)
+    assert "TC-002" in stage.prompt and "log " in stage.prompt  # (the failing test and the end of its log)
+    # (the spec and the requirements: the same for every triage — in the part of the system prompt the next triage reads from the prompt cache)
+    assert "demo spec" in stage.shared and "## Requirements" in stage.shared and "demo spec" not in stage.prompt and "TC-002" not in stage.shared
     assert stage.builtin_tools == ["Read", "Grep", "Glob"] and tmp_path / "src" / "rtl" not in stage.deny_dirs and tmp_path / "src" / "tb" not in stage.deny_dirs  # (it may read the RTL and the testbench)
     mine = tmp_path / "config" / "skills" / "sim-triage"
     mine.mkdir(parents=True)
@@ -1444,7 +1446,7 @@ def test_plan_and_writers_get_the_quality_skill_and_failure_modes(tmp_path, tool
     plan = [c for c in llm.calls if c.name == "tb_plan"][0]
     assert "tc-quality" in plan.prompt and any(d.name == "skills" for d in plan.add_dirs)
     g = calls(llm, "tb_g1")[0]
-    assert "FM1: q stuck" in g.prompt and "Quan sát qua: port q" in g.prompt and "tc-quality" in g.prompt
+    assert "FM1: q stuck" in g.prompt and "Quan sát qua: port q" in g.prompt and "tc-quality" in g.shared and "tc-quality" not in g.prompt
     r = calls(llm, "tb_review_g1")[0]
     assert r.builtin_tools == ["Read", "Grep", "Glob"] and "FM1: q stuck" in r.prompt
     from q3tui.llm.roles import role_of
@@ -2207,9 +2209,13 @@ def test_a_writer_is_given_what_its_tests_need_and_its_fix_goes_on_in_its_own_se
     monkeypatch.setattr(runtime, "run_stage", spy)
     run_tb(eng)
     w = calls(llm, "tb_g1")[0]
-    assert "Skill `tc-quality`" in w.prompt and w.context_lines is not None and w.read_budget and w.edit_budget
+    assert w.context_lines is not None and w.read_budget and w.edit_budget
+    # (what every writer of the run gets — the skill, the parameters, the tb_top digest — is the stage's shared context: the end of the system
+    # prompt, read from the prompt cache by the next writer; the message has this writer's own part)
+    assert "Skill `tc-quality`" in w.shared and "## Tham số đã chốt" in w.shared and "Skill `tc-quality`" not in w.prompt and w.text_json
     fix = calls(llm, "tb_fix_g1")[0]
     assert fix.resume == "s" and "Các file như bạn đã viết" in fix.prompt and "```systemverilog" not in fix.prompt
+    assert fix.shared == w.shared and fix.system_prompt == w.system_prompt and fix.builtin_tools == w.builtin_tools  # (the session's prefix, unchanged)
     assert fix.context_lines is w.context_lines or fix.context_lines == w.context_lines
 
 
@@ -2777,7 +2783,7 @@ def test_the_environment_writer_adds_component_files_the_tests_see(tmp_path, too
     assert tb_gen.top_problems((tb / "tb_top.sv").read_text(), tb) == []
     assert tb / "env" / "host_driver.svh" in eng.by_name["tb"].outputs(eng)
     writer = next(c for c in llm.calls if c.name.startswith("tb_g"))
-    assert "src/tb/env/host_driver.svh" in writer.prompt and "host_write" in writer.prompt
+    assert "src/tb/env/host_driver.svh" in writer.shared and "host_write" in writer.shared
 
 
 def test_the_dv_spec_writers_ask_open_points_instead_of_listing_them_as_gaps(tmp_path, tools_dir, llm):

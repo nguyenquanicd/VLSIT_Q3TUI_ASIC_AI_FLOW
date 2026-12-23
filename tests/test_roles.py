@@ -399,10 +399,53 @@ def test_plain_testbench_writers_and_the_planner_get_their_own_sessions():
     # rv32iv: tb_g1..g11 resumed the verifier's 600k-token session and re-read it every turn ($31 for one tb step)
     from q3tui.llm import roles
 
-    for name in ("tb_plan", "tb_top", "tb_top_fix", "tb_top_change", "tb_g1", "tb_g12", "tb_fix_g3", "tb_fix_g3_q1", "tb_fix_tc_007_alu"):
+    for name in ("tb_plan", "tb_top", "tb_top_fix", "tb_top_change", "tb_g1", "tb_g12", "tb_fix_g3", "tb_fix_g3_q1", "tb_fix_tc_007_alu",
+                 "tb_upd_g2", "tb_qa_g1", "tb_qa_g12_2"):
         assert roles.role_of(name) == "verifier" and roles.unit_level(name), name
     assert roles.role_of("tb_plan_review") is None and roles.role_of("tb_review_g1") is None
     assert roles.unit_level("tb_plan_questions") and roles.unit_level("tb_plan_questions_2") and not roles.unit_level("triage")
+
+
+def test_every_stage_of_a_test_writers_session_keeps_the_sessions_system_prompt_and_tool_list():
+    """rv32iv: the review (`tb_qa_g<k>`) resumed its writer's session as a task of the verifier — the charter as the system prompt — and the
+    update (`tb_upd_g<k>`) forked the verifier's session: every one wrote 80–190k tokens to the prompt cache again (23 % of a day's cache
+    writes). Every stage the writer's stage builder makes is unit-level, and its result never comes through the SDK's structured-output
+    tool (its schema is in the tool list: a review resuming a writer would have another one)."""
+    import inspect
+    import re
+    from pathlib import Path
+
+    from q3tui.flows.dv.plain import tb
+    from q3tui.llm import roles
+
+    names = re.findall(r'_write_stage\(run, f?"(tb_[a-z_]*)', inspect.getsource(tb))
+    assert {"tb_g", "tb_upd_g", "tb_qa_g", "tb_fix_g", "tb_fix_", "tb_top", "tb_top_fix", "tb_top_change"} <= set(names)
+    for n in set(names):
+        name = n + ("1" if n.endswith("_g") else "tc_001_x" if n.endswith("_") else "")
+        assert roles.unit_level(name), name
+
+    class Run:
+        class ctx:
+            class project:
+                root = Path("/p")
+                model_dir = arch_dir = rtl_dir = Path("/p/x")
+
+            class cfg:
+                class tb:
+                    max_turns = None
+
+        class lay:
+            rtl = sva = tb = Path("/p/src")
+
+        skill_dirs: list = []
+        cached = {"s": "the run's shared context"}
+
+    step = tb.PlainTb.__new__(tb.PlainTb)
+    a, b = step._write_stage(Run, "tb_g1", "write", [], shared="the run's shared context"), step._write_stage(
+        Run, "tb_qa_g1", "review", [], resume="s", output_model=tb.TcReview, shared="ignored: the session's own is kept")
+    assert a.text_json and b.text_json and a.system_prompt == b.system_prompt and a.builtin_tools == b.builtin_tools
+    assert a.shared == b.shared == "the run's shared context"                # (a stage that continues a session sends what the session started with)
+    assert step._write_stage(Run, "tb_fix_g1", "fix", [], resume="a session of an update").shared == ""
 
 
 def test_role_notes_live_in_the_state_folder_and_an_old_file_is_moved(tmp_path):

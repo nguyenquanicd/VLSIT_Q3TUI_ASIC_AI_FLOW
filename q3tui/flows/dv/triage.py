@@ -202,8 +202,10 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
                  "only and leaves what it cannot see as questions" + debug.preset_hint(load_tools(cfg, project.root)))
     skills = skillmod.discover(project.config_dir, DV_FLOW_FILE, ["sim-triage"])  # (the method is a playbook skill: yours in config/skills/ wins, as for the rtl flow's smoke-triage)
     block, _ = spec_block(project)
-    parts = ["# Task: triage the failing simulation tests", "", "## Specification", block, "",
-             "## Requirements", "\n".join(f"- {k}: {v}" for k, v in reqs.items()) or "(none)", "",
+    # (the specification and the requirements are the same for every triage of the project: `Stage.shared`, read from the prompt cache by the
+    # next one — rv32iv: 155k of a 174k-character prompt, written to the cache again by each of 35 triages)
+    shared = "\n".join(["## Specification", block, "", "## Requirements", "\n".join(f"- {k}: {v}" for k, v in reqs.items()) or "(none)"])
+    parts = ["# Task: triage the failing simulation tests", "", "The specification and the requirements are above (in your instructions).", "",
              f"## Files (read them): testbench ({kind}) {', '.join(project.rel(p) for p in tb_files[:40])}; RTL {', '.join(project.rel(p) for p in rtl[:40])}"
              + (f"; test programs and data the tests load (the prepare step's: a fault in them is a prepare_bug) {', '.join(project.rel(p) for p in sw_files[:40])}" if sw_files else ""), "",
              *_generated_block(rtl_dir, cfg),
@@ -217,7 +219,7 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     if probe is not None:
         parts += [DEBUG_RUNS, ""]
     parts.append(skillmod.index(skills, project.root))
-    stage = Stage(name="dv_triage", system_prompt=TRIAGE, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], add_dirs=skillmod.add_dirs(skills), output_model=DvTriage,
+    stage = Stage(name="dv_triage", system_prompt=TRIAGE, shared=shared, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], add_dirs=skillmod.add_dirs(skills), output_model=DvTriage,
                   deny_dirs=[project.model_dir, project.arch_dir, project.src_dir / "sva"], max_turns=ctx.cfg.tb.max_turns,
                   sdk_tools=probe.sdk_tools() if probe is not None else [])
     try:

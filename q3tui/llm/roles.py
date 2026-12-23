@@ -50,7 +50,11 @@ FLOW_FRESH = re.compile(r"review|_verify_")
 # The plain dv testbench too: tb_plan (its prompt carries the previous plan, the answers, the findings), tb_top, each
 # group of test cases and their fixes — on rv32iv they resumed the verifier's session (500–700k tokens of earlier
 # planning) and every turn of 11 group writers re-read it: 81M cached tokens, $31 for one tb step, the usage limit hit
-UNIT_LEVEL = re.compile(r"^(unit_|rtl_(?!review)|model_|tb_(stimulus|checker)$|vplan_|tb_plan(_questions(_\d+)?|_g\d+(_w\d+)?(_c\d+)?)?$|tb_top|tb_g\d|tb_fix_)")
+# Their updates (tb_upd_g<k>) and the review in the writer's session (tb_qa_g<k>) too: as tasks of the verifier they got its charter as the
+# system prompt — a review resumed its writer's session under another system prompt and wrote the whole conversation (80–100k tokens) to
+# the cache again instead of reading it, an update forked the verifier's 150–190k-token session (four at once, each writing all of it
+# after an hour's pause): 23 % of a day's cache writes
+UNIT_LEVEL = re.compile(r"^(unit_|rtl_(?!review)|model_|tb_(stimulus|checker)$|vplan_|tb_plan(_questions(_\d+)?|_g\d+(_w\d+)?(_c\d+)?)?$|tb_top|tb_(g|upd_g|qa_g)\d|tb_fix_)")
 
 
 def unit_level(stage_name: str) -> bool:
@@ -320,6 +324,8 @@ class Team:
             parts.append(note)
         # (the flow's one engineer gets every task's prompt in full: a task's facts — a failing test's log, a diagnostic —
         # are what it must read, and a stub "as sent to you earlier" for text it saw in another context hid exactly that)
+        if stage.shared:  # (a fresh session has it in its system prompt; the role's is its charter: in the message, once per session)
+            parts.append(stage.shared if role == "flow" else self._dedupe(stage.shared, sent, cfg))
         parts.append(stage.prompt if role == "flow" else self._dedupe(stage.prompt, sent, cfg))
         model = stage.output_model
         if model is not None:  # the result goes through the one `submit` tool: the tool list stays the same

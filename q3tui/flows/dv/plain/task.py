@@ -158,10 +158,19 @@ def plan_prompt(*, reqs: list[tuple[str, str, str]], params: dict[str, str], spe
     return "\n".join(parts)
 
 
-def _groups_block(groups: list[dict]) -> str:
+def _groups_block(groups: list[dict], brief: bool = False) -> str:
+    """`brief`: the groups a task does not plan (the other groups of one group's planner) — what it needs of them to name an interaction and to
+    stay out of their ground: the title, the requirements, the features, what they share. Not their strategy and n/a lists (rv32iv: 35k
+    characters of every one of 64 planner prompts, a third of it)."""
     out = []
     for g in groups:
         bits = [f"REQ {', '.join(g['req_ids']) or '–'}"]
+        if brief:
+            for k, label in (("features", "spec features"), ("shares", "shares")):
+                if g.get(k):
+                    bits.append(f"{label}: {', '.join(g[k])}")
+            out.append(f"- `{g['name']}` — {g.get('title', '')} ({'; '.join(bits)})")
+            continue
         for k, label in (("features", "spec features"), ("controls", "controls"), ("live_settings", "live settings"), ("random_domains", "random"),
                          ("shares", "shares")):
             if g.get(k):
@@ -253,7 +262,7 @@ def group_plan_prompt(*, group: dict, reqs: list[tuple[str, str, str, str]], par
              "của test. `req_ids`: chỉ id trong danh sách requirement của task này (của group này, hoặc của group khác ở dưới); nhãn viết trong "
              "văn bản spec (mã mục, mã requirement riêng của spec) không phải id.",
              *([STRICT_RULES.format(formulas=FORMULA_HELP)] if strict else []),
-             "\n## Các group khác (chỉ để biết; KHÔNG lập test cho chúng)\n" + _groups_block([g for g in groups if g["name"] != group["name"]]),
+             "\n## Các group khác (chỉ để biết; KHÔNG lập test cho chúng)\n" + _groups_block([g for g in groups if g["name"] != group["name"]], brief=True),
              "\n## Tham số đã chốt\n" + ("\n".join(f"- {k} = {v}" for k, v in params.items()) or "(không có)")]
     if cases:
         parts.append("\n## Test hiện có của group (giữ id; chỉ trả về test mới / sửa)\n" + "\n".join(_case_line(c) for c in cases))
@@ -380,15 +389,21 @@ def top_prompt(*, path: str, top: str | None, params: dict[str, str], spec_files
 
 def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, str], params: dict[str, str], spec_files: list[str],
                  top_path: str, answers: dict[str, str], settled: str, feedback: list[str], problems: str,
-                 existing: set[str], skills: str = "", top_api: str = "", shared: str = "", context: str = "") -> str:
-    """`shared`: what every writer of the run gets (tb_top bodies the tests use most, the skill, an example test: context.common) —
-    right after the tb_top digest, so the prompt cache shares the whole start; `context`: this writer's spec sections and tb_top bodies
-    (context.build), before its tests."""
+                 existing: set[str], skills: str = "", top_api: str = "", shared: str = "", context: str = "", cached: bool = False) -> str:
+    """`shared`: what every writer of the run gets (tb_top bodies the tests use most, the skill, an example test: context.common);
+    `context`: this writer's spec sections and tb_top bodies (context.build), before its tests. `cached`: what is the same for every
+    writer of the run (the tb_top digest, `shared`, the parameters, the skills) is not in this message: it is the stage's shared context
+    (`writer_shared`, at the end of the system prompt — the start of a message is not shared by the prompt cache: rv32iv's 42 writers each
+    wrote the same ~100k characters to it)."""
     parts = ["# Task: viết các test case sau (mỗi TC một file, chỉ ghi các file này)"]
-    if top_api:  # (first: the same for every group of the run, so the prompt cache shares it)
-        parts.append("\n" + top_api)
-    if shared:
-        parts.append("\n" + shared)
+    if cached:
+        parts.append("\n(tb_top, luật chung, ví dụ, tham số đã chốt và skill: ở phần hướng dẫn phía trên — dùng chúng cho task này.)")
+        skills = ""
+    else:
+        if top_api:
+            parts.append("\n" + top_api)
+        if shared:
+            parts.append("\n" + shared)
     if context:
         parts.append("\n" + context)
     for c in cases:
@@ -396,7 +411,8 @@ def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, st
                      + f"\n{c.get('description', '')}\nREQ: " + "; ".join(f"{r}: {reqs.get(r, '')}" for r in c["req_ids"])
                      + (f"\nQuan sát qua: {c['observe']}" if c.get("observe") else "")
                      + _fm_block(c))
-    parts.append("\n## Tham số đã chốt\n" + ("\n".join(f"- {k} = {v}" for k, v in params.items()) or "(không có)"))
+    if not cached:
+        parts.append("\n" + _params_block(params))
     parts.append((f"\nTask của TC được include vào bên trong module tb_top (`{top_path}`; tóm tắt ở trên). " if top_api else
                   f"\nĐọc `{top_path}` để biết tín hiệu và task trợ giúp có sẵn trong tb_top (task TC được include vào bên trong module đó). ")
                  + f"Spec: {_spec(spec_files)}.")
@@ -411,6 +427,16 @@ def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, st
     if problems:
         parts.append("\nVấn đề Q3TUI còn thấy (kết quả công cụ là sự thật; sửa nguyên nhân):\n" + problems)
     return "\n".join(parts)
+
+
+def _params_block(params: dict[str, str]) -> str:
+    return "## Tham số đã chốt\n" + ("\n".join(f"- {k} = {v}" for k, v in params.items()) or "(không có)")
+
+
+def writer_shared(*, top_api: str, shared: str, params: dict[str, str], skills: str) -> str:
+    """What every test-case writer of a run gets, as the stage's shared context (`Stage.shared`): the next writer reads it from the prompt
+    cache. The same text for every group — nothing of one group in it."""
+    return "\n\n".join(x for x in (top_api, shared, _params_block(params), skills) if x)
 
 
 def _fm_block(c: dict) -> str:

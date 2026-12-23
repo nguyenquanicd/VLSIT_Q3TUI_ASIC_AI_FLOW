@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -49,6 +50,10 @@ class Stage:
     system_prompt: str
     prompt: str
     cwd: Path
+    # static context that is the same for every session of this kind of stage (the specification and the requirements of a triage): sent at
+    # the end of the system prompt, so the next session reads it from the prompt cache instead of writing it again (measured: a 16k-token
+    # system prompt is read by another fresh session; rv32iv: each triage wrote the same 70k tokens of spec). Never what changes per call.
+    shared: str = ""
     builtin_tools: list[str] = field(default_factory=lambda: ["Read", "Grep", "Glob"])
     sdk_tools: list[SdkMcpTool] = field(default_factory=list)
     output_model: type[BaseModel] | None = None
@@ -69,7 +74,11 @@ class Stage:
     on_compact: Any = None
     notes_file: Path | None = None  # the role's NOTES.md: always writable, whatever the task's own tools
     submit_tool: bool = False  # the result comes through the role's `submit` tool, not the SDK's structured output
-    text_json: bool = False  # the result as a JSON block in the reply (after the SDK's structured output failed)
+    # the result as a JSON block in the reply, its schema in the message: after the SDK's structured output failed — or set by a step whose
+    # stages continue one session with different results (a writer, its review, its fixes): the SDK's structured output is a tool whose
+    # schema is part of the cached prefix, so a resumed stage with another result re-wrote the whole conversation to the prompt cache
+    # (measured: resumed with another schema 0 tokens read / 25k written; with the same one 24.8k read / 339 written)
+    text_json: bool = False
     # what of the files this stage only reads is in its context already: path -> [(first line, last line, where: "the prompt: §6.2" / "a Read")].
     # A Read of lines it has (≥ READ_AGAIN of them) is refused, saying where they are; a Read let through is added (the dict is updated
     # in place: a stage resuming this session passes the same dict). None = no check.
@@ -392,7 +401,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
 
     # a role session's system prompt is its charter, the same for every task (the prompt cache): the access note
     # goes into the task's message instead (llm/roles.py)
-    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage)
+    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage) + (f"\n\n{stage.shared}" if stage.shared else "")
 
     # the step's own model / effort when one is set (llm.steps.<step>), else the global ones
     llm = cfg.llm.for_stage(emit.step if emit is not None else None, stage.name)
@@ -417,7 +426,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
         fallback_model=cfg.llm.fallback_model,
         effort=llm.effort,
         thinking=thinking,
-        system_prompt=system_prompt,
+        system_prompt=_long_prompt(system_prompt),
         tools=builtin,
         allowed_tools=allowed,
         permission_mode="dontAsk",
@@ -555,10 +564,24 @@ async def run_stage(stage: Stage, cfg: Config, emit: StepEmitter) -> StageResult
         raise StageError(f"{stage.name}: {exc}", 0.0) from None
     if KEEP in stage.prompt:  # (the team's dedupe marker: a fresh session sends every section in full anyway)
         stage = dataclasses.replace(stage, prompt=stage.prompt.replace(KEEP, ""))
+    if stage.text_json and stage.output_model and not stage.submit_tool and TEXT_JSON_HEAD not in stage.prompt:
+        stage = dataclasses.replace(stage, prompt=stage.prompt + TEXT_JSON.format(
+            schema=json.dumps(output_schema(stage.output_model), separators=(",", ":"))))
     options = build_options(stage, cfg, emit)
+    shape = _shape(options)
+    if stage.resume and not stage.role and _SHAPES.get(stage.resume, shape) != shape:
+        # (rv32iv: each test review resumed its writer's session as a task of the verifier — another system prompt — and wrote the
+        # writer's 80–100k tokens to the cache again: 23 % of a day's cache writes)
+        emit("warning", message=f"{stage.name}: continues a session that was started with another system prompt, tool list or result schema — "
+                                f"its whole context is written to the prompt cache again instead of read from it")
+    if stage.shared and not stage.resume and not stage.role:
+        await _stagger(shape)
     emit("stage", name=stage.name, status="llm_start", model=cfg.llm.model)
     try:
-        return await _run_busy(stage, cfg, emit, options)
+        result = await _run_busy(stage, cfg, emit, options)
+        if result.session_id and not stage.role:
+            _SHAPES[result.session_id] = shape
+        return result
     except StageError as exc:
         if stage.resume and not stage.role and LOST_SESSION in str(exc).lower():
             # the session to continue is gone (another machine / config dir, cleaned up): once more, fresh
@@ -572,9 +595,7 @@ async def run_stage(stage: Stage, cfg: Config, emit: StepEmitter) -> StageResult
         # block in the reply — parsed leniently, validated here, asked again on problems
         emit("warning", message=f"{stage.name}: the structured output failed ({str(exc).splitlines()[0][:160]}); "
                                 f"asking for the result as a JSON block instead")
-        retry = dataclasses.replace(stage, text_json=True, prompt=stage.prompt + TEXT_JSON.format(
-            schema=json.dumps(output_schema(stage.output_model), separators=(",", ":"))))
-        result = await run_stage(retry, cfg, emit)
+        result = await run_stage(dataclasses.replace(stage, text_json=True), cfg, emit)
         result.cost_usd += exc.cost_usd
         return result
     except TimeoutError as exc:
@@ -647,6 +668,59 @@ async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> St
             emit("warning", message=f"{stage.name}: the provider is busy ({str(exc).splitlines()[0][len(stage.name) + 2:][:120]}); "
                                     f"trying again in {wait} s ({k}/{len(BUSY_WAITS)})")
             await anyio.sleep(wait + random.uniform(0, wait / 4))
+
+ARG_LIMIT = 60_000  # bytes; Linux refuses one command-line argument over 128 kB ("Argument list too long")
+
+
+def _long_prompt(text: str):
+    """The system prompt as the SDK takes it: a long one (a spec in `Stage.shared`) goes through a file — the client gets the system
+    prompt on its command line, and rv32iv's triage (155 kB of spec and requirements) could not start. The file is named by its content:
+    the same prompt is the same file, for every session."""
+    import hashlib
+    import tempfile
+
+    raw = text.encode()
+    if len(raw) <= ARG_LIMIT:
+        return text
+    folder = Path(tempfile.gettempdir()) / f"q3tui-prompts-{os.getuid() if hasattr(os, 'getuid') else 0}"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / f"{hashlib.sha256(raw).hexdigest()[:32]}.md"
+    if not path.is_file() or path.stat().st_size != len(raw):
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    return {"type": "file", "path": str(path)}
+
+
+TEXT_JSON_HEAD = "## Your result\nReply with the result as ONE JSON object"
+_SHAPES: dict[str, str] = {}  # session id -> what its cached prefix was built from (this process's sessions)
+
+
+_FIRST: dict[str, float] = {}  # shape -> when the first session with that shared context started (time.monotonic)
+STAGGER_S = 12.0     # how long after it the others of the same shape start
+CACHE_LIFE_S = 3000  # after this long without a start, the next one leads again (the cache entry may be gone)
+
+
+async def _stagger(shape: str) -> None:
+    """Sessions that start at the same moment with the same shared context each write it to the prompt cache — an entry can be read only
+    once the first response has started (four parallel test writers: four writes of the same 50k tokens). The first one goes; the others
+    of the same shape start STAGGER_S after it and read it."""
+    now = time.monotonic()
+    first = _FIRST.get(shape)
+    if first is None or now - first > CACHE_LIFE_S:
+        _FIRST[shape] = now
+    elif (left := first + STAGGER_S - now) > 0:
+        await anyio.sleep(left)
+
+
+def _shape(options) -> str:
+    """What a session's cached prefix starts with: the tool list (the SDK's structured-output tool carries the result schema) and the
+    system prompt. A stage that continues the session with another one reads nothing from the cache."""
+    import hashlib
+
+    return hashlib.sha256(json.dumps([options.system_prompt, sorted(options.tools or []), sorted(options.allowed_tools or []),
+                                      options.output_format], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
 
 TEXT_JSON = """
 

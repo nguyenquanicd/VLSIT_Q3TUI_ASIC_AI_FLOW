@@ -64,6 +64,7 @@ class _Run:
     progress: dict[str, str] | None = None
     publish: object = None
     common: object = None  # tc_context.Bundle: what every writer of this run gets (tb_top bodies, the skill, an example test)
+    cached: dict[str, str] = field(default_factory=dict)  # session id -> the shared context its system prompt has (a stage that continues it keeps it)
     waiting: set[str] = field(default_factory=set)  # (tb.batch_groups) the approved tests left for the next batch
     unapproved: set[str] = field(default_factory=set)  # (streaming) tests of the plan not approved by you yet: not built
 
@@ -147,16 +148,29 @@ class PlainTb(VlsitStep):
     WRITER_EDITS = 3  # Edits of one file before "one Write of the whole file"
 
     def _write_stage(self, run: _Run, name: str, prompt: str, files: list[Path] | None, context_lines=None, resume: str | None = None,
-                     output_model=TbUnitResult, write_dirs: list[Path] | None = None) -> Stage:
-        """A writer's session (also its review: the same system prompt and tools, so a resumed session reads its context from the prompt cache;
-        `files=[]` lets it write nothing)."""
+                     output_model=TbUnitResult, write_dirs: list[Path] | None = None, shared: str = "") -> Stage:
+        """A writer's session (also its update, its review and its fixes: the same system prompt and the same tool list, so a resumed session
+        reads its context from the prompt cache; `files=[]` lets it write nothing). The result comes as a JSON block in the reply
+        (`text_json`), never through the SDK's structured output: that is a tool with the result's schema, so a review (`TcReview`) resuming
+        its writer (`TbUnitResult`) had another tool list and read nothing from the cache. The stage names are unit-level
+        (`roles.UNIT_LEVEL`): in team mode too they run as this session, not as a task of the verifier under its charter.
+        `shared`: the context every writer of the run gets (`Stage.shared`: the end of the system prompt, read from the prompt cache by the
+        next writer); a stage that continues a session keeps what that session started with (`run.cached`, filled by `_ask`)."""
         ctx = run.ctx
-        return Stage(name=name, system_prompt=tb_prompts.WRITE_SYSTEM, prompt=prompt, cwd=ctx.project.root,
+        shared = run.cached.get(resume, "") if resume else shared
+        return Stage(name=name, system_prompt=tb_prompts.WRITE_SYSTEM, shared=shared, prompt=prompt, cwd=ctx.project.root, text_json=True,
                      builtin_tools=["Read", "Grep", "Glob", "Write", "Edit"], output_model=output_model, deny_dirs=self._deny(run),
                      add_dirs=run.skill_dirs, write_dirs=write_dirs or [run.lay.tb], write_files=files, max_turns=ctx.cfg.tb.max_turns,
                      context_lines=context_lines, resume=resume,
                      read_budget=self.WRITER_READS if context_lines is not None else None,
                      edit_budget=self.WRITER_EDITS if context_lines is not None else None)
+
+    async def _ask(self, run: _Run, stage: Stage):
+        """Run a writer's stage; the session it ran in is remembered with its shared context (the stages that continue it send the same)."""
+        res = await run.ctx.llm(stage)
+        if res.session_id:
+            run.cached[res.session_id] = stage.shared
+        return res
 
     def _env(self, run: _Run) -> list[tuple[Path, str]]:
         """The environment's files that exist (tb_top.sv, then its component files src/tb/env/*.svh), with their project-relative names."""
@@ -359,12 +373,12 @@ class PlainTb(VlsitStep):
             ctx.emit("log", message="the coverage model changed: adding its sample calls to the environment …")
         elif small:
             ctx.emit("log", message="changing tb_top.sv for its change request(s) …")
-            res = await ctx.llm(self._write_stage(run, "tb_top_change", tb_prompts.top_change_prompt(
+            res = await self._ask(run, self._write_stage(run, "tb_top_change", tb_prompts.top_change_prompt(
                 path=project.rel(path), requests=run.by_unit["top"], files={rel: f.read_text() for f, rel in self._env(run)}),
                 None, write_dirs=env_dirs))
         else:
             ctx.emit("log", message="writing the environment: tb_top.sv" + (f" and {len(comps)} component file(s)" if comps else "") + " …")
-            res = await ctx.llm(self._write_stage(run, "tb_top", tb_prompts.top_prompt(
+            res = await self._ask(run, self._write_stage(run, "tb_top", tb_prompts.top_prompt(
                 path=project.rel(path), top=run.top, params=run.params, spec_files=run.spec_files, answers=run.answers, settled=run.settled,
                 feedback=[*run.general, *run.by_unit.get("top", [])], problems=problems, existing=path.is_file(), cases=selected,
                 skills=run.skills, env=tb_prompts.dvspec_sections(project, ("environment", "components")), coverage=cov_api), None, write_dirs=env_dirs))
@@ -377,14 +391,14 @@ class PlainTb(VlsitStep):
                 break
             ctx.emit("warning", message=f"tb_top: {len(probs)} problem(s); fixing …")
             if any("not written" in p for p in probs):  # (files to write: the writer's whole task again, with the DV spec's components)
-                await ctx.llm(self._write_stage(run, "tb_top_fix", tb_prompts.top_prompt(
+                await self._ask(run, self._write_stage(run, "tb_top_fix", tb_prompts.top_prompt(
                     path=project.rel(path), top=run.top, params=run.params, spec_files=run.spec_files, answers=run.answers,
                     settled=run.settled, feedback=[*run.general, *run.by_unit.get("top", [])], problems="\n".join(f"- {p}" for p in probs),
                     existing=path.is_file(), cases=selected, skills=run.skills,
                     env=tb_prompts.dvspec_sections(project, ("environment", "components")), coverage=cov_api), None, write_dirs=env_dirs))
             else:  # (the whole environment: a sample call belongs in a monitor's file, a fault may sit in any component)
                 cov_note = f"\n\nThe coverage API (code generates src/tb/{coverage.FILE}; never write covergroups yourself):\n{cov_api}" if cov else ""
-                await ctx.llm(self._write_stage(run, "tb_top_fix", tb_prompts.fix_prompt(
+                await self._ask(run, self._write_stage(run, "tb_top_fix", tb_prompts.fix_prompt(
                     label="tb_top", problems="\n".join(f"- {p}" for p in probs) + cov_note,
                     files={rel: f.read_text() for f, rel in self._env(run)} if path.is_file() else {project.rel(path): ""}), None, write_dirs=env_dirs))
             run.llm_calls += 1
@@ -558,7 +572,7 @@ class PlainTb(VlsitStep):
                 paths = {c["tc_id"]: project.rel(run.tc_path(c)) for c in cs}
                 before = {c["tc_id"]: run.tc_path(c).read_text() for c in cs}
                 ctx.emit("log", message=f"updating {', '.join(paths)} for what changed …")
-                res = await ctx.llm(self._write_stage(run, f"tb_upd_g{k + 1}", tb_prompts.update_prompt(
+                res = await self._ask(run, self._write_stage(run, f"tb_upd_g{k + 1}", tb_prompts.update_prompt(
                     cases=cs, paths=paths, reqs=run.reqs, changes={c["tc_id"]: upd[c["tc_id"]] for c in cs}, files=before, top_path=top_path,
                     spec_files=run.spec_files, skills=run.skills), [run.tc_path(c) for c in cs], context_lines={}))
                 run.llm_calls += 1
@@ -588,12 +602,13 @@ class PlainTb(VlsitStep):
                     lines.setdefault(p, []).extend(v)
                 ctx.emit("log", message=f"writing {', '.join(c['tc_id'] for c in cs)} …"
                                         + (f" (given: §{', §'.join(s for s in bundle.sections if s[0].isdigit())})" if bundle.sections else ""))
-                res = await ctx.llm(self._write_stage(run, f"tb_g{k + 1}", tb_prompts.group_prompt(
+                res = await self._ask(run, self._write_stage(run, f"tb_g{k + 1}", tb_prompts.group_prompt(
                     cases=cs, paths=paths, reqs=run.reqs, params=run.params, spec_files=run.spec_files, top_path=top_path,
                     answers=run.answers, settled=run.settled, feedback=fb, problems="",
                     existing={c["tc_id"] for c in cs if run.tc_path(c).is_file()}, skills=run.skills, top_api=run.top_api,
-                    shared=run.common.text, context=bundle.text),
-                    [run.tc_path(c) for c in cs], context_lines=lines))
+                    shared=run.common.text, context=bundle.text, cached=True),
+                    [run.tc_path(c) for c in cs], context_lines=lines,
+                    shared=tb_prompts.writer_shared(top_api=run.top_api, shared=run.common.text, params=run.params, skills=run.skills)))
                 run.llm_calls += 1
                 session = res.session_id  # (the fixes and the review go on in this session: the spec, tb_top and the files are in its context)
                 run.asked[f"g{k + 1}"] = res.output.questions if res.output else []
@@ -623,7 +638,7 @@ class PlainTb(VlsitStep):
                 break
             ctx.emit("warning", message=f"{', '.join(bad)}: {sum(map(len, bad.values()))} problem(s); fixing …")
             files = {project.rel(run.tc_path(c)): run.tc_path(c).read_text() if run.tc_path(c).is_file() else "" for c in cs if c["tc_id"] in bad}
-            fixed = await ctx.llm(self._write_stage(run, f"tb_fix_g{k + 1}{label}", tb_prompts.fix_prompt(
+            fixed = await self._ask(run, self._write_stage(run, f"tb_fix_g{k + 1}{label}", tb_prompts.fix_prompt(
                 label=", ".join(bad), problems="\n".join(f"- {p}" for v in bad.values() for p in v), files=files, resumed=bool(session)),
                 [run.tc_path(c) for c in cs if c["tc_id"] in bad], context_lines=lines, resume=session))
             session = fixed.session_id or session
@@ -673,7 +688,7 @@ class PlainTb(VlsitStep):
                                                                          lineterm="", n=2))[2:]) for c in todo}
                 prompt = tb_prompts.review_verify_prompt(findings=[f for f in send if f["tc_id"] in ids], diffs=diffs, paths={i: paths[i] for i in ids})
             if session:  # (the writer's own session: what it read and wrote is in its context, read again from the prompt cache)
-                res = await ctx.llm(self._write_stage(run, f"tb_qa_g{k + 1}" + (f"_{r + 1}" if r else ""), prompt, [],
+                res = await self._ask(run, self._write_stage(run, f"tb_qa_g{k + 1}" + (f"_{r + 1}" if r else ""), prompt, [],
                                                       context_lines=lines, resume=session, output_model=TcReview))
                 session = res.session_id or session
             else:
@@ -702,7 +717,7 @@ class PlainTb(VlsitStep):
             todo = [c for c in todo if c["tc_id"] in bad]  # (the next review verifies the fixed ones only; the others' findings stay)
             before = {c["tc_id"]: run.tc_path(c).read_text() for c in todo}
             ctx.emit("warning", message=f"review: {len(must)} must / {len(should)} should test-quality finding(s) in {', '.join(sorted(bad))}; fixing …")
-            fixed = await ctx.llm(self._write_stage(run, f"tb_fix_g{k + 1}_q{r + 1}", tb_prompts.fix_prompt(
+            fixed = await self._ask(run, self._write_stage(run, f"tb_fix_g{k + 1}_q{r + 1}", tb_prompts.fix_prompt(
                 label=", ".join(sorted(bad)), problems=tb_prompts.review_fix_problems(send),
                 files={project.rel(run.tc_path(c)): run.tc_path(c).read_text() for c in todo}, resumed=bool(session)),
                 [run.tc_path(c) for c in todo], context_lines=lines, resume=session))
@@ -812,7 +827,7 @@ class PlainTb(VlsitStep):
 
             async def fix(path: Path, msgs: list[str]):
                 async with limiter:
-                    await ctx.llm(self._write_stage(run, f"tb_fix_{path.stem}", tb_prompts.fix_prompt(
+                    await self._ask(run, self._write_stage(run, f"tb_fix_{path.stem}", tb_prompts.fix_prompt(
                         label=path.name, problems="\n".join(f"- {m}" for m in msgs), files={project.rel(path): path.read_text()}), [path]))
                     run.llm_calls += 1
                     run.wrote.add(path.stem)

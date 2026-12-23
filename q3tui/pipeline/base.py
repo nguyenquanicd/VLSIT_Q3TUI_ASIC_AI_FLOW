@@ -120,7 +120,7 @@ class StepContext:
         files = _readable_digest(stage) if {"Read", "Grep", "Glob"} & set(stage.builtin_tools) else ""
         if files is None:
             return None
-        h = hashlib.sha256("\0".join([stage.name, stage.system_prompt, stage.prompt, ",".join(sorted(stage.builtin_tools)),
+        h = hashlib.sha256("\0".join([stage.name, stage.system_prompt, stage.shared, stage.prompt, ",".join(sorted(stage.builtin_tools)),
                                       str(stage.max_turns), llm.model, str(llm.effort), schema, files]).encode()).hexdigest()[:24]
         return checkpoint_dir(self.project, self.emit.step) / f"{h}.json"
 
