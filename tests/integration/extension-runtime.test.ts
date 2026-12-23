@@ -1,7 +1,14 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
-import { setup, until } from './runtime-fixture'
+import { flow, setup, until } from './runtime-fixture'
 
 const step = `---
 schema_version: 1
@@ -108,6 +115,268 @@ async function trust(t: Awaited<ReturnType<typeof setup>>) {
     await t.c.workspace.trustExternalSource(item.source, item.revision)
   }
 }
+
+const selected = 'module supplied;\n'
+async function suppliedRunner(runner: string, partial = false) {
+  const t = await setup(
+    "/bin/sh -c 'echo overwritten > chip.sv'",
+    `    cwd: .
+  check:
+    cmd: /bin/cat chip.sv
+    cwd: .
+`,
+    `---
+schema_version: 1
+version: "1.0.0"
+description: Extension validates supplied RTL
+runner: extension
+gate: manual
+outputs:
+  rtl: {paths: [chip.sv]}${partial ? '\n  report: {paths: [report.md]}' : ''}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+  - validate: {type: tool, tool: check, read: [rtl]}
+pass:
+  - {kind: extension, check: clean}
+---
+`,
+    `---
+schema_version: 1
+version: "1.0.0"
+description: Downstream reader of supplied RTL
+inputs: [rtl]
+gate: manual
+tasks:
+  - read: {type: tool, tool: check, read: [rtl]}
+---
+`,
+  )
+  try {
+    writeFileSync(join(t.root, 'chip.sv'), selected)
+    t.git('add', 'chip.sv')
+    t.git('commit', '-qm', 'Select supplied RTL')
+    const key = { ...flow, kind: 'flow' } as const
+    const doc = await t.c.workflow.getDefinition(key)
+    await t.c.workflow.saveDefinition({
+      key,
+      revision: doc.revision,
+      content: doc.content.replace(
+        '\n---\n',
+        '\nsources:\n  rtl: {paths: ["chip*.sv"]}\n---\n',
+      ),
+    })
+    writeFileSync(
+      join(t.root, '.q3studio', 'steps', 'chip', 'addons.ts'),
+      `
+export default {
+  async runner(ctx) {
+    ${runner}
+  },
+  checks: {
+    async clean(ctx) {
+      const call = await ctx.tool('validate')
+      const rtl = await ctx.artifacts.text('rtl')
+      return { passed: call?.exitCode === 0 && rtl === ${JSON.stringify(selected)} }
+    }
+  }
+}`,
+    )
+    await trust(t)
+    return t
+  } catch (error) {
+    await t.close()
+    throw error
+  }
+}
+
+for (const partial of [false, true])
+  linux(
+    `extension validation holds the supplied reader until approval (partial ${partial})`,
+    async () => {
+      const t = await suppliedRunner(
+        `
+if (await ctx.artifacts.text('rtl') !== ${JSON.stringify(selected)})
+  throw Error('Missing scoped supplied read')
+const call = await ctx.task('validate')
+if (call.exitCode !== 0) throw Error('Missing real validation')
+${partial ? "await ctx.artifacts.write('report', 'report.md', 'Validated\\n')" : ''}
+`,
+        partial,
+      )
+      try {
+        const { c, git, root, state } = t
+        const head = () => git('rev-parse', 'HEAD').toString().trim()
+        const base = head()
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        const reader = () => current().state.steps['verify.verify']
+        await until(() => current().state.execution.status !== 'running')
+        const producer = current().runs.find(
+          (run) => run.stepId === 'chip.chip',
+        )
+        if (!producer) throw Error('Missing extension run.')
+        expect(current().state.steps['chip.chip']?.status).toBe('waiting')
+        expect(reader()?.currentRunId).toBeNull()
+        const { id: producerId } = producer
+        const result = await c.review.getResult({ stepRunId: producerId })
+        const [call] = state.tools.calls()
+        if (!call) throw Error('Missing validation call.')
+        expect(state.tools.calls()).toHaveLength(1)
+        expect(call.tool).toBe('check')
+        expect((await c.tools.readLog(call.id)).text).toBe(selected)
+        const [check] = await c.review.getChecks(result.ref)
+        expect(check?.status).toBe('passed')
+        expect(check?.evidence).toContainEqual({
+          kind: 'tool_call',
+          id: call.id,
+        })
+        expect(check?.evidence).toContainEqual({
+          kind: 'artifact',
+          id: 'rtl',
+          revision: result.outputs.find(
+            ({ artifactId }) => artifactId === 'rtl',
+          )?.revision,
+        })
+
+        function baseline(paths: string[]) {
+          const record = current()
+          if (!record.outputPaths) throw Error('Missing output baseline.')
+          record.outputPaths[producerId] = paths
+          state.executions.save(record)
+        }
+        // Model the legacy checkpoint, which treated the selection as a write.
+        baseline(['chip.sv'])
+        await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+          code: 'CONFLICT',
+          message: expect.stringContaining('validation snapshot'),
+        })
+        baseline([])
+        const extra = join(root, 'chip_extra.sv')
+        writeFileSync(extra, 'module extra;\n')
+        await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+          code: 'CONFLICT',
+          message: 'Supplied output changed: rtl',
+        })
+        expect(reader()?.currentRunId).toBeNull()
+        expect(head()).toBe(base)
+        rmSync(extra)
+
+        await c.review.approve(result.ref)
+        if (partial) {
+          expect(
+            git(
+              'diff-tree',
+              '--no-commit-id',
+              '--name-only',
+              '-r',
+              'HEAD',
+            ).toString(),
+          ).toBe('report.md\n')
+          expect(readFileSync(join(root, 'report.md'), 'utf8')).toBe(
+            'Validated\n',
+          )
+        } else expect(head()).toBe(base)
+        expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(selected)
+        await until(() => reader()?.status === 'waiting')
+        const readerId = reader()?.currentRunId
+        if (!readerId) throw Error('Missing downstream run.')
+        const validated = await c.review.getResult({ stepRunId: readerId })
+        await c.review.approve(validated.ref)
+        const actions = async () =>
+          (await c.execution.preview({ flow })).steps.map(
+            ({ action }) => action,
+          )
+        expect(await actions()).toEqual(['reuse', 'reuse'])
+        baseline(['chip.sv'])
+        expect(await actions()).toEqual(['run', 'run'])
+      } finally {
+        await t.close()
+      }
+    },
+    30000,
+  )
+
+for (const mode of ['fresh', 'replay', 'cursor'] as const)
+  linux(
+    `extension supplied writer is refused before task dispatch (${mode})`,
+    async () => {
+      const t = await suppliedRunner(
+        mode === 'fresh'
+          ? "await ctx.task('generate')"
+          : `
+${mode === 'cursor' ? 'if (!await ctx.checkpoint.load()) await ctx.checkpoint.save({ready:true})' : ''}
+await ctx.ticket.ask({recipient:'User',content:'Continue?'})
+`,
+      )
+      try {
+        const { c, git, root, state } = t
+        const base = git('rev-parse', 'HEAD').toString()
+        const id = await t.start()
+        const current = () => state.executions.get(id)
+        await until(() => current().state.execution.status !== 'running')
+        const [run] = current().runs
+        if (!run) throw Error('Missing extension run.')
+        if (mode !== 'fresh') {
+          await c.execution.pause(id)
+          const execution = current()
+          const saved = execution.extensions?.[run.id]
+          const pending = saved?.operations.at(-1)?.pending
+          if (!saved || !pending) throw Error('Missing saved ticket operation.')
+          // Synthetic legacy completed writer. A saved cursor would jump over it.
+          saved.operations.unshift({
+            method: 'task',
+            key: createHash('sha256')
+              .update(JSON.stringify(['task', ['generate']]))
+              .digest('hex'),
+            taskId: 'generate',
+            invocationId: 'legacy-writer',
+            done: true,
+            result: { type: 'tool', exitCode: 0 },
+          })
+          if (saved.saved) saved.saved.position++
+          expect(saved.saved?.position).toBe(mode === 'cursor' ? 2 : undefined)
+          state.executions.save(execution)
+          await c.tickets.submitAnswer({
+            questions: [
+              {
+                questionId: pending.questionId,
+                workId: run.workId,
+                revision: run.revision,
+              },
+            ],
+            content: 'Yes',
+          })
+          await c.execution.resume(id)
+          await until(() => current().state.execution.status !== 'running')
+        }
+        expect(current().state.steps['chip.chip']).toMatchObject({
+          status: 'blocked',
+          reason: `chip.chip ${mode === 'fresh' ? 'task' : 'saved task'} generate: Cannot write supplied artifact rtl.`,
+        })
+        const checkpoint = current().extensions?.[run.id]
+        expect(checkpoint?.operations.map(({ method }) => method)).toEqual(
+          mode === 'fresh'
+            ? []
+            : mode === 'replay'
+              ? ['task', 'ticket.ask']
+              : ['task', 'checkpoint.save', 'ticket.ask'],
+        )
+        expect(current().state.steps['verify.verify']?.currentRunId).toBeNull()
+        expect(state.tools.invocations(run.id)).toEqual([])
+        expect(state.tools.calls()).toEqual([])
+        expect(() => state.results.get(run.id)).toThrow()
+        expect(git('rev-parse', 'HEAD').toString()).toBe(base)
+        expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(selected)
+        expect(readFileSync(join(run.worktree, 'chip.sv'), 'utf8')).toBe(
+          selected,
+        )
+      } finally {
+        await t.close()
+      }
+    },
+    30000,
+  )
+
 linux(
   'pausing a built-in task during parsing only repeats the parser',
   async () => {

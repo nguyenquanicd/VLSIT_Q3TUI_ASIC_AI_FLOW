@@ -880,14 +880,13 @@ export function previewFlow(
     const validators = new Map<string, StepInstanceId>()
     for (const step of steps) {
       checkPartialSubstitution(step, artifacts, stepFiles.get(step.id))
-      // The builtin validates these supplied bytes without owning their writes.
-      if (step.taskFlow.runner === 'builtin')
-        for (const id of step.outputs)
-          if (
-            artifacts.get(id)?.source.kind === 'supplied' &&
-            !step.modifies.includes(id)
-          )
-            validators.set(id, step.id)
+      // The declaring step validates these bytes without owning their writes.
+      for (const id of step.outputs)
+        if (
+          artifacts.get(id)?.source.kind === 'supplied' &&
+          !step.modifies.includes(id)
+        )
+          validators.set(id, step.id)
       for (const id of step.modifies) {
         const artifact = artifacts.get(id)
         if (!artifact)

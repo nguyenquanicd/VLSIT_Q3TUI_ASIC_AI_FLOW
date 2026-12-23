@@ -82,7 +82,16 @@ export async function artifactOperation(
     artifact.source.stepId === step.id
   const modifier =
     step.modifies.includes(id) && artifact.modifiers.includes(step.id)
-  if (!owner && !modifier && !step.inputs.some((input) => input.id === id))
+  const suppliedOutput =
+    step.taskFlow.runner === 'extension' &&
+    step.outputs.includes(id) &&
+    artifact.source.kind === 'supplied'
+  if (
+    !owner &&
+    !modifier &&
+    !suppliedOutput &&
+    !step.inputs.some((input) => input.id === id)
+  )
     deny()
   try {
     const root = resolve(run.worktree)

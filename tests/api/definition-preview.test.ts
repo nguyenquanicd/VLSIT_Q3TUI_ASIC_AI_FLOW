@@ -547,10 +547,15 @@ tasks:
   expect(fullySupplied.resolved).not.toBeNull()
 })
 
-test('only an active partial output adds a supplied-source validation dependency', async () => {
+test('only an active output adds a supplied-source validation dependency', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client
-  const preview = (stages: string, active: boolean, full = false) =>
+  const preview = (
+    stages: string,
+    active: boolean,
+    full = false,
+    runner = 'builtin',
+  ) =>
     workflow.previewFlow({
       flow,
       drafts: [
@@ -567,7 +572,8 @@ sources:
         {
           key: step,
           content: definition(
-            `params:
+            `runner: ${runner}
+params:
   enabled: {type: boolean, default: ${active}}
 outputs:
   rtl_files:
@@ -642,6 +648,21 @@ outputs:
   )
   expect(reverse.resolved).toBeNull()
   expect(reverse.diagnostics[0]?.message).toContain('Dependency cycle')
+  for (const full of [false, true]) {
+    const extension = await preview('[verify, rtl]', true, full, 'extension')
+    expect(extension.diagnostics).toEqual([])
+    expect(extension.resolved?.dependencies).toEqual(
+      active.resolved?.dependencies,
+    )
+  }
+  const inactiveExtension = await preview(
+    '[verify, rtl]',
+    false,
+    false,
+    'extension',
+  )
+  expect(inactiveExtension.diagnostics).toEqual([])
+  expect(inactiveExtension.resolved?.dependencies).toEqual([])
 })
 
 test('partial supplied validation precedes ordered modifiers without a back-edge to the validator', async () => {

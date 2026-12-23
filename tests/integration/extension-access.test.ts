@@ -209,6 +209,42 @@ test('runner artifact selectors constrain reads, writes and removals', async () 
   expect(readFileSync(join(root, 'top.v'), 'utf8')).toBe('source')
 })
 
+test('the extension output declaration adds read scope, not write ownership', async () => {
+  const source = record.flow.artifacts.find(({ id }) => id === 'rtl')
+  if (!source) throw Error('Missing artifact fixture.')
+  source.source = { kind: 'supplied', writable: true }
+  const selected = { ...step, inputs: [], outputs: ['rtl'] }
+  const call = (scope: ResolvedStep, method: string, args: unknown[]) =>
+    artifactOperation(
+      scope,
+      record.flow,
+      run,
+      `artifacts.${method}`,
+      args,
+      true,
+    )
+  writeFileSync(join(root, 'top.v'), 'provided')
+  expect(await call(selected, 'files', ['rtl'])).toEqual(['top.v'])
+  expect(await call(selected, 'text', ['rtl'])).toBe('provided')
+  await expect(call(selected, 'text', ['other'])).rejects.toMatchObject({
+    code: 'PERMISSION_DENIED',
+  })
+  const modifier = { ...selected, modifies: ['rtl'] }
+  await expect(
+    call(modifier, 'write', ['rtl', 'top.v', 'amended']),
+  ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  await expect(
+    call(selected, 'remove', ['rtl', 'top.v']),
+  ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  source.modifiers = [step.id]
+  await call(modifier, 'write', ['rtl', 'top.v', 'amended'])
+  expect(readFileSync(join(root, 'top.v'), 'utf8')).toBe('amended')
+  source.source = { kind: 'supplied', writable: false }
+  await expect(
+    call(modifier, 'remove', ['rtl', 'top.v']),
+  ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+})
+
 test('runner asks before its first task and resumes only the matching question', () => {
   const args = [{ recipient: 'User', content: 'Which value?' }]
   const ask = (pending?: { ticketId: string; questionId: string }) =>

@@ -90,13 +90,14 @@ function hasSuppliedSnapshot(
 ) {
   if (
     !supplied.length ||
-    step.outputs.some(
-      (id) => artifact(record.flow, id).source.kind === 'output',
-    )
+    (step.taskFlow.runner === 'builtin' &&
+      step.outputs.some(
+        (id) => artifact(record.flow, id).source.kind === 'output',
+      ))
   )
     return true
-  // Older fully supplied runs treated the selection as a write. Identical
-  // bytes alone cannot prove that their generation was skipped.
+  // Older fully supplied builtin runs and all older extension runs treated
+  // the selection as a write. Identical bytes alone cannot prove protection.
   const runId = data.result.ref.stepRunId
   const baseline = record.outputPaths?.[runId]
   const inputs = record.inputs?.[runId]

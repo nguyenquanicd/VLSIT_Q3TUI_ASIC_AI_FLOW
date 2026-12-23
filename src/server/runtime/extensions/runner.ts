@@ -24,6 +24,7 @@ interface Context {
   step: ResolvedStep
   signal: AbortSignal
   addon: AddonSource
+  supplied: string[]
   execute: (
     entry: ResolvedInvocation,
     id: string,
@@ -34,6 +35,37 @@ interface Context {
 
 function blocked(reason: string): never {
   throw new ApiError('BLOCKED', reason)
+}
+
+function checkTaskWrite(
+  step: ResolvedStep,
+  supplied: string[],
+  taskId: string | undefined,
+  saved = false,
+) {
+  if (!supplied.length) return
+  const task = step.tasks.find(({ id }) => id === taskId)
+  if (!task) blocked('The saved runner task has no declared scope.')
+  const replaced = task.write.find(({ artifactId }) =>
+    supplied.includes(artifactId),
+  )
+  if (replaced)
+    blocked(
+      `${step.id} ${saved ? 'saved task' : 'task'} ${task.id}: Cannot write supplied artifact ${replaced.artifactId}.`,
+    )
+}
+
+export function checkSuppliedCheckpoint(
+  record: ExecutionRecord,
+  run: StepRun,
+  step: ResolvedStep,
+  supplied: string[],
+) {
+  // A cursor can bypass replay of completed operations, but not authorization.
+  if (!supplied.length) return
+  for (const operation of record.extensions?.[run.id]?.operations ?? [])
+    if (operation.method === 'task')
+      checkTaskWrite(step, supplied, operation.taskId, true)
 }
 
 export async function prepareAddon(
@@ -198,6 +230,8 @@ export async function runExtension(ctx: Context): Promise<Outcome | undefined> {
         .slice(0, position)
         .findLast((o) => o.method === 'checkpoint.save')?.result
     }
+    const entry = method === 'task' ? taskRequest(step, args) : undefined
+    if (entry) checkTaskWrite(step, ctx.supplied, entry.taskId)
     const serialized = JSON.stringify([method, args], (_, value) => {
       if (
         value === undefined ||
@@ -237,8 +271,7 @@ export async function runExtension(ctx: Context): Promise<Outcome | undefined> {
       state.executions.save(latest.execution)
       return method === 'checkpoint.save' ? undefined : value
     }
-    if (method === 'task') {
-      const entry = taskRequest(step, args)
+    if (entry) {
       if (!previous) {
         const tasks = checkpoint.operations
           .filter((o) => o.taskId)

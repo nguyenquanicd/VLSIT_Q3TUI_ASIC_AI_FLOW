@@ -17,7 +17,11 @@ import { createStepTicket, type StepReport } from '../../tickets/service'
 import { newFiles, untracked } from '../../workspace/generated'
 import { finishExtensionResult } from '../extensions/checks'
 import { parseToolLog } from '../extensions/parser'
-import { prepareAddon, runExtension } from '../extensions/runner'
+import {
+  checkSuppliedCheckpoint,
+  prepareAddon,
+  runExtension,
+} from '../extensions/runner'
 import { repairCoordinator } from '../models/context'
 import { dispatchModel } from '../models/dispatch'
 import type { ModelSend } from '../models/types'
@@ -288,6 +292,17 @@ export function tools(
     const supplied = protectedSuppliedOutputs(record, run.id, step)
     const writesSupplied = ({ artifactId }: { artifactId: string }) =>
       supplied.includes(artifactId)
+    const protectedExtension = extension && supplied.length > 0
+    if (protectedExtension)
+      checkSuppliedCheckpoint(
+        state.executions.get(run.executionId),
+        run,
+        step,
+        supplied,
+      )
+    const suppliedInputs = protectedExtension
+      ? recordInputs(root, state, run, record, step)
+      : undefined
     // Unavailable parsers on skipped generators must not block real validation.
     const addon = await prepareAddon(
       state,
@@ -304,7 +319,8 @@ export function tools(
       configs,
       signal,
     )
-    const inputs = recordInputs(root, state, run, record, step)
+    const inputs =
+      suppliedInputs ?? recordInputs(root, state, run, record, step)
     const execute = async (
       declarations: ResolvedInvocation[],
       invocationId?: string,
@@ -720,6 +736,7 @@ export function tools(
             step,
             signal,
             addon,
+            supplied,
             execute: (entry, id, active) => execute([entry], id, active),
             notify: modelEvent,
           })
