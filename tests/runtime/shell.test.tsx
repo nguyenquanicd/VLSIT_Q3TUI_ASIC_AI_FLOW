@@ -19,6 +19,7 @@ import type { FlowKey } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
 import type { ExecutionSummary, StepRun } from '../../src/api/execution'
 import type { AgentActivity } from '../../src/api/tickets'
+import type { LogChunk } from '../../src/api/tools'
 import type { CallCost, UsageBreakdown, UsageCall } from '../../src/api/usage'
 import {
   askQuestion,
@@ -40,6 +41,10 @@ import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
 import { ProjectWorkspace, projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
+import {
+  openUartDetachProject,
+  uartDetach,
+} from '../fixtures/flows/uart/detach'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { modelStream } from '../fixtures/model-stream'
 import { openTestProject } from '../fixtures/project'
@@ -7025,6 +7030,320 @@ test('Group Chat answers an open user question through Reply', async () => {
     await client.close()
   }
 })
+
+test.skipIf(process.platform !== 'linux')(
+  'Reopening the TUI restores parallel UART work and answers Lint without restarting DV',
+  async () => {
+    await using project = await openUartDetachProject()
+    const { dv, lint, frame, question: prompt } = uartDetach
+    const answer = 'Use an active-low reset.'
+    const reads: {
+      id: string
+      request: Parameters<ProjectClient['tools']['readLog']>[1]
+      chunk?: LogChunk
+    }[] = []
+    function recordLogs(client: ProjectClient) {
+      const readLog = client.tools.readLog
+      client.tools.readLog = async (id, request, options) => {
+        const entry: (typeof reads)[number] = { id, request }
+        reads.push(entry)
+        const chunk = await readLog(id, request, options)
+        entry.chunk = chunk
+        return chunk
+      }
+      return client
+    }
+    async function observe<T>(
+      description: string,
+      check: () => Promise<T | null | undefined>,
+    ) {
+      const deadline = performance.now() + 8000
+      do {
+        const value = await check()
+        if (value != null) return value
+        await Bun.sleep(25)
+      } while (performance.now() < deadline)
+      throw Error(`Timed out waiting for ${description}`)
+    }
+    async function view(
+      s: Awaited<ReturnType<typeof renderShell>>,
+      label: string,
+    ) {
+      await s.click('View')
+      await s.click(label)
+    }
+    const client = recordLogs(project.client)
+    const initial = await client.getSnapshot()
+    expect(initial.access).toBe('manager')
+    expect(initial.execution).toBeNull()
+    expect(initial.hasExecutionHistory).toBe(false)
+
+    const before = await (async () => {
+      const first = await renderShell(projectRoutes(client), 150, 42)
+      try {
+        await view(first, 'Flow execution')
+        await first.waitFor('Simulation')
+        await first.key('p', true)
+        await first.click('Execute')
+        await first.waitFor('2 steps · 2 to run · 0 reused')
+        const confirm = () =>
+          first.ui.renderer.root.findDescendantById('execute-confirm')
+        await first.waitFor(() => confirm()?.focusable === true)
+        const button = confirm()
+        if (!button) throw Error('Missing Execute confirmation')
+        await act(async () => {
+          await first.ui.mockMouse.click(button.screenX + 1, button.screenY)
+        })
+
+        const { execution, pendingTickets, tools } = await observe(
+          'concurrent DV simulator output and Lint question',
+          async () => {
+            const snapshot = await client.getSnapshot()
+            return snapshot.execution?.steps[dv]?.status === 'running' &&
+              snapshot.execution.steps[lint]?.status === 'waiting' &&
+              snapshot.pendingTickets.some((ticket) => ticket.needsUserReply) &&
+              snapshot.tools.some(
+                (call) => call.stepId === dv && call.lastLogAt,
+              )
+              ? snapshot
+              : null
+          },
+        )
+        const executionId = execution?.execution.id
+        const dvRunId = execution?.steps[dv]?.currentRunId
+        const lintRunId = execution?.steps[lint]?.currentRunId
+        const [call] = tools
+        const [pending] = pendingTickets
+        if (!executionId || !dvRunId || !lintRunId || !call || !pending)
+          throw Error('Missing concurrent UART identities')
+        const ticket = await client.tickets.getTicket(pending.id)
+        const [questionId] = ticket.openQuestions
+        if (!questionId) throw Error('No open Lint question')
+        expect(ticket).toMatchObject({
+          executionId,
+          flow: project.flow,
+          title: prompt,
+          needsUserReply: true,
+          openQuestions: [questionId],
+        })
+        const question = await client.tickets.getQuestion(questionId)
+        const dvRun = await client.execution.getStepRun(dvRunId)
+        const lintRun = await client.execution.getStepRun(lintRunId)
+        const [invocation] = (
+          await client.execution.listInvocations({ stepRunId: lintRunId })
+        ).items
+        const pid = await observe('simulator PID', () =>
+          project.framePid('initial'),
+        )
+        expect(pid).toMatch(/^[1-9]\d*$/)
+        expect(dvRun.workId).not.toBe(lintRun.workId)
+        expect(call).toMatchObject({
+          executionId,
+          stepId: dv,
+          tool: 'simulator',
+          retryOf: null,
+          status: 'running',
+        })
+        expect(question).toMatchObject({
+          ticketId: ticket.id,
+          content: prompt,
+          status: 'open',
+          blocking: true,
+          asker: { type: 'step', stepId: lint },
+          context: {
+            stepRunId: lintRunId,
+            workId: lintRun.workId,
+            revision: lintRun.revision,
+          },
+        })
+        if (!invocation) throw Error('Missing waiting Lint invocation')
+        expect(invocation).toMatchObject({
+          status: 'waiting',
+          waitingQuestion: { questionId, ticketId: ticket.id },
+        })
+        expect(project.prompts).toHaveLength(1)
+        expect(reads).toHaveLength(0)
+        return { executionId, dvRun, lintRun, invocation, call, question, pid }
+      } finally {
+        try {
+          await first.close()
+        } finally {
+          await client.close()
+        }
+      }
+    })()
+
+    // No renderer or client is attached while this frame is emitted.
+    await project.requestFrame('detached')
+    expect(
+      await observe('detached frame', () => project.framePid('detached')),
+    ).toBe(before.pid)
+    expect(project.prompts).toHaveLength(1)
+    const reopened = recordLogs(await project.connect())
+    try {
+      const s = await renderShell(projectRoutes(reopened), 150, 42)
+      const { executionId, dvRun, lintRun, invocation, call, question, pid } =
+        before
+      async function sameRunningSimulator() {
+        expect((await reopened.tools.listCalls()).map((row) => row.id)).toEqual(
+          [call.id],
+        )
+        expect(await reopened.tools.getCall(call.id)).toMatchObject({
+          executionId,
+          taskInvocationId: call.taskInvocationId,
+          retryOf: null,
+          status: 'running',
+        })
+        expect(await reopened.execution.getStepRun(dvRun.id)).toEqual(dvRun)
+        expect(
+          (await reopened.execution.listInvocations({ stepRunId: dvRun.id }))
+            .items,
+        ).toMatchObject([
+          {
+            id: call.taskInvocationId,
+            status: 'running',
+            toolCallIds: [call.id],
+          },
+        ])
+        expect(await project.starts()).toEqual([pid])
+      }
+      try {
+        expect(reopened.info.id).not.toBe(client.info.id)
+        expect(reopened.info.access).toBe('manager')
+        const snapshot = await reopened.getSnapshot()
+        expect(snapshot.session).toEqual(initial.session)
+        expect(snapshot.execution).toMatchObject({
+          execution: { id: executionId, flow: project.flow, status: 'running' },
+          steps: {
+            [dv]: { currentRunId: dvRun.id, status: 'running' },
+            [lint]: { currentRunId: lintRun.id, status: 'waiting' },
+          },
+        })
+        expect(snapshot.pendingTickets).toMatchObject([
+          { id: question.ticketId, executionId, needsUserReply: true },
+        ])
+        expect(await reopened.tickets.getQuestion(question.id)).toEqual(
+          question,
+        )
+        expect(
+          (await reopened.execution.listInvocations({ stepRunId: lintRun.id }))
+            .items,
+        ).toEqual([invocation])
+        await sameRunningSimulator()
+
+        await view(s, 'Flow execution')
+        await s.click('Simulation')
+        await s.waitFor(/DV \/ Simulation[^\n]*\n[^\n]*Running/)
+        await s.click('Lint')
+        await s.waitFor('Waiting for answer')
+        await view(s, 'Task Manager')
+        await s.waitFor(/dv\.sim +simulator[^\n]*running/)
+        expect(reads).toHaveLength(0)
+        expect(s.screen()).not.toContain(frame.detached)
+        await s.click(dv)
+        await s.waitFor(frame.detached, true, 5000)
+        expect(s.screen()).toContain(frame.initial)
+        const tail = reads[0]?.chunk
+        expect(reads[0]).toMatchObject({ id: call.id, request: { tail: 200 } })
+        if (!tail) throw Error('Missing initial simulator tail')
+        expect(tail.text).toContain(frame.detached)
+        expect(tail.text).not.toContain('UART startup preamble')
+        expect(tail.previous).toBeTruthy()
+
+        await project.requestFrame('following')
+        await s.waitFor(frame.following, true, 5000)
+        expect(
+          reads.find((read) => read.chunk?.text.includes(frame.following)),
+        ).toMatchObject({ id: call.id, request: { after: tail.next } })
+
+        await view(s, 'Group Chat')
+        await s.click(`  ${prompt}`, 3)
+        await replyToQuestion(s)
+        await s.waitFor('Your answer')
+        await act(async () => s.ui.mockInput.pasteBracketedText(answer))
+        await s.key('RETURN')
+        await s.waitFor('User answered ·', true, 5000)
+        const accepted = await reopened.tickets.getQuestion(question.id)
+        expect(accepted).toMatchObject({
+          status: 'answered',
+          ticketId: question.ticketId,
+          context: question.context,
+          answer: {
+            author: { type: 'user' },
+            content: answer,
+            targets: [
+              {
+                questionId: question.id,
+                workId: question.context.workId,
+                revision: question.context.revision,
+              },
+            ],
+          },
+        })
+        const lintApproval = await observe(
+          'Lint continuation at its manual gate',
+          async () =>
+            (await reopened.getSnapshot()).pendingApprovals.find(
+              (approval) => approval.ref.stepRunId === lintRun.id,
+            ),
+        )
+        expect(lintApproval.gate).toBe('manual')
+        expect(
+          (await reopened.execution.listInvocations({ stepRunId: lintRun.id }))
+            .items,
+        ).toMatchObject([{ id: invocation.id, status: 'completed' }])
+        expect(project.prompts).toHaveLength(2)
+        expect(JSON.parse(project.prompts[1] ?? '{}').history).toMatchObject([
+          { text: project.ask, feedback: { result: { answer } } },
+        ])
+        await sameRunningSimulator()
+
+        await view(s, 'Task Manager')
+        await s.waitFor(/dv\.sim +simulator[^\n]*running/)
+        await s.click(dv)
+        await s.waitFor(frame.following, true, 5000)
+        await project.requestFrame('answered')
+        await s.waitFor(frame.answered, true, 5000)
+        expect(
+          await observe('post-answer frame PID', () =>
+            project.framePid('answered'),
+          ),
+        ).toBe(pid)
+        await sameRunningSimulator()
+        expect(reads.every((read) => read.id === call.id)).toBe(true)
+
+        await project.release()
+        const dvApproval = await observe(
+          'DV result at its manual gate',
+          async () =>
+            (await reopened.getSnapshot()).pendingApprovals.find(
+              (approval) => approval.ref.stepRunId === dvRun.id,
+            ),
+        )
+        expect(dvApproval.gate).toBe('manual')
+        expect(await reopened.tools.getCall(call.id)).toMatchObject({
+          status: 'completed',
+          exitCode: 0,
+          retryOf: null,
+        })
+        expect(
+          (await reopened.tools.listHistory()).items.map((c) => c.id),
+        ).toEqual([call.id])
+        expect(await project.starts()).toEqual([pid])
+        expect(
+          (await reopened.execution.listStepRuns({ executionId })).items
+            .map((run) => run.id)
+            .sort(),
+        ).toEqual([dvRun.id, lintRun.id].sort())
+      } finally {
+        await s.close()
+      }
+    } finally {
+      await reopened.close()
+    }
+  },
+  60000,
+)
 
 test('Group Chat counts only answer targets that require application', async () => {
   await using project = await openTicketProject('UART parity', true)
