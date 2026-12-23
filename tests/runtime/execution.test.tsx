@@ -134,7 +134,11 @@ async function renderSpecification(
   width = 110,
   options: {
     observer?: boolean
-    prepare?: (client: ProjectClient, runId: string) => Promise<void>
+    prepare?: (
+      manager: ProjectClient,
+      runId: string,
+      displayed: ProjectClient,
+    ) => Promise<void>
   } = {},
 ) {
   const fixture = new URL('../fixtures/flows/uart/spec.md', import.meta.url)
@@ -228,7 +232,11 @@ async function renderArtifactStep(
   width: number,
   options: {
     observer?: boolean
-    prepare?: (client: ProjectClient, runId: string) => Promise<void>
+    prepare?: (
+      manager: ProjectClient,
+      runId: string,
+      displayed: ProjectClient,
+    ) => Promise<void>
     openOutputs?: boolean
     script?: URL
   },
@@ -276,8 +284,8 @@ gate: manual${body}
       throw Error(`Expected the ${name} gate: ${JSON.stringify(state)}`)
     const [run] = project.state.executions.get(id).runs
     if (!run) throw Error(`Missing ${name} run`)
-    await options.prepare?.(project.c, run.id)
     const client = options.observer ? project.observer : project.c
+    await options.prepare?.(project.c, run.id, client)
     const getView = client.artifacts.getOutputView
     client.artifacts.getOutputView = (request, options) =>
       getView({ ...request, limit: 2 }, options)
@@ -547,6 +555,227 @@ linux(
       await s.waitFor('module uart')
       expect(s.screen()).toContain('Approved')
     } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Delegated approval can be deferred and reopened, then reviewed before explicit approval',
+  async () => {
+    const reason = 'Assistant approval failed for this result.'
+    let fallback = false
+    let emit!: ReturnType<typeof withClientEvents>
+    const requests: ResultRef[] = []
+    const s = await renderSpecification(42, 135, {
+      prepare: async (client, runId) => {
+        emit = withClientEvents(client)
+        const { approve, confirmAll, getResult } = client.review
+        const listStepRuns = client.execution.listStepRuns
+        client.execution.listStepRuns = async (request, options) => {
+          const page = await listStepRuns(request, options)
+          const run = page.items.find((item) => item.id === runId)
+          return run
+            ? {
+                ...page,
+                items: [
+                  ...page.items,
+                  { ...run, id: 'previous-run', status: 'completed' },
+                ],
+              }
+            : page
+        }
+        const result = await getResult({ stepRunId: runId })
+        await confirmAll(result.ref)
+        client.review.getResult = async (request, options) => {
+          const result = await getResult(request, options)
+          return {
+            ...result,
+            gate: 'auto',
+            ...(fallback && !result.approval
+              ? { delegatedReview: { reason } }
+              : {}),
+          }
+        }
+        client.review.approve = (ref) => {
+          requests.push(ref)
+          return approve(ref)
+        }
+      },
+    })
+    try {
+      await s.waitFor('Frame format')
+      expect(s.control('approve-step')).toBeUndefined()
+      expect(s.screen()).not.toContain('Delegated approval needs review')
+      const snapshot = await s.client.getSnapshot()
+      const refresh = () =>
+        act(async () =>
+          emit({
+            type: 'project.changed',
+            areas: ['execution', 'review', 'artifacts'],
+            revision: snapshot.revision,
+          }),
+        )
+      fallback = true
+      await refresh()
+      await s.waitFor('Delegated approval needs review')
+      await s.waitFor(reason)
+      const exact = await s.client.review.getResult({ stepRunId: s.run.id })
+      expect(exact.ref.revision).not.toBe(s.run.revision)
+      // The default Enter action defers; it does not open evidence or write.
+      await s.key('RETURN')
+      await s.waitFor('Delegated approval needs review', false)
+      await refresh()
+      await s.waitForEnabled('approve-step')
+      expect(s.screen()).not.toContain('Delegated approval needs review')
+      expect(requests).toEqual([])
+
+      await s.click('View')
+      await s.click('Task Manager')
+      await s.waitFor('No active calls.')
+      await s.click('View')
+      await s.click('Flow execution')
+      await s.click('Specification')
+      await s.waitFor('Delegated approval needs review')
+      await s.click('Review and approve')
+      await s.waitFor('Step Inspect › Outputs')
+      await s.waitFor('Frame format')
+      expect(requests).toEqual([])
+      await s.click('Log')
+      await s.waitFor('Run history')
+      await s.waitForEnabled('approve-step')
+      await s.click('previous-run')
+      expect(s.control('approve-step')).toBeUndefined()
+      expect(s.screen()).not.toContain('Delegated approval needs review')
+      expect(requests).toEqual([])
+      await s.click('Outputs')
+      await s.waitForEnabled('approve-step')
+      await s.click('Approve Step')
+      await s.waitFor('Approved')
+      expect(requests).toEqual([exact.ref])
+      expect(
+        (await s.client.review.getResult({ stepRunId: s.run.id })).approval,
+      ).toMatchObject({
+        result: exact.ref,
+        actor: 'user',
+        authorization: null,
+      })
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Read-only inspection shows the delegated reason without a decision prompt',
+  async () => {
+    const s = await renderSpecification(42, 135, {
+      observer: true,
+      prepare: async (_manager, _run, displayed) => {
+        const getResult = displayed.review.getResult
+        displayed.review.getResult = async (request, options) => ({
+          ...(await getResult(request, options)),
+          gate: 'unattended',
+          delegatedReview: { reason: 'Assistant needs review.' },
+        })
+      },
+    })
+    try {
+      await s.waitFor('Assistant needs review.')
+      expect(s.screen()).not.toContain('Delegated approval needs review')
+      expect(s.control('approve-step')).toBeUndefined()
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'A delegated review never retargets to a replacement revision after reconnect',
+  async () => {
+    const reason = 'Assistant approval failed for revision A.'
+    let emit!: ReturnType<typeof withClientEvents>
+    const release = Promise.withResolvers<void>()
+    const captured = Promise.withResolvers<void>()
+    const replacementRead = Promise.withResolvers<void>()
+    let fallback = false
+    let hold = false
+    let replaced = false
+    const requests: ResultRef[] = []
+    const s = await renderSpecification(42, 135, {
+      prepare: async (client) => {
+        const { approve, getResult } = client.review
+        emit = withClientEvents(client)
+        client.review.getResult = async (request, options) => {
+          const result = await getResult(request, options)
+          if (replaced) {
+            replacementRead.resolve()
+            return {
+              ...result,
+              gate: 'unattended',
+              ref: { ...result.ref, revision: 'replacement-result' },
+            }
+          }
+          if (hold) {
+            hold = false
+            captured.resolve()
+            await release.promise
+          }
+          return {
+            ...result,
+            gate: 'unattended',
+            ...(fallback ? { delegatedReview: { reason } } : {}),
+          }
+        }
+        client.review.approve = (ref) => {
+          requests.push(ref)
+          return approve(ref)
+        }
+      },
+    })
+    try {
+      await s.waitFor('Frame format')
+      const { revision } = await s.client.getSnapshot()
+      const refresh = () =>
+        act(async () =>
+          emit({ type: 'project.changed', areas: ['artifacts'], revision }),
+        )
+      fallback = true
+      await refresh()
+      await s.waitFor('Delegated approval needs review')
+      await s.key('ESCAPE')
+      await s.waitFor('Delegated approval needs review', false)
+      expect(requests).toEqual([])
+      await s.click('View')
+      await s.click('Task Manager')
+      await s.click('View')
+      await s.click('Flow execution')
+      await s.click('Specification')
+      await s.click('Review and approve')
+      await s.waitFor('Step Inspect › Outputs')
+      await s.waitFor('Frame format')
+      hold = true
+      await refresh()
+      await captured.promise
+      await act(async () =>
+        emit({ type: 'connection.changed', state: 'reconnecting' }),
+      )
+      await s.waitFor('Reconnecting to project')
+      expect(s.control('approve-step')?.focusable).not.toBe(true)
+      replaced = true
+      await act(async () =>
+        emit({ type: 'connection.changed', state: 'connected' }),
+      )
+      await replacementRead.promise
+      await s.waitFor('The delegated result changed.')
+      await act(async () => release.resolve())
+      await s.frame()
+      expect(s.screen()).not.toContain(reason)
+      expect(s.screen()).not.toContain('Delegated approval needs review')
+      expect(s.control('approve-step')).toBeUndefined()
+      expect(requests).toEqual([])
+    } finally {
+      release.resolve()
       await s.close()
     }
   },

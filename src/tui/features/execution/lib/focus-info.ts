@@ -30,6 +30,10 @@ export const executionFocus = {
     path: ['Step Inspect', 'Outputs', 'Approve All'],
     hints: [commonKeymap.focus, commonKeymap.close],
   },
+  delegatedReview: {
+    path: ['Step Inspect', 'Delegated approval'],
+    hints: [commonKeymap.focus, commonKeymap.close],
+  },
   feedback: {
     path: ['Step Inspect', 'Feedback'],
     hints: [commonKeymap.focus, commonKeymap.close],

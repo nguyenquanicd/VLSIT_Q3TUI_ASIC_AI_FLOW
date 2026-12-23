@@ -164,6 +164,8 @@ export function resultService(
   state: ProjectState,
   engine: ReturnType<typeof scheduler>,
   selected: () => Promise<ResolvedFlow | null>,
+  delegatedReviewReason: (ref: ResultRef) => string | undefined = () =>
+    undefined,
 ) {
   const store = state.results
   const publishing = new Set<string>()
@@ -296,9 +298,83 @@ export function resultService(
       )
     return { data, run, record }
   }
+  type ActiveResult = ReturnType<typeof active>
+  function reviewCurrent({ run, record }: ActiveResult) {
+    if (
+      run.freshness === 'stale' ||
+      record.state.steps[run.stepId]?.freshness === 'stale'
+    )
+      throw new ApiError('CONFLICT', 'Stale work requires a fresh result.')
+    if (
+      Object.entries(record.repairs ?? {}).some(
+        ([id, entry]) =>
+          entry.kept.includes(run.id) &&
+          record.runs.find((r) => r.id === id)?.status !== 'completed',
+      )
+    )
+      throw new ApiError('BLOCKED', 'Approve the upstream repair first.')
+  }
+  function reviewedParent({ run, record }: ActiveResult) {
+    const parentId = Object.entries(record.repairs ?? {}).find(
+      ([, entry]) => entry.verifier === run.id,
+    )?.[0]
+    const parent = parentId ? store.get(parentId) : undefined
+    if (parent && !parent.commit)
+      throw new ApiError(
+        'BLOCKED',
+        'Approve the repaired output before the verification result.',
+      )
+    return parent
+  }
+  function requireDelegatedReview(
+    { data, run, record }: ActiveResult,
+    party: ApprovalParty,
+  ) {
+    if (
+      party.actor !== 'user' ||
+      data.manual ||
+      data.result.approval ||
+      data.result.gate === 'manual' ||
+      data.executionId !== run.executionId ||
+      data.workId !== run.workId ||
+      data.result.stepId !== run.stepId ||
+      !record.state.delegation.some(
+        (grant) =>
+          grant.stepId === run.stepId &&
+          grant.gate === data.result.gate &&
+          grant.approval,
+      )
+    )
+      return
+    if (!delegatedReviewReason(data.result.ref))
+      throw new ApiError('BLOCKED', 'Await the delegated Assistant decision.')
+  }
   const review: Omit<ReviewApi, 'previewRepair' | 'confirmRepair'> = {
     async getResult(r) {
-      return store.get(r.stepRunId, r.revision).result
+      const { result, manual } = store.get(r.stepRunId, r.revision)
+      if (
+        manual ||
+        result.gate === 'manual' ||
+        !result.canApprove ||
+        result.approval ||
+        publishing.has(r.stepRunId)
+      )
+        return result
+      const reason = delegatedReviewReason(result.ref)
+      if (!reason) return result
+      try {
+        const current = active(result.ref)
+        reviewCurrent(current)
+        reviewedParent(current)
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          ['BLOCKED', 'CONFLICT', 'NOT_FOUND'].includes(error.code)
+        )
+          return result
+        throw error
+      }
+      return { ...result, delegatedReview: { reason } }
     },
     async getChecks(r) {
       return store.get(r.stepRunId, r.revision).checks
@@ -364,20 +440,9 @@ export function resultService(
     party: ApprovalParty,
   ): Promise<Approval> {
     const ref = { stepRunId, revision }
-    const { data, run, record } = active(ref)
-    if (
-      run.freshness === 'stale' ||
-      record.state.steps[run.stepId]?.freshness === 'stale'
-    )
-      throw new ApiError('CONFLICT', 'Stale work requires a fresh result.')
-    if (
-      Object.entries(record.repairs ?? {}).some(
-        ([id, entry]) =>
-          entry.kept.includes(run.id) &&
-          record.runs.find((r) => r.id === id)?.status !== 'completed',
-      )
-    )
-      throw new ApiError('BLOCKED', 'Approve the upstream repair first.')
+    const current = active(ref)
+    const { data, run, record } = current
+    reviewCurrent(current)
     if (!data.result.canApprove && data.mergeState !== 'pending')
       throw new ApiError(
         'BLOCKED',
@@ -387,15 +452,8 @@ export function resultService(
       data.evidence.flatMap((e) => Object.entries(e.hashes)),
     )
     for (const path of data.deleted ?? []) files.set(path, null)
-    const parentId = Object.entries(record.repairs ?? {}).find(
-      ([, entry]) => entry.verifier === run.id,
-    )?.[0]
-    const parent = parentId ? store.get(parentId) : undefined
-    if (parent && !parent.commit)
-      throw new ApiError(
-        'BLOCKED',
-        'Approve the repaired output before the verification result.',
-      )
+    const parent = reviewedParent(current)
+    requireDelegatedReview(current, party)
     // The reporter checked these exact files before the owner published them.
     const handedBack = new Set(
       parent?.evidence.flatMap((e) => Object.keys(e.hashes)),
@@ -456,6 +514,7 @@ export function resultService(
       }
       // Git calls this under the expected target lock after validating the checkout.
       const decision = state.tickets.atomic(() => {
+        requireDelegatedReview(latest, party)
         approval = store.reserveApproval(ref, party)
         const outcome = mergeDecision(
           state,

@@ -3,6 +3,7 @@ import type { AssistantEvent } from '../../api/assistant'
 import type { DetailRef } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
+import type { ResultRef } from '../../api/review'
 import type { Question } from '../../api/tickets'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
@@ -19,6 +20,7 @@ type Candidate = {
   stepId: StepRun['stepId']
   stepRunId: string
   readiness?: { id: string; message: string }
+  deferred?: { message: string }
   authorization: DetailRef
   target: DetailRef & { revision: string }
   question?: Question
@@ -160,15 +162,20 @@ function candidates(state: ProjectState) {
       const last = record.activities.find((a) =>
         a.id.startsWith(`delegation-${key}-`),
       )
+      const readiness = last?.id.startsWith(`delegation-${key}-readiness-`)
+        ? last
+        : undefined
+      const deferred =
+        readiness ??
+        (last?.id.startsWith(`delegation-${key}-review-`) ? last : undefined)
       available.set(key, {
         key,
         prompt,
         executionId,
         stepId,
         stepRunId: run.id,
-        readiness: last?.id.startsWith(`delegation-${key}-readiness-`)
-          ? last
-          : undefined,
+        readiness,
+        deferred,
         authorization,
         target,
         question,
@@ -410,6 +417,19 @@ export function delegation(
   }
   return {
     background: () => jobs.size > 0,
+    reviewReason(ref: ResultRef) {
+      for (const { target, deferred } of candidates(state).values()) {
+        if (
+          target.kind === 'result' &&
+          target.id === ref.stepRunId &&
+          target.revision === ref.revision &&
+          deferred
+        ) {
+          const reason = sanitize(deferred.message)
+          if (typeof reason === 'string' && reason.trim()) return reason.trim()
+        }
+      }
+    },
     scan: () => scan(),
     retryFailed: () => scan(true),
     problems: () => [...issues.values()],

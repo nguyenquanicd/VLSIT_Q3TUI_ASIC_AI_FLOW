@@ -1166,6 +1166,7 @@ const resultShape = shape({
   canApprove: boolean,
   repairStarted: boolean,
   originalResult: optional(resultRef),
+  delegatedReview: optional(shape({ reason: nonempty })),
 })
 function stepResult(input: { stepRunId: string; revision?: string }): Check {
   const same = matchesResult(input)

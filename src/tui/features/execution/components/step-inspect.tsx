@@ -1,9 +1,10 @@
-import { useRenderer } from '@opentui/react'
+import { useRenderer, useTerminalDimensions } from '@opentui/react'
 import {
   type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react'
@@ -85,6 +86,7 @@ export function StepInspect({
   const { step, stage, run } = item
   const { flow, runs } = data
   const theme = useTheme()
+  const { width } = useTerminalDimensions()
   const [tab, setTab] = useState(inspectTarget ? 'Log' : 'Overview')
   const [historyId, setHistoryId] = useState(inspectTarget?.runId)
   const history = runs.filter(
@@ -146,6 +148,45 @@ export function StepInspect({
   const client = useProject()
   const observer = client.info.access === 'read_only'
   const review = useOutputReview(inspection, file?.key)
+  const currentResult =
+    !historical && run?.id === result?.ref.stepRunId ? result : undefined
+  const delegated =
+    run?.status === 'waiting' &&
+    run.freshness !== 'stale' &&
+    item.freshness !== 'stale' &&
+    currentResult &&
+    !currentResult.approval &&
+    !currentResult.repairStarted
+      ? currentResult.delegatedReview
+      : undefined
+  const resultKey = currentResult
+    ? JSON.stringify([run?.executionId, currentResult.ref])
+    : undefined
+  const reviewOwner = useMemo(
+    () => ({ client, offered: new Set<string>() }),
+    [client],
+  )
+  const [offer, setOffer] = useState<{
+    owner: typeof reviewOwner
+    key: string
+  }>()
+  const [reviewing, setReviewing] = useState<{
+    owner: typeof reviewOwner
+    key: string
+  }>()
+  const evidenceChanged =
+    !historical &&
+    !!reviewing &&
+    reviewing.owner === reviewOwner &&
+    reviewing.key !== resultKey
+  const offerCurrent =
+    !!delegated &&
+    !!resultKey &&
+    !observer &&
+    inspection.reviewOnline &&
+    !!offer &&
+    offer.owner === reviewOwner &&
+    offer.key === resultKey
   const remaining = result?.review.remaining ?? 0
   const counts = new Map(
     result?.review.byArtifact.map((a) => [a.artifactId, a.remaining]),
@@ -188,8 +229,45 @@ export function StepInspect({
     call,
   )
   useOverlayFocus(
-    bulk ? executionFocus.bulk : draft ? executionFocus.feedback : null,
+    bulk
+      ? executionFocus.bulk
+      : draft
+        ? executionFocus.feedback
+        : offerCurrent
+          ? executionFocus.delegatedReview
+          : null,
   )
+  useLayoutEffect(() => {
+    if (offer && !offerCurrent) setOffer(undefined)
+    if (
+      !resultKey ||
+      !delegated ||
+      observer ||
+      !inspection.reviewOnline ||
+      review.refreshing ||
+      inspection.reviewReadError ||
+      open ||
+      bulk ||
+      draft ||
+      reviewOwner.offered.has(resultKey)
+    )
+      return
+    reviewOwner.offered.add(resultKey)
+    setOffer({ owner: reviewOwner, key: resultKey })
+  }, [
+    resultKey,
+    delegated,
+    observer,
+    inspection.reviewOnline,
+    inspection.reviewReadError,
+    review.refreshing,
+    open,
+    bulk,
+    draft,
+    offer,
+    offerCurrent,
+    reviewOwner,
+  ])
   const scrollTo = useCallback(
     (top: number) => inspectRef.current?.scrollTo(top),
     [inspectRef],
@@ -224,13 +302,35 @@ export function StepInspect({
       focusContent()
   }, [bulk, focusContent, renderer, tab])
   const openingOutput = useRef(false)
+  const reviewEvidence = useRef(false)
   useLayoutEffect(() => {
     if (tab === 'Log' && (log || inspectTarget)) focusContent()
+    if (!offerCurrent && !evidenceChanged && reviewEvidence.current) {
+      reviewEvidence.current = false
+      focusContent(true)
+    }
     if (tab === 'Outputs' && openingOutput.current) {
       openingOutput.current = false
       focusContent()
     }
-  }, [tab, focusContent, log, inspectTarget])
+  }, [tab, focusContent, log, inspectTarget, offerCurrent, evidenceChanged])
+  function dismissOffer() {
+    setOffer(undefined)
+  }
+  function openEvidence() {
+    if (
+      !offerCurrent ||
+      !currentResult ||
+      !resultKey ||
+      client.info.access !== 'manager' ||
+      !inspection.isResultCurrent(currentResult)
+    )
+      return
+    setReviewing({ owner: reviewOwner, key: resultKey })
+    setOffer(undefined)
+    reviewEvidence.current = true
+    setTab(currentResult.outputs.length ? 'Outputs' : 'Overview')
+  }
   const calls = tasks.find((task) => task.id === log)?.toolCallIds ?? []
   const [callState, setCallState] = useState<{ id: string; status: string }>()
   useEffect(() => {
@@ -289,18 +389,19 @@ export function StepInspect({
           >
             {[
               displayed && freshness,
-              reason,
+              delegated?.reason ?? reason,
               displayed?.id,
               displayed?.worktree,
-              displayed?.revision,
+              tab === 'Log' ? displayed?.revision : displayedRevision,
             ]
               .filter(Boolean)
               .map((value) => ` · ${value}`)
               .join('')}
           </text>
           {!historical &&
+            !evidenceChanged &&
             result &&
-            result.gate === 'manual' &&
+            (result.gate === 'manual' || delegated) &&
             !result.approval &&
             !result.repairStarted &&
             !observer && (
@@ -308,8 +409,18 @@ export function StepInspect({
                 {result.canApprove ? (
                   <Button
                     id="approve-step"
-                    disabled={review.busy || review.refreshing}
-                    onPress={() => void review.approve('step')}
+                    disabled={
+                      review.busy ||
+                      review.refreshing ||
+                      (!!delegated &&
+                        (!inspection.reviewOnline ||
+                          !!inspection.reviewReadError))
+                    }
+                    onPress={() => {
+                      if (delegated && !inspection.isResultCurrent(result))
+                        return
+                      void review.approve('step')
+                    }}
                   >
                     Approve Step
                   </Button>
@@ -332,6 +443,57 @@ export function StepInspect({
           )}
         </box>
       </box>
+      {evidenceChanged && (
+        <box flexShrink={0} alignItems="flex-start" gap={1}>
+          <text fg={theme.destructive}>
+            The delegated result changed. Review the current result separately.
+          </text>
+          {currentResult && (
+            <Button
+              variant="secondary"
+              disabled={
+                review.refreshing ||
+                !inspection.reviewOnline ||
+                !!inspection.reviewReadError
+              }
+              onPress={() => {
+                if (!inspection.isResultCurrent(currentResult)) return
+                setReviewing(undefined)
+                review.clear()
+                reviewEvidence.current = true
+                setTab(currentResult.outputs.length ? 'Outputs' : 'Overview')
+              }}
+            >
+              View current evidence
+            </Button>
+          )}
+        </box>
+      )}
+      {offerCurrent && (
+        <Dialog open onOpenChange={(open) => !open && dismissOffer()}>
+          <DialogContent
+            width={Math.max(1, Math.min(width - 4, 62))}
+            paddingY={1}
+            gap={1}
+          >
+            <DialogTitle>Delegated approval needs review</DialogTitle>
+            <text>{delegated.reason}</text>
+            <text>{`${stage} / ${step.displayName}`}</text>
+            <text>{`Result ${currentResult?.ref.stepRunId} at ${currentResult?.ref.revision}`}</text>
+            <DialogFooter>
+              <Button variant="ghost" autoFocus onPress={dismissOffer}>
+                Decide later
+              </Button>
+              <Button
+                disabled={review.refreshing || !!inspection.reviewReadError}
+                onPress={openEvidence}
+              >
+                Review and approve
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       <box flexGrow={1} minHeight={0}>
         <Tabs value={tab} onValueChange={setTab}>
           <box height="100%">
@@ -368,7 +530,7 @@ export function StepInspect({
               </ScrollArea>
               <Separator />
             </box>
-            {tabs.map((id) => (
+            {(evidenceChanged ? [] : tabs).map((id) => (
               <TabsContent key={id} value={id}>
                 <box height="100%" gap={id === 'Log' && log ? 1 : 0}>
                   {id === 'Outputs' && file && (

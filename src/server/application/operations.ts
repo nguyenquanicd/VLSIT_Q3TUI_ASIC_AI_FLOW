@@ -356,11 +356,17 @@ export function createOperations(
       store.save(pending)
     }
   }
-  const results = resultService(root, state, engine, async () => {
-    const key = await selectedFlow(root)
-    if (!key) return null
-    return definitions.resolveFlow(key)
-  })
+  const results = resultService(
+    root,
+    state,
+    engine,
+    async () => {
+      const key = await selectedFlow(root)
+      if (!key) return null
+      return definitions.resolveFlow(key)
+    },
+    (ref) => delegated?.reviewReason(ref),
+  )
   // Coalesce state transitions. No background publication while paused.
   let merging: Promise<void> | undefined
   let checkoutRetry: ReturnType<typeof setTimeout> | undefined

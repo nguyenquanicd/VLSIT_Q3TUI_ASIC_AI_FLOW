@@ -64,7 +64,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function seed(base = 'base', worktree = root) {
+function seed(
+  base = 'base',
+  worktree = root,
+  gate: 'manual' | 'unattended' = 'unattended',
+  reviewReason?: () => string | undefined,
+) {
   const home = join(root, 'home')
   const definitions = workflow(root, home)
   const config = settings(root, home, state)
@@ -77,7 +82,7 @@ function seed(base = 'base', worktree = root) {
     config,
     () => {},
   )
-  service = resultService(root, state, engine, async () => null)
+  service = resultService(root, state, engine, async () => null, reviewReason)
   run = {
     id: ref.stepRunId,
     stepId,
@@ -99,7 +104,7 @@ function seed(base = 'base', worktree = root) {
     inputs: [],
     outputs: ['report'],
     modifies: [],
-    gate: 'unattended',
+    gate,
     model: null,
     tasks: [],
     taskFlow: { runner: 'builtin', invocations: [] },
@@ -152,7 +157,9 @@ function seed(base = 'base', worktree = root) {
         },
       },
       delegation: [
-        { stepId, gate: 'unattended', approval: true, questions: true },
+        gate === 'manual'
+          ? { stepId, gate, approval: false, questions: false }
+          : { stepId, gate, approval: true, questions: true },
       ],
     },
     flow: {
@@ -193,7 +200,7 @@ function seed(base = 'base', worktree = root) {
     result: {
       ref,
       stepId,
-      gate: 'unattended',
+      gate,
       outputs: [{ flow, artifactId: 'report', revision: output.revision }],
       blockingTickets: [],
       review: { total: 0, remaining: 0, byArtifact: [] },
@@ -204,11 +211,14 @@ function seed(base = 'base', worktree = root) {
   })
 }
 
-async function checkout() {
+async function checkout(
+  gate?: 'manual' | 'unattended',
+  reviewReason?: () => string | undefined,
+) {
   git('init', '-qb', 'main')
   git('commit', '--allow-empty', '-qm', 'base')
   const base = git('rev-parse', 'HEAD')
-  seed(base, await prepareWorktree(root, 'work', base))
+  seed(base, await prepareWorktree(root, 'work', base), gate, reviewReason)
 }
 
 function ask(id: string, budget = false) {
@@ -283,6 +293,10 @@ test('Assistant approval applies the same revision, blocking and file freshness 
 
 test('Assistant approval stores the acting party separately from evidence', async () => {
   await checkout()
+  await expect(service.review.approve(ref)).rejects.toMatchObject({
+    code: 'BLOCKED',
+    message: 'Await the delegated Assistant decision.',
+  })
   const approval = await service.approveAsAssistant(ref, authorization)
   expect(approval).toMatchObject({
     actor: 'assistant',
@@ -295,13 +309,29 @@ test('Assistant approval stores the acting party separately from evidence', asyn
 }, 30000)
 
 test('a public approval cannot supply its own acting party', async () => {
-  await checkout()
+  await checkout('manual')
   const forged = { ...ref, actor: 'assistant', authorization }
   expect(await service.review.approve(forged)).toMatchObject({
     actor: 'user',
     authorization: null,
     result: ref,
   })
+}, 30000)
+
+test('a new user approval rechecks the delegated hold under the Git lock', async () => {
+  let lookups = 0
+  await checkout('unattended', () =>
+    ++lookups === 1 ? 'Assistant needs user review.' : undefined,
+  )
+  const base = git('rev-parse', 'HEAD')
+  await expect(service.review.approve(ref)).rejects.toMatchObject({
+    code: 'BLOCKED',
+    message: 'Await the delegated Assistant decision.',
+  })
+  expect(lookups).toBe(2)
+  expect(git('rev-parse', 'HEAD')).toBe(base)
+  expect(state.results.get(run.id).result.approval).toBeNull()
+  expect(state.integration.pending()).toBeNull()
 }, 30000)
 
 test('recovery after Git publication preserves the exact Assistant authorization', async () => {

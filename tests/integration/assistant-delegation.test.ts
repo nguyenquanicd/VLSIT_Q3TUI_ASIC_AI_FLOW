@@ -1,19 +1,24 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AssistantEvent } from '../../src/api/assistant'
 import type { FlowKey } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
 import type { StepRun } from '../../src/api/execution'
+import type { ClientEvent } from '../../src/api/sync'
 import type { Participant, TicketContext } from '../../src/api/tickets'
+import { connectProject } from '../../src/api/transport/project-client'
+import type { StepInstanceId } from '../../src/api/workflow'
 import { delegation } from '../../src/server/assistant/delegation'
 import { Hold } from '../../src/server/assistant/model'
 import type { Decide, Decisions } from '../../src/server/assistant/types'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { askQuestion, submitAnswer } from '../../src/server/tickets/questions'
+import { flow as fixtureFlow, setup, until } from './runtime-fixture'
 
+const linux = test.skipIf(process.platform !== 'linux')
 let worker: ReturnType<typeof delegation>
 let root: string
 let state: ProjectState
@@ -371,6 +376,11 @@ test('ambiguous output and failures keep gates waiting without exposing errors o
   expect(worker.problems()).toHaveLength(1)
   expect(worker.problems().join(' ')).not.toContain('private provider details')
   expect(state.results.get('lint').result.canApprove).toBe(true)
+  const lint = state.results.get('lint').result.ref
+  const dv = state.results.get('dv').result.ref
+  const reviewReason = worker.reviewReason(dv)
+  expect(reviewReason).toContain('Assistant needs user review')
+  expect(worker.reviewReason(lint)).toBe(worker.problems()[0])
   await worker.close()
   state.close()
   state = ProjectState.open(root)
@@ -378,6 +388,8 @@ test('ambiguous output and failures keep gates waiting without exposing errors o
   await settle()
   expect(again.prompts).toHaveLength(0)
   expect(worker.problems()).toHaveLength(1)
+  expect(worker.reviewReason(dv)).toBe(reviewReason)
+  expect(worker.reviewReason(lint)).toBe(worker.problems()[0])
   worker.retryFailed()
   worker.retryFailed()
   await settle()
@@ -385,7 +397,208 @@ test('ambiguous output and failures keep gates waiting without exposing errors o
   expect(state.results.get('lint').result.approval?.actor).toBe('assistant')
   expect(state.results.get('dv').result.approval).toBeNull()
   expect(worker.problems()).toEqual([])
+  expect(worker.reviewReason(lint)).toBeUndefined()
+  result('dv', 'new-result')
+  expect(worker.reviewReason(dv)).toBeUndefined()
+  expect(
+    worker.reviewReason(state.results.get('dv').result.ref),
+  ).toBeUndefined()
 })
+
+test('a blocking ticket hides an otherwise exact delegated hold', async () => {
+  result('dv')
+  start(async () => '{"decision":"ask_user"}')
+  await settle()
+  const ref = state.results.get('dv').result.ref
+  expect(worker.reviewReason(ref)).toContain('Assistant needs user review')
+  thread('blocking')
+  expect(worker.reviewReason(ref)).toBeUndefined()
+})
+
+linux(
+  'a deferred delegated result waits for exact user approval while independent work completes',
+  async () => {
+    const held = 'chip.chip'
+    const independent = 'independent.independent'
+    const dependent = 'verify.verify'
+    const fail = Promise.withResolvers<void>()
+    const succeed = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const t = await setup(
+      "/bin/sh -c 'echo reviewed > report.md'",
+      '    cwd: .\n  noop:\n    cmd: /bin/true\n    cwd: .\n',
+      `${header}gate: auto
+outputs:
+  report:
+    paths: [report.md]
+tasks:
+  - generate: {type: tool, tool: lint, write: [report]}
+pass:
+  - {kind: exists, artifact: report}
+---
+`,
+      `${header}gate: manual
+inputs: [report]
+tasks:
+  - consume: {type: tool, tool: noop, read: [report]}
+---
+`,
+      '',
+      async ({ prompt }) => {
+        const { delegation } = JSON.parse(prompt)
+        const id = delegation.stepId
+        calls.push(id)
+        if (id === held) {
+          await fail.promise
+          throw Error('private model failure')
+        }
+        if (id !== independent) throw Error('Unexpected delegated step.')
+        await succeed.promise
+        return { text: approve, tokens: {} }
+      },
+    )
+    const { c, observer } = t
+    try {
+      const flowKey = { ...fixtureFlow, kind: 'flow' } as const
+      const flowDoc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.createDefinition({
+        key: { ...fixtureFlow, kind: 'step', id: 'independent' },
+        content: `${header}gate: auto
+tasks:
+  - check: {type: tool, tool: noop}
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...fixtureFlow, kind: 'stage', id: 'independent' },
+        content: `${header}steps: [independent]\n---\n`,
+      })
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: flowDoc.revision,
+        content: flowDoc.content.replace('\n---\n', '\n  - independent\n---\n'),
+      })
+      for (const tool of await c.tools.check())
+        if (tool.status === 'untrusted' && tool.source.startsWith('tool:'))
+          await c.workspace.trustExternalSource(tool.source, tool.revision)
+      await c.assistant.setModel('team/vendor/model')
+      const executionId = await t.start()
+      const current = () => t.state.executions.get(executionId)
+      function runFor(stepId: StepInstanceId) {
+        const run = current().runs.find((run) => run.stepId === stepId)
+        if (!run) throw Error(`Missing run for ${stepId}.`)
+        return run
+      }
+      await until(() => calls.includes(held) && calls.includes(independent))
+      const heldRun = runFor(held)
+      const ref = t.state.results.get(heldRun.id).result.ref
+      const independentRef = t.state.results.get(runFor(independent).id).result
+        .ref
+      expect((await c.review.getResult(ref)).delegatedReview).toBeUndefined()
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      const events: ClientEvent[] = []
+      const hasHold = () =>
+        current().activities.some(
+          (activity) =>
+            activity.stepRunId === heldRun.id &&
+            activity.id.startsWith('delegation-'),
+        )
+      const stop = c.subscribe((event) => {
+        if (event.type === 'project.changed' && hasHold()) events.push(event)
+      })
+      try {
+        fail.resolve()
+        await until(() =>
+          events.some(
+            (event) =>
+              event.type === 'project.changed' &&
+              event.areas.includes('review'),
+          ),
+        )
+      } finally {
+        stop()
+      }
+      expect(current().state.steps[dependent]?.status).toBe('pending')
+      expect(current().runs.some((run) => run.stepId === dependent)).toBe(false)
+      const result = await c.review.getResult(ref)
+      expect(result.delegatedReview?.reason).toContain(
+        'Assistant needs user review',
+      )
+      expect(result.delegatedReview?.reason).not.toContain('private model')
+      expect(
+        t.state.results.get(heldRun.id).result.delegatedReview,
+      ).toBeUndefined()
+
+      succeed.resolve()
+      await until(
+        () => current().state.steps[independent]?.status === 'completed',
+      )
+      expect((await c.review.getResult(independentRef)).approval).toMatchObject(
+        {
+          actor: 'assistant',
+          authorization: { kind: 'delegation', id: executionId },
+        },
+      )
+      expect(current().state.steps[held]?.status).toBe('waiting')
+      expect(current().state.steps[dependent]?.status).toBe('pending')
+
+      const reopened = await connectProject(join(t.root, 'test.sock'))
+      try {
+        expect((await reopened.review.getResult(ref)).delegatedReview).toEqual(
+          result.delegatedReview,
+        )
+      } finally {
+        await reopened.close()
+      }
+      await expect(observer.review.approve(ref)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      const old = { ...ref, revision: 'old' }
+      await expect(c.review.getResult(old)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await expect(c.review.approve(old)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      const output = join(heldRun.worktree, 'report.md')
+      writeFileSync(output, 'stale\n')
+      expect((await c.review.getResult(ref)).delegatedReview).toBeUndefined()
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      writeFileSync(output, 'reviewed\n')
+      await c.execution.pause(executionId)
+      expect((await c.review.getResult(ref)).delegatedReview).toBeUndefined()
+      await c.execution.resume(executionId)
+      expect((await c.review.getResult(ref)).delegatedReview).toEqual(
+        result.delegatedReview,
+      )
+      const userApproval = { actor: 'user', authorization: null, result: ref }
+      expect(await c.review.approve(ref)).toMatchObject(userApproval)
+      expect(await c.review.getResult(ref)).toMatchObject({
+        approval: userApproval,
+      })
+      expect((await c.review.getResult(ref)).delegatedReview).toBeUndefined()
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await until(() => current().state.steps[dependent]?.status === 'waiting')
+      expect(current().runs.filter((run) => run.stepId === held)).toHaveLength(
+        1,
+      )
+      expect(calls.toSorted()).toEqual([held, independent].toSorted())
+    } finally {
+      fail.resolve()
+      succeed.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
 
 test('only a reconnect hold retries after explicit recovery, never quota or an operation failure', async () => {
   result('lint')

@@ -57,6 +57,8 @@ export interface StepResult {
   canApprove: boolean
   repairStarted: boolean
   originalResult?: ResultRef
+  /** The current eligible result was deferred to the user by the Assistant. */
+  delegatedReview?: { reason: string }
 }
 
 export interface CheckResult {

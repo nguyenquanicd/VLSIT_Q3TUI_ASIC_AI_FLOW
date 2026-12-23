@@ -49,6 +49,8 @@ export function useStepInspect(
       active: false,
       read: 0,
       pending: false,
+      online: client.connectionState === 'connected',
+      currentResult: undefined as StepResult | undefined,
     }),
     [client, runId, reviewable],
   )
@@ -59,23 +61,54 @@ export function useStepInspect(
     missing?: boolean
   }>()
   const [pendingScope, setPendingScope] = useState<typeof reviewScope>()
+  const [offlineScope, setOfflineScope] = useState<typeof reviewScope>()
   const review = reviewState?.scope === reviewScope ? reviewState : undefined
   const result = review?.result
   const reviewPending = pendingScope === reviewScope
   const isReviewPending = useCallback(() => reviewScope.pending, [reviewScope])
-  const isReviewCurrent = useCallback(() => reviewScope.active, [reviewScope])
+  const reviewOnline = offlineScope !== reviewScope
+  const isReviewCurrent = useCallback(
+    () => reviewScope.active && reviewScope.online,
+    [reviewScope],
+  )
+  const isResultCurrent = useCallback(
+    (result: StepResult) =>
+      isReviewCurrent() &&
+      !reviewScope.pending &&
+      reviewScope.currentResult === result &&
+      client.connectionState === 'connected',
+    [client, isReviewCurrent, reviewScope],
+  )
   useLayoutEffect(() => {
     reviewScope.active = true
+    const stop = client.subscribe((event) => {
+      if (
+        event.type !== 'connection.changed' &&
+        (event.type !== 'session.ended' ||
+          event.sessionId !== client.project.session.id)
+      )
+        return
+      reviewScope.online =
+        event.type === 'connection.changed' && event.state === 'connected'
+      reviewScope.read++
+      reviewScope.currentResult = undefined
+      reviewScope.pending = true
+      setPendingScope(reviewScope)
+      setOfflineScope(reviewScope.online ? undefined : reviewScope)
+      // Flow Tree refreshes the selected run after connection restoration.
+    })
     return () => {
+      stop()
       reviewScope.active = false
       reviewScope.read++
       reviewScope.pending = false
     }
-  }, [reviewScope])
+  }, [client, reviewScope])
   const readResult = useCallback(
     async (fallback?: ReviewFallback) => {
       const scope = reviewScope
-      if (!scope.active || !scope.runId || !scope.reviewable) return
+      if (!scope.active || !scope.online || !scope.runId || !scope.reviewable)
+        return
       const id = ++scope.read
       scope.pending = true
       setPendingScope(scope)
@@ -83,9 +116,13 @@ export function useStepInspect(
         const result = await scope.client.review.getResult({
           stepRunId: scope.runId,
         })
-        if (id === scope.read) setReviewState({ scope, result })
+        if (id === scope.read) {
+          scope.currentResult = result
+          setReviewState({ scope, result })
+        }
       } catch (error) {
         if (id !== scope.read) return
+        scope.currentResult = undefined
         if (error instanceof ApiError && error.code === 'NOT_FOUND') {
           setReviewState({ scope, missing: true })
           return
@@ -111,7 +148,10 @@ export function useStepInspect(
     },
     [reviewScope],
   )
-  const [checks, setChecks] = useState<CheckResult[]>([])
+  const [checkView, setChecks] = useState<{
+    source: string
+    items: CheckResult[]
+  }>()
   const [loaded, setLoaded] = useState<{
     source?: string
     groups: OutputGroup[]
@@ -128,7 +168,25 @@ export function useStepInspect(
           run.status,
         ])
       : undefined
-  const groups = loaded.source === source ? loaded.groups : []
+  // Keep manual viewers mounted until replacement groups are ready so an
+  // existing selection stays bound to the evidence the user selected.
+  const outputSource =
+    source && result
+      ? result.gate === 'manual'
+        ? source
+        : JSON.stringify([
+            source,
+            result.gate,
+            result.ref.revision,
+            result.outputs,
+            !!result.approval,
+          ])
+      : undefined
+  const checkSource =
+    source && result ? JSON.stringify([source, result.ref.revision]) : undefined
+  const groups = loaded.source === outputSource ? loaded.groups : []
+  const checks =
+    checkView && checkView.source === checkSource ? checkView.items : []
   const group =
     tab === 'Outputs'
       ? (groups.find((g) => g.files.some((f) => f.key === choice)) ?? groups[0])
@@ -187,20 +245,27 @@ export function useStepInspect(
     setContent('')
     setError('')
     if (!source || !result) setLoaded({ groups: [] })
-    setChecks([])
+    setChecks(undefined)
     if (
       !run ||
       !result ||
+      !outputSource ||
+      !checkSource ||
       !metadataKey ||
       tab === 'Log' ||
       refresh === undefined
     )
       return
-    async function load(current: StepRun, result: StepResult) {
+    async function load(
+      current: StepRun,
+      result: StepResult,
+      outputSource: string,
+      checkSource: string,
+    ) {
       if (tab === 'Overview') {
         const results = await client.review.getChecks(result.ref)
         if (!active) return
-        setChecks(results)
+        setChecks({ source: checkSource, items: results })
       }
       const outputs: OutputGroup[] = []
       for (const id of new Set([...step.outputs, ...step.modifies])) {
@@ -229,10 +294,10 @@ export function useStepInspect(
           })
       }
       setLoaded((previous) => ({
-        source,
+        source: outputSource,
         groups: outputs.map((output) => {
           const existing =
-            previous.source === source &&
+            previous.source === outputSource &&
             previous.groups.find(
               (g) => g.ref.artifactId === output.ref.artifactId,
             )
@@ -243,7 +308,7 @@ export function useStepInspect(
       }))
       if (!outputs.length) setContent('No output files available.')
     }
-    void load(run, result).catch(() => {
+    void load(run, result, outputSource, checkSource).catch(() => {
       if (active) {
         setLoaded({ groups: [] })
         setError('Unable to load step details.')
@@ -252,13 +317,15 @@ export function useStepInspect(
     return () => {
       active = false
     }
-  }, [client, tab, source, refresh, metadataKey])
+  }, [client, tab, source, refresh, metadataKey, outputSource, checkSource])
   return {
     result,
     readResult,
     reviewPending,
+    reviewOnline,
     isReviewPending,
     isReviewCurrent,
+    isResultCurrent,
     reviewReadError: review?.error,
     content:
       run && (!reviewable || review?.missing)
