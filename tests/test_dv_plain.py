@@ -3156,6 +3156,12 @@ def test_functional_coverage_from_the_dv_spec_model_to_the_holes_handed_to_the_t
         eng.state.steps["testplan"].inputs_hash = ""
         run_step(eng, "testplan")
     assert [q["id"] for q in json.loads((tmp_path / "schemas/questions/testplan.json").read_text())] == ids and len(set(ids)) == len(ids)
+    # (rv32iv: ten such answers cost a $2.68 update of the whole plan before the one group a request named)
+    whole = lambda: sum(c.name == "tb_plan" for c in llm.calls)  # noqa: E731 - (not the groups' own calls, tb_plan_g<n>)
+    n, g = whole(), len(llm.vlsit_group_prompts)
+    eng.request_change("testplan", "[testplan:main] one more corner")
+    run_step(eng, "testplan")
+    assert whole() == n and len(llm.vlsit_group_prompts) == g + 1
     # a test hits it after all: it is not unreachable, and counts again
     data = artifacts.read(eng.project, coverage.RESULTS)
     data["tests"]["TC-001"]["bins"]["main.cp_len"]["mid"] = 1

@@ -457,7 +457,11 @@ class PlainPlan(SpecReview, VlsitStep):
         strict = ctx.cfg.tb.rigor == "strict"
 
         if need:
-            changes = self._changes(old.get("snapshot"), snapshot, old.get("answers"), answers)
+            # (bins you left out of the coverage change its count only: no reason to plan anything again — rv32iv: ten such answers cost a $2.68
+            # update of the whole plan before the groups a request named; "keep them" is for the planner)
+            count_only = {k for k in cov_q if (answers.get(k) or "").strip().startswith(COV_EXCLUDE)}
+            changes = self._changes(old.get("snapshot"), snapshot, {k: v for k, v in (old.get("answers") or {}).items() if k not in count_only},
+                                    {k: v for k, v in answers.items() if k not in count_only})
             inventory: list[dict] = list(old.get("inventory") or [])
             groups: list[dict] = list(old.get("groups") or [])
             if dv:  # the DV spec's groups, inventory and exclusions (the test plan does not change them: a change request to the DV spec does)

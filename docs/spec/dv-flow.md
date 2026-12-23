@@ -462,7 +462,7 @@ GUI and reports see it), measured from the simulation logs by code — no vendor
 - **Unreachable bins are yours to decide**: the planner returns a bin no test can reach through the ports with the spec's reason (`TbGroupPlan.coverage_unreachable`);
   code asks you (a testplan question, code `cov_unreachable`, kept until answered). "Leave them out of the coverage" (some stay: `… except <bin>; <bin>`, `*` allowed) writes them to
   `schemas/dv_coverage_excluded.json` (not an input of `tb`: no rebuild), the merge stops counting them and the report lists them; "Keep them" sends your answer
-  back to the planner. Those answers change the coverage count only, never the plan's hash. A claim about a bin some test hit is dropped, each bin is in one
+  back to the planner. Those answers change the coverage count only, never the plan's hash, and are no reason to update the whole plan. A claim about a bin some test hit is dropped, each bin is in one
   question (`planning.tidy_cov_questions`), and a bin you left out that a test hits later counts again.
 - **Reported**: the verification report has the functional coverage in its summary, per requirement (the lowest of the covergroups that trace to it; below the goal
   makes the requirement `partial`) and in "Not verified" (each group below the goal with its holes, a disagreement with the simulator, no model); the DV spec's
