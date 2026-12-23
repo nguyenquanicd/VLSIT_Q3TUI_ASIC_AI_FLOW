@@ -498,3 +498,22 @@ def test_design_compiler_without_a_library_is_not_run_and_its_setup_errors_are_n
     with pytest.raises(StepFailed) as exc:
         run_step(eng, "rtl")
     assert "OPT-1312" in str(exc.value) and "no fix round was spent" in str(exc.value)
+
+
+def test_a_design_lint_problem_its_module_could_not_fix_goes_to_the_module_that_instantiates_it():
+    """rv32iv: SYNCASYNCNET names the reset synchronizer's flop, but the cause was a synchronous reset in the top: after one round on the
+    synchronizer the problem is the top's (one level per round), with a note saying where it was reported."""
+    from q3tui.flows.rtl.rtl.gen import RtlGenStep, _Handed
+
+    parents = {"m_rst_sync": ["m_top"], "m_top": []}
+    p = "design lint warning SYNCASYNCNET line 23: Signal flopped as both synchronous and async: 'm_top.u_rst_sync.reg_1'"
+    owner: dict[str, str] = {}
+    first = RtlGenStep._hand_up({"m_rst_sync": [p]}, {}, owner, parents)
+    assert first == {"m_rst_sync": [p]}  # (its own first)
+    second = RtlGenStep._hand_up({"m_rst_sync": [p]}, {"m_rst_sync": {p}}, owner, parents)
+    assert list(second) == ["m_top"] and isinstance(second["m_top"][0], _Handed)
+    assert "reported in m_rst_sync" in str(second["m_top"][0]) and "m_rst_sync stays as it is" in str(second["m_top"][0])
+    third = RtlGenStep._hand_up({"m_rst_sync": [p]}, {"m_top": {p}}, owner, parents)
+    assert list(third) == ["m_top"]  # (no module above the top: it stays there)
+    other = "design lint warning WIDTH line 4: x"
+    assert RtlGenStep._hand_up({"m_rst_sync": [other]}, {"m_top": {p}}, owner, parents) == {"m_rst_sync": [other]}  # (a new one: its own)

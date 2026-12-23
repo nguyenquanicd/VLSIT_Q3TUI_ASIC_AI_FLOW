@@ -114,7 +114,9 @@ def _text(s: str) -> dict:
 def _schema(props: dict[str, tuple[str, str]], required: list[str]) -> dict:
     return {
         "type": "object",
-        "properties": {k: ({"type": t, "description": d} if t != "array" else {"type": "array", "items": {"type": "object"}, "description": d})
+        # ("array": a list of objects; "array:string": a list of names)
+        "properties": {k: ({"type": t, "description": d} if not t.startswith("array") else
+                           {"type": "array", "items": {"type": t.split(":", 1)[1] if ":" in t else "object"}, "description": d})
                        for k, (t, d) in props.items()},
         "required": required,
     }
@@ -238,9 +240,18 @@ def assistant_tools(host: AssistantHost) -> list[SdkMcpTool]:
          "immediately (progress shows in the activity panel); wait=true waits until the run stops (done, review gate, "
          "error) and returns the outcome, so you can continue (e.g. approve) in the same turn.",
          _schema({"start": ("string", ""), "stop": ("string", ""), "only": ("string", ""),
-                  "regenerate": ("array", "step names to rebuild from scratch"), "wait": ("boolean", "")}, []), scope=lambda a: (a.get("only") or "the whole pipeline", "run"))
+                  "regenerate": ("array:string", "step names to rebuild from scratch, e.g. [\"testplan\"]"), "wait": ("boolean", "")}, []),
+         scope=lambda a: (a.get("only") or "the whole pipeline", "run"))
     async def _run(a):
-        regen = {str(x if isinstance(x, str) else x.get("name", "")) for x in a.get("regenerate") or []} - {""}
+        # (a step name, or an object naming it: an entry that names no step is an error, never a run without the regenerate —
+        # rv32iv: {"step": "testplan"} was dropped and the run did nothing, reported as a regenerate)
+        raw = a.get("regenerate") or []
+        regen = {str(x if isinstance(x, str) else (x.get("name") or x.get("step") or "")) for x in raw if isinstance(x, (str, dict))} - {""}
+        if raw and len(regen) < len(raw):
+            return f"error: regenerate takes step names (e.g. [\"testplan\"]); could not read {raw!r}: nothing was run"
+        unknown = sorted(regen - set(eng.by_name))
+        if unknown:
+            return f"error: no step {', '.join(unknown)} in this flow (steps: {', '.join(eng.by_name)}): nothing was run"
         args = (a.get("start") or None, a.get("stop") or None, a.get("only") or None, regen or None)
         if a.get("wait"):
             return await host.run_and_wait(*args)
@@ -400,6 +411,28 @@ def assistant_tools(host: AssistantHost) -> list[SdkMcpTool]:
          "reviewed; only when the user asks to confirm them all.", none, scope=lambda a: ("config", "review parameters of"))
     async def _confirm_params(a):
         return ops.confirm_parameters()
+
+    @add("approve_tests", "dv flow, streamed test plan (tb.stream): approve tests the user named (comma-separated ids), every test of a group "
+         "not reviewed yet, or (all=true, only when the user asked for all) every test waiting for review; approved tests are built and "
+         "simulated while the plan goes on. Only what the user asked.",
+         _schema({"ids": ("string", "TC-001, TC-002 (or empty with group)"), "group": ("string", "a plan group name (or empty)"),
+                  "all": ("boolean", "every test waiting for review (new or changed)")}, []),
+         scope=lambda a: ("testplan", "review tests of"))
+    async def _approve_tests(a):
+        ids = [i.strip() for i in (a.get("ids") or "").split(",") if i.strip()]
+        if a.get("all"):
+            return ops.approve_tests(all_waiting=True)
+        return ops.approve_tests(ids or None, a.get("group") or None)
+
+    @add("send_back_test", "dv flow, streamed test plan: send a test back to the planner with the user's comment (what is wrong, what it should do).",
+         _schema({"tc_id": ("string", "TC-nnn"), "comment": ("string", "")}, ["tc_id", "comment"]), scope=lambda a: ("testplan", "review tests of"))
+    async def _send_back_test(a):
+        return ops.send_back_test(a["tc_id"], a["comment"])
+
+    @add("drop_test", "dv flow, streamed test plan: drop a test the user does not want (it leaves the plan); only when the user asked.",
+         _schema({"tc_id": ("string", "TC-nnn"), "comment": ("string", "why (optional)")}, ["tc_id"]), scope=lambda a: ("testplan", "review tests of"))
+    async def _drop_test(a):
+        return ops.drop_test(a["tc_id"], a.get("comment") or "")
 
     # -- settings ---------------------------------------------------------------------------------
     @add("set_model", "Change the LLM model/effort for the next stages; save=true writes the project q3tui.yaml.",

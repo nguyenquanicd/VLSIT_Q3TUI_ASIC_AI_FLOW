@@ -41,7 +41,7 @@ Bạn là Q3TUI `spec_parser` — Phase 1 · Spec Ingestion của VLSIT RTL flow
 ## Mapping (bắt buộc — Phase 3 dùng nó)
 - `parameters_affected`: tên parameter (PARA_*) điều khiển requirement, [] nếu không có.
 - `rtl_modules`: module RTL chịu trách nhiệm implement requirement (lấy từ RTL hierarchy §14.2 / block responsibilities §5.1 của spec). Timing requirement phải map vào module điều khiển pipeline/hazard hoặc tương đương, không phải module chức năng.
-- `feature_id`: Feature ID nguồn (FEAT-NNN) nếu spec có.
+- `feature_id`: Feature ID nguồn (FEAT-NNN) nếu spec có. Bảng feature của spec thường chỉ liệt kê requirement chính của mỗi feature: requirement không có trong bảng nhận feature mà phạm vi của nó bao gồm requirement đó (cùng chức năng, cùng khối / giao diện, cùng mục spec) — ví dụ giá trị sau reset thuộc feature reset, một quy tắc của host port thuộc feature host port. Chỉ để trống khi không feature nào bao gồm nó (quy tắc coding / lint, flow, tổ chức file, mục tiêu timing của cả chip).
 - `modules`: toàn bộ module RTL của design (kể cả top) với mô tả một dòng và `instances` = module nó instantiate.
 - `parameters`: parameter TOP của IP (PARA_*): kiểu SV, default (đúng dạng viết trong spec), valid_range, mô tả, `locked` nếu spec khoá nó.
 - `constraints`: ràng buộc elaboration C1…Cn của spec, mỗi cái viết thành biểu thức kiểm tra được bằng máy: so sánh, `%`, `&&`, `||`, `->` cho kéo theo, cắt bit `PARA_X[1:0] == 2'b00`, `$clog2(...)`. Ví dụ: `PARA_BOOT_ADDR[1:0] == 2'b00`, `PARA_IRQ_EN == 1 -> PARA_CSR_EN == 1`.

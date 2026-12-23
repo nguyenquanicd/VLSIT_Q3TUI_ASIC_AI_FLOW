@@ -80,6 +80,21 @@ class TbStep(VlsitStep):
         if (plain := self._plain()) is not None:
             plain.on_approve(engine)  # (gate 4 is recorded in selected_testplan.json)
 
+
+    def more_to_do(self, engine) -> str | None:
+        """Streaming, tb.batch_groups: approved tests left for the next batch."""
+        n = int((engine.state.step_meta.get(self.name) or {}).get("queued") or 0)
+        return f"{n} approved test(s) for the next batch" if n and engine.project.cfg.tb.stream else None
+
+    def partial(self, engine) -> str | None:
+        """A streamed plan built only in part: how much of it this step's result covers."""
+        if not self._plain():
+            return None
+        from q3tui.flows.dv.plain import review
+
+        part = review.built_part(engine.project)
+        return f"{part[0]}/{part[1]} tests built" if part else None
+
     def missing_input(self, engine) -> str | None:
         if (plain := self._plain()) is not None:
             return plain.missing_input(engine)

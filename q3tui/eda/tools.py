@@ -183,11 +183,12 @@ def available(tools: ToolSet, name: str) -> bool:
     return env.which(binary) is not None or Path(binary).is_file()
 
 
-def run_role(tools: ToolSet, name: str, workdir: Path, variables: dict[str, object], log_name: str | None = None, stop=None) -> ToolResult:
+def run_role(tools: ToolSet, name: str, workdir: Path, variables: dict[str, object], log_name: str | None = None, stop=None,
+             extra_args: list[str] = ()) -> ToolResult:
     """Run the tool of a role: command from the tools file, log kept in `workdir`, diagnostics parsed by code. `stop` (a threading.Event):
-    set, it kills the tool (`stopped` in the result)."""
+    set, it kills the tool (`stopped` in the result). `extra_args`: appended to the command (a test's plusargs)."""
     role = tools.role(name)
-    argv = render(role, variables)
+    argv = [*render(role, variables), *extra_args]
     cwd = Path(role.cwd.format(**{k: v for k, v in variables.items() if isinstance(v, (str, Path))})) if role.cwd else workdir
     env = ToolEnv(tools.env.setup_script, tuple(dict.fromkeys([*tools.env.modules, *role.modules])), tools.env.modules_init)
     log = workdir / (log_name or f"{name}.log")

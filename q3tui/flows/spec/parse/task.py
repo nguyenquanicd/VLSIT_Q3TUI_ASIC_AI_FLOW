@@ -29,7 +29,7 @@ def first_prompt(spec_block: str, settled: str, feedback: list[str], design: str
 
 
 def update_prompt(spec_block: str, previous: str, answers: list[tuple[str, str, str]], settled: str, feedback: list[str],
-                  design: str = "") -> str:
+                  design: str = "", changed: str = "") -> str:
     """Spec (or decisions) changed since the last parse: the previous result is given; return the complete updated result,
     keeping the `id` of every requirement that is unchanged."""
     ans = "\n".join(f"- {qid} ({q}) → {a}" for qid, q, a in answers)
@@ -37,6 +37,9 @@ def update_prompt(spec_block: str, previous: str, answers: list[tuple[str, str, 
             "giữ nguyên `id` của mọi requirement không đổi (text/ý nghĩa), requirement mới để id = \"\", requirement đã bị xoá khỏi spec thì bỏ. "
             "Đừng viết lại những requirement không bị ảnh hưởng.\n\n"
             f"## Kết quả trước đó\n{previous}\n\n## Spec hiện tại\n{spec_block}\n" + design_block(design)
+            + (f"\n## <!-- keep -->What changed in the spec since the last parse (diff by code: `-` old line, `+` new line)\n{changed}\n"
+               "Update every requirement, parameter, constraint and module these lines touch (a sentence added to a requirement's row "
+               "changes that requirement's text: keep its id, take the new text); the rest stays as it was.\n" if changed else "")
             + (f"\n## Câu trả lời của người dùng (áp dụng, chấm lại score; không hỏi lại)\n{ans}\n" if ans else "")
             + (f"\nYêu cầu thay đổi của người dùng (áp dụng):\n" + "\n".join(f"- {f}" for f in feedback) + "\n" if feedback else "")
             + settled)

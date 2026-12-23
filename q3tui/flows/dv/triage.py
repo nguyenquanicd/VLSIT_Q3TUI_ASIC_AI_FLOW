@@ -29,10 +29,12 @@ Every verdict is in `schemas/dv_triage.json`. Models of the LLM's answer: `flows
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from q3tui.flows.dv import handoff
 from q3tui.core.project import write_json
 from q3tui.flows import skill_sections
 from q3tui.flows.rtl.lib import skills as skillmod
@@ -194,25 +196,30 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
 
     probe = debug.for_triage(project, load_tools(cfg, project.root), lay.sim / "tb", kind, {f["id"] for f in failures})
     if probe is None and kind == "plain":
-        ctx.emit("log", message="simulate: no debug tool (the `wave` role of config/tools.json): the triage judges from the files and logs only")
+        # (a warning with the fix, not a log line: rv32iv's tools.json predated the role, and the triage asked 13 "unsure, a debug dump is
+        # needed" questions over a run that could have shown the waveforms)
+        ctx.emit("warning", message="simulate: no debug tool (the `wave` role of config/tools.json): the triage judges from the files and logs "
+                 "only and leaves what it cannot see as questions" + debug.preset_hint(load_tools(cfg, project.root)))
     skills = skillmod.discover(project.config_dir, DV_FLOW_FILE, ["sim-triage"])  # (the method is a playbook skill: yours in config/skills/ wins, as for the rtl flow's smoke-triage)
     block, _ = spec_block(project)
-    parts = ["# Task: triage the failing simulation tests", "", "## Specification", block, "",
-             "## Requirements", "\n".join(f"- {k}: {v}" for k, v in reqs.items()) or "(none)", "",
+    # (the specification and the requirements are the same for every triage of the project: `Stage.shared`, read from the prompt cache by the
+    # next one — rv32iv: 155k of a 174k-character prompt, written to the cache again by each of 35 triages)
+    shared = "\n".join(["## Specification", block, "", "## Requirements", "\n".join(f"- {k}: {v}" for k, v in reqs.items()) or "(none)"])
+    parts = ["# Task: triage the failing simulation tests", "", "The specification and the requirements are above (in your instructions).", "",
              f"## Files (read them): testbench ({kind}) {', '.join(project.rel(p) for p in tb_files[:40])}; RTL {', '.join(project.rel(p) for p in rtl[:40])}"
              + (f"; test programs and data the tests load (the prepare step's: a fault in them is a prepare_bug) {', '.join(project.rel(p) for p in sw_files[:40])}" if sw_files else ""), "",
              *_generated_block(rtl_dir, cfg),
              *_since_pass_block(since, project.rel(rtl_dir)),
              "## Already handed over in earlier rounds (do not ask for the same again: say if it did not work, and why)",
              "\n".join(f"- {h['key']}" + (" (the wider try)" if h.get("widened") else "") + (f": {h['req'][:200]}" if h.get("req") else "") for h in history[-10:])
-             or "(nothing yet)", "", "## The failing tests (ground truth)"]
+             or "(nothing yet)", "", *_decided_block(step, engine), "## The failing tests (ground truth)"]
     for f in failures:
         parts += [f"### {f['id']} {f.get('name', '')}", f"status: {f['note']}", f"requirements: {', '.join(f.get('reqs') or []) or '–'}", f"log {f.get('log') or '(none)'} (end):",
                   "```", _log_tail(project, f.get("log") or ""), "```", ""]
     if probe is not None:
         parts += [DEBUG_RUNS, ""]
     parts.append(skillmod.index(skills, project.root))
-    stage = Stage(name="dv_triage", system_prompt=TRIAGE, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], add_dirs=skillmod.add_dirs(skills), output_model=DvTriage,
+    stage = Stage(name="dv_triage", system_prompt=TRIAGE, shared=shared, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], add_dirs=skillmod.add_dirs(skills), output_model=DvTriage,
                   deny_dirs=[project.model_dir, project.arch_dir, project.src_dir / "sva"], max_turns=ctx.cfg.tb.max_turns,
                   sdk_tools=probe.sdk_tools() if probe is not None else [])
     try:
@@ -223,7 +230,8 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     except Exception as exc:  # noqa: BLE001 - no credentials, a stage that failed: the tests failed all the same
         raise StepFailed(f"{original}\n(the triage could not run: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__})") from exc
     if probe is not None:
-        verdicts = await _require_evidence(ctx, stage, result, probe, verdicts)
+        decided = {q for q, a in load_answers(step._q_paths(engine)[1]).items() if str(a).strip()}
+        verdicts = await _require_evidence(ctx, stage, result, probe, verdicts, decided)
 
     modules = {p.stem for p in rtl}
     known = {f["id"] for f in failures}
@@ -242,6 +250,8 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
         unit = v.module if v.module in modules else next(iter(sorted(modules)), "")
         top = v.verdict == "tb_bug" and kind == "plain" and v.module.strip().lower().removesuffix(".sv") in ("top", "tb_top")  # (the shared tb_top, not the test)
         key = f"{v.verdict}|{unit if v.verdict == 'rtl_bug' else 'top' if top else v.id}|{v.id}"
+        if v.verdict in HANDS_OVER and not v.request.strip():  # (built without validation — an older answer, code: its summary and evidence say it)
+            v = v.model_copy(update={"request": f"Fix what this names, as the evidence shows: {v.summary} {v.evidence}".strip()})
         if v.verdict == "prepare_bug" and not prepare:  # (no prepare step here, or a UVM testbench: nobody to hand it to — a question)
             v = v.model_copy(update={"verdict": "unsure", "decision": v.decision or "test program fault, no prepare step"})
         again = v.verdict in HANDS_OVER and bool(v.request.strip()) and seen.get(key, 0) >= cfg.pipeline.escalate_after_repeats
@@ -267,15 +277,19 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
             if kind != "plain":
                 engine.request_change("tb", text)
             else:
-                for where in (["top", v.id] if widen else ["top"] if top else [v.id]):
-                    if where == "top" or where in known:
-                        engine.request_change("tb", scoped("tb", where, text))
+                tests = [] if top and not widen else named_tests(v.id, known)
+                if not top and not tests:
+                    ctx.emit("warning", message=f"simulate {v.id}: the testbench bug names no failing test — sent to tb_top")
+                for where in (["top"] if top or widen or not tests else []) + tests:
+                    engine.request_change("tb", scoped("tb", where, text))
             ctx.emit("log", message=f"simulate {v.id}: testbench bug → tb{' (tb_top)' if top else ''}: {v.summary[:100]}"
                                     + (f" — came back {seen.get(key, 0)} time(s): one wider try (tb_top and the test) instead of a question" if widen else ""))
             to_tb += 1
         elif v.verdict == "prepare_bug" and v.request.strip():
             history.append({"key": key, "round": rounds + 1, "req": v.request.strip(), **({"widened": True} if widen else {})})
-            engine.request_change("prepare", scoped("prepare", v.id, f"From the simulation triage ({v.id}): {v.summary} {v.request}" + more))
+            for where in named_tests(v.id, known) or [""]:  # (no test named: the whole program set)
+                ptext = f"From the simulation triage ({v.id}): {v.summary} {v.request}" + more
+                engine.request_change("prepare", scoped("prepare", where, ptext) if where else ptext)
             ctx.emit("log", message=f"simulate {v.id}: test program bug → prepare: {v.summary[:100]}"
                                     + (f" — came back {seen.get(key, 0)} time(s): one wider try instead of a question" if widen else ""))
             to_prep += 1
@@ -291,9 +305,11 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     # the hand-over to the other flow last: it saves this engine's state, lets the other flow's engine write the change request into the same file, and reads it back
     handed: list[str] = []
     owner = str(tb_opts.get("handoff_flow") or "rtl")
+    pending = [*(engine.state.feedback.get("rtl") or []), *(f"[rtl:{u}] " + " ".join(f"{v.id} {v.summary}" for v in vs) for u, vs in by_module.items())]
     for unit, vs in by_module.items():
         text = scoped("rtl", unit, f"From the simulation of the testbench ({', '.join(v.id for v in vs)}): " + " | ".join(f"{v.summary} {v.request}{_evidence(v)}" for v in vs)
-                      + _module_since_pass(project, since, next((p for p in rtl if p.stem == unit), None), [v.id for v in vs]) + wider.get(unit, ""))
+                      + _module_since_pass(project, since, next((p for p in rtl if p.stem == unit), None), [v.id for v in vs]) + wider.get(unit, "")
+                      + same_failures_elsewhere(unit, " ".join(f"{v.id} {v.summary}" for v in vs), pending))
         owner = _hand_to_rtl_flow(ctx, owner, text)
         ctx.emit("log", message=f"simulate {', '.join(v.id for v in vs)}: RTL bug → {owner}:rtl ({unit}): {vs[0].summary[:100]}"
                                 + (" — came back after its fix: one wider try instead of a question" if unit in wider else ""))
@@ -321,6 +337,61 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     raise StepFailed(f"simulate: the tests are failing and need your decision on {ids or 'the open questions'} (answer them, then run again):\n{summary}")
 
 
+_TC_ID = re.compile(r"\bTC-\d+\b")
+_TEST_LIST = re.compile(r"\b[A-Za-z]+-\d+(?:\s+[a-z]+\d+\w*)*(?:\s*(?:,|and|&)\s*(?:[A-Za-z]+-)?\d+(?:-\d+)?(?:\s+[a-z]+\d+\w*)*)*")
+
+
+def named_tests(text: str, known: set[str]) -> list[str]:
+    """The failing tests a verdict's id names, in its order: `TC-005, TC-063 (…)`, `TC-064 c1`, the triage's shorthand `TC-049, 050, 193-198`.
+    rv32iv: a fix was scoped only when the id was exactly one test's, so "TC-005, TC-063" and "TC-064 c1" were dropped without a word and the same
+    testbench bugs came back three rounds running."""
+    fmt = next((m for m in (re.fullmatch(r"([A-Za-z]+-)(\d+)", k) for k in sorted(known)) if m), None)
+    if fmt is None:
+        return [t for t in known if t == text.strip()]
+    prefix, width = fmt.group(1), len(fmt.group(2))
+    out: list[str] = []
+    for run in _TEST_LIST.finditer(text or ""):
+        if not run.group(0).startswith(prefix):
+            continue
+        for a, b in re.findall(r"(?<![A-Za-z\d])(\d+)(?:-(\d+))?", run.group(0)):
+            nums = range(int(a), int(b) + 1) if b and len(b) == len(a) and int(b) - int(a) < 200 else [int(a)]
+            for n in nums:
+                tid = f"{prefix}{n:0{width}d}"
+                if tid in known and tid not in out:
+                    out.append(tid)
+    return out
+_RTL_UNIT = re.compile(r"^\s*\[rtl:([^\]]+)\]")
+
+
+def same_failures_elsewhere(unit: str, text: str, pending: list[str]) -> str:
+    """A note for an RTL hand-off when other modules' requests (pending in the owner flow, or handed in this round) name the same failing tests: it may
+    be one cause seen from two modules (rv32iv: one triage handed the extra DMEM stall to m_soc_bus, the next to m_lsu, both waited; two fixes each
+    removing a cycle would break the timing the other way)."""
+    mine = set(_TC_ID.findall(text))
+    others: dict[str, set[str]] = {}
+    for other in pending:
+        m = _RTL_UNIT.match(other or "")
+        if m and m.group(1) != unit and (common := mine & set(_TC_ID.findall(other))):
+            others.setdefault(m.group(1), set()).update(common)
+    if not others:
+        return ""
+    return (" — the same failing tests are also handed to " + "; ".join(f"{u} ({', '.join(sorted(c)[:6])}{' …' if len(c) > 6 else ''})" for u, c in sorted(others.items()))
+            + ": it may be one cause seen from two modules — find where it is and fix it once, not a change in each")
+
+
+def _decided_block(step, engine) -> list[str]:
+    """This step's earlier questions with your answers: decided, acted on, never asked again (rv32iv: SIM16 was answered while the run went on; its
+    answer goes to the spec first, the next triage of the same run did not know it and asked it again as SIM17)."""
+    answers = load_answers(step._q_paths(engine)[1])
+    text = {q.id: q.question for q in step.questions_list(engine)}
+    rows = [f"- {qid}: {' '.join(text[qid].split())[:300]} → {' '.join(str(a).split())[:400]}" for qid, a in answers.items() if qid in text]
+    if not rows:
+        return []
+    return ["## Your earlier questions and the answers (decided: act on them — a fix where the answer asks for one — and never ask them again; a verdict "
+            "that carries out an answer says so in its evidence, `decided: <question id>`, and needs no dump)",
+            *rows[-20:], ""]
+
+
 HANDS_OVER = ("rtl_bug", "tb_bug", "prepare_bug")
 DEBUG_RUNS = """## Debug runs: show it before you hand a fix over
 You have debug tools: `sim_probe` runs one failing test again with a waveform dump of the instances you name, `wave_list` / `wave_values` / `wave_find` read it.
@@ -336,13 +407,18 @@ def _evidence(v: Verdict) -> str:
     return f" Evidence (a debug run of the simulation triage): {v.evidence.strip()}" if v.evidence.strip() else ""
 
 
-async def _require_evidence(ctx: StepContext, stage: Stage, result, probe, verdicts: list[Verdict]) -> list[Verdict]:
+async def _require_evidence(ctx: StepContext, stage: Stage, result, probe, verdicts: list[Verdict], decided: set[str] = frozenset()) -> list[Verdict]:
     """A fix is handed over only with evidence from a debug run: the verdicts that name no dump of this triage are asked for it once, in the same session; what
-    still has none becomes `unsure` (a question, nothing handed over)."""
+    still has none becomes `unsure` (a question, nothing handed over). A verdict that carries out your answer (`decided: SIM18` in its evidence, a question
+    of this step you answered) needs no dump: you decided it (rv32iv: SIM18 said "hand the fix to tb"; the next triage could not dump that late and asked
+    it again as SIM19)."""
     import dataclasses
 
-    def lacking(vs: list[Verdict]) -> list[Verdict]:
-        return [v for v in vs if v.verdict in HANDS_OVER and not probe.cites(v.evidence)]
+    def yours(v: Verdict) -> bool:
+        return any(q in decided for q in re.findall(r"\bdecided:\s*([A-Z]+\d+)", v.evidence or ""))
+
+    def lacking(vs: list[Verdict]) -> list[Verdict]:  # (a test no debug run can run is judged from the files and logs, as without a debug tool)
+        return [v for v in vs if v.verdict in HANDS_OVER and not probe.cites(v.evidence) and probe.can_run(v.id) and not yours(v)]
 
     missing = lacking(verdicts)
     if missing and result.session_id:
@@ -354,8 +430,11 @@ async def _require_evidence(ctx: StepContext, stage: Stage, result, probe, verdi
                "side (or another module) at fault, change the verdict. If it cannot settle it, answer `unsure` with what is missing. Answer again with every verdict.")
         try:
             again = await ctx.llm(dataclasses.replace(stage, prompt=ask, resume=result.session_id, deny_dirs=list(stage.deny_dirs)))
-            if again.output is not None:
-                verdicts = again.output.verdicts
+            if again.output is not None:  # its answer replaces the verdicts it gives again; the others stand (rv32iv: asked about 3 of 5, it answered
+                # with those 3 only, and the two it had shown on a dump — a monitor rule failing 180 tests and an RTL bug — were lost)
+                new = again.output.verdicts
+                given = {v.id for v in new}
+                verdicts = [*(v for v in verdicts if v.id not in given), *new]  # (one it leaves out, still without evidence, becomes unsure below)
         except StepFailed:
             raise
         except Exception as exc:  # noqa: BLE001 - the session could not go on: the verdicts stand as they are, without the hand-over
@@ -399,6 +478,6 @@ def _hand_to_rtl_flow(ctx: StepContext, flow_name: str, text: str) -> str:
     other = Engine(ctx.project, flow=owner)
     if "rtl" not in other.by_name:
         raise StepFailed(f"flow '{owner.name}' has no step 'rtl' to hand the RTL fix to")
-    other.request_change("rtl", text)
+    handoff.request(other, "rtl", text)  # (the same bug handed again before the rtl flow ran: replaces its earlier request — rv32iv: 10 for ~4)
     ctx.engine.reload()  # (the change request is in the state now)
     return owner.name

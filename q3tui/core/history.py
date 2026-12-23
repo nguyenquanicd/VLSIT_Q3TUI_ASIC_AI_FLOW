@@ -92,14 +92,24 @@ def _lock(project) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def _excludes(project) -> None:
+    """What the history leaves out: tool output, installed tools, Q3TUI's state — written again when the list grows (a history made before
+    `tools/` existed would take in a whole toolchain)."""
+    out = [f"/{project.rel(d)}/" for d in (project.build_dir, project.tools_dir, project.state_dir) if project.rel(d) != str(d)]
+    f = folder(project) / "info" / "exclude"
+    text = "# Q3TUI's history leaves these out (and what the project's .gitignore leaves out)\n" + "\n".join(out) + "\n"
+    if not f.is_file() or f.read_text() != text:
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(text)
+
+
 def _init(project) -> None:
     if exists(project):
+        _excludes(project)
         return
     _git(project, "-c", f"init.defaultBranch={MAIN.rsplit('/', 1)[-1]}", "init", "-q")  # (its core.worktree is overridden: the work tree is given each time)
     (folder(project) / "HEAD").write_text(f"ref: {MAIN}\n")  # (a git older than 2.28 names the branch master)
-    (folder(project) / "info").mkdir(exist_ok=True)
-    out = [f"/{project.rel(d)}/" for d in (project.build_dir, project.state_dir) if project.rel(d) != str(d)]
-    (folder(project) / "info" / "exclude").write_text("# Q3TUI's history leaves these out (and what the project's .gitignore leaves out)\n" + "\n".join(out) + "\n")
+    _excludes(project)
 
 
 def _ref(project, ref: str) -> str | None:

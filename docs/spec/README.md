@@ -11,7 +11,7 @@ Testbench, assertions, verification and the final document were removed.
 | [spec-flow.md](spec-flow.md) | The spec flow (the default): spec → parse → config, artifacts, review API, importing |
 | [flows.md](flows.md) | Flows as data (YAML / folders / markdown), gate modes, sessions, tools by role (`config/tools.json`), the TUI picker and panels |
 | [rtl-flow.md](rtl-flow.md) | The RTL flow: rules → Verible flags, RTL, format, style lint (LLM judge, fix loop), smoke test; skills for the LLM stages |
-| [dv-flow.md](dv-flow.md) | The DV flow: spec → parse → config → `testplan` (verification contract) → `tb` (UVM testbench from an existing VIP, the RTL as the DUT: [dut-dv.md](dut-dv.md)) → `simulate` |
+| [dv-flow.md](dv-flow.md) | The DV flow: spec → parse → config → `dvspec` (the DV spec: review of the spec, test plan groups) → `testplan` (verification contract) → `tb` (UVM testbench from an existing VIP, the RTL as the DUT: [dut-dv.md](dut-dv.md)) → `simulate` |
 | [fpga-flow.md](fpga-flow.md) | The FPGA flow: SDC, Vivado out-of-context synthesis, timing / utilization report (PPA estimation) |
 | [project-flow.md](project-flow.md) | The project settings flow: the project's settings, the tools (found or not, modules), the ASIC libraries (add one by scanning a folder) |
 | [asic-flow.md](asic-flow.md) | The ASIC flow: port check, SDC, Design Compiler synthesis (netlist, area / timing / power), Formality equivalence check |

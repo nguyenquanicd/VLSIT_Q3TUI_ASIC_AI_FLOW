@@ -1,0 +1,82 @@
+# Q3TUI DV spec template (the spec step's template format: steps/spec/template.py). The dvspec step writes these sections in this order,
+# one writer call per section, then reviews the whole document (docs/spec/dv-flow.md "DV spec"). Yours: <project>/spec/dv_template.yaml.
+# Sections whose id is test_inventory, results or coverage are written by code from the test plan, the simulation and the sign-off
+# (their guidance is for the reader); remove one to leave it out.
+allow_extra_sections: false
+instructions: >
+  A Design Verification Specification for a verification engineer who has not seen the code: how the IP is verified, the environment and
+  its components, how a test is written, how the environment ensures that a passing test means a correct DUT. Every fact comes from the
+  spec, the requirements, the configuration, the user's answers and settled decisions, or the testbench framework facts given; where none
+  of them settles a point, say "not decided" / "planned" rather than inventing it. Behaviour the spec leaves to the testbench (how a value
+  is observed, probe paths, how a latency is measured, input files, plusargs) is stated as a decision of this document with its reason.
+  Never write results, counts of tests, coverage numbers or dates of runs: the sections that hold them are written by code. Use the
+  requirement ids (REQ-…), the spec's section numbers and the test plan group names exactly. Tables for anything listed; one sentence per
+  idea; subsections numbered <section>.<n>.
+sections:
+  - id: introduction
+    title: Introduction
+    guidance: >
+      ### n.1 Purpose — what this document describes and for whom. ### n.2 Scope — in scope (the DUT top and its build options /
+      parameters as configured, the verification assets: testbench, models, checkers, tests); out of scope (formal, SVA, gate-level,
+      power-aware, X-propagation, measured coverage — each: not done / where covered). ### n.3 References — table Key | Document (the
+      spec documents, the standards the DUT implements, the requirement list). ### n.4 Abbreviations — table Term | Meaning.
+  - id: strategy
+    title: Verification strategy
+    guidance: >
+      ### n.1 Goals — numbered, each observable (what a passing verification shows; one for "a bug fix comes with a test that fails
+      before it"). ### n.2 Levels — table Level | Scope | Location | Simulator | Oracle (unit / block / system as this IP needs; the
+      models). ### n.3 Principles — independent oracles (never the DUT's own output), the tools judge (the pass rule, no result entered by
+      hand), fail before / pass after, evidence kept per run, the time budget of one test. ### n.4 Method allocation — table, one row
+      per test plan group: Group | Spec features | Level | Checker | Directed / random | Priority (one word: high / medium / low) | Status of the method (planned).
+  - id: environment
+    title: Environment architecture
+    guidance: >
+      ### n.1 System environment — the testbench top: the DUT instance(s) and their clocks / resets (periods, phases, release order),
+      drivers, memory / bus models, reference models, monitors, the scoreboard, and how they connect; a Mermaid diagram (flowchart) with
+      a caption, drawn as the code is built: the testbench top box contains everything it instantiates or includes — the DUT instance
+      and every component — and the tests that run inside it. ### n.2 Verification levels and oracles — which oracle judges what at each level. ### n.3 Verdict flow — how one run's
+      verdict is decided, step by step (checks, summaries, the runner's pass rule). ### n.4 File map — table File | Role (the testbench
+      framework's files and the ones this environment adds).
+  - id: components
+    title: Component description
+    guidance: >
+      One subsection per component of the environment (### n.k <file>: <role>), each with: Purpose; Parameters; Ports / interface;
+      Clocks and reset; Ties (DUT inputs held constant); Models it contains; Test knobs (variables a test writes); Tasks — table
+      Task | What it does, including side effects (does it reset the DUT, how many cycles it takes, what it clears or changes);
+      Watches / checks it runs on its own; Limitations.
+  - id: test_rules
+    title: How to write a test
+    guidance: >
+      Code writes n.1–n.3 (the framework: file template and the tags code checks, macros, running a test — the same for every IP).
+      Write only what this IP's environment and design add, from n.4. ### n.4 Environment API — table Call | File | Purpose (every
+      component task / function a test uses, with its side effects). ### n.5 Build-time configuration — table Plusarg / define | Where |
+      Effect (the environment's own: input files, addresses, limits; not the framework's +TC / +SEED / +TC_RAND). ### n.6 Rules for a
+      test of this IP — numbered, only what this design and environment add: how stimulus is applied and results observed, which
+      internals may be forced and when, how a deliberate violation relaxes which checker, the tolerances the spec gives, the behaviours
+      the spec leaves unspecified (never checked), the time budget. ### n.7 Review checklist for this IP — table # | Question (what a
+      reviewer checks beyond the framework's rules).
+  - id: correctness
+    title: How correctness is ensured
+    guidance: >
+      ### n.1 Oracles — table Oracle | Source of the expected behaviour | What it reads | What it detects | What it cannot detect.
+      ### n.2 Qualification of the oracles — how each is checked before it is trusted (known-bad input, deliberate faults, mutants),
+      planned. ### n.3 Deliberate violations — how a test that disturbs the DUT on purpose is told apart from a failure. ### n.4 Pass
+      rule — every condition of a passing run, and of the regression. ### n.5 Evidence and reproducibility — what each run keeps.
+      ### n.6 Fail-before / pass-after for bug fixes. ### n.7 Residual risk of the method — table Risk | Why it remains | Next step
+      (what would close it: an added check, configuration, method or a question to the spec owner), ordered by the risk it leaves; the
+      limits of the method (no formal, configurations not simulated, what the models do not model, what no probe sees) and the
+      requirements not verified by simulation and why.
+  - id: test_inventory
+    title: Test inventory
+    guidance: (code) the test plan groups with their strategy, the traceability spec feature → requirement → group → tests, every test.
+  - id: results
+    title: Results
+    guidance: (code) the last simulation, by status and by group.
+  - id: coverage
+    title: Coverage and assertion status
+    guidance: (code) mutation, requirement status after the sign-off, what was not verified.
+  - id: appendix_reproduction
+    title: Appendix A - Reproduction
+    guidance: >
+      How to rebuild and rerun everything from a clean checkout: the tools and versions needed, the build of the test programs, the
+      compile, one test, the regression, where the logs are.

@@ -26,9 +26,9 @@ still carry: they are dropped on load (`config._legacy`). Strings expand `~` and
 llm:
   provider: claude                # where the requests go ("Providers" below): claude | claude_api | openai | openai_api
   api_base: null                  # claude_api / openai_api: the endpoint (null = the official API)
-  model: claude-sonnet-5-5          # any model id the provider knows (gpt-5.3-codex, … for the OpenAI providers)
+  model: claude-sonnet-5-6          # any model id the provider knows (gpt-5.3-codex, … for the OpenAI providers)
   fallback_model: null
-  effort: high                    # low | medium | high | xhigh | max | null (Haiku 4.5, other providers' models). Like Claude Code: thinking
+  effort: medium                  # (default medium) low | medium | high | xhigh | max | null (Haiku 4.5, other providers' models). Like Claude Code: thinking
                                   # is never cut short and the effort never lowered (runaway_thinking_tokens /
                                   # runaway_seconds are ignored); no turn or time limit either
   thinking_budget: 6000           # only when effort is null: cap extended thinking (0 = off, null = model default)
@@ -37,8 +37,8 @@ llm:
   tool_output_limit: 6000         # characters one tool call may return (head + tail kept): results are re-sent every turn
   stage_token_budget: 1000000     # warn when one stage reads more input tokens (cache included); null = never
   steps:                          # per-step model / effort (Settings → "Models per step"); unset = the values above,
-                                  # except spec: effort medium by default (`spec: {effort: default}` = the global one)
-    rtl:    {model: claude-sonnet-5-5, effort: high}
+                                  # (every step at the global effort, medium by default, unless set here)
+    rtl:    {model: claude-sonnet-5-6, effort: high}
     parse:  {model: claude-haiku-4-5}               # effort: default | none | low … max ("none" for Haiku)
     # keys: spec parse config rtl assistant (any other flow's step ids are accepted too)
   timeout_s: null                 # per LLM stage: null = no limit (like Claude Code); a number only if you want one
@@ -58,6 +58,7 @@ project:                          # folder names inside the project (docs/spec/p
   tb_dir: src/tb                  # the dv flow's testbench; denied to the RTL stages (independence)
   fpga_src_dir: src/fpga          # the FPGA flow's own sources: the memory initialization files fpga_port makes
   build_dir: build                # disposable tool output; gitignored by `q3tui init`
+  tools_dir: tools                # programs a flow installs for itself (dv prepare); gitignored, not in the history
   syn_dir: build/syn              #   build/syn/fpga, build/syn/asic
   sim_dir: build/sim              #   lint / synthesis / simulation logs
   state_dir: .q3tui
@@ -101,7 +102,22 @@ tb:                               # the dv flow's tb step (docs/spec/dv-flow.md)
   mutants: 20                     # signoff: requirement-matched bugs injected into a copy of the RTL (0 = no mutation testing)
   mutation_threshold: 0.85        # signoff: the share of the bugs a requirement's tests must catch
   mutation_hand_back: true        # signoff: a bug no test catches goes back to tb (or testplan) as a change request
+  coverage: true                  # functional coverage: the DV spec's covergroups per group, measured from every passing test (docs/spec/dv-flow.md)
+  coverage_goal: 100              # the functional coverage (%) the regression must reach; below it each group's holes go back to testplan
+  coverage_rounds: 3              # the most rounds of holes handed back: on until the goal is reached or these are used
+  coverage_stop_flat: false       # also stop at a round that did not raise the score
+  auto_install: true              # prepare: a tool the test programs' build needs and that is not found is installed into tools/<name>/
+  install_timeout_s: 3600         # prepare: the time limit of each step of an install recipe
+  rerun_passed: false             # simulate: run every test each time (false: a passed test whose RTL, testbench, test and programs did not change keeps its result)
   parallel: 4                     # test-case agents at once
+  rigor: normal                   # plain test plan: normal | strict (quotes, computed numbers, verifier votes, rounds; docs/spec/dv-flow.md "Strict planning")
+  rigor_rounds: 12                # strict: the most check-and-fix rounds (they stop when a round fixes nothing)
+  verify_votes: 3                 # strict: verifier calls per test (two that agree settle it; a majority flags a row)
+  rigor_piece: 24                 # strict: matrix cells / problems per planning call
+  stream: false                   # the plan in waves: each test shown when checked, you approve it, approved tests built + run meanwhile
+  first_wave: 3                   # stream: tests per group in the first wave
+  wave_tests: 6                   # stream: new tests per group in each later wave
+  batch_groups: 1                 # stream: tb writes the approved tests of this many groups, then they are compiled and simulated, then the next (0 = all)
 
 rtl:                              # the rtl flow's rtl step
   max_fix_attempts: 3             # extra rounds when Q3TUI's own checks (rules, lint, synthesis) still fail
@@ -136,6 +152,15 @@ Tools run as `bash -c 'source <setup_script> && source <modules_init> && module 
 An example config is in [`q3tui.example.yaml`](../../q3tui.example.yaml).
 
 ## Providers
+
+A provider that is busy — a rate or concurrency limit, an overload (HTTP 429 / 529; OpenCode Go refuses parallel requests past its
+concurrency limit at peak hours) — is waited out: the stage runs again after 20, 40, 80, 160, 300 s (`runtime.BUSY_WAITS`), then the error
+stands. Any other error fails the stage at once. Fewer stages at once (`tb.parallel`, `rtl.parallel`) avoid the limit.
+
+A request that gets no answer — the client reports a retry with no HTTP status after `runtime.STALL_S` (240 s) of silence: the request timed
+out — ends the stage's query at once and the stage runs again, at most `runtime.STALL_RERUNS` (2) times. The client would repeat the same
+request, not streamed, under a time limit a long answer cannot meet (rv32iv: ten timeouts of 5 min for one test writer's turn, then the
+step failed). Every retry the client reports is a warning in the log.
 
 Every LLM stage runs on the Claude Agent SDK; `llm.provider` decides where its requests go (`q3tui/llm/provider.py`):
 
