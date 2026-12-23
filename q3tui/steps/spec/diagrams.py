@@ -15,14 +15,18 @@ warnings (never a failed step). Mermaid is parsed with `termaid` (imported lazil
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from functools import lru_cache
 
 LANGS_MERMAID = ("mermaid", "mmd")
 LANGS_WAVE = ("wavedrom", "wavejson")
-LANGS = LANGS_MERMAID + LANGS_WAVE
+LANGS_D2 = ("d2",)
+LANGS_BLOCKS = ("blocks",)  # a netlist the PDF lays out with ELK (render.mjs drawBlocks; prompts.DIAGRAM_RULES_ELK)
+LANGS = LANGS_MERMAID + LANGS_WAVE + LANGS_D2 + LANGS_BLOCKS
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([\w+-]*)")
 _CAPTION = re.compile(r"^\*?\s*(Table|Figure)\b", re.I)
@@ -30,20 +34,25 @@ _CAPTION = re.compile(r"^\*?\s*(Table|Figure)\b", re.I)
 
 @dataclass
 class Figure:
-    lang: str  # wavedrom | mermaid
+    lang: str  # wavedrom | mermaid | d2 | blocks
     source: str
     caption: str = ""  # the caption line below it, without the emphasis markers
     table_above: list[str] = field(default_factory=list)  # first-column cells of the table directly above (FSM pairing)
+    table_rows: list[list[str]] = field(default_factory=list)  # that table's cells, header first (FSM transitions)
 
     @property
     def kind(self) -> str:
         if self.lang in LANGS_WAVE:
             return "timing"
+        if self.lang in LANGS_D2 + LANGS_BLOCKS:
+            return "block"
         head = next((ln.strip() for ln in self.source.splitlines() if ln.strip() and not ln.strip().startswith("%%")), "")
         if head.startswith(("flowchart", "graph")):
             return "block"
         if head.startswith("stateDiagram"):
             return "fsm"
+        if head.startswith("sequenceDiagram"):
+            return "sequence"
         return "other"
 
 
@@ -52,6 +61,7 @@ def figures(markdown: str) -> list[Figure]:
     lines = markdown.splitlines()
     out: list[Figure] = []
     last_table: list[str] = []  # the most recent table, until prose comes between it and a diagram
+    last_rows: list[list[str]] = []
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -66,9 +76,10 @@ def figures(markdown: str) -> list[Figure]:
                 while k < len(lines) and not lines[k].strip():
                     k += 1
                 cap = lines[k].strip() if k < len(lines) and _CAPTION.match(lines[k].strip()) else ""
-                out.append(Figure(lang="wavedrom" if lang in LANGS_WAVE else "mermaid", source="\n".join(lines[i + 1:j]),
-                                  caption=cap.strip("*_ ").strip(), table_above=last_table))
-            last_table = []
+                out.append(Figure(lang="wavedrom" if lang in LANGS_WAVE else lang if lang in LANGS_D2 + LANGS_BLOCKS else "mermaid",
+                                  source="\n".join(lines[i + 1:j]), caption=cap.strip("*_ ").strip(), table_above=last_table,
+                                  table_rows=last_rows if last_table else []))
+            last_table, last_rows = [], []
             i = j + 1
             continue
         if line.lstrip().startswith("|"):
@@ -77,9 +88,10 @@ def figures(markdown: str) -> list[Figure]:
                 rows.append(lines[i])
                 i += 1
             last_table = _first_column(rows)
+            last_rows = [[c.strip() for c in r.strip().strip("|").split("|")] for r in rows if not re.fullmatch(r"[\s|:-]+", r)]
             continue
         if line.lstrip().startswith("#"):  # a new subsection: its diagram belongs to its own table (prose in between is fine)
-            last_table = []
+            last_table, last_rows = [], []
         i += 1
     return out
 
@@ -202,6 +214,8 @@ def check_wave(source: str, known_names: set[str] | None = None) -> list[str]:
         data = loads_json5(source)
     except (ValueError, json.JSONDecodeError) as exc:
         return [f"timing diagram is not valid WaveJSON ({exc})"]
+    if isinstance(data, dict) and isinstance(data.get("reg"), list):  # a WaveDrom bit-field figure
+        return []
     if not isinstance(data, dict) or not isinstance(data.get("signal"), list):
         return ["timing diagram needs a top-level object with a `signal` list"]
     problems: list[str] = []
@@ -229,6 +243,14 @@ def check_wave(source: str, known_names: set[str] | None = None) -> list[str]:
             problems.append(f"timing diagram: lane `{name}` has {need} data cycle(s) but {have} data label(s)")
         if known_names is not None and name and _ident(name) and _ident(name) not in known_names:
             problems.append(f"timing diagram: signal `{name}` is not named anywhere else in the spec (use the port / signal names)")
+        # a repeated level draws an edge (a glitch) every cycle: a held level is `.`
+        if rep := re.search(r"([01hlHL])\1", wave):
+            problems.append(f"timing diagram: lane `{name}` repeats `{rep.group(0)}` (a glitch at every cycle): hold a level with `.` "
+                            f"(e.g. `{rep.group(1)}.`)")
+    lengths = {len(str(it["wave"])) for it in raw if str(it["wave"]).strip()}
+    if len(lengths) > 1:
+        problems.append(f"timing diagram: lanes have different lengths ({', '.join(map(str, sorted(lengths)))} cycles): give every "
+                        "lane the same number of cycles")
     return problems
 
 
@@ -571,9 +593,13 @@ def _domain_name(sg_id: str) -> str:
     return re.split(r"[\[(\"]", sg_id, maxsplit=1)[0].strip() or sg_id  # termaid keeps `core["…` of `subgraph core["…"]`
 
 
-def check_fsm(source: str, states_in_table: list[str] | None = None) -> list[str]:
+MAX_FSM_STATES = 8
+
+
+def check_fsm(source: str, states_in_table: list[str] | None = None, table_rows: list[list[str]] | None = None) -> list[str]:
     """Problems of a state machine: unreadable / empty; no initial `[*] --> S`; states not reachable from it; states
-    with no way out (other than a final `--> [*]`); state names that differ from the state table directly above."""
+    with no way out (other than a final `--> [*]`); more than MAX_FSM_STATES states at the top level; state names and
+    transitions that differ from the state table directly above (its `Next state` column, one row per transition)."""
     g = _graph(source, "fsm")
     if g is None or not g.nodes:
         return ["state diagram could not be read as a Mermaid stateDiagram"]
@@ -588,6 +614,11 @@ def check_fsm(source: str, states_in_table: list[str] | None = None) -> list[str
             states.add(m.group(1))
     starts = [n for n in g.nodes if n.startswith("[*]_start") and n not in inner]
     problems: list[str] = []
+    # Mermaid's parser rejects a one-line note whose text has a colon (`note right of S: a: b`): the PDF shows its source
+    colon = [m.group(1) for m in re.finditer(r"^\s*note\s+(?:left|right)\s+of\s+([A-Za-z_]\w*)\s*:[^\n]*:", source, re.M)]
+    if colon:
+        problems.append(f"state diagram: the note on {', '.join(colon)} has a colon in its text (Mermaid cannot read it): "
+                        "use no colon there (e.g. `—`)")
     if not starts:
         problems.append("state diagram has no initial state (`[*] --> <reset state>`)")
     succ: dict[str, set[str]] = {}
@@ -615,8 +646,13 @@ def check_fsm(source: str, states_in_table: list[str] | None = None) -> list[str
         if len(sources) >= 3:
             problems.append(f"state diagram: `{label}` → {target} is drawn from {len(sources)} states ({', '.join(sorted(sources))}) — "
                             f"draw a transition every state takes once: say it in the caption / table (\"from any state: {label} → {target}\")")
+    if len(states) > MAX_FSM_STATES:
+        problems.append(f"state diagram: {len(states)} states (at most {MAX_FSM_STATES} in one diagram): group states into composite "
+                        "states (`state BUSY { … }`) or split the FSM into two diagrams")
+    norm = lambda s: s.lower().removeprefix("s_").removeprefix("st_")  # noqa: E731
+    if table_rows and states_in_table:
+        problems += _fsm_transitions(g, {norm(s) for s in states}, table_rows, norm)
     if states_in_table:
-        norm = lambda s: s.lower().removeprefix("s_").removeprefix("st_")  # noqa: E731
         tab, dia = {norm(s): s for s in states_in_table}, {norm(s): s for s in states}
         only_t, only_d = sorted(tab[k] for k in tab.keys() - dia.keys()), sorted(dia[k] for k in dia.keys() - tab.keys())
         if only_t:
@@ -626,11 +662,265 @@ def check_fsm(source: str, states_in_table: list[str] | None = None) -> list[str
     return problems
 
 
+def _fsm_transitions(g, states: set[str], rows: list[list[str]], norm) -> list[str]:
+    """The table's transitions (State … Next state, one row per transition; an empty State cell continues the row above)
+    against the diagram's edges. Self-loops are left out; a target the table reaches from 3 or more states is a "from any
+    state" transition the diagram says once in its caption, so it may be missing from the drawing."""
+    head = [c.lower() for c in rows[0]]
+    nxt = next((i for i, c in enumerate(head) if re.search(r"next|to state|^to$|target", c)), None)
+    if nxt is None or nxt == 0:
+        return []
+    table: set[tuple[str, str]] = set()
+    cur = ""
+    for r in rows[1:]:
+        if len(r) <= nxt:
+            continue
+        cur = norm(_plain(r[0])) if _plain(r[0]) else cur
+        to = norm(_plain(r[nxt]))
+        if cur in states and to in states and cur != to:
+            table.add((cur, to))
+    if not table:
+        return []
+    drawn = {(norm(e.source), norm(e.target)) for e in g.edges if norm(e.source) in states and norm(e.target) in states
+             and e.source != e.target}
+    fan: dict[str, int] = {}
+    for a, b in table:
+        fan[b] = fan.get(b, 0) + 1
+    missing = sorted(f"{a} → {b}" for a, b in table - drawn if fan.get(b, 0) < 3)
+    extra = sorted(f"{a} → {b}" for a, b in drawn - table)
+    out = []
+    if missing:
+        out.append(f"state diagram: transition(s) in the table above but not drawn: {', '.join(missing[:8])}")
+    if extra:
+        out.append(f"state diagram: transition(s) drawn but not in the table above: {', '.join(extra[:8])}")
+    return out
+
+
 def _all_subgraphs(subs) -> list:
     out = []
     for sg in subs:
         out += [sg, *_all_subgraphs(sg.children)]
     return out
+
+
+# -- D2 block diagrams ----------------------------------------------------------------------------------------------------
+
+MAX_BLOCKS = 10  # blocks per view (IO nodes not counted): more and the figure is not readable on a page
+MAX_LABEL_WORDS = 4
+_D2_RESERVED = {"shape", "style", "label", "class", "icon", "near", "width", "height", "direction", "tooltip", "link",
+                "constraint", "grid-rows", "grid-columns", "grid-gap", "vars", "classes", "layers", "scenarios", "steps",
+                "source-arrowhead", "target-arrowhead", "vertical-gap", "horizontal-gap", "title"}
+_D2_KEYWORDS = {"top", "left", "near", "label", "shape", "style", "class", "width", "height", "icon", "link", "direction",
+                "tooltip", "constraint", "classes", "vars", "layers", "scenarios", "steps", "grid-rows", "grid-columns"}
+_D2_EDGE = re.compile(r"\s*(<->|->|<-|--)\s*")
+_CLOCKY = re.compile(r"\b(clk|clock|clocks|rst|reset|resets|scan_mode|scan)\b", re.I)
+
+
+@dataclass
+class D2Graph:
+    nodes: dict[str, str] = field(default_factory=dict)  # full id -> label
+    containers: set[str] = field(default_factory=set)
+    io: set[str] = field(default_factory=set)  # nodes of class io / shape oval / outside every container
+    edges: list[tuple[str, str, str, str]] = field(default_factory=list)  # (source, op, target, label)
+
+
+def _d2_unquote(text: str) -> str:
+    text = text.strip().rstrip(";").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def parse_d2(source: str) -> D2Graph:
+    """The subset of D2 block diagrams use: `id: label`, `id: label {…}` containers, `a.b -> c: label`, `<->`, `--`,
+    `id.class: io` / `class: io` / `shape: oval` for IO nodes, comments, and a `classes: {…}` / `vars: {…}` block (skipped)."""
+    g = D2Graph()
+    scope: list[str] = []  # the container path
+    skip = 0  # depth inside a property map ({style: …}, classes: {…})
+    for raw in source.splitlines():
+        ln = re.sub(r"(^|\s)#.*$", "", raw).strip()
+        if not ln:
+            continue
+        opens, closes = ln.count("{"), ln.count("}")
+        if skip:
+            skip += opens - closes
+            continue
+        if ln == "}" or (ln.startswith("}") and not opens):
+            for _ in range(closes):
+                if scope:
+                    scope.pop()
+            continue
+        body = ln[:-1].strip() if ln.endswith("{") else ln
+        key, _, value = body.partition(":")
+        key, value = key.strip(), value.strip()
+        prefix = ".".join(scope)
+        full = lambda name: f"{prefix}.{name}" if prefix else name  # noqa: E731
+        if _D2_EDGE.search(key):
+            parts = _D2_EDGE.split(key)
+            label = _d2_unquote(value.split("{")[0]) if value else ""
+            for i in range(0, len(parts) - 2, 2):
+                a, op, b = full(parts[i].strip()), parts[i + 1], full(parts[i + 2].strip())
+                for n in (a, b):
+                    g.nodes.setdefault(n, n.rsplit(".", 1)[-1])
+                g.edges.append((a, op, b, label))
+            if ln.endswith("{"):
+                skip = 1
+            continue
+        last = key.rsplit(".", 1)[-1]
+        if last in _D2_RESERVED or key.split(".", 1)[0] in _D2_RESERVED:
+            if last == "class" and _d2_unquote(value) == "io" and prefix:
+                g.io.add(prefix)
+            if last == "shape" and _d2_unquote(value) in ("oval", "circle") and prefix:
+                g.io.add(prefix)
+            if ln.endswith("{") or (value.startswith("{") and opens > closes):
+                skip = 1 if ln.endswith("{") else opens - closes
+            continue
+        nid = full(key)
+        label_part, brace, inline = value.partition("{")
+        label = _d2_unquote(label_part) if label_part.strip() else nid.rsplit(".", 1)[-1]
+        g.nodes[nid] = label or nid
+        if brace and opens == closes and re.search(r"\bclass\s*:\s*[\"']?io\b|\bshape\s*:\s*[\"']?(oval|circle)\b", inline):
+            g.io.add(nid)
+        if opens > closes:
+            scope.append(key)
+    for n in list(g.nodes):  # a node holding others is a container
+        if any(m.startswith(n + ".") for m in g.nodes):
+            g.containers.add(n)
+    for n in g.nodes:
+        if g.containers and "." not in n and n not in g.containers:
+            g.io.add(n)  # outside every container (the module boundary): an IO / external node
+    return g
+
+
+def check_d2(source: str, caption: str = "") -> list[str]:
+    """Problems of a D2 block diagram (one view): unreadable; more than MAX_BLOCKS blocks; connections without a label or
+    with a label longer than MAX_LABEL_WORDS words; dead-end blocks (no way in or no way out); clock / reset wires drawn
+    into the blocks of a data-path view (they belong in the clock & reset view)."""
+    g = parse_d2(source)
+    leaves = [n for n in g.nodes if n not in g.containers]
+    if not leaves:
+        return ["block diagram could not be read as D2 (no blocks)"]
+    problems: list[str] = []
+    bad_ids = sorted({part for n in g.nodes for part in n.split(".") if part in _D2_KEYWORDS})
+    if bad_ids:
+        problems.append(f"block diagram: id(s) {', '.join(bad_ids)} are D2 keywords (D2 cannot draw it): rename them (`soc`, `ip`, …)")
+    blocks = [n for n in leaves if n not in g.io]
+    if len(blocks) > MAX_BLOCKS:
+        problems.append(f"block diagram: {len(blocks)} blocks (at most {MAX_BLOCKS} per view): split it into views — data path / "
+                        "interrupts / external I/O, clock & reset tree, control / sideband — or group blocks into a container drawn once")
+    unlabelled = [f"{a} {op} {b}" for a, op, b, lab in g.edges if not lab.strip()]
+    if unlabelled:
+        problems.append(f"block diagram: connection(s) without a label: {', '.join(unlabelled[:6])} — label each with what it carries "
+                        "(2–4 words: `AXI4 128b`, `req/ack`, `irq`)")
+    wordy = [lab for _, _, _, lab in g.edges if len(lab.split()) > MAX_LABEL_WORDS]
+    if wordy:
+        problems.append(f"block diagram: label(s) longer than {MAX_LABEL_WORDS} words: {'; '.join(wordy[:4])} — keep labels to 2–4 words")
+    ins: dict[str, int] = {}
+    outs: dict[str, int] = {}
+    for a, op, b, _ in g.edges:
+        both = op in ("<->", "--")
+        src, dst = (b, a) if op == "<-" else (a, b)
+        outs[src] = outs.get(src, 0) + 1
+        ins[dst] = ins.get(dst, 0) + 1
+        if both:
+            outs[dst] = outs.get(dst, 0) + 1
+            ins[src] = ins.get(src, 0) + 1
+
+    def reach(n: str, d: dict[str, int]) -> bool:  # an edge to a container counts for what is inside it, and the reverse
+        return any(v and (k == n or n.startswith(k + ".") or k.startswith(n + ".")) for k, v in d.items())
+
+    dead = [n for n in blocks if not (reach(n, ins) and reach(n, outs))]
+    if dead:
+        problems.append(f"block diagram: dead-end block(s) with no way in or no way out: {', '.join(dead[:8])} — draw where its "
+                        "outputs go (interrupts to the interrupt controller, pins to the I/O nodes) and where its inputs come from")
+    if not _CLOCKY.search(caption):
+        clocky = [(a, b) for a, _, b, lab in g.edges if _CLOCKY.search(lab)]
+        if len(clocky) > 2:
+            problems.append(f"block diagram: {len(clocky)} clock / reset connections in a data-path view: draw one stub "
+                            "(`clock, reset → all blocks (Figure …)`) and the tree in the clock & reset view")
+    return problems
+
+
+# -- block diagrams as a netlist (```blocks): ELK lays them out in the PDF -----------------------------------------------
+
+_NET = re.compile(r"^([A-Za-z_]\w*)\.(\S+)\s*(<->|->|<-)\s*([A-Za-z_]\w*)\.(\S+?)(?:\s*:\s*(.+?))?\s*$")
+
+
+def parse_blocks(source: str) -> tuple[str | None, list[tuple[tuple[str, str], tuple[str, str], str, bool]], list[str]]:
+    """(top module, nets (from (block, port), to (block, port), label, both ways), problems) of a ```blocks netlist —
+    the same grammar render.mjs `parseNetlist` draws: `top <module>`, then `<block>.<port> -> <block>.<port> : <label>`."""
+    top, nets, problems = None, [], []
+    for i, raw in enumerate(source.splitlines(), 1):
+        ln = raw.split("#", 1)[0].strip()
+        if not ln:
+            continue
+        if m := re.fullmatch(r"top\s+(\S+)", ln):
+            top = m.group(1)
+            continue
+        m = _NET.match(ln)
+        if not m:
+            problems.append(f"line {i}: `{ln}` is not `<block>.<port> -> <block>.<port> : <width | bus>`")
+            continue
+        a, ap, op, b, bp, label = m.groups()
+        if op == "<-":
+            a, ap, b, bp = b, bp, a, ap
+        nets.append(((a, ap), (b, bp), label or "", op == "<->"))
+    if top is None:
+        problems.insert(0, "no `top <module>` line")
+    return top, nets, problems
+
+
+def check_blocks(source: str, caption: str = "", spec_text: str = "") -> list[str]:
+    """Problems of a ```blocks diagram: unreadable lines; more than MAX_BLOCKS blocks; a dead-end block (no way in or
+    no way out); a port that is an input of one connection and the output of another; a module pin the spec does not
+    name; clock / reset wires drawn into the blocks of a data-path view."""
+    top, nets, problems = parse_blocks(source)
+    if not nets:
+        return problems + ["block diagram: no connections"]
+    blocks = {e[0] for n in nets for e in n[:2] if e[0] != "top"}
+    if len(blocks) > MAX_BLOCKS:
+        problems.append(f"block diagram: {len(blocks)} blocks (at most {MAX_BLOCKS} per view): split it into views — data path / "
+                        "interrupts / external I/O, clock & reset tree, control / sideband")
+    ins, outs, dirs = set(), set(), {}
+    for (a, ap), (b, bp), _, both in nets:
+        outs.add(a), ins.add(b)
+        if both:
+            outs.add(b), ins.add(a)
+        for end, d in (((a, ap), "out"), ((b, bp), "in")):
+            if end[0] != "top" and not both:
+                dirs.setdefault(end, set()).add(d)
+    # (a clock & reset view draws the blocks that only receive a clock / reset: no way out there is fine)
+    tree = bool(_CLOCKY.search(caption))
+    dead = sorted(blk for blk in blocks if blk not in ins or (blk not in outs and not tree))
+    if dead:
+        problems.append(f"block diagram: dead-end block(s) with no way in or no way out: {', '.join(dead)} — draw where its "
+                        "outputs go and where its inputs come from")
+    drivers: dict = {}
+    for (a, ap), b, _, both in nets:
+        if not both:
+            drivers.setdefault(b, set()).add((a, ap))
+    many = sorted(f"{b[0]}.{b[1]}" for b, d in drivers.items() if len(d) > 1)
+    if many:
+        problems.append(f"block diagram: {', '.join(many)} driven by several outputs — combine them in a block (an OR / "
+                        "interrupt combiner, a mux) and draw it")
+    mixed = sorted(f"{b}.{p}" for (b, p), d in dirs.items() if len(d) > 1)
+    if mixed:
+        problems.append(f"block diagram: port(s) both driven and driving: {', '.join(mixed)} — a port is an input or an output "
+                        "(`<->` for a bus both ways)")
+    if spec_text:
+        known = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", _without_figures(spec_text)))
+        pins = sorted({e[1] for n in nets for e in n[:2] if e[0] == "top"})
+        unknown = [p for p in pins if p not in known]
+        if unknown:
+            problems.append(f"block diagram: module pin(s) {', '.join(unknown)} are not named in the spec: use the port names of "
+                            "the port table (or the interface's name for a bus)")
+    if not _CLOCKY.search(caption):
+        port_clocky = re.compile(r"(?:^|_)(clk|clock|rst|reset)(?:_|$)", re.I)  # (i_clk_sys, o_rst_n: `_` is a word character)
+        clocky = [n for n in nets if _CLOCKY.search(n[2]) or port_clocky.search(n[0][1]) or port_clocky.search(n[1][1])]
+        if len(clocky) > 2:
+            problems.append(f"block diagram: {len(clocky)} clock / reset connections in a data-path view: draw them in the clock "
+                            "& reset view (its caption says clock / reset)")
+    return problems
 
 
 # -- the whole spec -------------------------------------------------------------------------------------------------------
@@ -652,14 +942,137 @@ def _without_figures(markdown: str) -> str:
     return "\n".join(out)
 
 
+# -- what the PDF will make of a drawing (step pdf, render.mjs `place`): text below 7.5 pt even on a landscape page -----
+
+MIN_TEXT_PT = 7.5
+def _measure(lang: str, source: str) -> float | None:
+    """Draw a D2 / WaveDrom figure with the renderer's own code (`render.mjs --measure`: the same prelude, layout and
+    placement as the pdf step) and return its smallest text on the page in pt; None when the renderer is not installed
+    yet or the figure does not draw (check_d2 / check_wave say why). A live run measured D2 with a shortened prelude:
+    7.5 pt when written, 7.1 pt in the PDF."""
+    import json
+    import subprocess
+    import tempfile
+
+    from q3tui.flows.spec.lib import pdf
+
+    home = pdf.home()
+    chrome = pdf.browser() if lang == "mermaid" else None
+    if not (home / "node_modules").is_dir() or (lang == "d2" and not pdf.d2().is_file()) or (lang == "mermaid" and not chrome) \
+            or (lang == "blocks" and not (home / "node_modules" / "elkjs").is_dir()):
+        return None
+    script = home / "render.mjs"
+    pdf._sync(pdf.SCRIPT, script)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / f"f.{lang}"
+        src.write_text(source)
+        job = Path(tmp) / "job.json"
+        job.write_text(json.dumps(pdf.job([], {"typst": None, "d2": pdf.d2(), "chrome": chrome}, Path(tmp))))
+        try:
+            r = subprocess.run(["node", str(script), "--measure", lang, str(src), str(job)],
+                               capture_output=True, text=True, cwd=home, stdin=subprocess.DEVNULL, timeout=120)
+            out = json.loads(r.stdout.strip().splitlines()[-1])
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+            return None
+    return out.get("textPt")
+
+
+@functools.lru_cache(maxsize=256)
+def d2_text_pt(source: str) -> float | None:
+    return _measure("d2", source)
+
+
+def check_d2_size(source: str) -> list[str]:
+    pt = d2_text_pt(source)
+    if pt is None or pt >= MIN_TEXT_PT:
+        return []
+    return [f"block diagram: its text would be {pt:.1f} pt in the PDF (< {MIN_TEXT_PT} pt even on a landscape page): split it "
+            f"into two views, use `direction: down`, or shorten the labels"]
+
+
+@functools.lru_cache(maxsize=256)
+def blocks_text_pt(source: str) -> float | None:
+    return _measure("blocks", source)
+
+
+def check_blocks_size(source: str) -> list[str]:
+    pt = blocks_text_pt(source)
+    if pt is None or pt >= MIN_TEXT_PT:
+        return []
+    return [f"block diagram: its text would be {pt:.1f} pt in the PDF (< {MIN_TEXT_PT} pt even on a landscape page): split it "
+            f"into two views (fewer blocks each) or shorten the port names"]
+
+
+@functools.lru_cache(maxsize=256)
+def wave_text_pt(source: str) -> float | None:
+    return _measure("wavedrom", source)
+
+
+@functools.lru_cache(maxsize=256)
+def mermaid_text_pt(source: str) -> float | None:
+    """(Mermaid draws in the headless Chromium the pdf step installed: None until it is there.)"""
+    return _measure("mermaid", source)
+
+
+def check_mermaid_size(source: str) -> list[str]:
+    pt = mermaid_text_pt(source)
+    if pt is None or pt >= MIN_TEXT_PT:
+        return []
+    what = "sequence diagram" if source.lstrip().startswith("sequenceDiagram") else "state diagram" if "stateDiagram" in source[:40] else "diagram"
+    return [f"{what}: its text would be {pt:.1f} pt in the PDF (< {MIN_TEXT_PT} pt): split it into 2–3 smaller diagrams "
+            f"(a state diagram by mode or sub-machine, a sequence one per phase), or shorten the labels"]
+
+
+def check_wave_size(source: str) -> list[str]:
+    pt = wave_text_pt(source)
+    if pt is None or pt >= MIN_TEXT_PT:
+        return []
+    return [f"timing diagram: its text would be {pt:.1f} pt in the PDF (< {MIN_TEXT_PT} pt): too many cycles or signals — "
+            f"split it into 2–3 timing diagrams, one per operation (e.g. write / read / error), each with only its cycles"]
+
+
+MAX_PARTICIPANTS = 5
+MAX_MESSAGE_WORDS = 6
+
+
+def check_sequence(source: str) -> list[str]:
+    """A sequence diagram's width grows with its participants and its longest message: keep both small (the PDF)."""
+    body = [ln.strip() for ln in source.splitlines()[1:] if ln.strip() and not ln.strip().startswith("%%")]
+    declared = [re.split(r"\s+as\s+", ln.split(None, 1)[1])[0].strip() for ln in body
+                if re.match(r"^(participant|actor)\s+\S", ln)]
+    used: list[str] = []
+    long: list[str] = []
+    for ln in body:
+        m = re.match(r"^([^-:>+x)]+?)\s*-{1,2}[>x)]{1,2}[+-]?\s*([^:]+?)\s*:\s*(.*)$", ln)
+        if m:
+            used += [m.group(1).strip(), m.group(2).strip()]
+            if len(m.group(3).split()) > MAX_MESSAGE_WORDS:
+                long.append(m.group(3).strip()[:40])
+    names = list(dict.fromkeys(declared + used))
+    out = []
+    if len(names) > MAX_PARTICIPANTS:
+        out.append(f"sequence diagram: {len(names)} participants (at most {MAX_PARTICIPANTS}: the PDF shrinks wider ones "
+                   "below 7.5 pt): split it or group participants")
+    if long:
+        out.append(f"sequence diagram: message labels longer than {MAX_MESSAGE_WORDS} words ({'; '.join(long[:3])}): "
+                   "shorten them, put details in the text")
+    return out
+
+
 def check_figure(fig: Figure, spec_text: str = "") -> list[str]:
     if fig.kind == "timing":
         known = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", _without_figures(spec_text))) if spec_text else None
-        return check_wave(fig.source, known)
+        return check_wave(fig.source, known) + check_wave_size(fig.source)
     if fig.kind == "block":
+        if fig.lang == "blocks":
+            return check_blocks(fig.source, fig.caption, spec_text) + check_blocks_size(fig.source)
+        if fig.lang == "d2":
+            return check_d2(fig.source, fig.caption) + check_d2_size(fig.source)
         return check_block(fig.source, spec_text)
     if fig.kind == "fsm":
-        return check_fsm(fig.source, fig.table_above)
+        return check_fsm(fig.source, fig.table_above, fig.table_rows) + check_mermaid_size(fig.source)
+    if fig.kind == "sequence":
+        return check_sequence(fig.source) + check_mermaid_size(fig.source)
     return []
 
 

@@ -518,7 +518,7 @@ def _blocks(text: str) -> list[str]:
 
 
 # what a role's own tasks write (through its tools): in its session, so never re-sent in full
-ROLE_PRODUCTS = {"architect": ("spec/spec.md",)}
+ROLE_PRODUCTS = {"architect": ("spec/spec.md", "spec/has.md")}  # (has: the v2 template)
 
 
 def set_section(doc: str, section: str, text: str) -> str:

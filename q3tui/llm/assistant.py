@@ -214,7 +214,7 @@ def assistant_tools(host: AssistantHost) -> list[SdkMcpTool]:
         return ops.move_section(a["section"], a.get("after"), a.get("delta"))
 
     # -- spec content ---------------------------------------------------------------------------
-    @add("write_section", "Write/replace one section of spec/spec.md now (creates it if missing). "
+    @add("write_section", "Write/replace one section of the spec (spec/spec.md; spec/has.md with the v2 template) now (creates it if missing). "
          "content: Markdown body without the heading (### for subsections). fields: {field name: value}.",
          _schema({"section": ("string", "template id or title (or a new title)"), "content": ("string", ""),
                   "fields": ("object", "values for the section's template fields"), "title": ("string", "optional heading")},

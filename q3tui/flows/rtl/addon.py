@@ -60,7 +60,7 @@ def register(api) -> None:
             raise EngineError("git clone failed: " + (res.stderr or res.stdout).strip()[-400:])
         return ops._log("csr", f"the APB-CSR-Generator is installed at {dest}")
 
-    @api.action("csr_show", "Show the register map the csr step drafted (src/rtl/csr/csr_map.json: registers, offsets, fields) and the ports of the module the APB-CSR-Generator made from it.")
+    @api.action("csr_show", "Show the register maps (spec/csr/<ip>.json from the spec_v2 flow, else src/rtl/csr/csr_map.json: registers, offsets, fields) and the ports of the modules the APB-CSR-Generator made from them.")
     def csr_show(ops) -> str:
         from q3tui.core.project import read_json
 
@@ -69,17 +69,22 @@ def register(api) -> None:
         if step is None:
             return "this flow has no csr step"
         f = step._files(eng)
-        m = read_json(f["map"], None)
-        if not m:
+        spec_maps = sorted((eng.project.spec_dir / "csr").glob("*.json"))  # the spec_v2 flow's maps, one per IP
+        maps = [m for m in (read_json(p, None) for p in spec_maps) if m] if spec_maps else [m for m in [read_json(f["map"], None)] if m]
+        if not maps:
             return "no register map yet: run the csr step"
-        if not m.get("has_registers", True):
+        maps = [m for m in maps if m.get("has_registers", True) and m.get("registers")]
+        if not maps:
             return "the spec has no software-visible registers: nothing generated"
-        lines = [f"{m['module_name']} (parent {m.get('parent') or 'top'}): addr {m['addr_width']} bits, {'asynchronous' if m.get('asynchronous') else 'single clock'}"]
-        for r in m.get("registers", []):
-            lines.append(f"  0x{r['offset']:04X} {r['name']}: " + ", ".join(f"{fl['name']}[{fl['msb']}:{fl['lsb']}] {fl['type']}" for fl in r["fields"]))
+        lines = []
+        for m in maps:
+            lines.append(f"{m['module_name']} (parent {m.get('parent') or 'top'}): addr {m['addr_width']} bits, {'asynchronous' if m.get('asynchronous') else 'single clock'}")
+            for r in m.get("registers", []):
+                lines.append(f"  0x{r['offset']:04X} {r['name']}: " + ", ".join(f"{fl['name']}[{fl['msb']}:{fl['lsb']}] {fl['type']}" for fl in r["fields"]))
         rep = read_json(f["report"], {}) or {}
-        if rep.get("ports"):
-            lines += ["", rep["ports"]]
+        for r in rep.get("modules") or [rep]:
+            if r.get("ports"):
+                lines += ["", r["ports"]]
         return "\n".join(lines)
 
     @api.action("rtl_rules_init", "Create config/rtl_rules.md, your own RTL rules (markdown, one `- **ID** text` rule per bullet), from a skeleton. They are read "

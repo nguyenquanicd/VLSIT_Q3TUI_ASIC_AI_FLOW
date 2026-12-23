@@ -19,6 +19,7 @@ class NoteStep(StepDef):
 
     name = "note"
     title = "Note"
+    writes_feedback = True  # (a change request changes its note)
 
     def inputs(self, engine):
         return [engine.project.root / "notes" / f"{d}.txt" for d in self.deps]
@@ -31,7 +32,11 @@ class NoteStep(StepDef):
         d = ctx.project.root / "notes"
         d.mkdir(exist_ok=True)
         before = "".join((d / f"{x}.txt").read_text() for x in self.deps if (d / f"{x}.txt").is_file())
-        (d / f"{self.name}.txt").write_text(before + str(self.options.get("text", self.name)) + "\n")
+        (d / f"{self.name}.txt").write_text(before + str(self.options.get("text", self.name)) + "\n" + "".join(f"{f}\n" for f in ctx.feedback if self.writes_feedback))
+        meta = ctx.engine.state.step_meta.setdefault(self.name, {})
+        if (target := self.options.get("decide")) and not meta.get("decided"):  # (once: a decision for an earlier step)
+            meta["decided"] = True
+            ctx.engine.push_decision(target, self.name, "use i_clk", rebase=False)
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +66,8 @@ def run(engine, **kw):
 
 
 def test_builtin_flows_are_valid():
-    assert set(flows.list_flows()) == {"spec", "example", "fpga", "asic", "project", "rtl", "sanity", "dv"}
+    assert set(flows.list_flows()) == {"spec", "spec_v2", "example", "fpga", "asic", "project", "rtl", "sanity", "dv"}
+    assert flows.validate(flows.load_flow("spec_v2")) == []
     example = flows.load_flow("example")
     assert flows.validate(example) == [] and [s.id for s in example.steps] == ["spec", "parse"]
 
@@ -326,6 +332,43 @@ def test_skill_sections_are_the_prompts_and_a_flow_copy_overrides_them(tmp_path)
     assert st.system_prompt == "MY OWN SYSTEM PROMPT"
 
 
+@pytest.mark.parametrize("later", [False, True])
+def test_decisions_for_an_earlier_step_wait_for_the_next_step_with_option_decisions_later(tmp_path, later):
+    """spec_v2: hdd and csr each sent a decision or two to spec, and every one re-ran spec and hdd; with
+    `decisions_later` they update the earlier step once, after the next step without the option."""
+    (tmp_path / "flows").mkdir(exist_ok=True)
+    (tmp_path / "flows" / "mine.yaml").write_text(yaml.safe_dump({"name": "mine", "title": "t", "steps": [
+        {"id": "a", "kind": "note", "gate": "none"},
+        {"id": "b", "kind": "note", "deps": ["a"], "gate": "none", "options": {"decide": "a", "decisions_later": later}},
+        {"id": "c", "kind": "note", "deps": ["b"], "gate": "none"},
+        {"id": "d", "kind": "note", "deps": ["c"], "gate": "none"},
+    ]}))
+    eng = engine_for(tmp_path, extra_cfg=", decisions_upstream: at_once")
+    started = []
+    eng.bus.subscribe(lambda e: started.append(e.step) if e.kind == "step_started" else None)
+    errs = []
+    eng.bus.subscribe(lambda e: errs.append(e.data) if e.kind == "error" else None)
+    assert run(eng) == "complete", errs
+    second_a = started.index("a", 1)
+    assert (started[:second_a] == ["a", "b", "c"]) if later else (started[:second_a] == ["a", "b"])
+
+
+@pytest.mark.parametrize("review_too", [False, True])
+def test_a_step_whose_decision_an_earlier_step_took_is_kept_only_when_nothing_else_changed_it(tmp_path, review_too):
+    """A live spec_v2 run: spec applied hdd's own decisions together with a review's findings, and hdd was marked up
+    to date (it already contained its decisions) although the HAS had changed in ways it had not seen."""
+    write_flow(tmp_path)
+    eng = engine_for(tmp_path)
+    run(eng, yes=True)
+    eng.push_decision("a", "b", "From b question Q-1 (width?): 8", rebase=True)
+    if review_too:
+        eng.request_change("a", "a review finding: fix the interrupt wiring")
+    started = []
+    eng.bus.subscribe(lambda e: started.append(e.step) if e.kind == "step_started" else None)
+    run(eng, yes=True)
+    assert ("b" in started) == review_too
+
+
 class DeciderStep(NoteStep):
     """Like a testbench step that asks questions owned by the spec: each run sends a decision to step `a` and, twice, asks the fix loop
     to come back (as simulate does with a fix)."""
@@ -342,6 +385,8 @@ class DeciderStep(NoteStep):
 
 
 class CountingNote(NoteStep):
+    writes_feedback = False  # (its note stays the same: the steps behind it do not run again for a decision)
+
     async def run(self, ctx: StepContext) -> None:
         await super().run(ctx)
         meta = ctx.engine.state.step_meta.setdefault(self.name, {})

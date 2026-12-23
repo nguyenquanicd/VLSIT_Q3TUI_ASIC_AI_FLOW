@@ -10,6 +10,11 @@ KINDS: dict[str, str] = {
     # the spec flow (docs/spec/spec-flow.md)
     "vlsit_parse": "q3tui.flows.spec.parse.step:ParseStep",
     "vlsit_config": "q3tui.flows.spec.config.step:ConfigStep",
+    "spec_pdf": "q3tui.flows.spec.pdf.step:Step",
+    # the spec_v2 flow: one HDD per IP the HAS names
+    "spec_hdd": "q3tui.flows.spec_v2.hdd.step:Step",
+    "spec_csr": "q3tui.flows.spec_v2.csr.step:Step",
+    "spec_soc_review": "q3tui.flows.spec_v2.soc_review.step:Step",
     # the dv flow (docs/spec/dv-flow.md)
     "dv_spec": "q3tui.flows.dv.plain.dvspec:DvSpecStep",
     "dv_testplan": "q3tui.flows.dv.testplan.step:PlanStep",

@@ -178,6 +178,13 @@ def _cover(a: str, b: str) -> float:
     return len(x & y) / min(len(x), len(y)) if x and y else 0.0
 
 
+def closed_as_settled(closed: dict, keep=None) -> list[dict]:
+    """A step's own closed questions (answered, or a default accepted) as settled decisions for its next runs
+    (`engine.state.closed_questions[step]`); `keep(question text)` picks some (one unit's)."""
+    return [{"id": k, "question": v["question"], "answer": v["answer"], "default_assumption": v["answer"]}
+            for k, v in closed.items() if v.get("answer") and (keep is None or keep(v["question"]))]
+
+
 def drop_settled(questions: list[Question], settled: list[dict]) -> tuple[list[Question], list[tuple[Question, str]]]:
     """Remove questions that repeat a settled one. A repeat: most key words of the shorter
     question are in the other (>= 75%), or many are (>= 60%) and the assumed answer matches.

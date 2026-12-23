@@ -1168,7 +1168,10 @@ class Engine:
         names = [s.name for s in self.steps]
         for origin in self.state.step_meta.get(step.name, {}).pop("rebase", []):
             o_rec, o_step = self.state.steps.get(origin), self.by_name.get(origin)
-            if o_rec and o_step and o_rec.status == "done" and self._rebase_ok(o_step, emit):
+            # only when everything applied was the origin's own decisions: other change requests (a review's findings,
+            # another step's decisions) changed the target in ways the origin has not seen, so it updates for them
+            only_its_own = all(f.startswith(f"{DECISION_PREFIX} From {origin} ") for f in feedback)
+            if only_its_own and o_rec and o_step and o_rec.status == "done" and self._rebase_ok(o_step, emit):
                 o_step.on_rebase(self)
                 # it already contains the decision — not the change requests queued for it meanwhile (a simulation's RTL fixes): it runs for those
                 o_rec.inputs_hash = self._inputs_hash_without_feedback(o_step, self.state.feedback.get(origin, []))
@@ -1370,8 +1373,13 @@ class Engine:
                 if ended not in ("complete",):
                     return "failed" if ended == "failed" else ended  # (it stopped at a gate / a missing input / an error: yours to look at)
             outcome = await self._run(selected, yes, set())
-            while outcome == "restart":
+            for _ in range(len(self.steps)):  # as above: bounded (live run: decisions sent upstream after every pass looped on)
+                if outcome != "restart":
+                    break
                 outcome = await self._run(selected, yes, set())
+            if outcome == "restart":
+                self.bus.emit("log", message="decisions still going upstream after every step ran again: left for the next run")
+                outcome = "complete"
         # decisions for earlier steps, collected while the run did its work (pipeline.decisions_upstream: end_of_run): applied once now — the
         # earlier step updates, and the steps behind it update once for all of them (rv32iv: 9 spec updates, one per answer, each re-parsing
         # and updating the tests behind it). What this last pass decides again waits for the next run.
@@ -1483,7 +1491,14 @@ class Engine:
             if await self._unattended(step):
                 return "restart"
             earlier = self._decisions_waiting(selected, before=step)
-            if earlier and self.project.cfg.pipeline.decisions_upstream == "at_once":
+            if self.project.cfg.pipeline.decisions_upstream != "at_once":
+                earlier = []  # (collected: applied once at the end of the run, _drive_held)
+            # step option `decisions_later`: its decisions for earlier steps wait for the next step without it, so they
+            # update those steps in one pass (spec_v2: hdd and csr each sent 1-3 to spec, and every one re-ran hdd)
+            if earlier and (getattr(step, "options", None) or {}).get("decisions_later") and step is not self.steps[-1]:
+                self.bus.emit("log", step.name, message=f"decisions for {', '.join(earlier)}: applied after the next steps, all at once")
+                earlier = []
+            if earlier:
                 self.bus.emit("log", step.name, message=f"decisions for {', '.join(earlier)}: updating "
                                                         f"{'it' if len(earlier) == 1 else 'them'} first, then going on")
                 return "restart"

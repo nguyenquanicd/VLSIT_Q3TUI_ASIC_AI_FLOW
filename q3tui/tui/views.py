@@ -681,12 +681,9 @@ class SectionsPanel(Horizontal):
         return self.app  # type: ignore[return-value]
 
     def _spec_sections(self) -> dict[str, tuple[str, str]]:
-        from q3tui.steps.spec.document import parse_sections
+        from q3tui.steps.spec.sections import current_sections
 
-        path = self.capp.project.spec_dir / "spec.md"
-        if not path.is_file():
-            return {}
-        return {sid: (title, body) for sid, title, body in parse_sections(path.read_text())}
+        return current_sections(self.capp.engine)
 
     def refresh_view(self) -> None:
         from q3tui.steps.spec.template import load_template
@@ -715,7 +712,16 @@ class SectionsPanel(Horizontal):
         if sid is None:
             return None
         title, body = self._spec_sections().get(sid, (sid, ""))
-        return f'`spec/spec.md`, section "{title}" ({sid})', body.strip()
+        return f'`{self.capp.project.rel(self.spec_file(sid))}`, section "{title}" ({sid})', body.strip()
+
+    def spec_file(self, sid: str | None = None) -> Path:
+        """The file that holds section `sid` (the spec's first file for the others): spec/spec.md, or spec/has.md (v2)."""
+        from q3tui.steps.spec import files
+
+        t = files.template_of(self.capp.project.spec_dir, self.capp.engine.spec_template())
+        docs = files.paths(self.capp.project.spec_dir, t)
+        where = t.section_documents() if t is not None and t.documents else {}
+        return docs[[d.id for d in t.documents].index(where[sid])] if sid in where else docs[0]
 
     def _selected(self) -> str | None:
         table = self.query_one(DataTable)

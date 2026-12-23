@@ -131,7 +131,7 @@ class CsrField(BaseModel):
     lsb: int
     type: Literal["rw", "ro", "rwi", "w1c"] = Field(description=(
         "rw: software read/write. ro: read-only, driven by hardware through a port (`reserved` reads 0). rwi: software read/write, hardware may "
-        "also write (software wins a same-cycle write). w1c: software writes 1 to clear, hardware may set"))
+        "also write (the hardware write wins a same-cycle write, generator 3.7). w1c: software writes 1 to clear, hardware may set (hardware wins)"))
     reset: int = 0
     description: str = ""
 

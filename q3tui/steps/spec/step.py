@@ -9,7 +9,7 @@ from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepDef, StepFailed
 from q3tui.core.project import read_json, write_json
 from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions, save_answer
-from q3tui.steps.spec import diagrams, document, prompts
+from q3tui.steps.spec import diagrams, document, files, prompts
 from q3tui.core.project import sha256_file
 from q3tui.steps.spec.document import ReviewPatch, SpecDraft, SpecPatch
 from q3tui.steps.spec.template import describe, find_template, load_template
@@ -25,8 +25,23 @@ class SpecStep(StepDef):
     # -- files ----------------------------------------------------------------------------
 
     def _paths(self, engine) -> tuple[Path, Path, Path, Path, Path]:
+        """intent, the spec's first file, questions json / md, answers."""
         d, q = engine.project.spec_dir, engine.project.schemas_dir / "questions"  # (questions and answers: like every step's)
-        return d / "intent.md", d / "spec.md", q / "spec.json", q / "spec.md", q / "spec.answers.json"
+        return d / "intent.md", self._docs(engine)[0], q / "spec.json", q / "spec.md", q / "spec.answers.json"
+
+    def _template(self, engine):
+        return files.template_of(engine.project.spec_dir, self.options.get("template"))
+
+    def _docs(self, engine) -> list[Path]:
+        """The spec's files: spec/spec.md, or one per document of the template (v2: has.md)."""
+        return files.paths(engine.project.spec_dir, self._template(engine))
+
+    def _read(self, engine) -> str | None:
+        return files.read(engine.project.spec_dir, self._template(engine))
+
+    def _write(self, engine, text: str) -> None:
+        engine.project.backup(self._docs(engine))
+        files.write(engine.project.spec_dir, self._template(engine), text)
 
     def inputs(self, engine) -> list[Path]:
         intent, _, _, _, answers = self._paths(engine)
@@ -74,28 +89,29 @@ class SpecStep(StepDef):
             return False
 
     def _user_documents(self, engine) -> list[Path]:
-        return [d for d in engine.project.spec_documents() if not (d.name == "spec.md" and self._generated_by_q3tui(d))]
+        ours = {p.name for p in self._docs(engine)}
+        return [d for d in engine.project.spec_documents() if not (d.name in ours and self._generated_by_q3tui(d))]
 
     def outputs(self, engine) -> list[Path]:
         rec = engine.state.steps.get(self.name)
-        _, spec, qjson, qmd, _ = self._paths(engine)
+        _, _, qjson, qmd, _ = self._paths(engine)
         if rec and rec.origin == "generated":
-            return [spec, qjson, qmd]
+            return [*self._docs(engine), qjson, qmd]
         return self._user_documents(engine)
 
     def existing_user_outputs(self, engine) -> bool:
         return bool(self._user_documents(engine))
 
     def missing_input(self, engine) -> str | None:
-        intent, spec = self._paths(engine)[:2]
+        intent = self._paths(engine)[0]
         # (the intent only seeds the first spec: with a spec, a missing intent is fine)
-        if not intent.is_file() and not spec.is_file() and not self.references(engine):
+        if not intent.is_file() and not any(p.is_file() for p in self._docs(engine)) and not self.references(engine):
             return f"no spec and no intent: write {engine.project.rel(intent)}, pass --intent \"...\", or provide --spec FILE"
         return None
 
     def reset_files(self, engine) -> list[Path]:
-        _, spec, qjson, qmd, answers = self._paths(engine)
-        return [spec, qjson, qmd, answers]
+        _, _, qjson, qmd, answers = self._paths(engine)
+        return [*self._docs(engine), qjson, qmd, answers]
 
     # -- questions --------------------------------------------------------------------------
 
@@ -112,10 +128,10 @@ class SpecStep(StepDef):
         return sum(q.id not in answers for q in self._questions(engine))
 
     def write_questions_file(self, engine) -> Path | None:
-        _, spec, _, qmd, answers = self._paths(engine)
+        _, _, _, qmd, answers = self._paths(engine)
         if not qmd.is_file():
             return None
-        title = next((l[2:].strip() for l in spec.read_text().splitlines() if l.startswith("# ")), "spec") if spec.is_file() else "spec"
+        title = next((l[2:].strip() for l in (self._read(engine) or "").splitlines() if l.startswith("# ")), "spec")
         qmd.write_text(render_questions(self._questions(engine), load_answers(answers), f"Open questions — {title}",
                                         engine.state.accepted_defaults.get(self.name, {})))
         return qmd
@@ -179,12 +195,13 @@ class SpecStep(StepDef):
 
     async def run(self, ctx: StepContext) -> None:
         engine = ctx.engine
-        intent_path, spec_path, qjson, qmd, answers_path = self._paths(engine)
+        intent_path, _, qjson, qmd, answers_path = self._paths(engine)
         answers = load_answers(answers_path)
         template, template_path = load_template(engine.project.spec_dir, self.options.get("template"))
+        spec_text = self._read(engine)
         meta = self._meta(engine)
         rec = engine.state.steps.get(self.name)
-        if "intent" not in meta and spec_path.is_file() and rec and rec.origin == "generated" and rec.finished:
+        if "intent" not in meta and spec_text is not None and rec and rec.origin == "generated" and rec.finished:
             # project from before this bookkeeping existed: current intent/template are the baseline,
             # answers given before the last spec run are already in the text
             closed = engine.state.closed_questions.get(self.name, {})
@@ -198,10 +215,10 @@ class SpecStep(StepDef):
         ported = meta.get("refs") is not None  # the spec was ported from your documents
         if not intent_path.is_file() and ported:
             intent_same = True  # (no intent: the documents are what it was written from)
-        no_intent = spec_path.is_file() and not intent_path.is_file()  # a spec without its intent (a copied project): nothing to compare with
-        if spec_path.is_file() and not ctx.regenerate and (intent_same or no_intent or (old_intent is not None and intent_path.is_file())):
+        no_intent = spec_text is not None and not intent_path.is_file()  # a spec without its intent (a copied project): nothing to compare with
+        if spec_text is not None and not ctx.regenerate and (intent_same or no_intent or (old_intent is not None and intent_path.is_file())):
             # the spec exists: update only what changed (an intent change revises the sections it affects)
-            changes = self._template_changes(engine, template, spec_path.read_text())
+            changes = self._template_changes(engine, template, spec_text)
             intent_change = None if intent_same or no_intent else (old_intent, intent_path.read_text())
             extra = []
             now = (engine.import_record("spec") or {}).get("files") if refs else None
@@ -224,11 +241,11 @@ class SpecStep(StepDef):
         stage that returns only the sections it changes.
         """
         engine = ctx.engine
-        _, spec_path, qjson, qmd, answers_path = self._paths(engine)
+        _, _, qjson, qmd, answers_path = self._paths(engine)
         previous = self._questions(engine)
         order = [s.id for s in template.sections]
         tmpl = template.by_id()
-        text = original = spec_path.read_text()
+        text = original = self._read(engine) or ""
 
         if changes["restructure"]:
             text = document.restructure(text, order, {s.id: s.title for s in template.sections}, set(changes["removed"]))
@@ -253,37 +270,35 @@ class SpecStep(StepDef):
             ctx.emit("log", message=f"updating the affected sections: {len(items)} answer(s), {len(feedback)} change request(s), "
                                     f"{len(add)} new section(s), {len(revise)} revised section(s)"
                                     + (", intent changed" if intent_change else ""))
-            stage = Stage(name="spec_update", system_prompt=prompts.UPDATER, cwd=engine.project.root,
+            stage = Stage(name="spec_update", system_prompt=prompts.system(prompts.UPDATER, template), cwd=engine.project.root,
                           builtin_tools=["Read", "Grep", "Glob"] if extra else [],  # (re-imported documents to read)
                           prompt=prompts.apply_prompt(template=describe(template), spec=text, answers=items, feedback=feedback,
                                                       add=add, revise=revise, intent_change=intent_change),
                           output_model=SpecPatch)
-            patch = (await ctx.llm(stage)).output
-            present = {sid for sid, _, _ in document.parse_sections(text)}
-            for sec in patch.sections:
-                sid = sec.id if sec.id in tmpl or sec.id in present else document.section_id_for(sec.title)
-                if sid in tmpl:  # same shape as a freshly written section (template title / field names, no stray heading)
-                    sec = document.normalize_section(sec, tmpl[sid]) or sec
-                    if not sec.content.strip() and not sec.fields:
-                        sec = document.placeholder_section(tmpl[sid])
-                title = tmpl[sid].title if sid in tmpl else sec.title
-                text = document.upsert_section(text, sid, title, document.section_body(sec.fields, sec.content), order)
-                touched.append(sid)
+            from q3tui.steps.spec.patching import run_patch
+
+            text, patch, touched = await run_patch(ctx, stage, text, template)
         # a required section the patch left out (or an old spec never had) is a TBD placeholder, never a silent hole
         for ts in document.missing_required(text, template):
             text = document.upsert_section(text, ts.id, ts.title, document.section_body([], document.placeholder_section(ts).content), order)
             touched.append(ts.id)
             ctx.emit("warning", message=f"required section '{ts.id}' ({ts.title}) was not written; marked TBD")
-        self._warn_uncaptioned(ctx, [(t, b) for sid, t, b in document.parse_sections(text) if sid in set(touched)])
+        from q3tui.steps.spec.figsplit import split_large
+
+        for sid, t, b in document.parse_sections(text):  # a drawing too small in the PDF: redrawn as views
+            if sid in set(touched) and (nb := await split_large(ctx, b, engine.project.root, f"section '{t}': ")) != b:
+                text = document.upsert_section(text, sid, t, nb, order)
+        # (the body without its fields table: that one is written by code and has no caption, like a fresh draft's)
+        self._warn_uncaptioned(ctx, [(t, document.section_out(sid, t, b).content) for sid, t, b in document.parse_sections(text) if sid in set(touched)])
         self._warn_diagrams(ctx, [(t, b) for sid, t, b in document.parse_sections(text) if sid in set(touched)], text)
         if text != original:
-            engine.project.backup([spec_path])
-            spec_path.write_text(text)
+            self._write(engine, text)
 
         answers = load_answers(answers_path)
         conflicts = list(patch.conflicts) if patch else []
         ctx.unchanged = text == original and not conflicts
-        questions = [q for q in previous if q.id not in answers]
+        closed = engine.state.closed_questions.get(self.name, {})
+        questions = [q for q in previous if q.id not in answers and q.id not in closed]  # (closed: answered or defaulted)
         # fields the update left TBD ask like a first draft does
         done = {sid for sid in touched}
         touched_sections = [document.section_out(sid, t, b) for sid, t, b in document.parse_sections(text) if sid in done]
@@ -302,7 +317,8 @@ class SpecStep(StepDef):
         if patch is None:
             ctx.emit("log", message="spec updated without the LLM (template structure only)")
         else:
-            changed = ", ".join(s.title for s in patch.sections) or "no sections"
+            titles = {sid: t for sid, t, _ in document.parse_sections(text)}
+            changed = ", ".join(titles.get(s, s) for s in dict.fromkeys(touched)) or "no sections"
             conflict = f"; {len(conflicts)} conflict(s) raised" if conflicts else ""
             ctx.emit("log", message=f"updated {changed}{conflict}. {patch.summary}")
 
@@ -328,7 +344,8 @@ class SpecStep(StepDef):
     async def _write_full(self, ctx: StepContext, template, template_path: Path, answers: dict[str, str]) -> None:
         """First draft, --regenerate, or a spec that is gone / predates the update bookkeeping: write (and review) the whole spec."""
         engine = ctx.engine
-        intent_path, spec_path, qjson, qmd, answers_path = self._paths(engine)
+        intent_path, _, qjson, qmd, answers_path = self._paths(engine)
+        docs = self._docs(engine)
         intent = intent_path.read_text() if intent_path.is_file() else ""
         refs = self.references(engine)
         refs_tools = False
@@ -336,13 +353,13 @@ class SpecStep(StepDef):
             block, refs_tools = self._references_block(engine)
             intent = prompts.port_intent(intent, block)
         previous = self._questions(engine)
-        existing = spec_path.read_text() if spec_path.is_file() and not ctx.regenerate else None
+        existing = None if ctx.regenerate else self._read(engine)
         tdesc = describe(template)
         ctx.emit("log", message=f"template: {engine.project.rel(template_path)} ({len(template.sections)} sections)")
 
         # the intent (and the current spec) are in the prompt; file tools only when there are
         # reference documents to read — otherwise the model spends turns re-reading its prompt
-        others = [p for p in engine.project.spec_documents() if p != spec_path]
+        others = [p for p in engine.project.spec_documents() if p not in docs]
         tools = ["Read", "Grep", "Glob"] if others or refs_tools else []
 
         def stage(name: str, prompt: str, system: str, output=SpecDraft, resume: str | None = None) -> Stage:
@@ -361,11 +378,12 @@ class SpecStep(StepDef):
                        + ", ".join(engine.project.rel(p) for p in others))
         # the document comes back as plain Markdown: a 250-line spec inside a JSON string breaks
         # easily (one bad escape = the whole spec written again)
-        res = await ctx.llm(stage("spec_write", prompt, prompts.WRITER, output=None))
+        res = await ctx.llm(stage("spec_write", prompt, prompts.system(prompts.WRITER, template), output=None))
         draft, problems = document.parse_reply(res.text)
         if draft is None:
             ctx.emit("warning", message=f"spec reply not in the expected layout ({'; '.join(problems)}); asking again")
-            res = await ctx.llm(stage("spec_write", prompts.reformat_prompt(problems), prompts.WRITER, output=None, resume=res.session_id))
+            again = prompts.reformat_prompt(problems) if res.session_id else prompts.reformat_prompt(problems, res.text) + "\n\n" + prompt
+            res = await ctx.llm(stage("spec_write", again, prompts.system(prompts.WRITER, template), output=None, resume=res.session_id))
             draft, problems = document.parse_reply(res.text)
             if draft is None:
                 raise StepFailed("the spec writer's reply is not in the expected layout: " + "; ".join(problems))
@@ -377,7 +395,7 @@ class SpecStep(StepDef):
                                     + (f"; {len(found)} diagram problem(s) to fix" if found else ""))
             review_prompt = prompts.review_prompt(intent=intent, template=tdesc, draft=draft, rendered=rendered, answers=answers,
                                                   questions=previous, diagram_problems=found)
-            review_stage = Stage(name="spec_review", system_prompt=prompts.REVIEWER, prompt=review_prompt, cwd=engine.project.root,
+            review_stage = Stage(name="spec_review", system_prompt=prompts.system(prompts.REVIEWER, template), prompt=review_prompt, cwd=engine.project.root,
                                  builtin_tools=["Read", "Grep", "Glob"] if refs_tools else [], output_model=ReviewPatch)
             review: ReviewPatch = (await ctx.llm(review_stage)).output
             draft = document.apply_review(draft, review)
@@ -389,12 +407,16 @@ class SpecStep(StepDef):
         errors = document.check(draft, template)
         if errors:
             ctx.emit("warning", message=f"spec does not follow the template: {'; '.join(errors[:5])}")
-            fixed = (await ctx.llm(stage("spec_repair", prompts.repair_prompt(template=tdesc, draft=draft, errors=errors), prompts.WRITER))).output
+            fixed = (await ctx.llm(stage("spec_repair", prompts.repair_prompt(template=tdesc, draft=draft, errors=errors), prompts.system(prompts.WRITER, template)))).output
             draft = fixed
             errors = document.check(draft, template)
             if errors:
                 ctx.emit("warning", message=f"still {len(errors)} template problem(s); missing parts are marked TBD")
         draft = document.normalize(draft, template)
+        from q3tui.steps.spec.figsplit import split_large
+
+        for sec in draft.sections:  # a drawing too small in the PDF: redrawn as views
+            sec.content = await split_large(ctx, sec.content, engine.project.root, f"section '{sec.title}': ")
         self._warn_uncaptioned(ctx, [(sec.title, sec.content) for sec in draft.sections])
         self._warn_diagrams(ctx, [(sec.title, sec.content) for sec in draft.sections], document.render(draft))
 
@@ -403,9 +425,7 @@ class SpecStep(StepDef):
         questions = assign_question_ids(draft.questions, previous, "Q-S", taken)
         questions = [q for q in questions if q.id not in answers]  # answered ones are resolved in the text
         text = document.render(draft)
-        engine.project.backup([spec_path])
-        spec_path.parent.mkdir(parents=True, exist_ok=True)
-        spec_path.write_text(text)
+        self._write(engine, text)
         write_json(qjson, [q.model_dump() for q in questions])
         qmd.write_text(render_questions(questions, answers, f"Open questions — {draft.title}", engine.state.accepted_defaults.get(self.name, {})))
         engine.state.top = draft.top_module
@@ -414,4 +434,4 @@ class SpecStep(StepDef):
 
         record_generated(engine)
         ctx.emit("questions", count=len(questions), blocking=sum(q.blocking for q in questions))
-        ctx.emit("log", message=f"wrote {engine.project.rel(spec_path)} ({len(draft.sections)} sections, {len(text.splitlines())} lines), {len(questions)} open question(s)")
+        ctx.emit("log", message=f"wrote {', '.join(engine.project.rel(p) for p in docs)} ({len(draft.sections)} sections, {len(text.splitlines())} lines), {len(questions)} open question(s)")
