@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-24. Tracked checkpoint: `4171ebf` (S06-G8).
+Updated 2026-12-24. Tracked checkpoint: `25d4f22` (S06-WF).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,9 +13,9 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS and scoped G6–G8 work. The latest Linux staged
-regression passed 948/948 across
-82 files. See the [S06 review](verification/reviews/S06.md)
+QC accepted S06-DOCS, scoped G6–G8 work and S06-WF. The latest Linux
+staged regression passed 952/952 across 82 files. See the
+[S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
@@ -27,9 +27,9 @@ offline and platform work. No private flow migration, push or release.
 
 ## Next checkpoint
 
-S06-WF is in progress: streamline the development and verification workflow
-without changing delivery gates. Then plan G9 for
+G9 verification work is underway for
 [Engine lines 395–403](../spec/engine.md#L395): narrow history and tool access
-when a shared STEP session changes assignment or resumes. Keep the
+when a shared STEP session changes assignment or resumes. Frozen feature
+verification (L2) and independent QC are pending. Keep the
 separate [artifact retry gap](../spec/artifacts.md#failed-attempts-and-retries)
 open. Follow the [team workflow](guidelines/workflow.md) for review and handoff.

@@ -1879,12 +1879,14 @@ linux.each([
   'Lint first',
   'Lint continuation',
   'independent progress',
+  'narrowed STEP session during repair',
 ] as const)(
   'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
   async (firstReview) => {
     const lintFirst = firstReview === 'Lint first'
     const continuation = firstReview === 'Lint continuation'
     const independent = firstReview === 'independent progress'
+    const nested = firstReview === 'narrowed STEP session during repair'
     const comparesPending = lintFirst || firstReview === 'DV first'
     const rtl = 'chip.chip'
     const lanes = ['dv', 'lint'] as const
@@ -1937,6 +1939,16 @@ linux.each([
     const direction = 'Investigate the selected Lint report.'
     const approveCheck = 'Should RTL use the completed read-only check?'
     const proceed = 'Use the check already completed in this checkout.'
+    const selectedInput = 'scope-marker nested lint evidence'
+    const scopedLintPath = 'scoped-lint-input.txt'
+    const derived = 'Coordinator finding from repaired Lint bytes'
+    const requestTool = (call: object) => `Q3_TOOL ${JSON.stringify(call)}`
+    const nestedActions = [
+      requestTool({ tool: 'list' }),
+      requestTool({ tool: 'search', query: 'scope-marker' }),
+      requestTool({ tool: 'read', path: 'report.md' }),
+      'Finished the scoped Lint check.',
+    ]
     let targetHead: () => string
     const t = await setup(
       '/bin/true',
@@ -1977,13 +1989,17 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
           rtlPrompts.push(prompt)
           rtlPeak = Math.max(rtlPeak, ++rtlActive)
           try {
-            if (request.kind === 'invocation') return reply
+            if (request.kind === 'invocation')
+              return request.assignment.task_id === 'inspect' && nested
+                ? { ...reply, text: 'Ordinary Lint check.' }
+                : reply
             const lane = work.get(request.work_id)
             if (!lane) throw Error('RTL received an unknown checkout.')
             const turn = (rtlCalls.get(lane) ?? 0) + 1
             rtlCalls.set(lane, turn)
             turns.push(`${lane}:${turn}`)
             const resumeLint = continuation && lane === 'lint'
+            const narrowLint = nested && lane === 'lint'
             if (resumeLint && turn === 1)
               return {
                 ...reply,
@@ -2017,6 +2033,29 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
                   }),
               }
             }
+            if (narrowLint && turn === 3)
+              return {
+                ...reply,
+                text: requestTool({
+                  tool: 'search',
+                  query: `${derived}: ${bytesFor(lane).trim()}`,
+                }),
+              }
+            if (narrowLint && turn === 4)
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  tool: 'run_task',
+                  invocation: 'inspect',
+                }),
+              }
+            if (narrowLint && turn >= 5 && turn <= 8) {
+              const text = nestedActions[turn - 5]
+              if (text === undefined) throw Error('Missing scoped action.')
+              return { ...reply, text }
+            }
+            if (narrowLint && turn === 9)
+              return { ...reply, text: `Fixed for ${lane}.` }
             if (resumeLint && turn === 4)
               return {
                 ...reply,
@@ -2036,7 +2075,7 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
               }
             if (resumeLint && turn === 6)
               return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
-            if (turn === (resumeLint ? 7 : 3))
+            if (!narrowLint && turn === (resumeLint ? 7 : 3))
               return { ...reply, text: `Fixed for ${lane}.` }
             throw Error('Unexpected RTL repair turn.')
           } finally {
@@ -2148,8 +2187,27 @@ Work only on the independent control output.
       await c.workflow.saveDefinition({
         key,
         revision: doc.revision,
-        content: `${header}stages: [chip, dv, lint${independent ? ', control' : ''}]\n---\n`,
+        content: `${header}stages: [chip, dv, lint${independent ? ', control' : ''}]
+${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
+`,
       })
+      if (nested) {
+        writeFileSync(join(root, scopedLintPath), `${selectedInput}\n`)
+        git('add', scopedLintPath)
+        git('commit', '-qm', 'Scoped Lint fixture input')
+        const chipKey = { ...flow, kind: 'step' } as const
+        const chipDoc = await c.workflow.getDefinition(chipKey)
+        await c.workflow.saveDefinition({
+          key: chipKey,
+          revision: chipDoc.revision,
+          content: step
+            .replace('outputs:', 'inputs: [lint_report]\noutputs:')
+            .replace(
+              '\npass:',
+              '\n  - inspect: {type: llm, output_format: text, read: [lint_report]}\npass:',
+            ),
+        })
+      }
       if (continuation)
         for (const check of await c.tools.check())
           if (check.status === 'untrusted')
@@ -2488,6 +2546,9 @@ Work only on the independent control output.
         'lint:2',
         'lint:3',
         ...(continuation ? ['lint:4', 'lint:5', 'lint:6', 'lint:7'] : []),
+        ...(nested
+          ? ['lint:4', 'lint:5', 'lint:6', 'lint:7', 'lint:8', 'lint:9']
+          : []),
       ])
       expect(first.stepRunId).not.toBe(second.stepRunId)
       expect(rtlPeak).toBe(1)
@@ -2507,10 +2568,101 @@ Work only on the independent control output.
       const lintPrompts = rtlPrompts.filter(
         (prompt) => JSON.parse(prompt).work_id === lintWork,
       )
-      expect(lintPrompts).toHaveLength(continuation ? 7 : 3)
+      expect(lintPrompts).toHaveLength(nested ? 9 : continuation ? 7 : 3)
       for (const prompt of lintPrompts) {
         expect(prompt).not.toContain('dv input mismatch')
         expect(prompt).not.toContain('Repair for dv.')
+      }
+      if (nested) {
+        const [, , , startTask, ...afterStart] = lintPrompts
+        const coordinator = JSON.parse(startTask ?? '{}')
+        const resumed = JSON.parse(afterStart.at(-1) ?? '{}')
+        const nestedPrompts = afterStart.slice(0, -1)
+        const { assignment } = coordinator
+        expect(coordinator).toMatchObject({
+          access: { read: ['lint_report', 'report'] },
+          assignment: {
+            task_id: '$repair',
+            available_tasks: expect.arrayContaining([
+              { invocation: 'inspect', task_id: 'inspect' },
+            ]),
+            inputs: expect.arrayContaining([
+              {
+                artifact_id: 'report',
+                files: [{ path: 'report.md', content: bytesFor('lint') }],
+              },
+            ]),
+          },
+        })
+        expect(startTask).toContain(derived)
+        expect(nestedPrompts).toHaveLength(nestedActions.length)
+        const child = JSON.parse(nestedPrompts[0] ?? '{}')
+        expect(child.assignment.invocation_id).not.toBe(
+          assignment.invocation_id,
+        )
+        const feedback = [
+          { result: [scopedLintPath] },
+          { result: [{ path: scopedLintPath, line: 1, text: selectedInput }] },
+          { error: 'Invalid or unauthorized tool request.' },
+        ]
+        for (const [index, prompt] of nestedPrompts.entries()) {
+          const request = JSON.parse(prompt)
+          expect(request).toMatchObject({
+            step_session_id: coordinator.step_session_id,
+            flow_execution_id: executionId,
+            work_id: lintWork,
+            workspace: { head_revision: revision },
+            access: { read: ['lint_report'], write: [] },
+            assignment: {
+              step_run_id: second.stepRunId,
+              ticket_id: assignment.ticket_id,
+              invocation_id: child.assignment.invocation_id,
+              task_id: 'inspect',
+              inputs: [
+                {
+                  artifact_id: 'lint_report',
+                  files: [
+                    { path: scopedLintPath, content: `${selectedInput}\n` },
+                  ],
+                },
+              ],
+            },
+          })
+          expect(prompt).not.toContain(bytesFor('lint').trim())
+          expect(prompt).not.toContain(derived)
+          expect(request.history ?? []).toEqual(
+            feedback.slice(0, index).map((result, i) => ({
+              text: nestedActions[i],
+              feedback: result,
+            })),
+          )
+        }
+        expect(resumed).toMatchObject({
+          step_session_id: coordinator.step_session_id,
+          work_id: lintWork,
+          access: { read: ['lint_report', 'report'] },
+          assignment: {
+            task_id: '$repair',
+            ticket_id: assignment.ticket_id,
+            step_run_id: second.stepRunId,
+            completed_tasks: ['inspect'],
+          },
+        })
+        // Returning to the coordinator creates a new invocation in the
+        // same repair assignment, after the selected invocation completes.
+        const resumedId = resumed.assignment.invocation_id
+        expect(
+          new Set([
+            assignment.invocation_id,
+            child.assignment.invocation_id,
+            resumedId,
+          ]).size,
+        ).toBe(3)
+        expect(state.tools.invocations(second.stepRunId)).toMatchObject([
+          { id: assignment.invocation_id, status: 'completed' },
+          { id: child.assignment.invocation_id, status: 'completed' },
+          { id: resumedId, status: 'completed' },
+        ])
       }
       const source = state.results.get(producer.id)
       expect(JSON.parse(lintPrompts[0] ?? '{}').evidence).toContainEqual({
@@ -2558,13 +2710,25 @@ Work only on the independent control output.
           .map((prompt) => JSON.parse(prompt))
           .filter((prompt) => prompt.assignment.step_run_id === repair.id)
         expect(scopedTurns).toHaveLength(
-          continuation && lane === 'lint' ? 5 : 2,
+          lane === 'lint' ? (nested ? 8 : continuation ? 5 : 2) : 2,
         )
         const [before, after] = scopedTurns
+        const supplied = nested
+          ? [
+              {
+                artifact_id: 'lint_report',
+                files: [
+                  { path: scopedLintPath, content: `${selectedInput}\n` },
+                ],
+              },
+            ]
+          : []
         expect(before.assignment.inputs).toMatchObject([
+          ...supplied,
           { artifact_id: 'report', files: [{ content: initial }] },
         ])
         expect(after.assignment.inputs).toMatchObject([
+          ...supplied,
           { artifact_id: 'report', files: [{ content: bytesFor(lane) }] },
         ])
         expect(after.assignment.invocation_id).toBe(
@@ -2678,11 +2842,32 @@ Work only on the independent control output.
       finish.dv.resolve()
       finish.lint.resolve()
       await until(() =>
-        lanes.every((lane) => thread(lane)?.ticket.status === 'done'),
+        lanes.every((lane) => {
+          const result = thread(lane)
+          return (
+            result?.ticket.status === 'done' ||
+            (nested &&
+              result?.resolutions.at(-1)?.verification?.outcome === 'failed')
+          )
+        }),
       )
       for (const [i, reporter] of reporters.entries()) {
         const lane = lanes[i]
         if (!lane) throw Error('Missing verification lane.')
+        if (nested) {
+          expect(
+            readFileSync(join(reporter.worktree, scopedLintPath), 'utf8'),
+          ).toBe(`${selectedInput}\n`)
+          const saved = thread(lane)
+          if (saved?.resolutions.at(-1)?.verification?.outcome !== 'passed') {
+            const last = saved?.messages.findLast(
+              (m) =>
+                m.sender.type === 'step' && m.sender.stepId === reporter.stepId,
+            )
+            throw Error(`${lane} verification: ${last?.content}`)
+          }
+          expect(saved.ticket.status).toBe('done')
+        }
         expect(thread(lane)?.resolutions.at(-1)?.verification?.outcome).toBe(
           'passed',
         )
@@ -3417,6 +3602,242 @@ sources:
       }
       resume.resolve()
       barrier.stop(true)
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'narrowed STEP session restores a waiting task after a wider ticket pass',
+  async () => {
+    const rtl = 'chip.chip'
+    const source = 'scope-marker RTL_ONLY_PAYLOAD'
+    const lint = 'scope-marker LINT_REPORT_PAYLOAD'
+    const summary = 'RTL_DERIVED_SUMMARY: reset requires review.'
+    const finding = 'RTL_DERIVED_REPLY: the reset path is suspect.'
+    const decision = 'Continue with the lint report only.'
+    const pending = 'May I continue reviewing the lint report?'
+    const ticketTitle = 'Review RTL from the reporter checkout'
+    const tool = (call: object) => `Q3_TOOL ${JSON.stringify(call)}`
+    const readLint = tool({ tool: 'read', path: 'lint.txt' })
+    const ask = tool({ tool: 'ask', recipient: 'User', content: pending })
+    const list = tool({ tool: 'list' })
+    const search = tool({ tool: 'search', query: 'scope-marker' })
+    const readRTL = tool({ tool: 'read', path: 'rtl.sv' })
+    const replies = [readLint, ask, list, search, readRTL, reply.text]
+    const narrow: string[] = []
+    const wide: string[] = []
+    const sendReport = Promise.withResolvers<void>()
+    const finishPass = Promise.withResolvers<void>()
+    let reported = false
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      step,
+      false,
+      '',
+      async ({ prompt }) => {
+        const context = JSON.parse(prompt)
+        if (context.step === 'dv.dv') {
+          if (reported) return reply
+          reported = true
+          await sendReport.promise
+          return {
+            ...reply,
+            text: tool({
+              tool: 'create_ticket',
+              recipient: rtl,
+              title: ticketTitle,
+              content: 'Investigate the shared RTL input.',
+              artifacts: ['rtl'],
+            }),
+          }
+        }
+        if (context.step !== rtl) throw Error('Unexpected model actor.')
+        if (context.kind === 'ticket') {
+          wide.push(prompt)
+          if (wide.length !== 1) throw Error('Unexpected ticket redispatch.')
+          await finishPass.promise
+          return {
+            ...reply,
+            text: JSON.stringify({ content: `${summary}\n${finding}` }),
+          }
+        }
+        const text = replies[narrow.length]
+        if (text === undefined) throw Error('Unexpected narrow turn.')
+        narrow.push(prompt)
+        return { ...reply, text }
+      },
+    )
+    try {
+      const { c, observer, root, git, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      writeFileSync(join(root, 'rtl.sv'), `${source}\n`)
+      writeFileSync(join(root, 'lint.txt'), `${lint}\n`)
+      git('add', 'rtl.sv', 'lint.txt')
+      git('commit', '-qm', 'Scope fixture inputs')
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Narrow session fixture\n'
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'dv' },
+        content: step.replaceAll('report', 'proof'),
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'dv' },
+        content: `${header}steps: [dv]
+---
+<!-- SYSTEM PROMPT -->
+Report the finding in this checkout.
+<!-- /SYSTEM PROMPT -->
+`,
+      })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const flowDoc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: flowDoc.revision,
+        content: `${header}stages: [chip, dv]
+sources:
+  rtl: {paths: [rtl.sv]}
+  lint_report: {paths: [lint.txt]}
+---
+`,
+      })
+      for (const [id, inputs, read] of [
+        ['chip', 'rtl, lint_report', 'lint_report'],
+        ['dv', 'rtl', 'rtl'],
+      ] as const) {
+        const key =
+          id === 'chip'
+            ? ({ ...flow, kind: 'step' } as const)
+            : ({ ...flow, kind: 'step', id } as const)
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content
+            .replace('outputs:', `inputs: [${inputs}]\noutputs:`)
+            .replace('      write:', `      read: [${read}]\n      write:`),
+        })
+      }
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      const taskThread = () =>
+        state.tickets
+          .all()
+          .find(({ questions }) => questions.some((q) => q.content === pending))
+      const investigation = () =>
+        state.tickets.all().find(({ ticket }) => ticket.title === ticketTitle)
+      await until(() => reported && !!taskThread()?.questions[0])
+      const question = taskThread()?.questions[0]
+      if (!question) throw Error('Missing waiting invocation question.')
+      const run = state.executions.run(question.context.stepRunId)
+      const invocations = () => state.tools.invocations(run.id)
+      await until(() => invocations()[0]?.status === 'waiting')
+      const [invocation] = invocations()
+      if (!invocation) throw Error('Missing waiting invocation.')
+      expect(invocation.waitingQuestion).toMatchObject({
+        questionId: question.id,
+        ticketId: question.ticketId,
+      })
+      expect(narrow).toHaveLength(2)
+      sendReport.resolve()
+      await until(() => wide.length === 1)
+      const assignment = investigation()?.ticket
+      if (!assignment) throw Error('Missing persisted report.')
+      const reporter = state.executions.run(assignment.context.stepRunId)
+      expect(reporter.worktree).not.toBe(run.worktree)
+      expect(invocations()[0]?.status).toBe('waiting')
+      expect((await observer.tickets.getQuestion(question.id)).status).toBe(
+        'open',
+      )
+      expect(narrow).toHaveLength(2)
+      const first = JSON.parse(narrow[0] ?? '{}')
+      expect(first.step_session_id).toMatch(/^[a-f0-9-]{36}$/)
+      expect(JSON.parse(wide[0] ?? '{}')).toMatchObject({
+        step: rtl,
+        kind: 'ticket',
+        flow_execution_id: executionId,
+        step_session_id: first.step_session_id,
+        work_id: reporter.workId,
+        workspace: { head_revision: reporter.revision },
+        access: { read: ['rtl'], write: [] },
+        assignment: { ticket_id: assignment.id, step_run_id: reporter.id },
+        discussion: {
+          investigation: {
+            inputs: [{ artifactId: 'rtl', content: `${source}\n` }],
+          },
+        },
+      })
+      finishPass.resolve()
+      await until(() => investigation()?.ticket.status === 'resolved')
+      expect(JSON.stringify(investigation()?.messages)).toContain(finding)
+      expect(JSON.stringify(investigation()?.resolutions)).toContain(summary)
+      expect(invocations()[0]?.status).toBe('waiting')
+      await c.tickets.submitAnswer({
+        questions: [
+          {
+            questionId: question.id,
+            workId: run.workId,
+            revision: run.revision,
+          },
+        ],
+        content: decision,
+      })
+      await until(() => current().state.steps[rtl]?.status === 'waiting')
+      expect(narrow).toHaveLength(replies.length)
+      expect(invocations()).toMatchObject([
+        { id: invocation.id, status: 'completed' },
+      ])
+      const history = [
+        { text: readLint, feedback: { result: `${lint}\n` } },
+        {
+          text: ask,
+          feedback: {
+            result: {
+              questionId: question.id,
+              ticketId: question.ticketId,
+              status: 'answered',
+              answer: decision,
+              author: { type: 'user' },
+            },
+          },
+        },
+        { text: list, feedback: { result: ['lint.txt'] } },
+        {
+          text: search,
+          feedback: { result: [{ path: 'lint.txt', line: 1, text: lint }] },
+        },
+        {
+          text: readRTL,
+          feedback: { error: 'Invalid or unauthorized tool request.' },
+        },
+      ]
+      for (const [index, prompt] of narrow.entries()) {
+        const context = JSON.parse(prompt)
+        expect(context).toMatchObject({
+          kind: 'invocation',
+          step: rtl,
+          step_session_id: first.step_session_id,
+          flow_execution_id: executionId,
+          work_id: run.workId,
+          workspace: { head_revision: run.revision },
+          access: { read: ['lint_report'] },
+          assignment: { step_run_id: run.id, invocation_id: invocation.id },
+        })
+        for (const text of [source, summary, finding, assignment.id])
+          expect(prompt).not.toContain(text)
+        if (index >= 2) expect(context.history).toEqual(history.slice(0, index))
+      }
+    } finally {
+      sendReport.resolve()
+      finishPass.resolve()
       await t.close()
     }
   },

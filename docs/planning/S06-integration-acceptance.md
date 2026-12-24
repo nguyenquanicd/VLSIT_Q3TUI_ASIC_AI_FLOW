@@ -82,8 +82,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 389–394](../../spec/engine.md#L389) with separate evidence for independent progress and ticket ordering. | Delivered |
 | S06-G8a | - | DEV_BE | Independent progress during handbacks | Verify that independent work completes a task and starts another during each RTL handback without publishing unapproved output. | Delivered |
 | S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Delivered |
-| S06-WF | - | DEV_BE, DEV_UI, LEAD | Lean development workflow and verifier | Bundle related work and allow scoped corrections before READY. Bound preflight and diagnostics, keep feature coverage in the verification manifest, and record evidence timing without changing freeze, independent review or staged regression. Preserve compact local handoffs and portable evidence. | In progress |
-| S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395): a waiting task yields to a ticket pass with separately scoped grants and resumes with only authorized history and tool access. | Planning after S06-WF |
+| S06-WF | - | DEV_BE, DEV_UI, LEAD | Lean development workflow and verifier | Bundle related work and allow scoped corrections before READY. Bound preflight and diagnostics, keep feature coverage in the verification manifest, and record evidence timing without changing freeze, independent review or staged regression. Preserve compact local handoffs and portable evidence. | Delivered |
+| S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395): a waiting task yields to a ticket pass with separately scoped grants and resumes with only authorized history and tool access. | Verification underway; L2 and QC pending |
 
 ## Exit criteria
 
@@ -113,8 +113,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 ## Outstanding items
 
 G6–G8 establish the scoped fork, handback, continuation and queue journeys
-for Engine lines 380–394. Complete S06-WF, then plan G9; the narrowed-session
-entry remains Partial.
+for Engine lines 380–394. G9 verification work is underway; the
+`ENGINE-NARROWED-STEP-SESSION` entry remains Partial.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
