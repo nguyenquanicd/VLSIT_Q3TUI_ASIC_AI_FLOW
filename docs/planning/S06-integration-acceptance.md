@@ -86,7 +86,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395) in separate journeys: a waiting task resumes under its narrower grants after a wider ticket pass; a downstream repair coordinator invokes a narrower task and regains its own grants on return. | Scoped delivery; grouped coverage remains Partial |
 | S06-G10 | - | DEV_BE | Scoped commit and integration target | Verify [Engine lines 404–408](../../spec/engine.md#L404) for a single managed netlist commit, retained failed partials and a captured target where stale-netlist integration stays pending despite disjoint changes. | Scoped delivery; grouped coverage remains Partial |
 | S06-G10a | S06-G10 | DEV_BE, DEV_UI | Same-work cross-stage commits and handbacks | Retain Work ID and checkout, commit accepted STEP deltas locally, and publish only after the Work goal and applicable checks and gates. Exercise durable recovery, failure and checkout protections, authorized handbacks and feedback stop/keep. | Scoped delivery; grouped coverage remains Partial |
-| S06-G11 | - | DEV_BE | Competing work, reader freshness and merge gates | Verify [Engine lines 409–417](../../spec/engine.md#L409): merge-now and wait decisions for competing work, rerun of changed readers and reuse of unchanged readers, and manual gates that preserve conflicting target edits. | Verification underway; L2 and QC pending |
+| S06-G11 | - | DEV_BE | Competing work, reader freshness and merge gates | Verify [Engine lines 409–417](../../spec/engine.md#L409): merge-current and wait decisions, later publication of an already-dispatched dependent, changed-reader rerun, unchanged-reader reuse, and manual gates that preserve conflicting target edits. | Scoped delivery; grouped coverage remains Partial |
+| S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 425–427](../../spec/engine.md#L425): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Planned; verification and QC pending |
 
 ## Exit criteria
 
@@ -120,7 +121,8 @@ for Engine lines 380–394. G9's separate journeys do not establish the
 exact combined sequence, so `ENGINE-NARROWED-STEP-SESSION` remains Partial.
 G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
-G11 verification work is underway.
+G11 covers publication of an already-dispatched dependent, not dispatch
+of new dependent work after publication. G12 verification is next.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)

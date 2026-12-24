@@ -4685,14 +4685,36 @@ for (const merged of [false, true])
         `/bin/sh -c 'if test -f report.md; then echo Revised >> report.md; else printf "%s" "${report}" > report.md; fi'`,
       )
       try {
-        const { c, run, result, state } = t
+        const { c, git, observer, root, run, result, state } = t
         await c.review.confirmAll(result.ref)
-        if (merged) await c.review.approve(result.ref)
+        const originalApproval = merged
+          ? await c.review.approve(result.ref)
+          : null
+        expect((await c.execution.getState(t.id)).execution.status).toBe(
+          merged ? 'completed' : 'waiting',
+        )
+        const head = () => git('rev-parse', 'main').toString().trim()
+        const reviewedHead = head()
+        if (merged) {
+          writeFileSync(join(root, 'unrelated.txt'), 'Later target input.\n')
+          git('add', 'unrelated.txt')
+          git('commit', '-qm', 'test(flow): advance unrelated target content')
+        }
+        const captured = head()
+        if (merged) expect(captured).not.toBe(reviewedHead)
+        const reviewed = await observer.review.getResult(result.ref)
+        const initialCalls = await observer.tools.listHistory()
+        const initialRuns = await observer.execution.listStepRuns({
+          executionId: t.id,
+        })
         const request = feedback(t)
         const ticket = await c.tickets.createFeedback({
           ...request,
           intent: 'discuss',
           blocking: true,
+        })
+        await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
+          code: 'BLOCKED',
         })
         await c.tickets.decideFeedback({
           ticketId: ticket.id,
@@ -4712,14 +4734,61 @@ for (const merged of [false, true])
           c.review.confirmRepair({ previewId: old.id }),
         ).rejects.toMatchObject({ code: 'CONFLICT' })
         const preview = await c.review.previewRepair(ticket.id)
-        expect(preview.repair.kind).toBe(merged ? 'new' : 'active')
+        expect(preview).toMatchObject({
+          result: result.ref,
+          affectedRuns: [],
+          repair: merged
+            ? {
+                kind: 'new',
+                delegation: [
+                  {
+                    stepId: run.stepId,
+                    gate: 'manual',
+                    approval: false,
+                    questions: false,
+                  },
+                ],
+              }
+            : { kind: 'active', executionId: t.id },
+        })
+        expect(await observer.tools.listHistory()).toEqual(initialCalls)
+        expect(
+          await observer.execution.listStepRuns({ executionId: t.id }),
+        ).toEqual(initialRuns)
+        expect(
+          (await observer.review.getResult(result.ref)).repairStarted,
+        ).toBe(false)
+        expect(head()).toBe(captured)
         const repair = await c.review.confirmRepair({ previewId: preview.id })
         expect(repair.original).toEqual(result.ref)
         expect(repair.stepRunId).not.toBe(run.id)
         expect(repair.executionId === t.id).toBe(!merged)
-        expect(
-          state.executions.run(repair.stepRunId).workId === run.workId,
-        ).toBe(!merged)
+        const revisedRun = await observer.execution.getStepRun(repair.stepRunId)
+        expect(revisedRun.workId === run.workId).toBe(!merged)
+        expect(revisedRun.worktree === run.worktree).toBe(!merged)
+        expect(revisedRun.revision).toBe(merged ? captured : run.revision)
+        const repairExecution = await observer.execution.getState(
+          repair.executionId,
+        )
+        if (merged) {
+          expect(repairExecution.execution.scope).toEqual({
+            type: 'from-to',
+            from: run.stepId,
+            to: run.stepId,
+          })
+          expect(state.executions.get(repair.executionId).target).toEqual({
+            branch: 'main',
+            commit: captured,
+          })
+        }
+        expect(repairExecution.delegation).toEqual([
+          {
+            stepId: run.stepId,
+            gate: 'manual',
+            approval: false,
+            questions: false,
+          },
+        ])
         await expect(
           c.review.confirmRepair({ previewId: preview.id }),
         ).rejects.toMatchObject({ code: 'CONFLICT' })
@@ -4732,6 +4801,27 @@ for (const merged of [false, true])
           stepRunId: repair.stepRunId,
         })
         expect(revised.originalResult).toEqual(result.ref)
+        expect(revised.gate).toBe('manual')
+        expect(revised.approval).toBeNull()
+        expect(head()).toBe(captured)
+        if (merged)
+          expect(
+            readFileSync(join(revisedRun.worktree, 'unrelated.txt'), 'utf8'),
+          ).toBe('Later target input.\n')
+        const [invocation] = state.tools.invocations(revisedRun.id)
+        const callId = invocation?.toolCallIds[0]
+        if (!callId) throw Error('Missing real repair tool call.')
+        expect(await observer.tools.getCall(callId)).toMatchObject({
+          executionId: repair.executionId,
+          stepId: run.stepId,
+          worktree: revisedRun.worktree,
+          status: 'completed',
+        })
+        expect(await observer.review.getResult(result.ref)).toMatchObject({
+          ref: reviewed.ref,
+          outputs: reviewed.outputs,
+          approval: originalApproval,
+        })
         expect(revised.review.remaining).toBe(1)
         expect((await c.review.getResult(result.ref)).repairStarted).toBe(true)
         const resolved = await c.tickets.getTicket(ticket.id)
@@ -4758,8 +4848,20 @@ for (const merged of [false, true])
         ).rejects.toMatchObject({ code: 'CONFLICT' })
         expect((await c.tickets.getTicket(ticket.id)).status).toBe('done')
         expect((await c.review.getResult(revised.ref)).approval).toBeNull()
+        expect(head()).toBe(captured)
         await c.review.approve(revised.ref)
         expect(t.git('show', 'HEAD:report.md').toString()).toContain('Revised')
+        if (merged) {
+          expect(git('diff', '--name-only', captured, 'main').toString()).toBe(
+            'report.md\n',
+          )
+          expect(git('show', 'main:unrelated.txt').toString()).toBe(
+            'Later target input.\n',
+          )
+          expect(
+            (await observer.execution.getState(t.id)).execution.status,
+          ).toBe('completed')
+        }
       } finally {
         await t.close()
       }
@@ -5224,9 +5326,15 @@ for (const choice of ['stop', 'keep_running'] as const)
   linux(
     `downstream repair ${choice} never merges stale input`,
     async () => {
+      const controlStep = 'control.control'
       const t = await setup(
-        `/bin/sh -c 'if test "$1" = read; then touch ready; while test ! -f release; do sleep 0.1; done; cat report.md; else echo content >> report.md; fi' shell {role}`,
-        `${convergenceTool}execution:\n  max_parallel_worktrees: 2\n`,
+        `/bin/sh -c 'case "$1" in read) cat report.md > partial; printf "captured input\\n"; touch ready; while test ! -f release; do sleep 0.05; done; cat report.md ;; *) if test -f report.md; then touch repair-ready; while test ! -f repair-release; do sleep 0.05; done; fi; echo content >> report.md ;; esac' shell {role}`,
+        `${convergenceTool}  control:
+    cmd: "/bin/sh -c 'echo started; touch control-ready; while test ! -f control-release; do sleep 0.05; done; echo independent > control.txt; echo finished'"
+    cwd: .
+execution:
+  max_parallel_worktrees: 3
+`,
         reviewedStep
           .replace('    view: {kind: sections, review: true}', '')
           .replace('      write:', '      with: {role: write}\n      write:'),
@@ -5236,18 +5344,63 @@ for (const choice of ['stop', 'keep_running'] as const)
       try {
         const { c, state } = t
         await defineConvergence(t)
+        const header =
+          '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Independent progress during repair\n'
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'control' },
+          content: `${header}gate: manual
+outputs: {control: {paths: [control.txt]}}
+tasks:
+  - run: {type: tool, tool: control, write: [control]}
+---
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'control' },
+          content: `${header}steps: [control]\n---\n`,
+        })
+        const flowKey = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(flowKey)
+        await c.workflow.saveDefinition({
+          key: flowKey,
+          revision: doc.revision,
+          content: doc.content.replace('\n---\n', '\n  - control\n---\n'),
+        })
         await trustConvergence(t)
         const id = await t.start()
         const current = () => state.executions.get(id)
         await approveConvergence(t, id)
-        await until(() => current().state.execution.status !== 'running')
+        await until(
+          () => current().state.steps['chip.chip']?.status === 'waiting',
+        )
         const run = current().runs.find((row) => row.stepId === 'chip.chip')
         if (!run) throw Error('Missing producer')
         const result = state.results.get(run.id).result
         await c.review.approve(result.ref)
-        const reader = current().runs[0]
-        if (!reader) throw Error('Missing consumer')
+        const published = t.git('rev-parse', 'main').toString().trim()
+        const reader = current().runs.find(
+          (row) => row.stepId === 'verify.verify',
+        )
+        const control = current().runs.find((row) => row.stepId === controlStep)
+        if (!reader || !control) throw Error('Missing consumer or control.')
+        expect(new Set([run.workId, reader.workId, control.workId]).size).toBe(
+          3,
+        )
         await until(() => existsSync(join(reader.worktree, 'ready')))
+        await until(() => existsSync(join(control.worktree, 'control-ready')))
+        const [checkpoint] = state.tools.invocations(reader.id)
+        const readId = checkpoint?.toolCallIds[0]
+        const [independent] = state.tools.invocations(control.id)
+        const controlId = independent?.toolCallIds[0]
+        if (!readId || !controlId) throw Error('Missing active invocation.')
+        const before = await c.tools.getCall(readId)
+        const originalFingerprint = result.outputs[0]?.revision
+        if (!originalFingerprint) throw Error('Missing original fingerprint.')
+        expect(before.inputRevisions).toEqual({ report: originalFingerprint })
+        expect(await c.tools.getCall(controlId)).toMatchObject({
+          status: 'running',
+          worktree: control.worktree,
+        })
         const context = {
           stepRunId: run.id,
           workId: run.workId,
@@ -5276,6 +5429,58 @@ for (const choice of ['stop', 'keep_running'] as const)
           previewId: (await c.review.previewRepair(ticket.id)).id,
           affectedRuns: choice,
         })
+        expect(repair.executionId).toBe(id)
+        const revisedRun = await c.execution.getStepRun(repair.stepRunId)
+        expect(revisedRun.revision).toBe(published)
+        expect(revisedRun.workId).not.toBe(run.workId)
+        await until(() => existsSync(join(revisedRun.worktree, 'repair-ready')))
+        expect(t.git('rev-parse', 'main').toString().trim()).toBe(published)
+        if (choice === 'stop') {
+          expect(await c.execution.getStepRun(reader.id)).toMatchObject({
+            status: 'paused',
+            revision: reader.revision,
+            worktree: reader.worktree,
+          })
+          expect(await c.tools.getCall(readId)).toMatchObject({
+            status: 'interrupted',
+            inputRevisions: before.inputRevisions,
+          })
+          expect(state.tools.invocations(reader.id)[0]).toMatchObject({
+            id: checkpoint.id,
+            toolCallIds: [readId],
+          })
+          expect((await c.tools.readLog(readId)).text).toBe('captured input\n')
+          expect(readFileSync(join(reader.worktree, 'partial'), 'utf8')).toBe(
+            'content\n',
+          )
+        } else {
+          expect((await c.tools.getCall(readId)).status).toBe('running')
+        }
+        // Release the same independent invocation only after confirmation,
+        // with repair still writing and no revised result or branch movement.
+        writeFileSync(join(control.worktree, 'control-release'), '')
+        await until(
+          () => current().state.steps[controlStep]?.status === 'waiting',
+        )
+        expect(current().state.steps[controlStep]?.currentRunId).toBe(
+          control.id,
+        )
+        expect(state.tools.invocations(control.id)).toMatchObject([
+          { id: independent.id, toolCallIds: [controlId] },
+        ])
+        expect(await c.tools.getCall(controlId)).toMatchObject({
+          status: 'completed',
+        })
+        expect((await c.tools.readLog(controlId)).text).toBe(
+          'started\nfinished\n',
+        )
+        expect(
+          readFileSync(join(control.worktree, 'control.txt'), 'utf8'),
+        ).toBe('independent\n')
+        expect(state.executions.run(repair.stepRunId).status).toBe('running')
+        expect(t.git('rev-parse', 'main').toString().trim()).toBe(published)
+        expect(existsSync(join(t.root, 'control.txt'))).toBe(false)
+        writeFileSync(join(revisedRun.worktree, 'repair-release'), '')
         await until(
           () => state.executions.run(repair.stepRunId).status === 'waiting',
         )
@@ -5297,6 +5502,12 @@ for (const choice of ['stop', 'keep_running'] as const)
           )
           expect(state.results.get(reader.id).result.blockingTickets).toContain(
             live.id,
+          )
+          expect((await c.tools.getCall(readId)).inputRevisions).toEqual(
+            before.inputRevisions,
+          )
+          expect((await c.tools.readLog(readId)).text).toBe(
+            'captured input\ncontent\n',
           )
           await c.tickets.decideFeedback({
             ticketId: live.id,
@@ -5325,7 +5536,16 @@ for (const choice of ['stop', 'keep_running'] as const)
           ],
           content: 'Accept',
         })
-        await c.review.approve(state.results.get(repair.stepRunId).result.ref)
+        const revised = state.results.get(repair.stepRunId).result
+        expect(revised).toMatchObject({
+          originalResult: result.ref,
+          gate: 'manual',
+          approval: null,
+        })
+        await c.review.approve(revised.ref)
+        expect(t.git('ls-tree', 'main', '--', 'control.txt').toString()).toBe(
+          '',
+        )
         if (choice === 'keep_running') {
           await expect(
             c.review.approve(state.results.get(reader.id).result.ref),
@@ -5340,7 +5560,34 @@ for (const choice of ['stop', 'keep_running'] as const)
         await until(
           () => state.executions.run(replacement.id).status === 'waiting',
         )
+        const replacementCall = state.tools.invocations(replacement.id)[0]
+          ?.toolCallIds[0]
+        if (!replacementCall) throw Error('Missing replacement call.')
+        const revisedFingerprint = revised.outputs[0]?.revision
+        if (!revisedFingerprint) throw Error('Missing revised fingerprint.')
+        expect(revisedFingerprint).not.toBe(originalFingerprint)
+        expect((await c.tools.getCall(replacementCall)).inputRevisions).toEqual(
+          { report: revisedFingerprint },
+        )
+        expect((await c.tools.readLog(replacementCall)).text).toBe(
+          'captured input\ncontent\ncontent\n',
+        )
+        expect(state.executions.run(reader.id).revision).toBe(reader.revision)
         await c.review.approve(state.results.get(replacement.id).result.ref)
+        expect(t.git('ls-tree', 'main', '--', 'control.txt').toString()).toBe(
+          '',
+        )
+        expect(
+          (await c.review.getResult({ stepRunId: control.id })).approval,
+        ).toBeNull()
+        const beforeControl = t.git('rev-parse', 'main').toString().trim()
+        await c.review.approve(state.results.get(control.id).result.ref)
+        expect(t.git('show', 'main:control.txt').toString()).toBe(
+          'independent\n',
+        )
+        expect(
+          t.git('diff', '--name-only', beforeControl, 'main').toString(),
+        ).toBe('control.txt\n')
         expect(current().state.execution.status).toBe('completed')
       } finally {
         await t.close()
