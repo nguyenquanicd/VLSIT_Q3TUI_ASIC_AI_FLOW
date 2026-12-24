@@ -501,3 +501,261 @@ export default {async runner(ctx){
   },
   20000,
 )
+
+linux(
+  'same-named site steps use only their adjacent addon and require renewed trust after an update',
+  async () => {
+    const t = await setup('/bin/false')
+    const { c, observer, git, root, state } = t
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Site fixture\n'
+    const definition = `${header}runner: extension
+gate: manual
+outputs: {report: {paths: [report.md]}}
+pass: [{kind: exists, artifact: report}]
+---
+`
+    const alpha = 'alpha-v1'
+    const beta = 'beta-v1'
+    const changed = 'alpha-v2'
+    const labels = [alpha, beta, changed]
+    const marker = (label: string) => join(root, `loaded-${label}`)
+    const loaded = () => labels.filter((label) => existsSync(marker(label)))
+    function clearMarkers() {
+      for (const label of labels) rmSync(marker(label), { force: true })
+    }
+    async function install(id: string, label: string) {
+      const site = { scope: 'project', id } as const
+      const source = join(root, `upstream-${id}`)
+      const dir = join(source, 'steps', 'chip')
+      const addon = join(dir, 'addons.ts')
+      mkdirSync(dir, { recursive: true })
+      git('-C', source, 'init', '-qb', 'main')
+      writeFileSync(join(dir, 'STEP.md'), definition)
+      function publish(next?: string) {
+        if (next === undefined) rmSync(addon)
+        else
+          writeFileSync(
+            addon,
+            `
+import { defineAddon } from '@q3studio/sdk'
+await Bun.write(${JSON.stringify(marker(next))}, 'loaded')
+export default defineAddon({
+  async runner(ctx) {
+    await ctx.artifacts.write('report', 'report.md', ${JSON.stringify(next)})
+  }
+})
+`,
+          )
+        git('-C', source, 'add', '.')
+        git('-C', source, 'commit', '-qm', 'Publish site fixture')
+        return git('-C', source, 'rev-parse', 'HEAD').toString().trim()
+      }
+      const commit = publish(label)
+      await c.workflow.changeSite({
+        ...site,
+        action: 'install',
+        source,
+        version: 'HEAD',
+      })
+      const alias = `${id}-chip`
+      const link = { kind: 'step', name: 'chip', alias }
+      const flowKey = { ...flow, id }
+      const stepId = `${id}.${alias}` as const
+      const key = {
+        kind: 'step',
+        id: alias,
+        source: { kind: 'site', siteId: `project:${id}` },
+      } as const
+      const doc = await observer.workflow.getDefinition(key)
+      expect(doc).toMatchObject({
+        key,
+        readOnly: true,
+        siteName: 'chip',
+        content: definition,
+        path: join(root, '.q3studio', 'sites', id, 'steps', 'chip', 'STEP.md'),
+      })
+      async function checkSite(revision: string) {
+        expect(
+          (await observer.workflow.listSites()).find((row) => row.id === id),
+        ).toMatchObject({
+          ...site,
+          status: 'installed',
+          commit: revision,
+          links: [link],
+        })
+      }
+      await checkSite(commit)
+      await c.workflow.createDefinition({
+        key: { ...flowKey, kind: 'stage' },
+        content: `${header}steps: [${alias}]\n---\n`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...flowKey, kind: 'flow' },
+        content: `${header}stages: [${id}]\n---\n`,
+      })
+      return {
+        flowKey,
+        stepId,
+        path: doc.path,
+        addon: doc.path.replace(/STEP\.md$/, 'addons.ts'),
+        async update(next?: string) {
+          const revision = publish(next)
+          expect(revision).not.toBe(commit)
+          await c.workflow.changeSite({
+            ...site,
+            action: 'update',
+            version: 'HEAD',
+            commit,
+          })
+          await checkSite(revision)
+          expect(await observer.workflow.getDefinition(key)).toEqual(doc)
+        },
+      }
+    }
+    type SiteFixture = Awaited<ReturnType<typeof install>>
+    async function selected(site: SiteFixture, code?: string, reason?: string) {
+      const snapshot = await observer.getSnapshot()
+      const plan = snapshot.selectedFlow
+      expect(plan?.flow.key).toMatchObject(site.flowKey)
+      expect(plan?.validation.valid).toBe(true)
+      const diagnostics = plan?.validation.diagnostics
+      if (code) {
+        expect(diagnostics).toContainEqual(
+          expect.objectContaining({
+            code,
+            message: `addons.ts - ${site.stepId} - ${reason}`,
+          }),
+        )
+      } else
+        expect(
+          diagnostics?.filter((item) => item.code?.startsWith('TOOL_')),
+        ).toEqual([])
+      expect(loaded()).toEqual([])
+    }
+    async function untrusted(site: SiteFixture) {
+      await selected(site, 'TOOL_UNTRUSTED', `Trust required for ${site.addon}`)
+      const matches = (await c.tools.check()).filter(
+        (item) => item.tool === 'addons.ts',
+      )
+      expect(matches).toHaveLength(1)
+      const [check] = matches
+      if (check?.status !== 'untrusted')
+        throw Error('Missing site trust check.')
+      expect(check).toEqual({
+        tool: 'addons.ts',
+        status: 'untrusted',
+        stepIds: [site.stepId],
+        source: site.addon,
+        revision: expect.any(String),
+      })
+      expect(check.revision).not.toBe('')
+      expect(loaded()).toEqual([])
+      return check
+    }
+    async function run(site: SiteFixture, status: 'waiting' | 'blocked') {
+      const preview = await c.execution.preview({
+        flow: site.flowKey,
+        force: true,
+      })
+      expect(preview.steps).toMatchObject([
+        { stepId: site.stepId, action: 'run' },
+      ])
+      const started = await c.execution.execute({ previewId: preview.id })
+      expect(started.outcome).toBe('started')
+      const id = started.executionId
+      await until(
+        () => state.executions.get(id).state.execution.status !== 'running',
+      )
+      const execution = await observer.execution.getState(id)
+      expect(execution.execution.status).toBe(status)
+      const step = execution.steps[site.stepId]
+      expect(step?.status).toBe(status)
+      if (!step?.currentRunId) throw Error('Missing site step run.')
+      const resolved = await observer.execution.getResolvedFlow(id)
+      expect(resolved.stages[0]?.steps).toMatchObject([
+        { id: site.stepId, path: site.path },
+      ])
+      return {
+        id,
+        reason: step.reason,
+        run: await observer.execution.getStepRun(step.currentRunId),
+      }
+    }
+    async function blocked(site: SiteFixture, reason: string) {
+      const attempt = await run(site, 'blocked')
+      expect(attempt.reason).toBe(reason)
+      expect(existsSync(join(attempt.run.worktree, 'report.md'))).toBe(false)
+      expect(loaded()).toEqual([])
+      await c.execution.pause(attempt.id)
+    }
+    async function rendered(site: SiteFixture, label: string) {
+      await selected(site)
+      const attempt = await run(site, 'waiting')
+      expect(loaded()).toEqual([label])
+      const result = await observer.review.getResult({
+        stepRunId: attempt.run.id,
+      })
+      expect(result).toMatchObject({ canApprove: true, approval: null })
+      expect(await observer.review.getChecks(result.ref)).toMatchObject([
+        { check: { kind: 'exists', artifact: 'report' }, status: 'passed' },
+      ])
+      expect(
+        readFileSync(join(attempt.run.worktree, 'report.md'), 'utf8'),
+      ).toBe(label)
+      await c.execution.pause(attempt.id)
+      clearMarkers()
+    }
+    try {
+      const a = await install('alpha', alpha)
+      const b = await install('beta', beta)
+      expect(loaded()).toEqual([])
+
+      await c.workflow.selectFlow(a.flowKey)
+      const first = await untrusted(a)
+      await blocked(a, `Trust required for ${a.addon}`)
+      await c.workspace.trustExternalSource(first.source, first.revision)
+      await rendered(a, alpha)
+
+      await c.workflow.selectFlow(b.flowKey)
+      const second = await untrusted(b)
+      expect(second.source).not.toBe(first.source)
+      await expect(
+        c.workspace.trustExternalSource(second.source, first.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await blocked(b, `Trust required for ${b.addon}`)
+      await c.workspace.trustExternalSource(second.source, second.revision)
+      await rendered(b, beta)
+
+      await a.update(changed)
+      await c.workflow.selectFlow(a.flowKey)
+      const revision = await untrusted(a)
+      expect(revision.source).toBe(first.source)
+      expect(revision.revision).not.toBe(first.revision)
+      await expect(
+        c.workspace.trustExternalSource(first.source, first.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await blocked(a, `Trust required for ${a.addon}`)
+      await c.workspace.trustExternalSource(revision.source, revision.revision)
+      await rendered(a, changed)
+
+      await b.update()
+      await c.workflow.selectFlow(b.flowKey)
+      const missing = `Missing addons.ts for ${b.stepId}`
+      await selected(b, 'TOOL_BLOCKED', missing)
+      expect(await c.tools.check()).toEqual([
+        {
+          tool: 'addons.ts',
+          stepIds: [b.stepId],
+          status: 'blocked',
+          reason: missing,
+        },
+      ])
+      await blocked(b, missing)
+      expect((await observer.tools.listHistory()).items).toEqual([])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
