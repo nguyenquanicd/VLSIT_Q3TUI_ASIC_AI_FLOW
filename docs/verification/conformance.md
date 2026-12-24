@@ -77,7 +77,7 @@ early approval, wrong file contents or unexpected reruns fails the check.
 | --- | --- | --- | --- |
 | [L104](../../spec/configuration.md#L104), [L108](../../spec/configuration.md#L108), [L110](../../spec/configuration.md#L110) | Respect inheritance, per-field precedence and diagnostics. Preserve drafts across external changes. | [settings](../../tests/integration/settings.test.ts), [shell](../../tests/runtime/shell.test.tsx) | Covered |
 | [L112](../../spec/configuration.md#L112) | Enforce capacity across worktrees. | [scheduler](../../tests/integration/scheduler.test.ts), [settings](../../tests/integration/settings.test.ts) | Covered |
-| [L114](../../spec/configuration.md#L114) | Isolate identically named resources and extension trust. | [extension-runtime](../../tests/integration/extension-runtime.test.ts), [extension-source](../../tests/integration/extension-source.test.ts), [sites](../../tests/integration/sites.test.ts) | Partial |
+| [L114](../../spec/configuration.md#L114) | Over local IPC on Linux, two local Git sites provide the same STEP name with distinct addon bytes. Each flow resolves its site alias and runs only the `addons.ts` beside that STEP after trust is granted for its exact source and revision. Missing or untrusted code blocks the affected step without loading or falling back to another addon. A site update that changes the addon requires renewed trust before the new code runs. | [site addon resolution and revision trust](../../tests/integration/extension-runtime.test.ts#L505) | Covered |
 
 ### [Engine](../../spec/engine.md#acceptance)
 
