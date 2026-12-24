@@ -69,7 +69,7 @@ early approval, wrong file contents or unexpected reruns fails the check.
 
 | Clauses | Expected outcome | Related checks | Review |
 | --- | --- | --- | --- |
-| [L18](../../spec/cli.md#L18), [L20](../../spec/cli.md#L20) | Verify help, initialization, discovery and terminal launch outside the build directory. | [standalone checks](../../scripts/check-release.sh) | Partial |
+| [L18](../../spec/cli.md#L18), [L20](../../spec/cli.md#L20) | The standalone binary shows help with no arguments and reports a missing project with exit status 1 within the timeout. In isolated, automated Linux PTYs, `--open-tui` from `rtl/` discovers the enclosing project without creating a local marker. Then `init .` initializes `rtl/` itself, preserves its `.gitignore` sentinel, adds the required ignore entries, and leaves the parent's `.gitignore` and chip definitions unchanged. | [help and missing project](../../scripts/check-release.sh#L22), [enclosing discovery](../../scripts/check-release.sh#L45), [nested initialization](../../scripts/check-release.sh#L80) | Covered |
 
 ### [Configuration](../../spec/configuration.md#acceptance)
 
