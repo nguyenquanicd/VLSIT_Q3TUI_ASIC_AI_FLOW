@@ -348,6 +348,7 @@ const restoreV11 = `DROP INDEX assistant_pending;
   ALTER TABLE assistant_sessions DROP COLUMN updated_at;
   ALTER TABLE assistant_sessions DROP COLUMN draft;
   ALTER TABLE assistant_project ADD COLUMN draft TEXT NOT NULL DEFAULT '';
+  DROP TABLE step_sessions;
   PRAGMA user_version=11;`
 
 test('v11 assigns the project draft only to the active conversation and restores history activity', () => {
@@ -404,7 +405,8 @@ test('version nine upgrade preserves existing project state and initializes the 
   state.close()
   const db = new Database(join(root, '.q3studio', 'state', 'project.sqlite'))
   try {
-    db.run(`DROP TABLE deferred_updates;
+    db.run(`DROP TABLE step_sessions;
+      DROP TABLE deferred_updates;
       DROP TABLE assistant_claims;
       DROP TABLE assistant_messages;
       DROP TABLE assistant_project;

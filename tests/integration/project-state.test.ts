@@ -135,7 +135,49 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 12 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 13 })
+})
+
+test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
+  const first = ProjectState.open(root)
+  const oldSession = first.session.id
+  const checkpoint = {
+    invocationId: 'invocation',
+    stepRunId: 'run',
+    requestId: 'request',
+    connectionId: 'offline',
+    modelId: 'fixture',
+    retries: 2,
+  }
+  first.models.put(checkpoint)
+  first.close()
+  // Recreate the populated pre-v13 schema without changing pre-existing rows.
+  const db = inspect()
+  db.run('DROP TABLE step_sessions; PRAGMA user_version = 12;')
+  const state = open()
+  expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
+  expect(state.session.id).toBe(oldSession)
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 13 })
+  const flow = { source: { kind: 'project' }, id: 'chip' } as const
+  const id = state.models.stepSession(flow, 'design.rtl')
+  expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
+  expect(state.models.stepSession(flow, 'verify.rtl')).not.toBe(id)
+  expect(
+    state.models.stepSession(
+      { ...flow, source: { kind: 'site', siteId: 'fixture' } },
+      'design.rtl',
+    ),
+  ).not.toBe(id)
+  state.endSession(oldSession)
+  const reopened = open()
+  expect(reopened.session.id).not.toBe(oldSession)
+  expect(reopened.models.stepSession(flow, 'design.rtl')).toBe(id)
+  const other = ProjectState.open(join(root, 'another-project'))
+  try {
+    expect(other.models.stepSession(flow, 'design.rtl')).not.toBe(id)
+  } finally {
+    other.close()
+  }
 })
 
 test('refuses future schemas without overwriting their version', () => {

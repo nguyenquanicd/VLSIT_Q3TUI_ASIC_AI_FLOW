@@ -22,6 +22,7 @@ import {
   buildTicketContext,
 } from '../../src/server/runtime/models/context'
 import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
+import { toolFeedback, turnPrompt } from '../../src/server/runtime/models/turn'
 import type { ModelContext } from '../../src/server/runtime/models/types'
 
 let ctx: ModelContext
@@ -571,6 +572,11 @@ test('durable invocation history omits inaccessible prior inputs, other runs and
     ['other', 'private-task', 'run', 'Hidden answer'],
     ['different', 'assess', 'different-run', 'Hidden run'],
     ['unknown', 'assess', 'run', 'Hidden missing provenance'],
+    ['nested', 'assess', 'run', 'Hidden derived evidence'],
+    ['foreign', 'assess', 'run', 'Hidden foreign session'],
+    ['wrong-head', 'assess', 'run', 'Hidden wrong HEAD'],
+    ['wrong-step', 'assess', 'run', 'Hidden similarly named step'],
+    ['wrong-ticket', 'assess', 'run', 'Hidden ticket context'],
   ] as const) {
     state.tools.putInvocation({
       ...invocation,
@@ -592,8 +598,23 @@ test('durable invocation history omits inaccessible prior inputs, other runs and
           ? undefined
           : JSON.stringify({
               ...captured,
+              step:
+                id === 'wrong-step'
+                  ? `other.${step.id.split('.').at(-1)}`
+                  : step.id,
+              step_session_id:
+                id === 'foreign' ? 'other-session' : captured.step_session_id,
+              evidence: id === 'nested' ? [{ response: 'Nested secret' }] : [],
+              workspace: {
+                ...captured.workspace,
+                head_revision:
+                  id === 'wrong-head'
+                    ? 'other'
+                    : captured.workspace.head_revision,
+              },
               assignment: {
                 ...captured.assignment,
+                ticket_id: id === 'wrong-ticket' ? 'foreign-ticket' : undefined,
                 invocation_id: id,
                 task_id: taskId,
               },
@@ -607,6 +628,9 @@ test('durable invocation history omits inaccessible prior inputs, other runs and
   const prompt = await buildPrompt(ctx)
   expect(prompt).toContain('Allowed finding')
   expect(prompt).not.toContain('Hidden')
+  expect(prompt).not.toContain('Nested secret')
+  writeFileSync(join(work, input), 'changed during the invocation')
+  expect(await buildPrompt(ctx)).not.toContain('Allowed finding')
 })
 
 test('history survives a new execution with unchanged grants, then narrows as inputs or resources change', async () => {
@@ -647,6 +671,9 @@ test('history survives a new execution with unchanged grants, then narrows as in
   record.runs = [ctx.run]
   ctx.invocation = { ...invocation, id: 'new-call', stepRunId: 'new-run' }
   const next = await buildPrompt(ctx)
+  expect(JSON.parse(next).step_session_id).toBe(
+    JSON.parse(prompt).step_session_id,
+  )
   expect(next).toContain('Previous completed response')
   expect(next).toContain('Earlier exchange')
   expect(next).not.toContain('Hidden')
@@ -665,7 +692,132 @@ test('history survives a new execution with unchanged grants, then narrows as in
   expect(await buildPrompt(ctx)).not.toContain('Previous completed response')
 })
 
+test('outbound replay drops stale reads, searches and all derived turns', async () => {
+  const { state, run, invocation } = ctx
+  const base = await buildPrompt(ctx)
+  const identity = {
+    invocationId: invocation.id,
+    stepRunId: run.id,
+    requestId: 'offline-request',
+    connectionId: 'offline',
+    modelId: 'fixture',
+    retries: 0,
+  }
+  const exchanges = [
+    `Q3_TOOL {"tool":"read","path":"${input}"}`,
+    'Q3_TOOL {"tool":"search","query":"warning"}',
+    'Derived finding from both file operations',
+  ]
+  for (const text of exchanges) {
+    const prompt = turnPrompt(ctx, base)
+    const checkpoint = state.models.get(invocation.id) ?? identity
+    state.models.put({ ...checkpoint, prompt, text })
+    state.models.followUp(invocation.id, toolFeedback(ctx, text))
+  }
+  const checkpoint = state.models.get(invocation.id)
+  const read = checkpoint?.history?.[0]
+  const search = checkpoint?.history?.[1]
+  if (!checkpoint || !read?.receipt || !search?.receipt)
+    throw Error('Missing stored scope receipts.')
+  expect(read.prompt).toBe('')
+  expect(search.prompt).toBe('')
+  expect(JSON.stringify(read.receipt)).not.toMatch(/offline|warning|Q3_TOOL/)
+  const unchanged = JSON.parse(turnPrompt(ctx, base))
+  expect(unchanged.history.map(({ text }: { text: string }) => text)).toEqual(
+    exchanges,
+  )
+  expect(unchanged.history[0].feedback.result).toBe('lint: warning')
+  expect(unchanged.history[1].feedback.result).toMatchObject([{ path: input }])
+  const receipt = read.receipt
+  delete read.receipt
+  state.models.put(checkpoint)
+  expect(JSON.parse(turnPrompt(ctx, base)).history).toEqual([])
+  read.receipt = { ...receipt, lineage: '0'.repeat(64) }
+  state.models.put(checkpoint)
+  expect(JSON.parse(turnPrompt(ctx, base)).history).toEqual([])
+  read.receipt = receipt
+  const allowed = read.feedback
+  read.feedback = { result: 'Unknown source bytes' }
+  state.models.put(checkpoint)
+  const unproven = turnPrompt(ctx, base)
+  expect(JSON.parse(unproven).history).toEqual([])
+  expect(unproven).not.toContain('Unknown source bytes')
+  expect(unproven).not.toContain('Derived finding')
+  read.feedback = allowed
+  state.models.put(checkpoint)
+  writeFileSync(join(work, input), 'fresh evidence only')
+  const changed = turnPrompt(ctx, await buildPrompt(ctx))
+  expect(JSON.parse(changed).history).toEqual([])
+  expect(changed).toContain('fresh evidence only')
+  expect(changed).not.toContain('lint: warning')
+  expect(changed).not.toContain('Derived finding')
+  writeFileSync(join(work, input), 'lint: warning')
+  ctx.task.read = []
+  const narrowed = turnPrompt(ctx, await buildPrompt(ctx))
+  expect(JSON.parse(narrowed).history).toEqual([])
+  expect(narrowed).not.toContain('lint: warning')
+  expect(narrowed).not.toContain('Derived finding')
+})
+
+test('outbound replay preserves only exact routing rejections for the matching action', async () => {
+  const { state, run, invocation } = ctx
+  const base = await buildPrompt(ctx)
+  const cycle = 'Question would create a wait cycle.'
+  const unavailable = 'Question participant is unavailable.'
+  const otherStep = 'Choose another active step.'
+  const notShared =
+    'Evidence must be a recorded input shared with the receiving step.'
+  const scenarios = [
+    { tool: 'create_ticket', feedback: { error: notShared }, allowed: true },
+    { tool: 'create_ticket', feedback: { error: cycle }, allowed: true },
+    { tool: 'ask', feedback: { error: cycle }, allowed: true },
+    { tool: 'ask', feedback: { error: unavailable }, allowed: true },
+    { tool: 'create_ticket', feedback: { error: unavailable }, allowed: true },
+    { tool: 'create_ticket', feedback: { error: otherStep }, allowed: true },
+    { tool: 'ask', feedback: { error: otherStep }, allowed: false },
+    { tool: 'ask', feedback: { error: notShared }, allowed: false },
+    { tool: 'list', feedback: { error: cycle }, allowed: false },
+    { tool: 'list', feedback: { error: unavailable }, allowed: false },
+    {
+      tool: 'create_ticket',
+      feedback: { error: cycle, leak: 'Unproven bytes' },
+      allowed: false,
+    },
+    {
+      tool: 'ask',
+      feedback: { error: unavailable, leak: 'Unproven bytes' },
+      allowed: false,
+    },
+    {
+      tool: 'create_ticket',
+      feedback: { error: 'Unproven bytes' },
+      allowed: false,
+    },
+  ]
+  for (const { tool, feedback, allowed } of scenarios) {
+    const text = `Q3_TOOL ${JSON.stringify({ tool })}`
+    state.models.put({
+      invocationId: invocation.id,
+      stepRunId: run.id,
+      requestId: 'routing-rejection',
+      connectionId: 'offline',
+      modelId: 'fixture',
+      retries: 0,
+      prompt: base,
+      text,
+    })
+    state.models.followUp(invocation.id, feedback)
+    const prompt = turnPrompt(ctx, base)
+    expect(JSON.parse(prompt).history).toEqual(
+      allowed ? [{ text, feedback }] : [],
+    )
+    expect(prompt).not.toContain('Unproven bytes')
+  }
+})
+
 test('later turns only receive structured results from authorized completed tools', async () => {
+  const reports = ctx.record.flow.artifacts.find(({ id }) => id === 'reports')
+  if (!reports) throw Error('Missing report grant.')
   ctx.step.tasks.push({
     type: 'tool',
     id: 'lint',
@@ -708,6 +860,7 @@ test('later turns only receive structured results from authorized completed tool
       exitCode: 0,
       errors: 0,
       warnings: 1,
+      inputRevisions: { reports: fingerprint(work, reports) },
     })
   }
   const prompt = await buildPrompt(ctx)
@@ -716,6 +869,8 @@ test('later turns only receive structured results from authorized completed tool
     { tool_call_id: 'call-2', warnings: 1 },
   ])
   expect(prompt).not.toContain('Hidden')
+  writeFileSync(join(work, input), 'changed since the tool call')
+  expect(JSON.parse(await buildPrompt(ctx)).evidence).toEqual([])
   ctx.task.read = []
   expect(JSON.parse(await buildPrompt(ctx)).evidence).toEqual([])
 })

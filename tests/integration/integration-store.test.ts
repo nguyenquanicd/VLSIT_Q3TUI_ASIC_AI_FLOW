@@ -185,7 +185,8 @@ test('version six data survives migration and manual approval works without an i
   const old = state.results.get('run')
   const db = new Database(join(root, '.q3studio', 'state', 'project.sqlite'))
   try {
-    db.run(`DROP TABLE deferred_updates;
+    db.run(`DROP TABLE step_sessions;
+      DROP TABLE deferred_updates;
       DROP TABLE assistant_claims;
       DROP TABLE assistant_messages;
       DROP TABLE assistant_project;

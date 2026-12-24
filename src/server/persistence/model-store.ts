@@ -1,13 +1,76 @@
 import type { Database } from 'bun:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import type { FlowKey } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { HeldModelRequest } from '../../api/settings'
+import type { StepInstanceId } from '../../api/workflow'
 
 type Exchange = {
   prompt: string
   text: string
   feedback?: unknown
   questionId?: string
+  receipt?: ScopeReceipt
+}
+
+type ScopeReceipt = {
+  version: 1
+  scope: string
+  lineage: string
+}
+
+function digest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+// Capture direct scope and ordered dependencies before followUp scrubs the
+// outbound prompt. The receipt carries neither content nor provider identity.
+export function scopeReceipt(prompt: string): ScopeReceipt | undefined {
+  try {
+    const input = JSON.parse(prompt)
+    if (
+      !input ||
+      typeof input.step_session_id !== 'string' ||
+      !input.workspace ||
+      !input.access ||
+      !input.assignment ||
+      !Array.isArray(input.evidence) ||
+      (input.history !== undefined && !Array.isArray(input.history))
+    )
+      return
+    return {
+      version: 1,
+      scope: digest([
+        input.step_session_id,
+        input.kind,
+        input.step,
+        input.work_id,
+        input.flow_execution_id,
+        input.workspace,
+        input.access,
+        input.assignment,
+        input.continuation,
+        input.evidence,
+      ]),
+      lineage: digest(input.history ?? []),
+    }
+  } catch {
+    return
+  }
+}
+
+export function matchesScopeReceipt(
+  receipt: ScopeReceipt | undefined,
+  prompt: string,
+  replay: unknown[],
+) {
+  const active = scopeReceipt(prompt)
+  return (
+    !!active &&
+    receipt?.version === active.version &&
+    receipt.scope === active.scope &&
+    receipt.lineage === digest(replay)
+  )
 }
 
 export interface ModelCheckpoint {
@@ -29,6 +92,33 @@ export class ModelStore {
 
   atomic<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate()
+  }
+
+  stepSession(flow: FlowKey, stepId: StepInstanceId): string {
+    const key = JSON.stringify([
+      flow.source.kind,
+      flow.source.kind === 'site' ? flow.source.siteId : null,
+      flow.id,
+    ])
+    const find = () =>
+      this.db
+        .query<{ id: string }, [string, string]>(
+          'SELECT id FROM step_sessions WHERE flow_key = ? AND step_id = ?',
+        )
+        .get(key, stepId)?.id
+    return (
+      find() ??
+      this.atomic(() => {
+        const existing = find()
+        if (existing) return existing
+        const id = randomUUID()
+        this.db.run(
+          'INSERT INTO step_sessions (flow_key, step_id, id) VALUES (?, ?, ?)',
+          [key, stepId, id],
+        )
+        return id
+      })
+    )
   }
 
   get(invocationId: string): ModelCheckpoint | undefined {
@@ -111,7 +201,13 @@ export class ModelStore {
           ...history,
           feedback === undefined
             ? { prompt, text }
-            : { prompt: '', text, feedback, questionId },
+            : {
+                prompt: '',
+                text,
+                feedback,
+                questionId,
+                receipt: scopeReceipt(prompt),
+              },
         ],
       })
     })

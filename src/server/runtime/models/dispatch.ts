@@ -24,9 +24,9 @@ export async function dispatchModel(
   save()
   notify()
   try {
-    const prompt = await buildPrompt(ctx)
-    signal.throwIfAborted()
     for (;;) {
+      const prompt = await buildPrompt(ctx)
+      signal.throwIfAborted()
       const outcome = await requestModel(
         ctx,
         turnPrompt(ctx, prompt),

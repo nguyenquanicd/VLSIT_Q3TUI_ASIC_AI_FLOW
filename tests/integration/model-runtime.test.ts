@@ -351,6 +351,7 @@ linux(
     let fixture: Awaited<ReturnType<typeof setup>> | undefined
     try {
       const calls: string[] = []
+      const identities: { connection: string; stepSession: string }[] = []
       let reauthenticated = false
       const t = await setup(
         '/bin/true',
@@ -358,8 +359,12 @@ linux(
         step,
         otherStep,
         '',
-        async ({ connectionId, modelId }) => {
+        async ({ connectionId, modelId, prompt }) => {
           calls.push(`${connectionId}/${modelId}`)
+          identities.push({
+            connection: connectionId,
+            stepSession: JSON.parse(prompt).step_session_id,
+          })
           if (connectionId === 'team' && !reauthenticated)
             throw new ModelFailure('auth')
           if (connectionId !== 'team' && connectionId !== 'other')
@@ -456,6 +461,14 @@ linux(
         worktree: a.worktree,
       })
       expect(calls.slice(2)).toEqual(['team/vendor/model'])
+      const owner = identities.filter(({ connection }) => connection === 'team')
+      expect(owner).toHaveLength(2)
+      expect(owner[0]?.stepSession).toBeTruthy()
+      expect(owner[1]?.stepSession).toBe(owner[0]?.stepSession)
+      expect(
+        identities.find(({ connection }) => connection === 'other')
+          ?.stepSession,
+      ).not.toBe(owner[0]?.stepSession)
       const usage = (
         await t.observer.usage.listCalls({ scope: 'project', executionId: id })
       ).items
@@ -709,6 +722,102 @@ for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
     },
     45000,
   )
+
+linux(
+  'a model can correct unavailable questions and self-directed reports',
+  async () => {
+    const directive = (request: object) => `Q3_TOOL ${JSON.stringify(request)}`
+    const ask = (recipient: string) =>
+      directive({ tool: 'ask', recipient, content: 'Which reset?' })
+    const report = (recipient: string) =>
+      directive({
+        tool: 'create_ticket',
+        recipient,
+        title: 'Check reset',
+        content: 'Which reset?',
+        artifacts: [],
+      })
+    const unavailable = 'Question participant is unavailable.'
+    const attempts = [
+      { text: ask('missing.step'), error: unavailable },
+      { text: ask('verify.verify'), error: unavailable },
+      { text: report('chip.chip'), error: 'Choose another active step.' },
+      { text: report('verify.verify'), error: unavailable },
+    ]
+    const prompts: string[] = []
+    let exercise = false
+    const t = await start(
+      async ({ prompt }) => {
+        if (!exercise) return reply
+        prompts.push(prompt)
+        const next = attempts[prompts.length - 1]
+        return next ? { ...reply, text: next.text } : reply
+      },
+      step,
+      '',
+      step.replaceAll('report', 'independent'),
+    )
+    try {
+      const { c, state } = t
+      for (const stepId of ['chip.chip', 'verify.verify'] as const) {
+        const active = () =>
+          t
+            .current()
+            .runs.find(
+              (run) => run.stepId === stepId && run.status === 'waiting',
+            )
+        await until(() => !!active())
+        const run = active()
+        if (!run) throw Error(`Missing initial ${stepId} result.`)
+        await c.review.approve(state.results.get(run.id).result.ref)
+      }
+      expect(t.current().state.execution.status).toBe('completed')
+      const key = { ...flow, kind: 'step' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: doc.content.replace('Generate the report.', 'Recheck reset.'),
+      })
+      const preview = await c.execution.preview({ flow })
+      expect(
+        preview.steps.map(({ stepId, action }) => [stepId, action]),
+      ).toEqual([
+        ['chip.chip', 'run'],
+        ['verify.verify', 'reuse'],
+      ])
+      exercise = true
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const current = () => state.executions.get(executionId)
+      await until(
+        () => current().state.steps['chip.chip']?.status === 'waiting',
+      )
+      expect(current().state.steps['verify.verify']?.status).toBe('skipped')
+      expect(state.tickets.all()).toEqual([])
+      expect(prompts).toHaveLength(attempts.length + 1)
+      for (const [index, prompt] of prompts.entries()) {
+        const history = JSON.parse(prompt).history ?? []
+        expect(history).toEqual(
+          attempts.slice(0, index).map(({ text, error }) => ({
+            text,
+            feedback: { error },
+          })),
+        )
+      }
+      const [resumed] = current().runs
+      if (!resumed) throw Error('Missing corrected run.')
+      expect(state.tools.invocations(resumed.id)).toMatchObject([
+        { status: 'completed' },
+      ])
+      expect(state.results.get(resumed.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
 
 linux(
   'direct writes stay scoped and an unauthorized read returns no path evidence',
@@ -1505,6 +1614,7 @@ for (const scenario of [
           ticketId: ticket.id,
           answer: answer?.content,
         })
+        expect(prompt(5).history[0]).not.toHaveProperty('text')
         const resolution = () => t.c.tickets.getResolution(ticket.id)
         expect(issue()?.status).toBe('resolved')
         expect((await resolution())?.verification?.outcome).toBe('pending')
@@ -1785,6 +1895,10 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
     const rtlCalls = new Map<string, number>()
     const work = new Map<string, (typeof lanes)[number]>()
     const turns: string[] = []
+    const sessions = new Map<string, Set<string>>()
+    const rtlPrompts: string[] = []
+    let rtlActive = 0
+    let rtlPeak = 0
     const checked = new Map<
       string,
       {
@@ -1805,39 +1919,48 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
       '',
       async ({ prompt }) => {
         const request = JSON.parse(prompt)
+        const identities = sessions.get(request.step) ?? new Set<string>()
+        identities.add(request.step_session_id)
+        sessions.set(request.step, identities)
         if (request.step === rtl) {
-          if (request.kind === 'invocation') return reply
-          const lane = work.get(request.work_id)
-          if (!lane) throw Error('RTL received an unknown checkout.')
-          const turn = (rtlCalls.get(lane) ?? 0) + 1
-          rtlCalls.set(lane, turn)
-          turns.push(`${lane}:${turn}`)
-          if (turn === 1)
-            return {
-              ...reply,
-              text: JSON.stringify({
-                tool: 'propose_repair',
-                artifact: 'report',
-                recipient: rtl,
-                reason: `Incorrect ${lane} input`,
-                change: `Repair the report for ${lane}.`,
-              }),
-            }
-          if (turn === 2) {
-            if (lane === 'dv') await reportDV.promise
-            return {
-              ...reply,
-              text:
-                'Q3_TOOL ' +
-                JSON.stringify({
-                  tool: 'write',
-                  path: 'report.md',
-                  content: bytesFor(lane),
+          rtlPrompts.push(prompt)
+          rtlPeak = Math.max(rtlPeak, ++rtlActive)
+          try {
+            if (request.kind === 'invocation') return reply
+            const lane = work.get(request.work_id)
+            if (!lane) throw Error('RTL received an unknown checkout.')
+            const turn = (rtlCalls.get(lane) ?? 0) + 1
+            rtlCalls.set(lane, turn)
+            turns.push(`${lane}:${turn}`)
+            if (turn === 1)
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  tool: 'propose_repair',
+                  artifact: 'report',
+                  recipient: rtl,
+                  reason: `Incorrect ${lane} input`,
+                  change: `Repair the report for ${lane}.`,
                 }),
+              }
+            if (turn === 2) {
+              if (lane === 'dv') await reportDV.promise
+              return {
+                ...reply,
+                text:
+                  'Q3_TOOL ' +
+                  JSON.stringify({
+                    tool: 'write',
+                    path: 'report.md',
+                    content: bytesFor(lane),
+                  }),
+              }
             }
+            if (turn === 3) return { ...reply, text: `Fixed for ${lane}.` }
+            throw Error('Unexpected RTL repair turn.')
+          } finally {
+            rtlActive--
           }
-          if (turn === 3) return { ...reply, text: `Fixed for ${lane}.` }
-          throw Error('Unexpected RTL repair turn.')
         }
         const lane = lanes.find((id) => request.step === `${id}.${id}`)
         if (!lane) throw Error('Unexpected reporter.')
@@ -1993,6 +2116,41 @@ Check the report in this checkout.
         'lint:3',
       ])
       expect(first.stepRunId).not.toBe(second.stepRunId)
+      expect(rtlPeak).toBe(1)
+      const stepSessions = [rtl, ...lanes.map((lane) => `${lane}.${lane}`)].map(
+        (id) => {
+          const identities = sessions.get(id)
+          expect(identities?.size).toBe(1)
+          const identity = identities?.values().next().value
+          expect(identity).toMatch(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+          )
+          return identity
+        },
+      )
+      expect(new Set(stepSessions).size).toBe(3)
+      const lintWork = reporters[1]?.workId
+      const lintPrompts = rtlPrompts.filter(
+        (prompt) => JSON.parse(prompt).work_id === lintWork,
+      )
+      expect(lintPrompts).toHaveLength(3)
+      for (const prompt of lintPrompts) {
+        expect(prompt).not.toContain('dv input mismatch')
+        expect(prompt).not.toContain('Repair for dv.')
+      }
+      const source = state.results.get(producer.id)
+      expect(JSON.parse(lintPrompts[0] ?? '{}').evidence).toContainEqual({
+        kind: 'approved_output',
+        artifact_id: 'report',
+        input_fingerprint: source.result.outputs[0]?.revision,
+        flow_execution_id: executionId,
+        step_run_id: producer.id,
+        worktree_id: producer.workId,
+        origin_head_revision: base,
+        result_revision: source.result.ref.revision,
+        revision,
+        merge_status: 'merged',
+      })
       expect(current().state.steps[rtl]?.currentRunId).toBe(second.stepRunId)
       const secondResult = await observer.review.getResult({
         stepRunId: second.stepRunId,
@@ -2022,6 +2180,24 @@ Check the report in this checkout.
           worktree: reporter.worktree,
           revision,
         })
+        const scopedTurns = rtlPrompts
+          .map((prompt) => JSON.parse(prompt))
+          .filter((prompt) => prompt.assignment.step_run_id === repair.id)
+        expect(scopedTurns).toHaveLength(2)
+        const [before, after] = scopedTurns
+        expect(before.assignment.inputs).toMatchObject([
+          { artifact_id: 'report', files: [{ content: initial }] },
+        ])
+        expect(after.assignment.inputs).toMatchObject([
+          { artifact_id: 'report', files: [{ content: bytesFor(lane) }] },
+        ])
+        expect(after.assignment.invocation_id).toBe(
+          before.assignment.invocation_id,
+        )
+        expect(after.workspace.input_fingerprint).not.toBe(
+          before.workspace.input_fingerprint,
+        )
+        expect(after.history).toEqual([])
         expect(checked.get(lane)).toEqual({
           runId: reporter.id,
           workId: reporter.workId,

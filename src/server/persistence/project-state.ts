@@ -163,6 +163,12 @@ const migrations = [
     WHERE json_extract(record, '$.role') = 'user';
   CREATE INDEX assistant_pending ON assistant_messages(session_id, json_extract(record, '$.state.status'))
     WHERE json_extract(record, '$.state.status') IN ('queued','running','held','confirmation');`,
+  `CREATE TABLE step_sessions (
+    flow_key TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (flow_key, step_id)
+  ) STRICT;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {
