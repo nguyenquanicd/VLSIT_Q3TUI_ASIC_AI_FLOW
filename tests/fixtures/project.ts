@@ -91,6 +91,15 @@ export async function openTestProject(
         return initial
       },
       connect,
+      async reopen() {
+        if (options.restartAfterEnd)
+          throw Error('Use reopenAfterEnd for an End Session fixture.')
+        active()
+        await stopGeneration()
+        generation = start(project, join(dir, `reopened-${++restarts}.sock`))
+        initial = await connect()
+        return initial
+      },
       async reopenAfterEnd() {
         if (
           !options.restartAfterEnd ||

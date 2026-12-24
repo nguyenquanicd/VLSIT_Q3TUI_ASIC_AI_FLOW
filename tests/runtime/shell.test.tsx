@@ -9435,3 +9435,203 @@ test.skipIf(process.platform !== 'linux')(
   },
   45000,
 )
+
+test.skipIf(process.platform !== 'linux')(
+  'Reopening the project keeps Assistant history across flows until /new',
+  async () => {
+    const firstRequest = 'Summarize North'
+    const firstReply = 'North is ready.'
+    const secondRequest = 'Compare South with North'
+    const secondReply = 'South is also ready.'
+    const prompts: unknown[] = []
+    await using project = await openTestProject({
+      send: async ({ prompt }) => {
+        prompts.push(JSON.parse(prompt))
+        if (prompts.length === 1) return { text: firstReply, tokens: {} }
+        if (prompts.length === 2) return { text: secondReply, tokens: {} }
+        throw Error('Unexpected offline model dispatch')
+      },
+    })
+    const { client } = project
+    const source = { kind: 'project' } as const
+    const north = { id: 'north', source } as const
+    const south = { id: 'south', source } as const
+    for (const [kind, id, body] of [
+      ['step', 'lint', 'display_name: Lint'],
+      ['stage', 'check', 'steps: [lint]'],
+      ['flow', north.id, 'display_name: North Flow\nstages: [check]'],
+      ['flow', south.id, 'display_name: South Flow\nstages: [check]'],
+    ] as const)
+      await client.workflow.createDefinition({
+        key: { kind, id, source },
+        content: definition(body),
+      })
+    await client.settings.apply({
+      layer: 'user',
+      revision: (await client.settings.get('user')).revision,
+      edits: [
+        {
+          op: 'set',
+          path: ['llm', 'connections', 'demo'],
+          value: { provider: 'openai', models: { offline: {} } },
+        },
+        { op: 'set', path: ['llm', 'model'], value: 'demo/offline' },
+      ],
+    })
+    await client.workflow.selectFlow(north)
+    const session = await client.assistant.getSession()
+    const firstContext = { workbench: 'home', flow: north } as const
+    const secondContext = { workbench: 'home', flow: south } as const
+    const northSelection = { kind: 'flow', ...north } as const
+    const southSelection = { kind: 'flow', ...south } as const
+    const selectedFlow = async (c: ProjectClient) =>
+      (await c.getSnapshot()).selectedFlow?.flow.key
+    type Shell = Awaited<ReturnType<typeof renderShell>>
+    const focusedText = (s: Shell) => {
+      const editor = s.ui.renderer.currentFocusedEditor
+      return editor?.id === 'assistant-prompt' ? editor.plainText : undefined
+    }
+    const submit = async (
+      s: Shell,
+      c: ProjectClient,
+      request: string,
+      reply: string,
+    ) => {
+      let completed = false
+      const unsubscribe = c.subscribe((event) => {
+        if (
+          event.type === 'assistant.updated' &&
+          event.turn.sessionId === session.id &&
+          event.turn.state.status === 'completed'
+        )
+          completed = true
+      })
+      try {
+        await s.waitFor(() => focusedText(s) === request)
+        await s.key('RETURN')
+        await s.waitFor(() => completed, true, 5000)
+        await s.waitFor(reply, true, 5000)
+        await s.waitFor(request)
+        return (await c.assistant.listMessages(session.id)).items
+      } finally {
+        unsubscribe()
+      }
+    }
+    const socket = project.socket
+    const generation = project.state
+    await client.assistant.saveDraft(firstRequest, session.id)
+    const initial = await renderShell(projectRoutes(client), 155, 44)
+    let before: AssistantMessage[]
+    try {
+      await initial.waitFor('North Flow')
+      expect(await selectedFlow(client)).toEqual(northSelection)
+      before = await submit(initial, client, firstRequest, firstReply)
+      expect(before).toHaveLength(2)
+      const user = before.find((message) => message.role === 'user')
+      expect(user).toMatchObject({ sessionId: session.id, text: firstRequest })
+      expect(user?.context).toEqual(firstContext)
+      const reply = before.find((message) => message.role === 'assistant')
+      expect(reply).toMatchObject({
+        sessionId: session.id,
+        turnId: user?.turnId,
+        state: { status: 'completed' },
+        text: firstReply,
+      })
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toMatchObject({
+        user: firstRequest,
+        messages: [],
+        binding: { project: project.root, binding: firstContext },
+      })
+      await initial.click(`${cod.type_hierarchy} North Flow`)
+      await initial.click('South Flow')
+      await initial.waitFor(`${cod.type_hierarchy} South Flow`)
+      expect(await selectedFlow(client)).toEqual(southSelection)
+    } finally {
+      await initial.close()
+    }
+
+    const reopened = await project.reopen()
+    expect(project.socket).not.toBe(socket)
+    expect(project.state).not.toBe(generation)
+    expect(client.connectionState).toBe('disconnected')
+    expect(reopened.info.id).not.toBe(client.info.id)
+    expect((await reopened.getSnapshot()).project.path).toBe(project.root)
+    expect(await selectedFlow(reopened)).toEqual(southSelection)
+    expect(await reopened.assistant.getSession()).toEqual(session)
+    expect((await reopened.assistant.listMessages(session.id)).items).toEqual(
+      before,
+    )
+    await reopened.assistant.saveDraft(secondRequest, session.id)
+    const s = await renderShell(projectRoutes(reopened), 155, 44)
+    try {
+      await s.waitFor(`${cod.type_hierarchy} South Flow`)
+      const continued = await submit(s, reopened, secondRequest, secondReply)
+      expect(continued).toHaveLength(4)
+      const earlierIds = new Set(before.map(({ id }) => id))
+      expect(continued.filter(({ id }) => earlierIds.has(id))).toEqual(before)
+      const next = continued.find(
+        (message) => message.role === 'user' && message.text === secondRequest,
+      )
+      expect(next).toMatchObject({ sessionId: session.id })
+      expect(next?.role === 'user' && next.context).toEqual(secondContext)
+      const reply = continued.find((message) => message.text === secondReply)
+      expect(reply).toMatchObject({
+        role: 'assistant',
+        sessionId: session.id,
+        turnId: next?.turnId,
+        state: { status: 'completed' },
+      })
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toMatchObject({
+        user: secondRequest,
+        messages: [
+          { role: 'user', text: firstRequest },
+          { role: 'assistant', text: firstReply },
+        ],
+        binding: { project: project.root, binding: secondContext },
+      })
+
+      await s.key('F7')
+      await s.waitFor(() => focusedText(s) === '')
+      await act(async () => {
+        await s.ui.mockInput.pasteBracketedText('/new')
+      })
+      await s.waitFor(() => focusedText(s) === '/new')
+      await s.key('RETURN')
+      await s.waitFor(secondReply, false)
+      await s.waitFor(() => focusedText(s) === '')
+      const fresh = await reopened.assistant.getSession()
+      expect(fresh.id).not.toBe(session.id)
+      expect((await reopened.assistant.listMessages(fresh.id)).items).toEqual(
+        [],
+      )
+      expect(await reopened.assistant.getDraft()).toBe('')
+      expect((await reopened.assistant.listMessages(session.id)).items).toEqual(
+        continued,
+      )
+      const conversations = (await reopened.assistant.listSessions()).items
+      expect(conversations.map(({ id }) => id).sort()).toEqual(
+        [session.id, fresh.id].sort(),
+      )
+      expect(prompts).toHaveLength(2)
+
+      await s.click(cod.history, 0)
+      await s.waitFor('Search conversations')
+      for (const key of 'summarize') await s.key(key)
+      await s.waitFor(firstRequest)
+      await s.key('RETURN')
+      await s.waitFor(firstReply)
+      await s.waitFor(secondReply)
+      expect(await reopened.assistant.getSession()).toEqual(session)
+      expect((await reopened.assistant.listMessages(session.id)).items).toEqual(
+        continued,
+      )
+      expect(await selectedFlow(reopened)).toEqual(southSelection)
+      expect(prompts).toHaveLength(2)
+    } finally {
+      await s.close()
+    }
+  },
+  45000,
+)
