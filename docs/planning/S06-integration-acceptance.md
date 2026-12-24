@@ -87,7 +87,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G10 | - | DEV_BE | Scoped commit and integration target | Verify [Engine lines 404–408](../../spec/engine.md#L404) for a single managed netlist commit, retained failed partials and a captured target where stale-netlist integration stays pending despite disjoint changes. | Scoped delivery; grouped coverage remains Partial |
 | S06-G10a | S06-G10 | DEV_BE, DEV_UI | Same-work cross-stage commits and handbacks | Retain Work ID and checkout, commit accepted STEP deltas locally, and publish only after the Work goal and applicable checks and gates. Exercise durable recovery, failure and checkout protections, authorized handbacks and feedback stop/keep. | Scoped delivery; grouped coverage remains Partial |
 | S06-G11 | - | DEV_BE | Competing work, reader freshness and merge gates | Verify [Engine lines 409–417](../../spec/engine.md#L409): merge-current and wait decisions, later publication of an already-dispatched dependent, changed-reader rerun, unchanged-reader reuse, and manual gates that preserve conflicting target edits. | Scoped delivery; grouped coverage remains Partial |
-| S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 425–427](../../spec/engine.md#L425): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Planned; verification and QC pending |
+| S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 425–427](../../spec/engine.md#L425): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Delivered; scoped coverage recorded |
+| S06-G13 | - | DEV_UI | Group Chat interaction journeys | Audit and verify [Interactions lines 106–110](../../spec/interactions.md#L106) and [116–120](../../spec/interactions.md#L116): mentions versus queued questions, original-ticket replies, worktree selection and authorized Assistant answers. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -122,12 +123,12 @@ exact combined sequence, so `ENGINE-NARROWED-STEP-SESSION` remains Partial.
 G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
-of new dependent work after publication. G12 verification is next.
+of new dependent work after publication. G13 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 39 Covered,
-40 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 40 Covered,
+39 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,

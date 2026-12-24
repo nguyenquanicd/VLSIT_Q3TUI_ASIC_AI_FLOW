@@ -2346,6 +2346,7 @@ tasks:
 
 linux.each([
   'both verified',
+  'public discussion routing and authorized answer',
   'DV first',
   'Lint first',
   'merge now with competing verifier held',
@@ -2357,6 +2358,18 @@ linux.each([
   'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
   async (firstReview) => {
     const lintFirst = firstReview === 'Lint first'
+    const discussionRouting =
+      firstReview === 'public discussion routing and authorized answer'
+    const discussionPrompts: string[] = []
+    const routingMessages = [
+      'RTL, inspect the assigned DV work.',
+      'RTL, inspect the alternate Lint work.',
+      'DV, ask the user for a reset decision.',
+    ]
+    const questionContent = 'Should DV expect active-low reset?'
+    const answerContent = 'Yes, expect active-low reset.'
+    const userRequest = `Assistant, answer the DV question: ${answerContent}`
+    let answerQuestionId: string | undefined
     const continuation = firstReview === 'Lint continuation'
     const independent = firstReview === 'independent progress'
     const nested = firstReview === 'narrowed STEP session during repair'
@@ -2442,6 +2455,47 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
       '',
       async ({ prompt }) => {
         const request = JSON.parse(prompt)
+        if (discussionRouting && request.user === userRequest) {
+          if (request.observations.length)
+            return { ...reply, text: 'The answer was recorded.' }
+          if (!answerQuestionId) throw Error('Missing DV question to answer.')
+          return {
+            ...reply,
+            text: `Q3_ACTION ${JSON.stringify({
+              operation: 'tickets/submitAnswer',
+              input: { questionId: answerQuestionId, content: answerContent },
+            })}`,
+          }
+        }
+        if (discussionRouting && request.discussion?.application)
+          return {
+            ...reply,
+            text: JSON.stringify({
+              content: 'DV recorded the convention.',
+              application: { kind: 'information' },
+            }),
+          }
+        if (discussionRouting && request.discussion?.messages?.length) {
+          const trigger = request.discussion.messages.find(
+            ({ id }: { id: string }) => id === request.discussion.replyTo,
+          )
+          if (routingMessages.includes(trigger?.content)) {
+            discussionPrompts.push(prompt)
+            return {
+              ...reply,
+              text: JSON.stringify(
+                trigger.content === routingMessages[2]
+                  ? {
+                      content: questionContent,
+                      question: { to: 'User', blocking: false },
+                    }
+                  : {
+                      content: `Inspected ${request.discussion.context.workId}.`,
+                    },
+              ),
+            }
+          }
+        }
         const identities = sessions.get(request.step) ?? new Set<string>()
         identities.add(request.step_session_id)
         sessions.set(request.step, identities)
@@ -3232,6 +3286,235 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
       }
       expect(fingerprints.size).toBe(2)
       expect(targetHead()).toBe(revision)
+      if (discussionRouting) {
+        const [dvRun, lintRun] = reporters
+        if (!dvRun || !lintRun)
+          throw Error('Missing real discussion worktrees.')
+        finish.dv.resolve()
+        finish.lint.resolve()
+        await until(() =>
+          [dvRun, lintRun].every(
+            ({ id }) => state.executions.run(id).status === 'waiting',
+          ),
+        )
+        const dvResult = await observer.review.getResult({
+          stepRunId: dvRun.id,
+        })
+        const dvContext = {
+          stepRunId: dvRun.id,
+          workId: dvRun.workId,
+          revision: dvRun.revision,
+        }
+        const ticket = await c.tickets.createFeedback({
+          context: dvContext,
+          target: { kind: 'step' },
+          intent: 'discuss',
+          content: 'Discuss the verified DV report.',
+        })
+        const otherTicket = await c.tickets.createFeedback({
+          context: {
+            stepRunId: secondResult.ref.stepRunId,
+            workId: lintRun.workId,
+            revision,
+          },
+          target: { kind: 'step' },
+          intent: 'discuss',
+          content: 'Keep Lint discussion separate.',
+        })
+        const messages = () =>
+          observer.tickets.listMessages({ ticketId: ticket.id })
+        const original = await messages()
+        const [opening] = original.items
+        if (!opening) throw Error('Missing DV opening message.')
+        const rtlParticipant = { type: 'step', stepId: rtl } as const
+        const candidates = await observer.tickets.listParticipants(ticket.id)
+        expect(
+          candidates.find(
+            ({ participant }) =>
+              participant.type === 'step' && participant.stepId === rtl,
+          )?.worktrees,
+        ).toEqual(
+          expect.arrayContaining([
+            {
+              workId: dvRun.workId,
+              path: dvRun.worktree,
+              revision: dvContext.revision,
+            },
+            { workId: lintRun.workId, path: lintRun.worktree, revision },
+          ]),
+        )
+        const before = current().runs
+        const beforeInvocations = before.map(({ id }) =>
+          state.tools.invocations(id),
+        )
+        const ticketIds = () =>
+          state.tickets
+            .all()
+            .map(({ ticket }) => ticket.id)
+            .sort()
+        const beforeTickets = ticketIds()
+        const notice = { ticketId: ticket.id, replyTo: opening.id }
+        await expect(
+          c.tickets.sendMessage({
+            ...notice,
+            content: 'Invalid Work.',
+            mentions: [{ participant: rtlParticipant, workId: 'unknown-work' }],
+          }),
+        ).rejects.toMatchObject({
+          code: 'CONFLICT',
+          message: 'Select an available worktree.',
+        })
+        await expect(
+          c.tickets.sendMessage({
+            ticketId: otherTicket.id,
+            replyTo: opening.id,
+            content: 'Wrong thread.',
+          }),
+        ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+        expect(await messages()).toEqual(original)
+        expect(discussionPrompts).toEqual([])
+        for (const [i, candidate] of [dvRun, lintRun, dvRun].entries()) {
+          const content = routingMessages[i]
+          if (!content) throw Error('Missing discussion request.')
+          const participant =
+            i === 2
+              ? { type: 'step' as const, stepId: dvRun.stepId }
+              : rtlParticipant
+          const sent = await c.tickets.sendMessage({
+            ...notice,
+            content,
+            mentions: [
+              i === 1
+                ? { participant, workId: candidate.workId }
+                : { participant },
+            ],
+          })
+          expect(sent.mentions).toEqual([
+            { participant, workId: candidate.workId },
+          ])
+          await until(
+            () => state.tickets.get(ticket.id).ticket.discussionTurns === i + 1,
+          )
+          const transcript = (await messages()).items
+          expect(transcript.at(-1)).toMatchObject({
+            ticketId: ticket.id,
+            replyTo: sent.id,
+            sender: participant,
+          })
+          const request = JSON.parse(discussionPrompts[i] ?? '{}')
+          const selected = i === 1 ? secondResult.ref : dvResult.ref
+          expect(request).toMatchObject({
+            discussion: {
+              actor: participant.stepId,
+              context: {
+                stepRunId: selected.stepRunId,
+                workId: candidate.workId,
+                revision: i === 1 ? revision : dvContext.revision,
+              },
+              ticket: { id: ticket.id, context: dvContext },
+              replyTo: sent.id,
+            },
+          })
+          if (i === 1) {
+            expect(request.discussion.result).toBeUndefined()
+            expect(discussionPrompts[i]).not.toContain(
+              secondResult.ref.revision,
+            )
+          } else {
+            expect(request.discussion.result).toMatchObject({
+              ref: dvResult.ref,
+              outputs: dvResult.outputs,
+            })
+          }
+        }
+        const waiting = await observer.tickets.getTicket(ticket.id)
+        expect(waiting.needsUserReply).toBe(true)
+        const [questionId] = waiting.openQuestions
+        if (!questionId) throw Error('Missing explicit DV question.')
+        answerQuestionId = questionId
+        const question = await observer.tickets.getQuestion(questionId)
+        expect(question).toMatchObject({
+          status: 'open',
+          asker: { type: 'step', stepId: dvRun.stepId },
+          recipient: { type: 'user' },
+          context: dvContext,
+          content: questionContent,
+        })
+        const api = c.assistant
+        const { id: sessionId } = await api.setModel('team/vendor/model')
+        const { turnId } = await api.send({
+          sessionId,
+          message: userRequest,
+          context: { workbench: 'home' },
+        })
+        const pending = () =>
+          state.assistant.messages(sessionId).find((m) => m.turnId === turnId)
+            ?.state
+        await until(() => pending()?.status === 'confirmation')
+        const confirmation = pending()
+        if (confirmation?.status !== 'confirmation')
+          throw Error('Missing answer confirmation.')
+        expect(confirmation.target).toEqual({
+          kind: 'question',
+          id: questionId,
+          revision: dvContext.revision,
+        })
+        const requestMessage = (await api.listMessages(sessionId)).items.find(
+          (m) => m.role === 'user' && m.turnId === turnId,
+        )
+        if (!requestMessage) throw Error('Missing user authorization request.')
+        await expect(
+          observer.assistant.confirm(confirmation.confirmationId, 'confirm'),
+        ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+        expect(await observer.tickets.getQuestion(questionId)).toEqual(question)
+        await api.confirm(confirmation.confirmationId, 'confirm')
+        await until(() => pending()?.status === 'completed')
+        await until(
+          () => state.tickets.get(ticket.id).ticket.discussionTurns === 4,
+        )
+        const answered = await observer.tickets.getQuestion(questionId)
+        expect(answered).toMatchObject({
+          status: 'answered',
+          answer: {
+            content: answerContent,
+            author: { type: 'assistant' },
+            authorization: {
+              kind: 'assistant_confirmation',
+              id: confirmation.confirmationId,
+              revision: requestMessage.id,
+            },
+            targets: [
+              {
+                questionId,
+                workId: dvContext.workId,
+                revision: dvContext.revision,
+                application: 'not_required',
+              },
+            ],
+          },
+        })
+        if (!answered.answer) throw Error('Missing persisted DV answer.')
+        expect(
+          (await messages()).items.find(({ id }) => id === question.messageId)
+            ?.answers,
+        ).toEqual([answered.answer])
+        expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+          needsUserReply: false,
+          openQuestions: [],
+          repairRounds: 0,
+        })
+        expect(await observer.tickets.getTicket(otherTicket.id)).toMatchObject({
+          openQuestions: [],
+          discussionTurns: 0,
+        })
+        expect(current().runs).toEqual(before)
+        expect(before.map(({ id }) => state.tools.invocations(id))).toEqual(
+          beforeInvocations,
+        )
+        expect(ticketIds()).toEqual(beforeTickets)
+        expect(targetHead()).toBe(revision)
+        return
+      }
       const incoming = lintFirst ? second : first
       const other = lintFirst ? first : second
       const incomingLane = lintFirst ? 'lint' : 'dv'

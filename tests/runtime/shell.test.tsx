@@ -6685,8 +6685,12 @@ test('Group Chat opens a read-only feed and keeps the selected thread beside pri
   }
 })
 
-async function openTicketProject(title: string, question = false) {
-  const project = await openUartAuthoringProject(true)
+async function openTicketProject(
+  title: string,
+  question = false,
+  send?: Parameters<typeof openUartAuthoringProject>[1],
+) {
+  const project = await openUartAuthoringProject(true, send)
   const { client, state } = project
   try {
     const id = (await client.getSnapshot()).execution?.steps['rtl.spec']
@@ -6882,6 +6886,249 @@ test('Group Chat replies with a completed mention and keeps the draft across F7'
     await client.close()
   }
 })
+
+test('Group Chat feed replies to the original message with assigned and explicitly selected work', async () => {
+  await using project = await openUartAuthoringProject(
+    'published-repair',
+    async () => ({
+      text: '{"content":"Checked the assigned inputs."}',
+      tokens: {},
+    }),
+  )
+  const { client } = project
+  const current = async () => (await client.getSnapshot()).execution
+  const spec = (await current())?.steps['rtl.spec']?.currentRunId
+  if (!spec) throw Error('Missing Specification run')
+  const assigned = await client.execution.getStepRun(spec)
+  await client.review.approve(
+    (await client.review.getResult({ stepRunId: spec })).ref,
+  )
+  const stepId = 'rtl.generate'
+  const { promise, resolve, reject } = Promise.withResolvers<string>()
+  const signal = AbortSignal.timeout(5000)
+  const timedOut = () => reject(Error('Missing Generation run'))
+  const refresh = () => {
+    void client.getSnapshot({ signal }).then(({ execution }) => {
+      const run = execution?.steps[stepId]?.currentRunId
+      if (run) resolve(run)
+    }, reject)
+  }
+  const unsubscribe = client.subscribe((event) => {
+    if (event.type === 'project.changed' && event.areas.includes('execution'))
+      refresh()
+  })
+  signal.addEventListener('abort', timedOut, { once: true })
+  let generation: string
+  try {
+    refresh()
+    generation = await promise
+  } finally {
+    unsubscribe()
+    signal.removeEventListener('abort', timedOut)
+  }
+  const other = await client.execution.getStepRun(generation)
+  const title = 'Compare the checkouts'
+  const { id: discussionId } = await client.tickets.createFeedback({
+    context: {
+      stepRunId: spec,
+      workId: assigned.workId,
+      revision: assigned.revision,
+    },
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content: title,
+  })
+  const discussion = await client.tickets.getTicket(discussionId)
+  const opening = (
+    await client.tickets.listMessages({ ticketId: discussionId })
+  ).items[0]
+  if (!opening) throw Error('Missing original discussion message')
+  const runs = await client.execution.listStepRuns({
+    executionId: discussion.executionId,
+  })
+  const otherName = other.worktree.split('/').at(-1)
+  if (!otherName) throw Error('Missing alternate checkout name')
+  expect(other.workId).not.toBe(discussion.context.workId)
+  const send = mock(client.tickets.sendMessage)
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      tickets: { ...client.tickets, sendMessage: send },
+    }),
+    150,
+    44,
+  )
+  try {
+    await s.key('p', true)
+    await s.waitFor('Search commands')
+    for (const key of 'group chat') await s.key(key)
+    await s.waitFor('Group Chat')
+    await s.key('RETURN')
+    await s.waitFor('All messages')
+    await s.click('Open ticket')
+    await s.waitFor('Discuss')
+    for (const override of [false, true]) {
+      const content = `@${stepId} ${override ? 'compare' : 'check'}`
+      await s.click('Reply')
+      for (const key of content) await s.key(key)
+      await s.waitFor(`@${stepId} ·`)
+      expect(s.screen()).not.toContain('Select worktree')
+      if (override) {
+        await s.click(`@${stepId} ·`)
+        await s.click(otherName.slice(0, 8))
+        await s.waitFor(`@${stepId} · ${otherName}`)
+      }
+      await s.click('Send')
+      await s.waitFor('Message or @mention')
+      const workId = override ? other.workId : discussion.context.workId
+      expect(send).toHaveBeenCalledTimes(override ? 2 : 1)
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          ticketId: discussionId,
+          replyTo: opening.id,
+          content,
+          mentions: [{ participant: { type: 'step', stepId }, workId }],
+        }),
+      )
+      const thread = await client.tickets.listMessages({
+        ticketId: discussionId,
+      })
+      expect(
+        thread.items.find((message) => message.content === content),
+      ).toMatchObject({
+        ticketId: discussionId,
+        replyTo: opening.id,
+        mentions: [{ participant: { type: 'step', stepId }, workId }],
+      })
+    }
+    expect(
+      (await client.tickets.getTicket(discussionId)).feedback?.repairRunId,
+    ).toBeUndefined()
+    expect(
+      (
+        await client.execution.listStepRuns({
+          executionId: discussion.executionId,
+        })
+      ).items.map(({ id }) => id),
+    ).toEqual(runs.items.map(({ id }) => id))
+  } finally {
+    s.close()
+  }
+})
+
+test('Group Chat queues a direct question, not a plain User mention, and shows the authorized Assistant answer', async () => {
+  const notice = 'FYI @User: parity is under review.'
+  const question = 'Should parity be enabled?'
+  const answer = 'Enable even parity.'
+  const queued = /│[^\n]*Needs your reply/
+  let questionId: string | undefined
+  let stepTurns = 0
+  await using project = await openTicketProject(
+    'Review parity routing',
+    false,
+    async ({ prompt }) => {
+      const request = JSON.parse(prompt)
+      const discussion = request.discussion
+      const text = discussion?.application
+        ? '{"content":"Parity clarified.","application":{"kind":"information"}}'
+        : discussion?.actor === 'rtl.spec'
+          ? JSON.stringify(
+              ++stepTurns === 1
+                ? { content: 'Consult @Assistant', mentions: ['Assistant'] }
+                : {
+                    content: question,
+                    question: { to: 'User', blocking: false },
+                  },
+            )
+          : discussion?.actor === 'Assistant'
+            ? JSON.stringify({ content: notice, mentions: ['User'] })
+            : request.observations?.length
+              ? 'Answer request handled.'
+              : questionId
+                ? `Q3_ACTION ${JSON.stringify({
+                    operation: 'tickets/submitAnswer',
+                    input: { questionId, content: answer },
+                  })}`
+                : 'Unexpected request before the question.'
+      return { text, tokens: {} }
+    },
+  )
+  const { client, ticketId } = project
+  const s = await renderShell(projectManifest(client), 150, 44)
+  try {
+    await s.click('View')
+    await s.click('Group Chat')
+    await s.click('Open ticket')
+    await s.waitFor('Discuss')
+    for (const message of ['consult', 'ask']) {
+      await s.click('Message or @mention')
+      for (const key of `@rtl.spec ${message}`) await s.key(key)
+      await s.key('RETURN')
+      if (message === 'consult') {
+        await s.waitFor(notice, true, 5000)
+        expect(
+          (await client.tickets.getTicket(ticketId)).openQuestions,
+        ).toEqual([])
+        expect(s.screen()).not.toMatch(queued)
+      }
+    }
+    await s.waitFor(question, true, 5000)
+    await s.waitFor(queued)
+    const [open] = (await client.tickets.getTicket(ticketId)).openQuestions
+    if (!open) throw Error('Missing queued question')
+    questionId = open
+    const current = () => client.tickets.getQuestion(open)
+    expect(await current()).toMatchObject({
+      status: 'open',
+      asker: { type: 'step', stepId: 'rtl.spec' },
+    })
+    await s.key('F7')
+    for (const choice of ['Cancel', 'Submit answer'] as const) {
+      await s.click('Ask Assistant')
+      for (const key of 'Answer the parity question') await s.key(key)
+      await s.key('RETURN')
+      await s.waitFor(/Cancel[^\n]*Submit answer/, true, 5000)
+      const row = s
+        .screen()
+        .split('\n')
+        .findIndex((line) => /Cancel.*Submit answer/.test(line))
+      const session = await client.assistant.getSession()
+      const proposal = (
+        await client.assistant.listMessages(session.id)
+      ).items.findLast(
+        (message) => message.state?.status === 'confirmation',
+      )?.state
+      if (proposal?.status !== 'confirmation')
+        throw Error('Missing answer confirmation')
+      expect(proposal.target).toMatchObject({ kind: 'question', id: open })
+      expect((await current()).answer).toBeUndefined()
+      await s.click(choice, 1, row)
+      await s.waitFor(/Cancel[^\n]*Submit answer/, false)
+      if (choice === 'Cancel') {
+        const pending = await current()
+        expect(pending.status).toBe('open')
+        expect(pending.answer).toBeUndefined()
+      } else {
+        await s.waitFor('Assistant answered')
+        const saved = await current()
+        expect(saved.answer).toMatchObject({
+          author: { type: 'assistant' },
+          authorization: { id: proposal.confirmationId },
+          content: answer,
+        })
+        const messages = await client.tickets.listMessages({ ticketId })
+        expect(
+          messages.items.find(({ id }) => id === saved.messageId)?.answers,
+        ).toContainEqual(saved.answer)
+      }
+    }
+    await s.key('F7')
+    await s.waitFor(/Assistant answered[^\n]*\n[^\n]*Enable even parity\./)
+    expect(s.screen()).not.toMatch(queued)
+  } finally {
+    s.close()
+  }
+}, 20000)
 
 test('Step Inspect opens the waiting invocation’s Group Chat ticket', async () => {
   await using project = await openTicketProject('UART parity', true)

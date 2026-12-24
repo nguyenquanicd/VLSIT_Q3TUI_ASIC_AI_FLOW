@@ -517,17 +517,22 @@ test.skipIf(process.platform !== 'linux')(
   },
 )
 
-test.skipIf(process.platform !== 'linux')(
-  'a finished step consults the Assistant and the manager answers its question',
-  async () => {
+test
+  .skipIf(process.platform !== 'linux')
+  .each(['plain mention', 'question'] as const)(
+  'a finished step consults the Assistant in the original thread (%s)',
+  async (mode) => {
     const stepReply = {
       content: 'Please confirm the reset convention.',
       mentions: ['Assistant'],
     }
-    const assistantReply = {
-      content: 'Should reset be active low?',
-      question: { to: 'User', blocking: true },
-    }
+    const assistantReply =
+      mode === 'plain mention'
+        ? { content: 'FYI @User: reset is active low.', mentions: ['User'] }
+        : {
+            content: 'Should reset be active low?',
+            question: { to: 'User', blocking: true },
+          }
     const replies = [stepReply, assistantReply, { content: 'Confirmed.' }]
     const estimate = 0.018
     const rates = { currency: 'USD', input: 1, output: 4 }
@@ -536,7 +541,7 @@ test.skipIf(process.platform !== 'linux')(
     const assistantResponse = Promise.withResolvers<void>()
     const requests: { modelId: string; prompt: string }[] = []
     const t = await setup(
-      '/bin/true',
+      `/bin/sh -c 'echo active-low > report.md'`,
       `    cwd: .
 execution:
   llm_budget: {amount: 1, currency: USD}
@@ -549,10 +554,12 @@ version: "1.0.0"
 description: Check reset
 gate: manual
 model: team/vendor/model
+outputs: {report: {paths: [report.md]}}
 tasks:
   - verify:
       type: tool
       tool: lint
+      write: [report]
 ---
 `,
       false,
@@ -607,12 +614,27 @@ tasks:
       if (!run?.finishedAt) throw Error('Expected a finished step')
       const { stepId, workId, revision } = run
       const context = { stepRunId, workId, revision }
+      const result = await t.observer.review.getResult(ref)
+      const invocations = t.state.tools.invocations(stepRunId)
+      const toolHistory = await t.observer.tools.listHistory()
+      const head = t.git('rev-parse', 'main').toString()
+      const bytes = t.git('show', 'main:report.md').toString()
+      expect(bytes).toBe('active-low\n')
+      expect(invocations).toHaveLength(1)
       const { tickets } = t.c
       const { id } = await tickets.createFeedback({ ...feedback, context })
       expect(calls).toBe(0)
+      const scope = { flow: current().state.execution.flow }
+      const shared = await t.observer.tickets.listMessages(scope)
+      const opening = shared.items.find((message) => message.ticketId === id)
+      if (!opening) throw Error('Missing original ticket message in flow feed.')
+      expect((await tickets.listMessages({ ticketId: id })).items).toEqual([
+        opening,
+      ])
       const step = { type: 'step' as const, stepId }
       const sent = await tickets.sendMessage({
         ticketId: id,
+        replyTo: opening.id,
         content:
           'Ask the Assistant to confirm reset polarity. token=fixture-private-value',
         mentions: [{ participant: step }],
@@ -646,7 +668,7 @@ tasks:
         queued: 0,
       })
       assistantResponse.resolve()
-      await until(() => t.state.tickets.get(id).ticket.needsUserReply)
+      await until(() => t.state.tickets.get(id).ticket.discussionTurns === 2)
       const ticket = await tickets.getTicket(id)
       expect(calls).toBe(2)
       for (const r of requests) {
@@ -729,12 +751,62 @@ tasks:
         project: initialTotals,
       })
       expect(ticket.agentActivity).toBeUndefined()
+      const messages = await tickets.listMessages({ ticketId: id })
+      expect(messages.items).toHaveLength(4)
+      const [, direct, consultation, response] = messages.items
+      const user = { type: 'user' }
+      const assistant = { type: 'assistant' } as const
+      expect(direct).toMatchObject({
+        ...sent,
+        ticketId: id,
+        replyTo: opening.id,
+      })
+      expect(consultation).toMatchObject({
+        ticketId: id,
+        sender: step,
+        replyTo: sent.id,
+        mentions: [{ participant: assistant }],
+      })
+      expect(response).toMatchObject({
+        ticketId: id,
+        sender: assistant,
+        replyTo: consultation?.id,
+      })
+      const feed = await t.observer.tickets.listMessages(scope)
+      expect(feed.items.filter((message) => message.ticketId === id)).toEqual(
+        messages.items,
+      )
+      expect(current().runs).toEqual([run])
+      expect(t.state.tools.invocations(stepRunId)).toEqual(invocations)
+      expect(await t.observer.tools.listHistory()).toEqual(toolHistory)
+      expect(await t.observer.review.getResult(ref)).toEqual(result)
+      expect(t.git('rev-parse', 'main').toString()).toBe(head)
+      expect(t.git('show', 'main:report.md').toString()).toBe(bytes)
+      expect(
+        t.state.tickets.all().filter(({ ticket }) => ticket.feedback),
+      ).toHaveLength(1)
+      expect(ticket.proposal).toBeUndefined()
+      expect(ticket.repairRounds).toBe(0)
+      const replyQueue = () =>
+        t.observer.tickets.listTickets({ ...scope, needsUserReply: true })
+      expect((await replyQueue()).items.some((row) => row.id === id)).toBe(
+        mode === 'question',
+      )
+      if (mode === 'plain mention') {
+        expect(response).toMatchObject({
+          content: assistantReply.content,
+          mentions: [{ participant: user }],
+        })
+        expect(ticket).toMatchObject({
+          needsUserReply: false,
+          openQuestions: [],
+        })
+        return
+      }
       expect(ticket).toMatchObject({ discussionTurns: 2, needsUserReply: true })
       expect(ticket.openQuestions).toHaveLength(1)
       const [questionId] = ticket.openQuestions
       if (!questionId) throw Error('Missing Assistant question')
-      const user = { type: 'user' }
-      const assistant = { type: 'assistant' } as const
       const question = await tickets.getQuestion(questionId)
       expect(question).toMatchObject({
         context,
@@ -744,8 +816,6 @@ tasks:
         blocking: true,
         content: assistantReply.content,
       })
-      const messages = await tickets.listMessages({ ticketId: id })
-      expect(messages.items).toHaveLength(4)
       expect(messages.items).toMatchObject([
         { sender: user, content: feedback.content },
         sent,
@@ -777,6 +847,9 @@ tasks:
         needsUserReply: false,
         openQuestions: [],
       })
+      expect((await replyQueue()).items.some((row) => row.id === id)).toBe(
+        false,
+      )
       expect(current().state.execution.status).toBe('completed')
       const followUp = await tickets.sendMessage({
         ticketId: id,
