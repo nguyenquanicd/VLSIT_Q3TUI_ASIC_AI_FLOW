@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-24. Tracked checkpoint: `27d4f57` (S06-G18).
+Updated 2026-12-24. Tracked checkpoint: `114ee99` (S06-G19).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,22 +13,22 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G18 work. The latest Linux
-staged regression passed 1002/1002 across 82 files. See the
+QC accepted S06-DOCS, S06-WF and scoped G6–G19 work. The latest Linux
+staged regression passed 1006/1006 across 82 files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 48 Covered,
-31 Partial and 1 Live numbered entries, plus a separate Partial File menu
+The [conformance inventory](verification/conformance.md) has 50 Covered,
+29 Partial and 1 Live numbered entries, plus a separate Partial File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
 
 ## Next checkpoint
 
-G19 is auditing [Tools lines 254–266](../spec/tools.md#L254):
-checks before Execute, environment precedence, call-local directories and
-worktree containment. Verification and QC are pending. Keep the
+G20 is auditing [Tools lines 276–286](../spec/tools.md#L276):
+failed-call evidence, successful lint findings and parser scope, and
+authorized model access to reports and logs. Verification and QC are pending. Keep the
 separate [artifact retry gap](../spec/artifacts.md#failed-attempts-and-retries)
 open. Follow the [team workflow](guidelines/workflow.md) for review and handoff.

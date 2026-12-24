@@ -2499,9 +2499,22 @@ for (const role of ['manager', 'read_only'] as const) {
 linux(
   'Activities opens the exact failed call and records approval without losing history',
   async () => {
+    const partial = 'Partial report: reset was not verified.'
+    const path = 'report.md'
     const failedProject = await setup(
-      `/bin/sh -c 'echo "Failure before publication"; exit 1'`,
+      `/bin/sh -c 'echo "${partial}" > ${path}; echo "Failure before publication"; exit 1'`,
       '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Write a partial report before failing.
+gate: manual
+outputs:
+  report: {paths: [report.md], view: {kind: document}}
+tasks:
+  - verify: {type: tool, tool: lint, write: [report]}
+---
+`,
     )
     try {
       await failedProject.trust()
@@ -2525,6 +2538,30 @@ linux(
           entry.toolCallId === call.id && entry.message === 'lint failed 1',
       )
       if (!activity?.stepRunId) throw Error('Missing failed call activity')
+      const run = await client.execution.getStepRun(activity.stepRunId)
+      const result = await client.review.getResult({ stepRunId: run.id })
+      const [output] = result.outputs
+      if (!output) throw Error('Missing retained failed output')
+      expect(run.status).toBe('failed')
+      expect(result).toMatchObject({
+        ref: { stepRunId: run.id },
+        approval: null,
+        canApprove: false,
+      })
+      const evidence = await client.artifacts.getRevision({
+        ...output,
+        context: { kind: 'worktree', workId: run.workId },
+      })
+      expect(evidence).toMatchObject({
+        ...output,
+        stepRunId: run.id,
+        workId: run.workId,
+        origin: 'failed_attempt',
+        usable: false,
+      })
+      expect(
+        (await client.artifacts.getFileContent({ ...output, path })).content,
+      ).toBe(`${partial}\n`)
       const s = await renderExecution(client, 40, 140)
       try {
         // Wait for the measured table and its worktree/step cells before
@@ -2553,6 +2590,19 @@ linux(
         expect([...new Set(inspected)]).toEqual([call.id])
         expect([...new Set(reads)]).toEqual([call.id])
         expect(s.screen()).not.toContain('Approved')
+        await s.click('Back')
+        await s.waitFor('Outputs')
+        await s.click('Outputs')
+        await s.waitFor(partial)
+        expect(s.screen()).toContain(path)
+        expect(s.screen()).toContain('Failed')
+        // The label remains as a tooltip trigger, not an approval control.
+        expect(s.control('approve-step')).toBeUndefined()
+        expect(s.screen()).not.toContain('Approved')
+        expect((await client.review.getResult(result.ref)).approval).toBeNull()
+        expect(await Bun.file(join(failedProject.root, path)).exists()).toBe(
+          false,
+        )
       } finally {
         await s.close()
       }

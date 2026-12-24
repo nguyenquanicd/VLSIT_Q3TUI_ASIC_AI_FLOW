@@ -94,7 +94,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G16 | - | DEV_BE, DEV_UI | Question routing and shared answers | Verify [Tickets lines 239–247](../../spec/tickets.md#L239): routing errors, choosing the intended question across revisions, one answer with independent application, and review of a stale selection with visible replies that do not alter closed decisions. | Delivered; scoped coverage recorded |
 | S06-G17 | - | DEV_BE, DEV_UI | Delegated answer authorship and fallback | Verify [Tickets lines 248–250](../../spec/tickets.md#L248): in-scope unattended answers name Assistant, out-of-scope blocking questions wait for User, and auto user-facing questions route to User. | Delivered; scoped coverage recorded |
 | S06-G18 | - | DEV_BE, DEV_UI | Ticket limits, requeue and history | Verify [Tickets lines 258–265](../../spec/tickets.md#L258): escalation at either limit, preservation of counters and worktree when selecting a prior commit and resuming, independent progress, and original-thread verification or rejection followed by another handling pass. | Delivered; scoped coverage recorded |
-| S06-G19 | - | DEV_BE, DEV_UI | Pre-execution tool checks and worktree isolation | Audit and verify [Tools lines 254–266](../../spec/tools.md#L254): missing and unchecked bindings before Execute, success or failure of setup checks without dispatch, environment precedence, per-call directories with explicit output mapping, and refusal of paths outside the assigned worktree. | Audit underway; verification and QC pending |
+| S06-G19 | - | DEV_BE, DEV_UI | Pre-execution tool checks and worktree isolation | Verify [Tools lines 254–266](../../spec/tools.md#L254): missing and unchecked bindings before Execute, success or failure of setup checks without dispatch, environment precedence, per-call directories with explicit output mapping, and refusal of paths outside the assigned worktree. | Delivered; scoped coverage recorded |
+| S06-G20 | - | DEV_BE, DEV_UI | Failed tool evidence and lint analysis | Audit and verify [Tools lines 276–286](../../spec/tools.md#L276): inspect failed partials without releasing dependents, distinguish successful findings from failure, compare parser checks with and without evidence, scope same-name parsers by STEP, and give model analysis only authorized evidence and log access. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -130,12 +131,12 @@ G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
 of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G19 verification is pending.
+unresolved mention requiring worktree choice. G20 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 48 Covered,
-31 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 50 Covered,
+29 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,

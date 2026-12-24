@@ -2782,6 +2782,138 @@ linux(
 )
 
 linux(
+  'failed lint exit retains the partial report but blocks its dependent',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Failed lint evidence\n'
+    const t = await setup(
+      `/bin/sh -c 'echo partial-lint > "$1"; echo aborted; exit 9' fixture {out}`,
+      '  inspect:\n    cmd: /bin/cat {in}\n',
+      `${header}gate: manual
+outputs: {report: {paths: [lint.txt]}}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      with: {out: {artifact: report}}
+      write: [report]
+pass:
+  - {kind: exists, artifact: report}
+---
+`,
+      `${header}gate: manual
+inputs: [report]
+tasks:
+  - inspect:
+      type: tool
+      tool: inspect
+      with: {in: {artifact: report}}
+      read: [report]
+---
+`,
+    )
+    try {
+      const { c, observer, state } = t
+      const lint = 'chip.chip'
+      const dependent = 'verify.verify'
+      expect((await c.workflow.resolveFlow(flow)).dependencies).toContainEqual({
+        from: lint,
+        to: dependent,
+        reason: 'artifact',
+        artifactId: 'report',
+      })
+      const checks = await c.tools.check()
+      expect(checks).toHaveLength(2)
+      for (const check of checks) {
+        if (check.status !== 'untrusted') throw Error('Expected binding trust.')
+        await c.workspace.trustExternalSource(check.source, check.revision)
+      }
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId).state.execution
+      await until(() => current().status === 'failed')
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      const [run] = runs
+      expect(runs).toHaveLength(1)
+      if (!run) throw Error('Missing failed lint run.')
+      expect(run).toMatchObject({ stepId: lint, status: 'failed' })
+      const { items: calls } = await observer.tools.listHistory()
+      expect(calls).toHaveLength(1)
+      const [call] = calls
+      if (!call) throw Error('Missing failed lint call.')
+      expect(await observer.tools.getCall(call.id)).toMatchObject({
+        executionId,
+        stepId: lint,
+        worktree: run.worktree,
+        status: 'failed',
+        exitCode: 9,
+      })
+      expect(
+        (await observer.execution.listInvocations({ stepRunId: run.id })).items,
+      ).toMatchObject([
+        {
+          id: call.taskInvocationId,
+          taskId: 'lint',
+          status: 'failed',
+          toolCallIds: [call.id],
+        },
+      ])
+      expect((await observer.tools.readLog(call.id)).text).toBe('aborted\n')
+      expect(
+        (await observer.execution.listActivities({ executionId })).items,
+      ).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          message: 'lint failed 9',
+          stepId: lint,
+          stepRunId: run.id,
+          toolCallId: call.id,
+        }),
+      )
+      expect(await observer.execution.getState(executionId)).toMatchObject({
+        execution: { status: 'failed' },
+        steps: {
+          [lint]: {
+            status: 'failed',
+            reason: `lint failed. Exit: 9 Log: ${call.id}`,
+          },
+          // The failed execution never dispatches this pending dependency.
+          [dependent]: { status: 'pending', currentRunId: null },
+        },
+      })
+      const result = await observer.review.getResult({ stepRunId: run.id })
+      expect(result).toMatchObject({ canApprove: false, approval: null })
+      expect(await observer.review.getChecks(result.ref)).toEqual([])
+      const [report] = result.outputs
+      if (!report) throw Error('Missing partial report reference.')
+      expect(
+        await observer.artifacts.getRevision({
+          ...report,
+          context: { kind: 'worktree', workId: run.workId },
+        }),
+      ).toMatchObject({
+        origin: 'failed_attempt',
+        usable: false,
+        workId: run.workId,
+        stepRunId: run.id,
+      })
+      expect(
+        (
+          await observer.artifacts.getFileContent({
+            ...report,
+            path: 'lint.txt',
+          })
+        ).content,
+      ).toBe('partial-lint\n')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'synthesis without a report retains failed evidence; a fresh Execute releases only validated netlist bytes',
   async () => {
     const header =

@@ -30,6 +30,155 @@ pass:
 ---
 `
 const linux = test.skipIf(process.platform !== 'linux')
+
+for (const parsed of [true, false]) {
+  linux(
+    `shared lint binding checks JSON independently of STEP-local parser output (${parsed ? 'parsed' : 'absent'})`,
+    async () => {
+      function step(id: string, warnings: number) {
+        return `---
+schema_version: 1
+version: "1.0.0"
+description: Lint ${id}
+gate: manual
+outputs:
+  ${id}: {paths: [${id}.json]}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      with: {report: {artifact: ${id}}}
+      write: [${id}]
+run:
+  - lint: {as: full_lint}
+pass:
+  - {kind: tool, call: full_lint, select: '$.warnings', operator: eq, value: ${warnings}, on_fail: warn}
+  - {kind: json, artifact: ${id}, select: '$.findings[0]', operator: eq, value: UNUSED_INPUT}
+---
+`
+      }
+      const bytes = '{"findings":["UNUSED_INPUT"]}\n'
+      const t = await setup(
+        // Emit braces through printf so command expansion only sees {report}.
+        `/bin/sh -c 'printf "\\173%s\\175\\n" "\\"findings\\":[\\"UNUSED_INPUT\\"]" > "$1"; echo UNUSED_INPUT' fixture {report}`,
+        `${parsed ? '    parse: lint-log\n' : ''}execution:\n  max_parallel_worktrees: 2\n`,
+        step('rtl', 1),
+        step('netlist', 2),
+      )
+      try {
+        const { observer, root, state } = t
+        const lanes = [
+          { id: 'rtl', definition: 'chip', stepId: 'chip.chip', warnings: 1 },
+          {
+            id: 'netlist',
+            definition: 'verify',
+            stepId: 'verify.verify',
+            warnings: 2,
+          },
+        ] as const
+        for (const { id, definition, warnings } of lanes) {
+          if (!parsed) continue
+          writeFileSync(
+            join(root, '.q3studio', 'steps', definition, 'addons.ts'),
+            `
+export default {parsers: {async 'lint-log'({lines, diagnostic}) {
+  for await (const line of lines) {
+    if (line !== 'UNUSED_INPUT') continue
+    for (let i = 1; i <= ${warnings}; i++)
+      diagnostic({severity: 'warning', message: '${id} finding ' + i})
+  }
+}}}
+`,
+          )
+        }
+        await trust(t)
+        const executionId = await t.start()
+        const current = () => state.executions.get(executionId).state
+        await until(() => current().execution.status !== 'running')
+        expect(
+          (await observer.execution.getState(executionId)).steps,
+        ).toMatchObject(
+          Object.fromEntries(
+            lanes.map(({ stepId }) => [stepId, { status: 'waiting' }]),
+          ),
+        )
+        const { items: runs } = await observer.execution.listStepRuns({
+          executionId,
+        })
+        const { items: calls } = await observer.tools.listHistory()
+        expect(runs).toHaveLength(lanes.length)
+        expect(new Set(runs.map((run) => run.worktree)).size).toBe(lanes.length)
+        expect(calls).toHaveLength(lanes.length)
+        for (const { id, stepId, warnings } of lanes) {
+          const run = runs.find((item) => item.stepId === stepId)
+          const call = calls.find((item) => item.stepId === stepId)
+          if (!run || !call) throw Error(`Missing ${id} lint run or call.`)
+          const detail = await observer.tools.getCall(call.id)
+          expect(detail).toMatchObject({
+            executionId,
+            tool: 'lint',
+            status: 'completed',
+            worktree: run.worktree,
+            exitCode: 0,
+            errors: parsed ? 0 : null,
+            warnings: parsed ? warnings : null,
+          })
+          expect(detail.parseError).toBeUndefined()
+          if (parsed)
+            expect(detail.diagnostics).toEqual(
+              Array.from({ length: warnings }, (_, index) => ({
+                severity: 'warning',
+                message: `${id} finding ${index + 1}`,
+              })),
+            )
+          else expect(detail.diagnostics).toBeUndefined()
+          expect((await observer.tools.readLog(call.id)).text).toBe(
+            'UNUSED_INPUT\n',
+          )
+          const { items } = await observer.execution.listInvocations({
+            stepRunId: run.id,
+          })
+          expect(items).toMatchObject([
+            { id: call.taskInvocationId, toolCallIds: [call.id] },
+          ])
+          const result = await observer.review.getResult({ stepRunId: run.id })
+          expect(result).toMatchObject({ canApprove: true, approval: null })
+          const [report] = result.outputs
+          if (!report) throw Error(`Missing ${id} JSON report.`)
+          expect(report.artifactId).toBe(id)
+          expect(
+            (
+              await observer.artifacts.getFileContent({
+                ...report,
+                path: `${id}.json`,
+              })
+            ).content,
+          ).toBe(bytes)
+          expect(await observer.review.getChecks(result.ref)).toMatchObject([
+            {
+              check: { kind: 'tool', call: 'full_lint', select: '$.warnings' },
+              ...(parsed
+                ? {
+                    status: 'passed',
+                    evidence: [{ kind: 'tool_call', id: call.id }],
+                  }
+                : { status: 'warning', reason: 'Missing evidence.' }),
+            },
+            {
+              check: { kind: 'json', artifact: id },
+              status: 'passed',
+              evidence: [{ kind: 'artifact', id }],
+            },
+          ])
+        }
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+
 for (const checkpoint of [false, true]) {
   linux(
     `addon task, ticket, parser and check resume with checkpoint ${checkpoint}`,
