@@ -651,6 +651,20 @@ for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
         if (!invocation || !thread || !question)
           throw Error('Missing model invocation or question')
         const { id: questionId, ticketId, context } = question
+        expect(await t.observer.tickets.getQuestion(questionId)).toEqual(
+          question,
+        )
+        expect(
+          (await t.observer.tickets.listMessages({ ticketId })).items,
+        ).toMatchObject([
+          {
+            id: question.messageId,
+            ticketId,
+            questionId,
+            context,
+            sender: question.asker,
+          },
+        ])
         expect(question).toMatchObject({
           ticketId: thread.ticket.id,
           asker: { type: 'step', stepId: t.run.stepId },
@@ -672,15 +686,32 @@ for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
           })
           expect(prompts).toHaveLength(1)
           if (mode === 'paused') await t.c.execution.pause(t.id)
-          await t.c.tickets.submitAnswer({
-            questions: [
-              {
-                questionId,
-                workId: context.workId,
-                revision: context.revision,
-              },
-            ],
+          const target = {
+            questionId,
+            workId: context.workId,
+            revision: context.revision,
+          }
+          await expect(
+            t.observer.tickets.submitAnswer({ questions: [target], content }),
+          ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+          expect(await t.observer.tickets.getQuestion(questionId)).toEqual(
+            question,
+          )
+          expect(prompts).toHaveLength(1)
+          const answer = await t.c.tickets.submitAnswer({
+            questions: [target],
             content,
+          })
+          expect(answer).toMatchObject({
+            author: { type: 'user' },
+            content,
+            targets: [target],
+          })
+          expect(
+            await t.observer.tickets.getQuestion(questionId),
+          ).toMatchObject({
+            status: 'answered',
+            answer: { id: answer.id },
           })
           if (mode === 'paused') {
             expect(t.current().state.execution.status).toBe('paused')
@@ -692,6 +723,19 @@ for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
         }
         expect(prompts).toHaveLength(2)
         const { history } = JSON.parse(prompts[1] ?? '{}')
+        const initial = JSON.parse(prompts[0] ?? '{}')
+        expect(JSON.parse(prompts[1] ?? '{}')).toMatchObject({
+          kind: 'invocation',
+          step: t.run.stepId,
+          work_id: t.run.workId,
+          flow_execution_id: t.id,
+          step_session_id: initial.step_session_id,
+          assignment: {
+            step_run_id: t.run.id,
+            invocation_id: invocation.id,
+            task_id: invocation.taskId,
+          },
+        })
         expect(history).toHaveLength(1)
         expect(history[0].text).toBe(ask)
         if (blocking) expect(history[0].feedback.result.answer).toBe(content)

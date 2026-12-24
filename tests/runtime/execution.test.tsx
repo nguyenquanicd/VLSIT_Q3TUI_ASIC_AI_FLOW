@@ -1700,6 +1700,169 @@ linux(
 )
 
 linux(
+  'Selected RTL lines can request nonblocking changes and close without repair',
+  async () => {
+    const path = 'rtl/uart.sv'
+    const text = 'Explain the transmitter wiring'
+    const s = await renderGeneration(44, 110, { openOutputs: true })
+    try {
+      const result = () => s.client.review.getResult({ stepRunId: s.run.id })
+      const before = await result()
+      const output = before.outputs.find(
+        ({ artifactId }) => artifactId === 'generate',
+      )
+      if (!output) throw Error('Missing generated RTL output')
+      const read = () => s.client.artifacts.getFileContent({ ...output, path })
+      const bytes = await read()
+      const runs = () =>
+        s.client.execution.listStepRuns({ executionId: s.run.executionId })
+      const originalRuns = await runs()
+
+      await s.waitFor('assign tx')
+      await s.drag('module uart', 'assign tx')
+      await s.click('Request Changes')
+      expect(s.screen()).toContain('1-2')
+      await s.click('Blocking')
+      await s.click('Your feedback')
+      await s.type(text)
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      const { items } = await s.client.tickets.listTickets({
+        flow: output.flow,
+      })
+      const entry = items.find(({ title }) => title === text)
+      if (!entry) throw Error('Missing selected-line ticket')
+      const ticket = await s.client.tickets.getTicket(entry.id)
+      const anchor = {
+        intent: 'request_changes',
+        target: {
+          kind: 'output',
+          artifactId: 'generate',
+          artifactRevision: output.revision,
+          path,
+        },
+        selection: { kind: 'lines', first: 1, last: 2 },
+      }
+      expect(ticket).toMatchObject({
+        blocking: false,
+        context: {
+          stepRunId: s.run.id,
+          workId: s.run.workId,
+          revision: s.run.revision,
+        },
+        feedback: anchor,
+      })
+      expect(ticket.evidence).toContainEqual({
+        kind: 'result',
+        id: s.run.id,
+        revision: before.ref.revision,
+      })
+      expect((await result()).blockingTickets).not.toContain(ticket.id)
+      await s.click(ticket.id)
+      await s.waitFor(text)
+      expect(s.screen()).toContain('Lines 1-2')
+
+      // Resolve through the public client; Step Inspect displays the thread.
+      const reason = 'The wiring is intentional; no change is needed.'
+      await act(async () => {
+        await s.client.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: ticket.context,
+          outcome: 'no_change',
+          reason,
+        })
+      })
+      const closed = await s.client.tickets.getTicket(ticket.id)
+      expect(closed).toMatchObject({
+        status: 'done',
+        blocking: false,
+        feedback: { ...anchor, decision: { outcome: 'no_change', reason } },
+      })
+      expect(closed.feedback?.repairRunId).toBeUndefined()
+      expect(await result()).toMatchObject({
+        ref: before.ref,
+        outputs: before.outputs,
+        approval: before.approval,
+        repairStarted: false,
+      })
+      expect(await read()).toEqual(bytes)
+      expect((await runs()).items).toEqual(originalRuns.items)
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Blocking Discuss opens the original Synthesis table-row ticket',
+  async () => {
+    const itemId = 'uart_bank_02'
+    const path = 'reports/utilization.json'
+    const text = 'Explain this utilization row'
+    const s = await renderSynthesis(46, 135)
+    try {
+      const current = () => s.client.review.getResult({ stepRunId: s.run.id })
+      const { ref, outputs } = await current()
+      const output = outputs.find(
+        ({ artifactId }) => artifactId === 'utilization',
+      )
+      const { items } = await s.client.review.getReviewItems({
+        result: ref,
+        artifactId: 'utilization',
+        limit: 100,
+      })
+      const row = items.find((item) => item.itemId === itemId)
+      if (!output || !row) throw Error('Missing table-row evidence')
+
+      await s.click('reports/synth.md')
+      await s.click(path)
+      await s.click('Load more')
+      await s.click(itemId)
+      await s.click('Discuss')
+      await s.click('Blocking')
+      await s.click('Your feedback')
+      await s.type(text)
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      const [id] = (await current()).blockingTickets
+      if (!id) throw Error('Missing blocking discussion')
+      const ticket = await s.client.tickets.getTicket(id)
+      expect(ticket).toMatchObject({
+        blocking: true,
+        context: {
+          stepRunId: s.run.id,
+          workId: s.run.workId,
+          revision: s.run.revision,
+        },
+        feedback: {
+          intent: 'discuss',
+          target: {
+            kind: 'output',
+            artifactId: 'utilization',
+            artifactRevision: output.revision,
+            path,
+            item: { itemId, itemRevision: row.itemRevision },
+          },
+        },
+      })
+      expect(ticket.evidence).toContainEqual({
+        kind: 'result',
+        id: s.run.id,
+        revision: ref.revision,
+      })
+      expect(ticket.feedback?.repairRunId).toBeUndefined()
+      await s.click(id)
+      await s.waitFor(text)
+      expect(s.screen()).toContain('Back')
+      expect(s.screen()).toContain('Blocking')
+      expect(s.screen()).toContain(itemId)
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
   'A document selection is preserved when Discuss takes focus',
   async () => {
     const s = await renderGeneration(40)

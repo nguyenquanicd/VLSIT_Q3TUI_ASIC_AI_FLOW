@@ -13,7 +13,7 @@ import {
   save,
 } from '../../src/server/tickets/questions'
 import { initializeProject } from '../../src/server/workspace/project'
-import { setup, until } from './runtime-fixture'
+import { flow as fixtureFlow, setup, until } from './runtime-fixture'
 
 const flow = { id: 'test', source: { kind: 'project' as const } }
 const context = { stepRunId: 'run', workId: 'work', revision: 'rev' }
@@ -933,6 +933,187 @@ tasks:
   45000,
 )
 
+test.skipIf(process.platform !== 'linux').each(['limit', 'question'] as const)(
+  'unattended discussion waits for user direction (%s)',
+  async (kind) => {
+    const assistant = { type: 'assistant' } as const
+    const user = { type: 'user' } as const
+    const statement = 'The reset convention is still unresolved.'
+    const questionText = 'Which reset convention should this use?'
+    const gate = Promise.withResolvers<void>()
+    const actors: string[] = []
+    const decisionTargets: string[] = []
+    const t = await setup(
+      '/bin/true',
+      `    cwd: .\ntickets:\n  max_discussion_turns: ${kind === 'limit' ? 2 : 4}\n`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Check reset
+gate: unattended
+model: team/vendor/model
+tasks:
+  - verify: {type: tool, tool: lint}
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.delegation) {
+          decisionTargets.push(request.target.kind)
+          await gate.promise
+          return { text: '{"decision":"approve"}', tokens: {} }
+        }
+        const actor = request.discussion.actor
+        actors.push(actor)
+        return {
+          text: JSON.stringify(
+            actor !== 'Assistant'
+              ? {
+                  content: 'Please investigate reset.',
+                  mentions: ['Assistant'],
+                }
+              : kind === 'limit'
+                ? { content: statement }
+                : {
+                    content: questionText,
+                    question: { to: 'User', blocking: true },
+                  },
+          ),
+          tokens: {},
+        }
+      },
+    )
+    try {
+      const { c, observer, root, state } = t
+      const home = join(root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        `llm:
+  model: team/vendor/model
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+      )
+      await c.assistant.setModel('team/vendor/model')
+      await t.trust()
+      const preview = await c.execution.preview({
+        flow: fixtureFlow,
+        mode: 'unattended',
+      })
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      await until(() => decisionTargets.length > 0)
+      const [run] = state.executions.get(executionId).runs
+      if (!run) throw Error('Missing unattended step.')
+      const scope = await observer.execution.getState(executionId)
+      expect(scope.execution.mode).toBe('unattended')
+      expect(scope.delegation).toEqual([
+        {
+          stepId: run.stepId,
+          gate: 'unattended',
+          approval: true,
+          questions: true,
+        },
+      ])
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const step = { type: 'step', stepId: run.stepId } as const
+      const ticket = await c.tickets.createFeedback({ ...feedback, context })
+      const post = await c.tickets.sendMessage({
+        ticketId: ticket.id,
+        content: 'Discuss reset.',
+        mentions: [{ participant: step }],
+      })
+      await until(() => {
+        const saved = state.tickets.get(ticket.id).ticket
+        return saved.discussionTurns === 2 && saved.needsUserReply
+      })
+      const waiting = await observer.tickets.getTicket(ticket.id)
+      expect(waiting.openQuestions).toHaveLength(1)
+      const [id] = waiting.openQuestions
+      if (!id) throw Error('Missing user direction question.')
+      const q = await observer.tickets.getQuestion(id)
+      expect(q).toMatchObject({ context, recipient: user, status: 'open' })
+      const { items } = await observer.tickets.listMessages({
+        ticketId: ticket.id,
+      })
+      expect(items[2]).toMatchObject({ sender: step, replyTo: post.id })
+      expect(items[3]).toMatchObject({
+        sender: assistant,
+        replyTo: items[2]?.id,
+        content: kind === 'limit' ? statement : questionText,
+      })
+      if (kind === 'limit') {
+        expect(waiting.escalation).toMatchObject({
+          questionId: id,
+          reason: 'Automated discussion limit reached.',
+        })
+        const further = await c.tickets.sendMessage({
+          ticketId: ticket.id,
+          content: 'Please investigate further.',
+          mentions: [{ participant: step }],
+        })
+        expect(further.mentions).toEqual([
+          { participant: step, workId: run.workId },
+        ])
+        expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+          discussionTurns: 2,
+          openQuestions: [id],
+        })
+        expect(state.tickets.pendingDiscussions()).toEqual([])
+      } else {
+        expect(waiting.escalation).toBeNull()
+        expect(q).toMatchObject({ asker: assistant, content: questionText })
+        await c.tickets.sendMessage({
+          ticketId: ticket.id,
+          content: 'Unrelated note, not an answer.',
+        })
+        const reopened = await connectProject(join(root, 'test.sock'))
+        try {
+          expect(await reopened.tickets.getQuestion(id)).toEqual(q)
+          const target = {
+            questionId: id,
+            workId: run.workId,
+            revision: run.revision,
+          }
+          await expect(
+            reopened.tickets.submitAnswer({
+              questions: [target],
+              content: 'Active low.',
+            }),
+          ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+          const answer = await c.tickets.submitAnswer({
+            questions: [target],
+            content: 'Active low.',
+          })
+          expect(await reopened.tickets.getQuestion(id)).toMatchObject({
+            status: 'answered',
+            answer: { id: answer.id, author: user, targets: [target] },
+          })
+        } finally {
+          await reopened.close()
+        }
+      }
+      expect(actors).toEqual([run.stepId, 'Assistant'])
+      expect(decisionTargets.every((target) => target === 'result')).toBe(true)
+    } finally {
+      gate.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
 test.skipIf(process.platform !== 'linux')(
   'a blocking discussion question holds the gate only until its answer and never approves it',
   async () => {
@@ -1008,9 +1189,15 @@ test.skipIf(process.platform !== 'linux')(
   45000,
 )
 
-test.skipIf(process.platform !== 'linux')(
-  'accepting a blocking discussion explanation clears only the gate blocker',
-  async () => {
+test
+  .skipIf(process.platform !== 'linux')
+  .each([
+    'blocking Discuss',
+    'nonblocking selected lines Request Changes',
+  ] as const)(
+  'accepting an explanation never starts repair or approves (%s)',
+  async (mode) => {
+    const blocking = mode === 'blocking Discuss'
     const report = '<!-- section: reset -->\n# Reset\nUse the system clock.\n'
     const explanation = 'The requirement uses the approved system clock.'
     const t = await setup(
@@ -1079,14 +1266,32 @@ pass:
         workId: run.workId,
         revision: run.revision,
       }
+      const [output] = unblocked.outputs
+      if (!output) throw Error('Missing selected output.')
+      const selection = { kind: 'lines', first: 2, last: 3 } as const
+      const target = {
+        kind: 'output',
+        artifactId: output.artifactId,
+        artifactRevision: output.revision,
+        path: 'report.md',
+      } as const
+      const participant = blocking
+        ? { type: 'assistant' as const }
+        : { type: 'step' as const, stepId: run.stepId }
       const ticket = await c.tickets.createFeedback({
         ...feedback,
         context,
-        blocking: true,
+        blocking,
+        ...(blocking
+          ? {}
+          : { target, selection, intent: 'request_changes' as const }),
       })
       expect(ticket).toMatchObject({
-        blocking: true,
-        feedback: { intent: 'discuss' },
+        blocking,
+        context,
+        feedback: blocking
+          ? { intent: 'discuss' }
+          : { intent: 'request_changes', target, selection },
       })
       const {
         items: [opening],
@@ -1097,8 +1302,8 @@ pass:
       const request = await c.tickets.sendMessage({
         ticketId: ticket.id,
         replyTo: opening.id,
-        content: 'Assistant, explain the clock selection.',
-        mentions: [{ participant: { type: 'assistant' } }],
+        content: 'Explain the clock selection.',
+        mentions: [{ participant }],
       })
       await until(
         () => state.tickets.get(ticket.id).ticket.discussionTurns === 1,
@@ -1109,7 +1314,7 @@ pass:
         ),
       ).toMatchObject({
         ticketId: ticket.id,
-        sender: { type: 'assistant' },
+        sender: participant,
         replyTo: request.id,
         content: explanation,
       })
@@ -1118,14 +1323,25 @@ pass:
         openQuestions: [],
         repairRounds: 0,
       })
-      expect(await observer.review.getResult(ref)).toEqual({
-        ...unblocked,
-        canApprove: false,
-        blockingTickets: [ticket.id],
-      })
-      await expect(c.review.approve(ref)).rejects.toMatchObject({
-        code: 'BLOCKED',
-      })
+      if (blocking) {
+        expect(await observer.review.getResult(ref)).toEqual({
+          ...unblocked,
+          canApprove: false,
+          blockingTickets: [ticket.id],
+        })
+        await expect(c.review.approve(ref)).rejects.toMatchObject({
+          code: 'BLOCKED',
+        })
+      } else {
+        expect(await observer.review.getResult(ref)).toEqual(unblocked)
+        const { content } = await observer.artifacts.getFileContent({
+          ...output,
+          path: target.path,
+        })
+        expect(
+          content.split('\n').slice(selection.first - 1, selection.last),
+        ).toEqual(['# Reset', 'Use the system clock.'])
+      }
       await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
         code: 'BLOCKED',
       })
@@ -1143,6 +1359,7 @@ pass:
       expect(await c.tickets.decideFeedback(decision)).toMatchObject({
         status: 'done',
         repairRounds: 0,
+        ...(blocking ? {} : { context, feedback: { target, selection } }),
       })
       expect(await observer.tickets.getResolution(ticket.id)).toMatchObject({
         summary: decision.reason,

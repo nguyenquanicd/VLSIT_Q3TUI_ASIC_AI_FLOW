@@ -5126,6 +5126,249 @@ for (const merged of [false, true])
   )
 
 linux(
+  'blocking Discuss preserves the original table row through verified repair',
+  async () => {
+    const originalBytes =
+      '[{"name":"reset","value":"high"},{"name":"clock","value":"100 MHz"}]\n'
+    const revisedBytes = originalBytes.replace('"high"', '"low"')
+    const agreement = 'Agreed: only the reset row should change to low.'
+    const t = await setup(
+      `/bin/sh -c 'if test -f report.json; then sed -i s/high/low/ report.json; else cat table-input.txt > report.json; fi'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Review a reset table
+gate: manual
+model: team/vendor/model
+outputs:
+  report:
+    paths: [report.json]
+    view: {kind: table, rows: '$', id: name, columns: [name, value], review: true}
+tasks:
+  - verify: {type: tool, tool: lint, write: [report]}
+pass:
+  - {kind: exists, artifact: report}
+---
+`,
+      false,
+      '',
+      async () => ({
+        text: JSON.stringify({ content: agreement }),
+        tokens: { input: 1, output: 1 },
+      }),
+    )
+    try {
+      const { c, observer, git, state, root } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}\n',
+      )
+      writeFileSync(join(root, 'table-input.txt'), originalBytes)
+      git('add', 'table-input.txt')
+      git('commit', '-qm', 'test: seed table data')
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Missing table result.')
+      const original = await observer.review.getResult({ stepRunId: run.id })
+      const [output] = original.outputs
+      if (!output) throw Error('Missing table output.')
+      const readRows = async (ref: typeof output, stepRunId: string) => {
+        const view = await observer.artifacts.getOutputView({
+          ...ref,
+          stepRunId,
+          path: 'report.json',
+        })
+        if (view.kind !== 'table') throw Error('Missing table view.')
+        return view.rows.items
+      }
+      const rows = await readRows(output, run.id)
+      const reset = rows.find(({ id }) => id === 'reset')
+      const clock = rows.find(({ id }) => id === 'clock')
+      if (!reset || !clock) throw Error('Missing review rows.')
+      const raw = async (ref: typeof output) =>
+        (
+          await observer.artifacts.getFileContent({
+            ...ref,
+            path: 'report.json',
+          })
+        ).content
+      expect(await raw(output)).toBe(originalBytes)
+      await c.review.confirmAll(original.ref)
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const target = {
+        kind: 'output',
+        artifactId: output.artifactId,
+        artifactRevision: output.revision,
+        path: 'report.json',
+        item: { itemId: reset.id, itemRevision: reset.revision },
+      } as const
+      const ticket = await c.tickets.createFeedback({
+        context,
+        target,
+        intent: 'discuss',
+        blocking: true,
+        content: 'Should the reset row be low?',
+      })
+      const thread = () =>
+        observer.tickets.listMessages({ ticketId: ticket.id })
+      const [opening] = (await thread()).items
+      if (!opening) throw Error('Missing row discussion.')
+      const participant = { type: 'step', stepId: run.stepId } as const
+      const mention = await c.tickets.sendMessage({
+        ticketId: ticket.id,
+        replyTo: opening.id,
+        content: 'Assess the selected row.',
+        mentions: [{ participant }],
+      })
+      await until(
+        () => state.tickets.get(ticket.id).ticket.discussionTurns === 1,
+      )
+      expect((await thread()).items.at(-1)).toMatchObject({
+        ticketId: ticket.id,
+        sender: participant,
+        replyTo: mention.id,
+        content: agreement,
+      })
+      const history = await observer.tools.listHistory()
+      const head = () => git('rev-parse', 'main').toString()
+      const base = head()
+      await expect(c.review.approve(original.ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await c.tickets.decideFeedback({
+        ticketId: ticket.id,
+        context,
+        outcome: 'repair',
+        reason: agreement,
+      })
+      const preview = await c.review.previewRepair(ticket.id)
+      expect(preview).toMatchObject({
+        result: original.ref,
+        repair: { kind: 'active', executionId },
+      })
+      expect(await observer.tools.listHistory()).toEqual(history)
+      expect(current().runs).toHaveLength(1)
+      expect(head()).toBe(base)
+      const repair = await c.review.confirmRepair({ previewId: preview.id })
+      expect(repair.original).toEqual(original.ref)
+      const revisedRun = await observer.execution.getStepRun(repair.stepRunId)
+      expect(revisedRun).toMatchObject({
+        workId: run.workId,
+        worktree: run.worktree,
+      })
+      expect(revisedRun.id).not.toBe(run.id)
+      await until(
+        () => state.executions.run(revisedRun.id).status === 'waiting',
+      )
+      const revised = await observer.review.getResult({
+        stepRunId: revisedRun.id,
+      })
+      const { items: invoked } = await observer.execution.listInvocations({
+        stepRunId: revisedRun.id,
+      })
+      const callId = invoked[0]?.toolCallIds[0]
+      if (!callId) throw Error('Missing dispatched row repair.')
+      expect(await observer.tools.getCall(callId)).toMatchObject({
+        stepId: run.stepId,
+        worktree: run.worktree,
+        status: 'completed',
+      })
+      const [newOutput] = revised.outputs
+      if (!newOutput) throw Error('Missing repaired table.')
+      expect(await raw(newOutput)).toBe(revisedBytes)
+      expect(await raw(output)).toBe(originalBytes)
+      const changedRows = await readRows(newOutput, revisedRun.id)
+      expect(changedRows.find(({ id }) => id === clock.id)).toEqual(clock)
+      expect(changedRows.find(({ id }) => id === reset.id)?.revision).not.toBe(
+        reset.revision,
+      )
+      expect(await readRows(output, run.id)).toEqual(rows)
+      expect(await observer.review.getChecks(revised.ref)).toMatchObject([
+        { status: 'passed' },
+      ])
+      expect(revised).toMatchObject({
+        originalResult: original.ref,
+        review: { remaining: 1 },
+        approval: null,
+      })
+      const resolved = await observer.tickets.getTicket(ticket.id)
+      expect(resolved).toMatchObject({
+        context,
+        feedback: { intent: 'discuss', target },
+        status: 'resolved',
+        repairRounds: 1,
+      })
+      const resolution = await observer.tickets.getResolution(ticket.id)
+      const verified = {
+        stepRunId: revisedRun.id,
+        workId: run.workId,
+        revision: revised.ref.revision,
+      }
+      expect(resolution).toMatchObject({
+        ticketId: ticket.id,
+        repair: { artifactId: output.artifactId, assignedTo: run.stepId },
+        verification: { context: verified, outcome: 'passed' },
+      })
+      const [id] = resolved.openQuestions
+      if (!id) throw Error('Missing verification acceptance.')
+      const q = await observer.tickets.getQuestion(id)
+      expect(q).toMatchObject({
+        ticketId: ticket.id,
+        context: verified,
+      })
+      await c.review.confirmAll(revised.ref)
+      await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      const answer = await c.tickets.submitAnswer({
+        questions: [
+          {
+            questionId: q.id,
+            workId: q.context.workId,
+            revision: q.context.revision,
+          },
+        ],
+        content: 'Accept',
+      })
+      const transcript = (await thread()).items
+      expect(transcript[0]).toEqual(opening)
+      expect(transcript.find(({ id }) => id === q.messageId)?.answers).toEqual([
+        answer,
+      ])
+      expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+        status: 'done',
+        context,
+        feedback: { target },
+        repairRounds: 1,
+      })
+      expect((await observer.review.getResult(revised.ref)).approval).toBeNull()
+      expect(head()).toBe(base)
+      expect(await c.review.approve(revised.ref)).toMatchObject({
+        actor: 'user',
+        result: revised.ref,
+      })
+      expect(git('show', 'main:report.json').toString()).toBe(revisedBytes)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'reopened ticket preserves both repair rounds',
   async () => {
     const t = await reviewFixture(
