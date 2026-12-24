@@ -3952,25 +3952,30 @@ linux(
       await s.waitFor(`Completed · ${original.freshness}`)
       await s.waitFor('Approved')
 
+      const draft = 'Inspect the original'
+      const request = `${draft} run`
+      const session = await s.client.assistant.getSession()
+      await s.client.assistant.saveDraft(draft, session.id)
+      const focusedText = () => {
+        const editor = s.focusedControl()
+        return editor?.id === 'assistant-prompt' && 'plainText' in editor
+          ? editor.plainText
+          : undefined
+      }
       await s.key('F7')
       await s.waitFor('Assistant › Prompt')
-      const session = await s.client.assistant.getSession()
-      await act(async () => {
-        await s.client.assistant.getDraft()
-      })
-      await s.type('Inspect the original run')
+      await s.waitFor(draft)
+      expect(focusedText()).toBe(draft)
+      await s.key('END')
+      await s.type(' run')
+      expect(focusedText()).toBe(request)
       await s.key('RETURN')
-      await s.waitFor('Inspect the original run')
-      let messages = await s.client.assistant.listMessages(session.id)
-      for (
-        let attempt = 0;
-        attempt < 50 && !messages.items.some((m) => m.role === 'user');
-        attempt++
-      ) {
-        await s.frame()
-        messages = await s.client.assistant.listMessages(session.id)
-      }
-      expect(messages.items.find((m) => m.role === 'user')?.context).toEqual({
+      await s.waitFor('Fixture reply.')
+      await s.waitFor(request)
+      const { items } = await s.client.assistant.listMessages(session.id)
+      const user = items.find((message) => message.role === 'user')
+      expect(user).toMatchObject({ sessionId: session.id, text: request })
+      expect(user?.context).toEqual({
         workbench: 'execution',
         executionId: original.executionId,
         stepRunId: original.id,

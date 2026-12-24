@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AssistantEvent } from '../../src/api/assistant'
@@ -414,6 +414,250 @@ test('a blocking ticket hides an otherwise exact delegated hold', async () => {
   thread('blocking')
   expect(worker.reviewReason(ref)).toBeUndefined()
 })
+
+linux(
+  'an unattended DV question records one Assistant answer in its shared IPC thread',
+  async () => {
+    const dv = 'dv.simulate'
+    const content = 'Which reset polarity should DV use?'
+    const chosen = 'Active low'
+    const ask = `Q3_TOOL ${JSON.stringify({
+      tool: 'ask',
+      recipient: 'User',
+      content,
+    })}`
+    const release = Promise.withResolvers<void>()
+    const decisions: string[] = []
+    const dvPrompts: string[] = []
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: DV reset check
+gate: manual
+model: team/vendor/model
+outputs: {report: {paths: [dv.md]}}
+tasks:
+  - simulate:
+      type: llm
+      output_format: markdown
+      write: [{report: {from: response}}]
+pass: [{kind: exists, artifact: report}]
+---
+<!-- simulate -->
+Confirm the reset polarity and report it.
+<!-- /simulate -->
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const input = JSON.parse(prompt)
+        if (input.delegation) {
+          if (input.target.kind === 'result')
+            return { text: '{"decision":"ask_user"}', tokens: {} }
+          decisions.push(prompt)
+          await release.promise
+          return {
+            text: JSON.stringify({ decision: 'answer', content: chosen }),
+            tokens: {},
+          }
+        }
+        dvPrompts.push(prompt)
+        return {
+          text: dvPrompts.length === 1 ? ask : '# DV reset report\n',
+          tokens: {},
+        }
+      },
+    )
+    const { c, observer } = t
+    try {
+      const home = join(t.root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+      const stageKey = { ...fixtureFlow, kind: 'stage' } as const
+      const stage = await c.workflow.getDefinition(stageKey)
+      await c.workflow.saveDefinition({
+        key: stageKey,
+        revision: stage.revision,
+        content: `${header}steps: [{chip: {as: simulate}}]
+---
+<!-- SYSTEM PROMPT -->
+Follow the task instructions and report your findings.
+<!-- /SYSTEM PROMPT -->
+`,
+      })
+      const flowKey = { ...fixtureFlow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `${header}stages: [{chip: {as: dv}}]\n---\n`,
+      })
+      await c.assistant.setModel('team/vendor/model')
+      const scope = { type: 'to', to: dv } as const
+      const grant = {
+        stepId: dv,
+        gate: 'unattended',
+        approval: true,
+        questions: true,
+      } as const
+      const preview = await c.execution.preview({
+        flow: fixtureFlow,
+        scope,
+        mode: 'unattended',
+      })
+      expect(preview.steps).toEqual([{ ...grant, action: 'run' }])
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const current = () => t.state.executions.get(executionId)
+      await until(
+        () =>
+          decisions.length === 1 &&
+          current().state.steps[dv]?.status === 'waiting',
+      )
+      const execution = await observer.execution.getState(executionId)
+      expect(execution.execution).toMatchObject({ mode: 'unattended', scope })
+      expect(execution.delegation).toEqual([grant])
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      expect(runs).toHaveLength(1)
+      const [run] = runs
+      if (!run) throw Error('Missing DV worktree.')
+      expect(run.stepId).toBe(dv)
+      const invocations = () =>
+        observer.execution.listInvocations({ stepRunId: run.id })
+      const [invocation] = (await invocations()).items
+      if (!invocation) throw Error('Missing waiting DV invocation.')
+      const { items: tickets } = await observer.tickets.listTickets({
+        flow: fixtureFlow,
+      })
+      expect(tickets).toHaveLength(1)
+      const [summary] = tickets
+      if (!summary) throw Error('Missing DV ticket.')
+      const ticket = await observer.tickets.getTicket(summary.id)
+      const [questionId] = ticket.openQuestions
+      if (!questionId) throw Error('Missing open DV question.')
+      const question = await observer.tickets.getQuestion(questionId)
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const evidence = [
+        { kind: 'model_question', id: invocation.id, revision: run.revision },
+      ]
+      const target = {
+        kind: 'question',
+        id: questionId,
+        revision: run.revision,
+      }
+      const authorization = {
+        kind: 'delegation',
+        id: executionId,
+        revision: preview.id,
+      }
+      expect(ticket).toMatchObject({
+        executionId,
+        context,
+        evidence,
+        openQuestions: [questionId],
+      })
+      expect(question).toMatchObject({
+        ticketId: ticket.id,
+        asker: { type: 'step', stepId: dv },
+        recipient: { type: 'user' },
+        content,
+        blocking: true,
+        status: 'open',
+        context,
+        evidence,
+      })
+      expect(question.answer).toBeUndefined()
+      expect(invocation).toMatchObject({
+        status: 'waiting',
+        waitingQuestion: { questionId, ticketId: ticket.id },
+      })
+      const messages = () =>
+        observer.tickets.listMessages({ ticketId: ticket.id })
+      expect((await messages()).items).toMatchObject([
+        {
+          id: question.messageId,
+          ticketId: ticket.id,
+          questionId,
+          sender: question.asker,
+          recipients: [question.recipient],
+          content,
+          context,
+          answers: [],
+        },
+      ])
+      expect(dvPrompts).toHaveLength(1)
+      expect(JSON.parse(decisions[0] ?? '{}')).toMatchObject({
+        authorization,
+        delegation: grant,
+        context,
+        target,
+        evidence: {
+          ticketId: ticket.id,
+          evidence,
+          question: { content, context, evidence },
+        },
+      })
+
+      release.resolve()
+      await until(
+        () =>
+          dvPrompts.length === 2 &&
+          current().runs[0]?.status === 'waiting' &&
+          t.state.tools.invocations(run.id)[0]?.status === 'completed',
+      )
+      const answered = await observer.tickets.getQuestion(questionId)
+      expect(answered.status).toBe('answered')
+      if (!answered.answer) throw Error('Missing persisted DV answer.')
+      expect(answered.answer).toMatchObject({
+        author: { type: 'assistant' },
+        authorization,
+        kind: 'decision',
+        content: chosen,
+      })
+      expect(answered.answer.targets).toEqual([
+        {
+          questionId,
+          workId: run.workId,
+          revision: run.revision,
+          evidence,
+          application: 'not_required',
+        },
+      ])
+      const thread = (await messages()).items
+      expect(thread.flatMap((message) => message.answers)).toEqual([
+        answered.answer,
+      ])
+      const opening = thread.find(({ id }) => id === question.messageId)
+      expect(opening?.answers).toEqual([answered.answer])
+      expect(JSON.parse(dvPrompts[1] ?? '{}').history).toMatchObject([
+        { text: ask, feedback: { result: { answer: chosen } } },
+      ])
+      expect((await invocations()).items).toMatchObject([
+        { id: invocation.id, status: 'completed' },
+      ])
+      expect(decisions).toHaveLength(1)
+    } finally {
+      release.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
 
 linux(
   'a deferred delegated result waits for exact user approval while independent work completes',
