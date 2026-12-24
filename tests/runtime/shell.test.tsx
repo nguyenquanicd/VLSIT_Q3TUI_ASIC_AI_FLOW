@@ -6959,6 +6959,10 @@ test('Group Chat feed replies to the original message with assigned and explicit
     44,
   )
   try {
+    await s.click('Ask Assistant')
+    await s.waitFor(
+      () => s.ui.renderer.currentFocusedEditor?.id === 'assistant-prompt',
+    )
     await s.key('p', true)
     await s.waitFor('Search commands')
     for (const key of 'group chat') await s.key(key)
@@ -7014,7 +7018,7 @@ test('Group Chat feed replies to the original message with assigned and explicit
   } finally {
     s.close()
   }
-})
+}, 15000)
 
 test('Group Chat queues a direct question, not a plain User mention, and shows the authorized Assistant answer', async () => {
   const notice = 'FYI @User: parity is under review.'

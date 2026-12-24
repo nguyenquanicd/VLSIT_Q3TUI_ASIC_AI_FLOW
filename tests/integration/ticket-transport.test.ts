@@ -1009,6 +1009,167 @@ test.skipIf(process.platform !== 'linux')(
 )
 
 test.skipIf(process.platform !== 'linux')(
+  'accepting a blocking discussion explanation clears only the gate blocker',
+  async () => {
+    const report = '<!-- section: reset -->\n# Reset\nUse the system clock.\n'
+    const explanation = 'The requirement uses the approved system clock.'
+    const t = await setup(
+      `/bin/sh -c 'printf "%s" "${report}" > report.md'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Review the reset requirement.
+gate: manual
+outputs:
+  report:
+    paths: [report.md]
+    view: {kind: sections, review: true}
+tasks:
+  - verify: {type: tool, tool: lint, write: [report]}
+pass:
+  - {kind: exists, artifact: report}
+---
+`,
+      false,
+      '',
+      async () => ({
+        text: JSON.stringify({ content: explanation }),
+        tokens: { input: 1, output: 1 },
+      }),
+    )
+    try {
+      const { c, git, observer, state } = t
+      const home = join(t.root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        `llm:
+  model: team/vendor/model
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+      )
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Missing discussion target.')
+      const { ref } = await observer.review.getResult({ stepRunId: run.id })
+      const unblocked = await c.review.confirmAll(ref)
+      expect(unblocked).toMatchObject({
+        approval: null,
+        canApprove: true,
+        review: { total: 1, remaining: 0 },
+      })
+      const checks = await observer.review.getChecks(ref)
+      expect(checks).toMatchObject([{ status: 'passed' }])
+      const head = () => git('rev-parse', 'main').toString().trim()
+      const originalHead = head()
+      const invocations = state.tools.invocations(run.id)
+      const listItems = () => observer.review.getReviewItems({ result: ref })
+      const items = await listItems()
+      const history = await observer.tools.listHistory()
+      const context = {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      }
+      const ticket = await c.tickets.createFeedback({
+        ...feedback,
+        context,
+        blocking: true,
+      })
+      expect(ticket).toMatchObject({
+        blocking: true,
+        feedback: { intent: 'discuss' },
+      })
+      const {
+        items: [opening],
+      } = await observer.tickets.listMessages({
+        ticketId: ticket.id,
+      })
+      if (!opening) throw Error('Missing discussion opening.')
+      const request = await c.tickets.sendMessage({
+        ticketId: ticket.id,
+        replyTo: opening.id,
+        content: 'Assistant, explain the clock selection.',
+        mentions: [{ participant: { type: 'assistant' } }],
+      })
+      await until(
+        () => state.tickets.get(ticket.id).ticket.discussionTurns === 1,
+      )
+      expect(
+        (await observer.tickets.listMessages({ ticketId: ticket.id })).items.at(
+          -1,
+        ),
+      ).toMatchObject({
+        ticketId: ticket.id,
+        sender: { type: 'assistant' },
+        replyTo: request.id,
+        content: explanation,
+      })
+      expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+        needsUserReply: false,
+        openQuestions: [],
+        repairRounds: 0,
+      })
+      expect(await observer.review.getResult(ref)).toEqual({
+        ...unblocked,
+        canApprove: false,
+        blockingTickets: [ticket.id],
+      })
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      await expect(c.review.previewRepair(ticket.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+      const decision = {
+        ticketId: ticket.id,
+        context,
+        outcome: 'no_change',
+        reason: `Accepted explanation: ${explanation}`,
+      } as const
+      await expect(
+        observer.tickets.decideFeedback(decision),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      expect(await c.tickets.decideFeedback(decision)).toMatchObject({
+        status: 'done',
+        repairRounds: 0,
+      })
+      expect(await observer.tickets.getResolution(ticket.id)).toMatchObject({
+        summary: decision.reason,
+        repair: null,
+      })
+      expect(await observer.review.getResult(ref)).toEqual(unblocked)
+      expect(await listItems()).toEqual(items)
+      expect(await observer.review.getChecks(ref)).toEqual(checks)
+      expect(await observer.tools.listHistory()).toEqual(history)
+      expect(state.tools.invocations(run.id)).toEqual(invocations)
+      expect(current().runs).toEqual([run])
+      expect(current().state.execution.status).toBe('waiting')
+      expect(head()).toBe(originalHead)
+      expect(git('ls-tree', 'main', '--', 'report.md').toString()).toBe('')
+      expect(await c.review.approve(ref)).toMatchObject({
+        actor: 'user',
+        result: ref,
+      })
+      expect(git('show', 'main:report.md').toString()).toBe(report)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+test.skipIf(process.platform !== 'linux')(
   'blocking item feedback preserves the run and gates approval until a no-change decision',
   async () => {
     const t = await setup(

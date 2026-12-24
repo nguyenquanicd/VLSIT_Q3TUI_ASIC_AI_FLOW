@@ -352,17 +352,35 @@ async function renderExecution(
     throw Error(`${id} did not become enabled in ${screen()}`)
   }
   async function clickControl(id: string) {
-    await waitForEnabled(id)
-    const node = control(id)
-    if (!node?.focusable || !node.width || !node.height)
-      throw Error(`${id} is not an enabled mouse target in ${screen()}`)
-    await act(async () => {
-      await ui.mockMouse.click(
-        node.screenX + Math.floor(node.width / 2),
-        node.screenY + Math.floor(node.height / 2),
-      )
-    })
-    await frame()
+    let geometry = 'not mounted'
+    for (let attempt = 0; attempt < 100; attempt++) {
+      await act(() => ui.renderOnce())
+      let clicked = false
+      await act(async () => {
+        const node = control(id)
+        if (!node) {
+          geometry = 'not mounted'
+          return
+        }
+        const { focusable, screenX, screenY, width, height } = node
+        geometry = `focusable=${focusable}, bounds=${screenX},${screenY} ${width}x${height}`
+        if (!focusable || width <= 0 || height <= 0) return
+        clicked = true
+        await ui.mockMouse.click(
+          screenX + Math.floor(width / 2),
+          screenY + Math.floor(height / 2),
+          undefined,
+          { delayMs: 0 },
+        )
+      })
+      if (clicked) {
+        await act(() => ui.renderOnce())
+        return
+      }
+    }
+    throw Error(
+      `${id} did not become an enabled mouse target (${geometry}) in ${screen()}`,
+    )
   }
   async function waitFor(label: string | RegExp, present = true) {
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -1409,6 +1427,203 @@ linux(
       await s.close()
     }
   },
+)
+
+async function approveStepFromInspect(
+  s: Awaited<ReturnType<typeof renderExecution>>,
+  ref: ResultRef,
+) {
+  const approve = s.client.review.approve
+  const response = Promise.withResolvers<Awaited<ReturnType<typeof approve>>>()
+  const timeout = AbortSignal.timeout(5000)
+  const abort = () =>
+    response.reject(Error(`Approve Step did not complete in ${s.screen()}`))
+  timeout.addEventListener('abort', abort, { once: true })
+  s.client.review.approve = (submitted) => {
+    const operation = approve(submitted)
+    void operation.then(response.resolve, response.reject)
+    return operation
+  }
+  try {
+    expect(s.screen()).toContain('Approve Step')
+    await s.clickControl('approve-step')
+    const approved = await response.promise
+    expect(approved).toMatchObject({ actor: 'user', result: ref })
+    await s.waitFor('Approved')
+  } finally {
+    s.client.review.approve = approve
+    timeout.removeEventListener('abort', abort)
+  }
+}
+
+linux(
+  'Filtered Approve All confirms unloaded output rows before explicit publication',
+  async () => {
+    const pending = [
+      'synth:clock-constraints',
+      'synth:reset-fanout',
+      'utilization:uart_bank_01',
+      'utilization:uart_bank_02',
+      'utilization:uart_bank_31',
+    ]
+    const key = ({ artifactId, itemId }: ReviewItem) =>
+      `${artifactId}:${itemId}`
+    const viewReads = new Set<string>()
+    const s = await renderSynthesis(48, 120, async (client, stepRunId) => {
+      const { ref } = await client.review.getResult({ stepRunId })
+      // Preload review metadata only to prepare the fixture; it is not a view read.
+      const page = await client.review.getReviewItems({
+        result: ref,
+        limit: 100,
+      })
+      expect(page.nextCursor).toBeUndefined()
+      expect(page.items).toHaveLength(35)
+      for (const item of page.items)
+        if (!pending.includes(key(item))) await client.review.confirmItem(item)
+      const getView = client.artifacts.getOutputView
+      client.artifacts.getOutputView = async (request, options) => {
+        const view = await getView(request, options)
+        viewReads.add(request.artifactId)
+        return view
+      }
+    })
+    try {
+      const result = () => s.client.review.getResult({ stepRunId: s.run.id })
+      const items = async () => {
+        const { ref } = await result()
+        return (
+          await s.client.review.getReviewItems({ result: ref, limit: 100 })
+        ).items
+      }
+      const statuses = (rows: ReviewItem[]) =>
+        rows
+          .map((item) => [key(item), item.confirmedAt !== null] as const)
+          .sort()
+      const target = (path: string) =>
+        Bun.file(join(s.client.project.info.path, path))
+      const outputPaths = ['reports/synth.md', 'reports/utilization.json']
+
+      await s.waitFor('Area budget')
+      await s.click(cod.chevron_right)
+      await s.waitFor('2/35')
+      await s.click('Pending only')
+      await s.waitFor('1/5')
+      await s.waitFor('Clock constraints')
+      const before = await items()
+      expect(
+        before
+          .filter((i) => i.confirmedAt === null)
+          .map(key)
+          .sort(),
+      ).toEqual(pending)
+      await s.click('Approve All')
+      await s.waitFor('5 pending items')
+      await s.click('Cancel')
+      expect(statuses(await items())).toEqual(statuses(before))
+      expect(s.screen()).toContain('1/5')
+
+      await s.click('Approve All')
+      await s.waitFor('5 pending items')
+      expect([...viewReads]).toEqual(['synth'])
+      expect(s.screen()).not.toContain('uart_bank_31')
+      await s.click('Approve items')
+      await s.waitForEnabled('approve-step')
+      expect(statuses(await items())).toEqual(
+        statuses(before).map(([id]) => [id, true]),
+      )
+      const ready = await result()
+      expect(ready).toMatchObject({
+        gate: 'manual',
+        review: { remaining: 0 },
+        approval: null,
+        canApprove: true,
+      })
+      const bytes = await Promise.all(
+        outputPaths.map((path) => Bun.file(join(s.run.worktree, path)).text()),
+      )
+      for (const path of outputPaths)
+        expect(await target(path).exists()).toBe(false)
+
+      await approveStepFromInspect(s, ready.ref)
+      expect((await result()).approval?.actor).toBe('user')
+      expect(
+        await Promise.all(outputPaths.map((path) => target(path).text())),
+      ).toEqual(bytes)
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'A zero-pending discussion clears over IPC without approving the manual gate',
+  async () => {
+    const s = await renderSpecification(44)
+    try {
+      const result = () => s.client.review.getResult({ stepRunId: s.run.id })
+      await s.click('Baud rate')
+      await s.waitFor('115200 baud')
+      await s.click('Approve All')
+      await s.click('Approve items')
+      await s.waitFor('Outputs ', false)
+      expect(await result()).toMatchObject({
+        review: { remaining: 0 },
+        approval: null,
+        canApprove: true,
+      })
+      await s.click('Discuss')
+      await s.click('Blocking')
+      await s.click('Your feedback')
+      await s.type('Explain the selected baud rate')
+      await s.click('Create ticket')
+      await s.waitFor('Create ticket', false)
+      const [id] = (await result()).blockingTickets
+      if (!id) throw Error('Missing blocking discussion')
+      const ticket = await s.client.tickets.getTicket(id)
+      expect(ticket.feedback?.intent).toBe('discuss')
+
+      const blocked = await result()
+      expect(blocked).toMatchObject({
+        review: { remaining: 0 },
+        approval: null,
+        blockingTickets: [id],
+        canApprove: false,
+      })
+      await expect(s.client.review.approve(blocked.ref)).rejects.toMatchObject({
+        code: 'BLOCKED',
+      })
+
+      // Step Inspect does not mount the Group Chat Resolve dialog. Accept the
+      // explanation through the real client, then observe the gate in the UI.
+      const reason = 'The selected baud rate is correct; no edit is needed.'
+      await act(async () => {
+        await s.client.tickets.decideFeedback({
+          ticketId: id,
+          context: ticket.context,
+          outcome: 'no_change',
+          reason,
+        })
+      })
+      await s.waitForEnabled('approve-step')
+      expect(await s.client.tickets.getTicket(id)).toMatchObject({
+        status: 'done',
+        feedback: { decision: { outcome: 'no_change', reason } },
+      })
+      const ready = await result()
+      expect(ready).toMatchObject({
+        review: { remaining: 0 },
+        approval: null,
+        blockingTickets: [],
+        canApprove: true,
+      })
+      expect(s.screen()).not.toContain('Approved')
+      await approveStepFromInspect(s, ready.ref)
+      expect((await result()).approval?.actor).toBe('user')
+    } finally {
+      await s.close()
+    }
+  },
+  15000,
 )
 
 linux('Read-only review shows progress without writing', async () => {

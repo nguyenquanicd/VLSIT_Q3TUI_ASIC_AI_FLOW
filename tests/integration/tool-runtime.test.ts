@@ -2171,6 +2171,262 @@ linux(
   45000,
 )
 
+linux.each(['manual', 'auto'] as const)(
+  'one revised requirement retains eleven exact confirmations (%s)',
+  async (gate) => {
+    const section = (i: number) =>
+      `<!-- section: req-${i} -->\n# Requirement ${i}\nOriginal body ${i}.\n`
+    const requirements = Array.from({ length: 12 }, (_, i) => section(i + 1))
+    const first = requirements.slice(0, 6).join('')
+    const second = requirements.slice(6).join('')
+    const changed = second.replace('Original body 12.', 'Revised body 12.')
+    const oldRelease = Promise.withResolvers<void>()
+    const revisedRelease = Promise.withResolvers<void>()
+    const oldDecisions: { prompt: string; signal: AbortSignal }[] = []
+    const revisedDecisions: string[] = []
+    const t = await setup(
+      `/bin/sh -c 'printf "%s" "${first}" > first.md; printf "%s" "${second}" > second.md'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Review twelve requirements across two artifacts
+gate: ${gate}
+outputs:
+  first:
+    paths: [first.md]
+    view: {kind: sections, review: true}
+  second:
+    paths: [second.md]
+    view: {kind: sections, review: true}
+tasks:
+  - draft: {type: tool, tool: lint, write: [first, second]}
+pass:
+  - {kind: exists, artifact: first}
+  - {kind: exists, artifact: second}
+---
+`,
+      false,
+      '',
+      async ({ prompt, signal }) => {
+        if (gate !== 'auto') throw Error('Unexpected manual gate model call.')
+        const { evidence } = JSON.parse(prompt)
+        if (evidence?.review?.remaining === 1) {
+          revisedDecisions.push(prompt)
+          await revisedRelease.promise
+        } else {
+          oldDecisions.push({ prompt, signal })
+          await oldRelease.promise
+        }
+        return { text: '{"decision":"approve"}', tokens: {} }
+      },
+    )
+    try {
+      const { c, observer, git, root, state } = t
+      if (gate === 'auto') await c.assistant.setModel('team/vendor/model')
+      await t.trust()
+      const head = () => git('rev-parse', 'main').toString().trim()
+      const base = head()
+      const preview = await c.execution.preview({ flow })
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      if (gate === 'auto') await until(() => oldDecisions.length > 0)
+      const [run] = current().runs
+      if (!run) throw Error('Missing requirements run.')
+      const original = await observer.review.getResult({ stepRunId: run.id })
+      expect(original).toMatchObject({
+        gate,
+        approval: null,
+        review: { total: 12, remaining: 12 },
+      })
+      const { ref } = original
+      const page = await observer.review.getReviewItems({
+        result: ref,
+        artifactId: 'first',
+        pendingOnly: true,
+        limit: 1,
+      })
+      expect(page.items).toMatchObject([
+        { artifactId: 'first', confirmedAt: null },
+      ])
+      expect(page.nextCursor).toBeDefined()
+      const readItems = async (result: typeof ref) =>
+        (await observer.review.getReviewItems({ result, limit: 20 })).items
+      const all = await c.review.confirmAll(ref)
+      expect(all).toMatchObject({
+        approval: null,
+        review: {
+          total: 12,
+          remaining: 0,
+          byArtifact: [
+            { artifactId: 'first', total: 6, remaining: 0 },
+            { artifactId: 'second', total: 6, remaining: 0 },
+          ],
+        },
+      })
+      const confirmed = await readItems(ref)
+      expect(confirmed).toHaveLength(12)
+      expect(confirmed.every(({ confirmedAt }) => !!confirmedAt)).toBe(true)
+      expect(head()).toBe(base)
+      expect(
+        git('ls-tree', 'main', '--', 'first.md', 'second.md').toString(),
+      ).toBe('')
+      writeFileSync(join(run.worktree, 'second.md'), changed)
+      const [edit] = (await c.artifacts.listManualEdits()).items
+      if (!edit) throw Error('Missing edited requirements worktree.')
+      expect(edit.source).toEqual({ kind: 'worktree', workId: run.workId })
+      await c.artifacts.confirmManualEdit({
+        id: edit.id,
+        revision: edit.revision,
+        action: 'commit',
+        paths: ['second.md'],
+      })
+      const revised = await observer.review.getResult({ stepRunId: run.id })
+      expect(revised.ref.revision).not.toBe(ref.revision)
+      expect(revised).toMatchObject({
+        gate,
+        approval: null,
+        review: { total: 12, remaining: 1 },
+      })
+      expect(
+        revised.outputs.find(({ artifactId }) => artifactId === 'first'),
+      ).toEqual(
+        original.outputs.find(({ artifactId }) => artifactId === 'first'),
+      )
+      expect(current().runs.map(({ id, workId }) => ({ id, workId }))).toEqual([
+        { id: run.id, workId: run.workId },
+      ])
+      const items = await readItems(revised.ref)
+      expect(items).toHaveLength(12)
+      const [pending] = items.filter(({ confirmedAt }) => !confirmedAt)
+      if (!pending) throw Error('Missing changed requirement.')
+      expect(pending).toMatchObject({
+        artifactId: 'second',
+        itemId: 'req-12',
+        confirmedAt: null,
+      })
+      for (const { result: _result, ...prior } of confirmed) {
+        const current = items.find(
+          ({ artifactId, itemId }) =>
+            artifactId === prior.artifactId && itemId === prior.itemId,
+        )
+        expect(current).toBeDefined()
+        if (prior.itemId === pending.itemId) {
+          expect(current?.itemRevision).not.toBe(prior.itemRevision)
+        } else {
+          expect(current).toEqual({ ...prior, result: revised.ref })
+        }
+      }
+      expect(await readItems(ref)).toEqual(confirmed)
+      expect((await observer.review.getResult(ref)).approval).toBeNull()
+      await expect(c.review.confirmAll(ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await expect(c.review.approve(ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(head()).toBe(base)
+      const revisedChecks = await observer.review.getChecks(revised.ref)
+      expect(revisedChecks.map(({ status }) => status)).toEqual([
+        'passed',
+        'passed',
+      ])
+      const approvalEvidence = [
+        ...revised.outputs.map(({ artifactId, revision }) => ({
+          kind: 'artifact',
+          id: artifactId,
+          revision,
+        })),
+        ...revisedChecks.flatMap(({ evidence }) => evidence),
+      ]
+      if (gate === 'manual') {
+        await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+          code: 'BLOCKED',
+        })
+        await c.review.confirmItem(pending)
+        expect(await observer.review.getResult(revised.ref)).toMatchObject({
+          approval: null,
+          canApprove: true,
+          review: { remaining: 0 },
+        })
+        expect(head()).toBe(base)
+        expect(await c.review.approve(revised.ref)).toMatchObject({
+          actor: 'user',
+          result: revised.ref,
+          evidence: approvalEvidence,
+        })
+      } else {
+        await until(() => revisedDecisions.length === 1)
+        expect(oldDecisions.every(({ signal }) => signal.aborted)).toBe(true)
+        for (const { prompt } of oldDecisions)
+          expect(JSON.parse(prompt).target.revision).toBe(ref.revision)
+        oldRelease.resolve()
+        expect(head()).toBe(base)
+        const [prompt] = revisedDecisions
+        expect(JSON.parse(prompt ?? '{}')).toMatchObject({
+          target: {
+            kind: 'result',
+            id: run.id,
+            revision: revised.ref.revision,
+          },
+          authorization: {
+            kind: 'delegation',
+            id: executionId,
+            revision: preview.id,
+          },
+          delegation: { stepId: run.stepId, gate: 'auto', approval: true },
+          evidence: {
+            outputs: revised.outputs,
+            review: revised.review,
+            checks: revisedChecks,
+          },
+        })
+        await expect(
+          observer.review.approve(revised.ref),
+        ).rejects.toMatchObject({
+          code: 'PERMISSION_DENIED',
+        })
+        expect(
+          (await observer.review.getResult(revised.ref)).approval,
+        ).toBeNull()
+        revisedRelease.resolve()
+        await until(() => current().state.execution.status === 'completed')
+        expect(await observer.review.getResult(revised.ref)).toMatchObject({
+          approval: {
+            actor: 'assistant',
+            result: revised.ref,
+            authorization: {
+              kind: 'delegation',
+              id: executionId,
+              revision: preview.id,
+            },
+            evidence: approvalEvidence,
+          },
+          review: { total: 12, remaining: 1 },
+        })
+        expect(await readItems(revised.ref)).toEqual(items)
+        expect((await observer.review.getResult(ref)).approval).toBeNull()
+      }
+      expect(head()).not.toBe(base)
+      expect(git('show', 'main:first.md').toString()).toBe(first)
+      expect(git('show', 'main:second.md').toString()).toBe(changed)
+      expect(git('diff', '--name-only', base, 'main').toString()).toBe(
+        'first.md\nsecond.md\n',
+      )
+      expect(await readItems(ref)).toEqual(confirmed)
+      expect(existsSync(join(root, 'second.md'))).toBe(true)
+    } finally {
+      oldRelease.resolve()
+      revisedRelease.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'failed attempts remain inspectable and cannot release downstream work',
   async () => {
