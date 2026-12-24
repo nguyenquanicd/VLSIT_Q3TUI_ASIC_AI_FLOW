@@ -5,9 +5,13 @@ import { join } from 'node:path'
 import type { AssistantEvent } from '../../src/api/assistant'
 import type { FlowKey } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
-import type { StepRun } from '../../src/api/execution'
+import type { StepDelegation, StepRun } from '../../src/api/execution'
 import type { ClientEvent } from '../../src/api/sync'
-import type { Participant, TicketContext } from '../../src/api/tickets'
+import type {
+  Participant,
+  SubmitAnswerRequest,
+  TicketContext,
+} from '../../src/api/tickets'
 import { connectProject } from '../../src/api/transport/project-client'
 import type { StepInstanceId } from '../../src/api/workflow'
 import { fingerprint } from '../../src/server/artifacts/evidence'
@@ -600,10 +604,11 @@ test('a blocking ticket hides an otherwise exact delegated hold', async () => {
   expect(worker.reviewReason(ref)).toBeUndefined()
 })
 
-linux(
-  'an unattended DV question records one Assistant answer in its shared IPC thread',
-  async () => {
+linux.each(['delegated', 'insufficient', 'auto'] as const)(
+  'DV question records one authorized answer in its shared IPC thread (%s)',
+  async (scenario) => {
     const dv = 'dv.simulate'
+    const mode = scenario === 'auto' ? 'auto' : 'unattended'
     const content = 'Which reset polarity should DV use?'
     const chosen = 'Active low'
     const ask = `Q3_TOOL ${JSON.stringify({
@@ -612,7 +617,9 @@ linux(
       content,
     })}`
     const release = Promise.withResolvers<void>()
+    const releaseGate = Promise.withResolvers<void>()
     const decisions: string[] = []
+    const gateDecisions: string[] = []
     const dvPrompts: string[] = []
     const t = await setup(
       '/bin/true',
@@ -640,12 +647,18 @@ Confirm the reset polarity and report it.
       async ({ prompt }) => {
         const input = JSON.parse(prompt)
         if (input.delegation) {
-          if (input.target.kind === 'result')
+          if (input.target.kind === 'result') {
+            gateDecisions.push(prompt)
+            await releaseGate.promise
             return { text: '{"decision":"ask_user"}', tokens: {} }
+          }
           decisions.push(prompt)
           await release.promise
           return {
-            text: JSON.stringify({ decision: 'answer', content: chosen }),
+            text:
+              scenario === 'insufficient'
+                ? '{"decision":"ask_user"}'
+                : JSON.stringify({ decision: 'answer', content: chosen }),
             tokens: {},
           }
         }
@@ -687,16 +700,14 @@ Follow the task instructions and report your findings.
       })
       await c.assistant.setModel('team/vendor/model')
       const scope = { type: 'to', to: dv } as const
-      const grant = {
-        stepId: dv,
-        gate: 'unattended',
-        approval: true,
-        questions: true,
-      } as const
+      const grant: StepDelegation =
+        mode === 'auto'
+          ? { stepId: dv, gate: mode, approval: true, questions: false }
+          : { stepId: dv, gate: mode, approval: true, questions: true }
       const preview = await c.execution.preview({
         flow: fixtureFlow,
         scope,
-        mode: 'unattended',
+        mode,
       })
       expect(preview.steps).toEqual([{ ...grant, action: 'run' }])
       const { executionId } = await c.execution.execute({
@@ -705,11 +716,11 @@ Follow the task instructions and report your findings.
       const current = () => t.state.executions.get(executionId)
       await until(
         () =>
-          decisions.length === 1 &&
+          (mode === 'auto' || decisions.length === 1) &&
           current().state.steps[dv]?.status === 'waiting',
       )
       const execution = await observer.execution.getState(executionId)
-      expect(execution.execution).toMatchObject({ mode: 'unattended', scope })
+      expect(execution.execution).toMatchObject({ mode, scope })
       expect(execution.delegation).toEqual([grant])
       const { items: runs } = await observer.execution.listStepRuns({
         executionId,
@@ -786,19 +797,67 @@ Follow the task instructions and report your findings.
         },
       ])
       expect(dvPrompts).toHaveLength(1)
-      expect(JSON.parse(decisions[0] ?? '{}')).toMatchObject({
-        authorization,
-        delegation: grant,
-        context,
-        target,
-        evidence: {
-          ticketId: ticket.id,
-          evidence,
-          question: { content, context, evidence },
-        },
-      })
+      if (mode === 'unattended')
+        expect(JSON.parse(decisions[0] ?? '{}')).toMatchObject({
+          authorization,
+          delegation: grant,
+          context,
+          target,
+          evidence: {
+            ticketId: ticket.id,
+            evidence,
+            question: { content, context, evidence },
+          },
+        })
 
       release.resolve()
+      if (scenario !== 'delegated') {
+        if (scenario === 'insufficient') {
+          const reason = `Assistant needs user review for ${dv} (question ${questionId}).`
+          await until(() =>
+            current().activities.some(
+              ({ id, stepRunId, message }) =>
+                id.startsWith('delegation-') &&
+                stepRunId === run.id &&
+                message === reason,
+            ),
+          )
+          expect(
+            (await observer.execution.listActivities({ executionId })).items,
+          ).toContainEqual(
+            expect.objectContaining({ stepRunId: run.id, message: reason }),
+          )
+        }
+        expect(
+          (
+            await observer.tickets.listTickets({
+              flow: fixtureFlow,
+              needsUserReply: true,
+            })
+          ).items.map(({ id }) => id),
+        ).toEqual([ticket.id])
+        const submission = {
+          questions: [
+            {
+              questionId,
+              workId: run.workId,
+              revision: run.revision,
+              evidence,
+            },
+          ],
+          content: chosen,
+        } satisfies SubmitAnswerRequest
+        await expect(
+          observer.tickets.submitAnswer(submission),
+        ).rejects.toMatchObject({
+          code: 'PERMISSION_DENIED',
+        })
+        expect(await observer.tickets.getQuestion(questionId)).toEqual(question)
+        expect((await invocations()).items).toEqual([invocation])
+        expect(dvPrompts).toHaveLength(1)
+        expect(gateDecisions).toEqual([])
+        await c.tickets.submitAnswer(submission)
+      }
       await until(
         () =>
           dvPrompts.length === 2 &&
@@ -809,8 +868,8 @@ Follow the task instructions and report your findings.
       expect(answered.status).toBe('answered')
       if (!answered.answer) throw Error('Missing persisted DV answer.')
       expect(answered.answer).toMatchObject({
-        author: { type: 'assistant' },
-        authorization,
+        author: { type: scenario === 'delegated' ? 'assistant' : 'user' },
+        authorization: scenario === 'delegated' ? authorization : null,
         kind: 'decision',
         content: chosen,
       })
@@ -829,15 +888,284 @@ Follow the task instructions and report your findings.
       ])
       const opening = thread.find(({ id }) => id === question.messageId)
       expect(opening?.answers).toEqual([answered.answer])
-      expect(JSON.parse(dvPrompts[1] ?? '{}').history).toMatchObject([
+      const resumed = JSON.parse(dvPrompts[1] ?? '{}')
+      expect(resumed).toMatchObject({
+        kind: 'invocation',
+        work_id: run.workId,
+        flow_execution_id: executionId,
+        step_session_id: JSON.parse(dvPrompts[0] ?? '{}').step_session_id,
+        assignment: {
+          step_run_id: run.id,
+          invocation_id: invocation.id,
+          task_id: invocation.taskId,
+        },
+      })
+      expect(resumed.history).toMatchObject([
         { text: ask, feedback: { result: { answer: chosen } } },
       ])
       expect((await invocations()).items).toMatchObject([
         { id: invocation.id, status: 'completed' },
       ])
-      expect(decisions).toHaveLength(1)
+      expect(decisions).toHaveLength(mode === 'auto' ? 0 : 1)
+      await until(() => gateDecisions.length === 1)
+      const result = await observer.review.getResult({ stepRunId: run.id })
+      expect(result).toMatchObject({ gate: mode, approval: null })
+      expect(JSON.parse(gateDecisions[0] ?? '{}')).toMatchObject({
+        authorization,
+        delegation: grant,
+        target: { kind: 'result', id: run.id, revision: result.ref.revision },
+      })
+      expect(
+        (
+          await observer.tickets.listTickets({
+            flow: fixtureFlow,
+            needsUserReply: true,
+          })
+        ).items,
+      ).toEqual([])
     } finally {
       release.resolve()
+      releaseGate.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'an unattended cross-STEP discussion question stays outside the assigned grant',
+  async () => {
+    const dv = 'chip.chip'
+    const lint = 'verify.verify'
+    const questionText = 'Can the user approve this reset convention for DV?'
+    const humanAnswer = 'Use active-low reset in the assigned DV worktree.'
+    const lintRelease = Promise.withResolvers<void>()
+    const gateRelease = Promise.withResolvers<void>()
+    const prompts: string[] = []
+    const delegated: string[] = []
+    const classification: string[] = []
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Cross-STEP question\n'
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      `${header}
+gate: manual
+model: team/vendor/model
+tasks:
+  - verify: {type: tool, tool: lint}
+---
+`,
+      `${header}
+gate: manual
+model: team/vendor/model
+tasks:
+  - inspect: {type: llm, output_format: text}
+---
+<!-- inspect -->
+Inspect the independent Lint inputs.
+<!-- /inspect -->
+`,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.delegation) {
+          delegated.push(prompt)
+          await gateRelease.promise
+          return { text: '{"decision":"ask_user"}', tokens: {} }
+        }
+        if (request.kind === 'invocation' && request.step === lint) {
+          await lintRelease.promise
+          return { text: 'Independent Lint result.', tokens: {} }
+        }
+        if (request.discussion?.actor !== lint)
+          throw Error('Unexpected cross-STEP participant.')
+        if (request.discussion.application) {
+          classification.push(prompt)
+          return {
+            text: JSON.stringify({
+              content: 'Decision recorded for DV.',
+              application: { kind: 'information' },
+            }),
+            tokens: {},
+          }
+        }
+        prompts.push(prompt)
+        return {
+          text: JSON.stringify({
+            content: questionText,
+            question: { to: 'User', blocking: true },
+          }),
+          tokens: {},
+        }
+      },
+    )
+    try {
+      const { c, observer, root, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}\n',
+      )
+      await c.assistant.setModel('team/vendor/model')
+      await t.trust()
+      const preview = await c.execution.preview({
+        flow: fixtureFlow,
+        mode: 'unattended',
+      })
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const current = () => state.executions.get(executionId)
+      await until(
+        () =>
+          current().state.steps[dv]?.status === 'waiting' &&
+          current().state.steps[lint]?.status === 'running',
+      )
+      const execution = await observer.execution.getState(executionId)
+      const grants = ([dv, lint] as const).map<StepDelegation>((stepId) => ({
+        stepId,
+        gate: 'unattended',
+        approval: true,
+        questions: true,
+      }))
+      expect(execution.delegation).toEqual(grants)
+      const dvRun = current().runs.find(({ stepId }) => stepId === dv)
+      const lintRun = current().runs.find(({ stepId }) => stepId === lint)
+      if (!dvRun || !lintRun) throw Error('Missing real STEP assignments.')
+      expect(lintRun.workId).not.toBe(dvRun.workId)
+      const context = {
+        stepRunId: dvRun.id,
+        workId: dvRun.workId,
+        revision: dvRun.revision,
+      }
+      const ticket = await c.tickets.createFeedback({
+        context,
+        target: { kind: 'step' },
+        intent: 'discuss',
+        content: 'Review the reset convention for DV.',
+      })
+      const asker = { type: 'step', stepId: lint } as const
+      const message = await c.tickets.sendMessage({
+        ticketId: ticket.id,
+        content: 'Lint, ask the user which convention DV should use.',
+        mentions: [{ participant: asker }],
+      })
+      expect(message.mentions).toEqual([
+        { participant: asker, workId: dvRun.workId },
+      ])
+      await until(() => state.tickets.get(ticket.id).ticket.needsUserReply)
+      const queued = await observer.tickets.getTicket(ticket.id)
+      const [questionId] = queued.openQuestions
+      if (!questionId) throw Error('Missing cross-STEP question.')
+      const question = await observer.tickets.getQuestion(questionId)
+      expect(question).toMatchObject({
+        ticketId: ticket.id,
+        context,
+        content: questionText,
+        asker,
+        recipient: { type: 'user' },
+        status: 'open',
+        blocking: true,
+      })
+      expect(queued.escalation).toBeNull()
+      expect(JSON.parse(prompts[0] ?? '{}')).toMatchObject({
+        discussion: { actor: lint, context, replyTo: message.id },
+      })
+      const dvResult = await observer.review.getResult({ stepRunId: dvRun.id })
+      expect(dvResult).toMatchObject({
+        blockingTickets: [ticket.id],
+        approval: null,
+      })
+
+      // A different eligible decision is actually dispatched while the cross-STEP
+      // question remains open, so this does not rely on a timed no-call window.
+      lintRelease.resolve()
+      await until(() =>
+        delegated.some((prompt) => JSON.parse(prompt).target.id === lintRun.id),
+      )
+      expect(
+        delegated.map((prompt) => JSON.parse(prompt).target.kind),
+      ).not.toContain('question')
+      expect(await observer.tickets.getQuestion(questionId)).toEqual(question)
+      const submission = {
+        questions: [
+          {
+            questionId,
+            workId: dvRun.workId,
+            revision: dvRun.revision,
+            evidence: question.evidence,
+          },
+        ],
+        content: humanAnswer,
+      } satisfies SubmitAnswerRequest
+      await expect(
+        observer.tickets.submitAnswer(submission),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      await expect(
+        c.tickets.submitAnswer({
+          ...submission,
+          questions: [{ ...submission.questions[0], workId: lintRun.workId }],
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(await observer.tickets.getQuestion(questionId)).toEqual(question)
+      const answer = await c.tickets.submitAnswer(submission)
+      expect(answer).toMatchObject({
+        author: { type: 'user' },
+        authorization: null,
+        targets: submission.questions,
+      })
+      await until(
+        () => state.tickets.get(ticket.id).ticket.discussionTurns === 2,
+      )
+      expect(JSON.parse(classification[0] ?? '{}')).toMatchObject({
+        discussion: {
+          actor: lint,
+          context,
+          application: {
+            questionId,
+            answerId: answer.id,
+            content: humanAnswer,
+          },
+        },
+      })
+      const answered = await observer.tickets.getQuestion(questionId)
+      expect(answered).toMatchObject({
+        status: 'answered',
+        context,
+        answer: {
+          id: answer.id,
+          author: { type: 'user' },
+          authorization: null,
+        },
+      })
+      expect(await observer.review.getResult(dvResult.ref)).toMatchObject({
+        blockingTickets: [],
+        approval: null,
+      })
+      if (!answered.answer) throw Error('Missing human answer.')
+      const thread = await observer.tickets.listMessages({
+        ticketId: ticket.id,
+      })
+      expect(
+        thread.items.find(({ id }) => id === question.messageId)?.answers,
+      ).toEqual([answered.answer])
+      expect(
+        current()
+          .runs.map(({ id }) => id)
+          .sort(),
+      ).toEqual([dvRun.id, lintRun.id].sort())
+      expect(
+        delegated.every(
+          (prompt) => JSON.parse(prompt).target.kind === 'result',
+        ),
+      ).toBe(true)
+    } finally {
+      lintRelease.resolve()
+      gateRelease.resolve()
       await t.close()
     }
   },
