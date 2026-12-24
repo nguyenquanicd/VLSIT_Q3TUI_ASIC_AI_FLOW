@@ -1,7 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import { parse } from 'yaml'
-import { git, type Result, record, same, save, snapshot } from './evidence'
+import {
+  git,
+  manifest,
+  type Result,
+  record,
+  same,
+  save,
+  snapshot,
+} from './evidence'
+import { diagnostic, preflight } from './preflight'
 
 type Feature = { paths: string[]; suites: string[] }
 type Matrix = Map<string, Feature>
@@ -67,13 +76,15 @@ export function commands(features: Matrix, names: string[]) {
 }
 
 function run(command: string[]): Result {
+  const start = performance.now()
   const result = Bun.spawnSync(command, {
     env: { ...process.env, NO_COLOR: '1' },
   })
+  const elapsedMs = Math.round(performance.now() - start)
   process.stdout.write(result.stdout)
   process.stderr.write(result.stderr)
   const exitCode = result.exitCode ?? 1
-  if (!command.includes('test')) return { command, exitCode }
+  if (!command.includes('test')) return { command, exitCode, elapsedMs }
   const output = `${result.stdout.toString()}\n${result.stderr.toString()}`
   function count(word: string) {
     const lines = output.trim().split(/\r?\n/).reverse()
@@ -86,6 +97,7 @@ function run(command: string[]): Result {
   return {
     command,
     exitCode,
+    elapsedMs,
     passed: count('pass'),
     failed: count('fail'),
     skipped: count('skip') + count('todo'),
@@ -93,9 +105,28 @@ function run(command: string[]): Result {
 }
 
 function main(args: string[]) {
+  if (args[0] === '--manifest') {
+    if (args.length !== 1)
+      throw new Error('--manifest does not accept arguments')
+    console.log(JSON.stringify(manifest(), null, 2))
+    return
+  }
+  if (args[0] === '--preflight') {
+    const results = preflight(args.slice(1)).map(run)
+    if (results.some((result) => result.exitCode !== 0)) process.exitCode = 1
+    return
+  }
   const features = matrix(
     readFileSync('scripts/verification/features.yaml', 'utf8'),
   )
+  if (args[0] === '--diagnose') {
+    const suites = new Set([...features.values()].flatMap((f) => f.suites))
+    const result = run(diagnostic(args.slice(1), suites))
+    if (result.exitCode !== 0 || !result.passed || result.failed !== 0)
+      throw new Error('Diagnostic failed or selected no passing tests')
+    console.log('Diagnostic only; no verification evidence written')
+    return
+  }
   if (args[0] === '--check') {
     const id = args[1]
     if (!id || !/^[a-f0-9-]{36}$/.test(id) || args.length !== 2)
@@ -120,7 +151,15 @@ function main(args: string[]) {
       ).passed
     )
       throw new Error('Stale, incomplete or failed evidence')
-    console.log('Current candidate and command list match the passing report')
+    const total = (key: 'passed' | 'failed' | 'skipped') =>
+      report.results.reduce((count, result) => count + (result[key] ?? 0), 0)
+    console.log(`PASS ${id} — current candidate and commands match`)
+    console.log(
+      `Features: ${report.features.join(', ')}; tests: ${total('passed')} passed, ${total('failed')} failed, ${total('skipped')} skipped/todo`,
+    )
+    console.log(
+      `Limits: selected features on ${report.platform}/${report.arch}, Bun ${report.bun}; skipped tests and live or cross-platform behavior are not verified by this report.`,
+    )
     return
   }
   const dry = args[0] === '--plan'

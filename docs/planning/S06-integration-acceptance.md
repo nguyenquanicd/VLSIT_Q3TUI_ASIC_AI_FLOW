@@ -79,9 +79,11 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G6b | S06-G6a | DEV_BE | Authorized handbacks in separate worktrees | Route DV and Lint handbacks to the same RTL step in their respective worktrees. Verify distinct RTL run identities, each lane's repaired bytes and input fingerprint, and run-specific approval isolation. | Delivered |
 | S06-G6c | S06-G6b | DEV_BE | Shared logical RTL STEP session | Verify durable identity by project, full flow key and resolved STEP, independent of provider attempts. Serialize turns and scope history to the active work context with authorized provenance across turns and worktrees. Exclude derived content whose provenance cannot be established under a narrower scope. | Delivered |
 | S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 385–388](../../spec/engine.md#L385): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | Delivered |
-| S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 389–394](../../spec/engine.md#L389) with separate evidence for independent progress and ticket ordering. | Verification underway; combined checks and QC pending |
-| S06-G8a | - | DEV_BE | Independent progress during handbacks | Verify that independent work completes a task and starts another during each RTL handback without publishing unapproved output. | Isolated diagnostic complete |
-| S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Separate test in progress |
+| S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 389–394](../../spec/engine.md#L389) with separate evidence for independent progress and ticket ordering. | Delivered |
+| S06-G8a | - | DEV_BE | Independent progress during handbacks | Verify that independent work completes a task and starts another during each RTL handback without publishing unapproved output. | Delivered |
+| S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Delivered |
+| S06-WF | - | DEV_BE, DEV_UI, LEAD | Lean development workflow and verifier | Bundle related work and allow scoped corrections before READY. Bound preflight and diagnostics, keep feature coverage in the verification manifest, and record evidence timing without changing freeze, independent review or staged regression. Preserve compact local handoffs and portable evidence. | In progress |
+| S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395): a waiting task yields to a ticket pass with separately scoped grants and resumes with only authorized history and tool access. | Planning after S06-WF |
 
 ## Exit criteria
 
@@ -110,15 +112,14 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G6a–c establish the scoped fork, handback and shared-session journey for
-Engine lines 380–384. G7 covers the scoped assignment and continuation
-journey in lines 385–388. G8 verification work is underway; the grouped Engine entry for
-lines 385, 389 and 392 remains Partial.
+G6–G8 establish the scoped fork, handback, continuation and queue journeys
+for Engine lines 380–394. Complete S06-WF, then plan G9; the narrowed-session
+entry remains Partial.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 38 Covered,
-41 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 39 Covered,
+40 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
@@ -134,7 +135,8 @@ checks, and Linux staged regression: 922/922 tests across 82 files. The
 independently accepted G6a slice at `dc5c513` passed Linux staged regression:
 928/928 tests across 82 files, and G6b at `812dabb` passed 933/933 across
 82 files. G6c at `e40c468` passed 937/937 and G7 at `302ccba` passed
-945/945, each across 82 files. Separate source/headless results from
+945/945 across 82 files. G8 at `4171ebf` passed 948/948 across 82 files.
+Separate source/headless results from
 native terminal observations and live provider evidence. See the
 [server tests](../../tests/integration/server.test.ts) and
 [Shell tests](../../tests/runtime/shell.test.tsx).

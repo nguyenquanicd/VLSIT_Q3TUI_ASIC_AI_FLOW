@@ -22,6 +22,13 @@ scopes are disjoint, including generated files. Serialize changes to shared
 contracts, fixtures and generators. Stop on unexpected edits to an assigned file
 and reconcile ownership with LEAD before continuing.
 
+Bundle related cases and their documentation around one independently
+verifiable outcome. Split where acceptance, risk or ownership differs, not
+by a fixed count of cases or files. Within the agreed outcome and write scope,
+developers fix formatting, types, fixtures, tests and implementation without
+requesting separate approval for each correction. Do not weaken checks or
+expand scope; stop on a requirement conflict or ownership gap.
+
 | Role | Responsibility | Handoff |
 | --- | --- | --- |
 | LEAD | Assign scope, resolve technical issues and coordinate integration | Submit the integrated candidate to independent QC |
@@ -35,17 +42,19 @@ candidate cannot review it as QC, even in a fresh session.
 
 ## Review and delivery
 
-Developers submit [evidence](../verification/README.md) with each unit.
-LEAD checks the combined diff and assigns affected integration tests to a
-developer. QC reviews the exact combined candidate without editing it or running
-tests. Send gaps to the responsible developer for correction and renewed review.
-If no independent reviewer is available, record the blocker.
+Use the [verification levels and commands](testing.md#feature-verification).
+L0 and L1 guide diagnosis; neither is acceptance evidence. When the scoped
+work is ready, each writer sends one compact READY and stops editing. LEAD
+freezes the combined candidate and assigns fresh L2 verification. QC reviews
+that exact candidate and its [evidence](../verification/README.md) without
+editing it or running tests. Return gaps to the responsible developer; if
+no independent reviewer is available, record the blocker.
 
 Under [delivery authority](../decisions/ADR-0003-delivery-authority.md), LEAD
 alone may commit accepted work. Inspect the index first. If unrelated changes
 are staged, preserve them and defer the commit. Stage only reviewed paths or
 hunks and compare the staged diff with the accepted candidate. Require the
-pre-commit hook to run full regression on that staged tree. If the hook is
+pre-commit hook to run L3 full regression on that unchanged staged tree. If the hook is
 missing or fails, stop delivery. Never bypass it. A changed candidate requires
 fresh affected evidence and QC acceptance before retrying. Push and release
 each require separate explicit owner authorization.
@@ -71,9 +80,9 @@ milestones. A [checkpoint](ensemble.md#handoff-and-recovery) transfers
 knowledge, not team ownership. Follow the [LEAD recovery procedure](ensemble.md#resume-the-original-lead)
 before assigning more work.
 
-Keep developers through related fixes. Rotate at a task boundary after
-handoff, not at a fixed token count. Start fresh QC for each independent
-review; the same reviewer may assess corrections within that review.
+Keep developers through related fixes. Rotate after handoff at a task
+boundary, not by token count. Start fresh QC for each independent review;
+the same reviewer may assess corrections within that review.
 
 After compaction or replacement, read [state](../STATE.md), the assigned task
 and its decision links. Compare the checkpoint with the current diff and

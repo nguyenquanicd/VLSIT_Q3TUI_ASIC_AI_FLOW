@@ -34,6 +34,12 @@ the task. Before editing, list file additions, changes and deletions with their
 purpose, writer and checks. LEAD approves this plan within agreed product scope.
 Transfer write ownership explicitly before another developer edits the same file.
 
+Identify which related tasks share a delivery unit. Assign bounded
+[preflight and diagnostic checks](../guidelines/testing.md#developer-preflight)
+with their expected outcomes, separately from the suites required after
+freeze. Keep acceptance references in the [inventory](../verification/conformance.md)
+rather than creating another backlog.
+
 At handoff, record completed work, remaining actions, blockers, the next step
 and the candidate evidence reference. Link to the review when available.
 LEAD synchronizes [tracked progress](../guidelines/workflow.md#tracked-progress)

@@ -21,8 +21,10 @@ integration and release checks for result review and Git publication.
 
 ## Verification and review
 
-Follow the [team workflow](docs/guidelines/workflow.md). Developers run
-affected suites from the project root and report evidence for independent QC.
+Follow the [team workflow](docs/guidelines/workflow.md). From the project
+root, use [developer preflight](docs/guidelines/testing.md#developer-preflight)
+to fix scoped failures before READY. Run affected suites on the frozen
+candidate and report evidence for independent QC.
 Reserve full regression for the staged candidate at commit time.
 
 | Command | Checks |
@@ -33,7 +35,11 @@ Reserve full regression for the staged candidate at commit time.
 | `bun run format` | Apply formatting with Biome |
 | `bun run test` | Route generation and automated tests |
 | `bun run check:docs` | Validate local documentation links, decisions and task dependencies |
+| `bun run verify --preflight PATH...` | Check selected source files with Biome and typecheck the project without generating routes |
+| `bun run verify --diagnose TEST_FILE [NAME]` | Run a mapped file, optionally filtering by a literal test name fragment; no acceptance report |
+| `bun run verify --manifest` | List changed paths and identify the workspace candidate |
 | `bun run verify --plan FEATURE` | Preview [feature verification](docs/guidelines/testing.md#feature-verification). Omit `--plan` to run and record evidence |
+| `bun run verify --check UUID` | Validate a passing report against current files and commands without rerunning tests |
 | `bun run check` | Pre-commit regression covering docs, route generation, typecheck, lint and all tests |
 | `bun run build` | Build the standalone TUI and server in `dist/q3studio` |
 | `bun run check:release` | Build and check the standalone CLI, TUI, server and workers |
@@ -46,7 +52,7 @@ no custom hooks, enable the [versioned hook](.githooks/pre-commit) with
 `git config --local core.hooksPath .githooks`. Both the original local Q3
 hook and the versioned hook call `bun run check` on staged files.
 
-For a focused test, run `bun run test tests/runtime/home.test.tsx`.
+For a focused diagnostic, run `bun run verify --diagnose tests/runtime/home.test.tsx`.
 The dev command never reloads the backend. Press Ctrl+C to stop the TUI, watcher
 and dev server, then run `bun run dev` again to load backend changes.
 

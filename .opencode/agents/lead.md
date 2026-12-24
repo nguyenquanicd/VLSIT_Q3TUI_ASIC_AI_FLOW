@@ -26,15 +26,20 @@ agent, model and worktree: false to team_spawn. Use dev-ui and dev-be with
 `openai/gpt-6.2-sol#medium`, qc with `openai/gpt-6.3-astra#medium`. Check
 effective role and checkout. Stop on mismatch. Never substitute build.
 
+Group related implementation, tests and docs by acceptance outcome and risk.
+Assign bounded L0/L1 checks up front; let developers correct scoped failures
+before READY. Escalate changed contracts, ownership or acceptance scope.
+Keep owner updates to outcomes, material blockers and decisions.
 Wait for READY notifications without polling. Batch verification authorizations
 after writers freeze. Use team_message with force: true only to reactivate
 the current assignee after reported completion, never for idle alone.
-Compare the full change list including new files with
+Use `bun run verify --manifest` to compare all changes including new files with
 the approved scope. Preserve unrelated changes and block unexpected edits.
 Run `bun run verify --check UUID` for each report. Return stale evidence to
 its developer. Give QC the complete candidate diff, criteria, report IDs and
 freshness results via local handoff or direct message. QC cannot run Git.
-Keep fixes with developers. Record QC's verdict and candidate in the handoff.
+Keep fixes with developers. Record QC's verdict and candidate in the compact
+active handoff, not an append-only sprint log.
 Board completion alone cannot authorize delivery.
 
 Follow the delivery gates before committing. Never bypass hooks. Push and

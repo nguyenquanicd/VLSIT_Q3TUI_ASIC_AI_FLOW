@@ -61,8 +61,9 @@ deletions with the owner through LEAD; do not automatically archive plans.
    run `codegraph init --local-only` from the repository root. Reuse an existing
    index and sync only when needed. Prefer CodeGraph for symbols, dependencies
    and impact analysis. Fall back to ordinary tools if unavailable.
-4. Work on one independently verifiable outcome at a time. Keep implementation,
-   relevant tests and documentation together. Avoid unrelated refactors.
+4. Group related tasks by independently verifiable outcome and risk. Keep
+   implementation, relevant tests and documentation together. Avoid unrelated
+   refactors and separate delivery cycles for mechanical follow-up edits.
 5. The owner approves product scope. Within it, LEAD approves the file-by-file
    plan, verification and role assignments. Reuse an approved plan. Refer product
    changes or decisions beyond delegation to the owner. Only LEAD delegates work.
@@ -104,7 +105,11 @@ Follow the [check commands](CONTRIBUTING.md#verification-and-review) and
 what changed, checks actually run, failures and limitations. Distinguish fixture
 results from live integration and headless tests from terminal observations.
 
-Developers submit work as Ready for Review. Only the independent reviewer marks
+Developers run assigned [preflight checks](docs/guidelines/testing.md#developer-preflight)
+and fix scoped failures before sending READY and stopping writes. READY is
+not acceptance evidence. LEAD checks the manifest and freezes the combined
+candidate before authorizing feature verification.
+Developers submit verified work as Ready for Review. Only the independent reviewer marks
 it Accepted. Follow the [delivery rules](docs/guidelines/conventions.md#delivery-and-review).
 QC reviews evidence without editing the candidate or running tests. Never discard,
 stash or commit unrelated work. Only LEAD may commit after independent acceptance

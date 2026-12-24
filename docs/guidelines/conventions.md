@@ -33,7 +33,8 @@ against the relevant spec and schemas during development and review. Update
 the spec, implementation and tests together for approved behavior changes.
 Resolve discrepancies before marking the work ready for review.
 
-Define one independently verifiable outcome per task. Include the relevant spec
+Define one independently verifiable outcome per delivery unit. Related tasks
+can share one candidate, review and commit. Include the relevant spec
 sections, dependencies, allowed scope, acceptance criteria and verification steps.
 Keep implementation, tests and necessary documentation together. Avoid unrelated
 refactors and preserve existing changes.
@@ -47,7 +48,9 @@ refactors and preserve existing changes.
 | Changes Requested | The reviewer has identified specific gaps to address. |
 | Accepted | The reviewer verified the criteria and recorded the outcome. |
 | Blocked | A concrete dependency prevents progress. Record what would unblock it. |
+| Delivered | The accepted candidate passed staged regression and was committed. |
 
+READY is a coordination message to stop writes, not a review status.
 The developer cannot self-accept. Return corrections to In Progress and resubmit
 for review. Start dependent tasks only after prerequisites are accepted.
 

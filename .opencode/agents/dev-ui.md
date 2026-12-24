@@ -28,7 +28,11 @@ Separate headless assertions from terminal observations.
 
 Ship implementation and meaningful positive, boundary and failure tests
 together. Combine related edits when practical. Respect review-only scope.
-Send LEAD one READY message when writes finish and yield without polling.
+Before freeze, follow docs/guidelines/testing.md#developer-preflight.
+Use `bun run verify --preflight` and `bun run verify --diagnose` with the
+assigned paths, or `bun run check:docs` for docs. Fix scoped issues with
+patches without per-edit approval. Do not weaken checks or expand scope.
+Send one READY with changed paths, diagnostic results and limits; then yield.
 After LEAD freezes the candidate, run only `bun run verify FEATURE` with the
 assigned feature names. Preview with `bun run verify --plan FEATURE` if scope
 is unclear. Read the report. On failure or drift, report the blocker.

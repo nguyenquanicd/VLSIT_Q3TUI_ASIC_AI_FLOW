@@ -77,6 +77,25 @@ Follow the [release contract](../../spec/conformance.md). Map every independentl
 verifiable requirement to cases, fixtures and candidate results. Release acceptance
 requires every applicable case to pass. No arbitrary line coverage percentage applies.
 
+## Developer preflight
+
+LEAD assigns files, expected results and offline checks together. Before
+READY, review the diff and resolve ordinary errors inside that assignment.
+Use the installed verifier from the repository root, one command at a time:
+
+| Level | Example | Purpose |
+| --- | --- | --- |
+| L0 | `bun run verify --preflight scripts/verification/verify.ts` | Check formatting and lint on selected paths and typecheck the project without regenerating routes. Fix with scoped edits. |
+| L0 | `bun run check:docs` | Check documentation structure and links. Review the meaning of changed references separately. |
+| L1 | `bun run verify --diagnose tests/integration/model-runtime.test.ts "real RTL tool dispatches"` | Exercise a mapped test file, optionally selecting a literal part of a test name. Check the intended positive and negative cases ran. |
+
+These commands are diagnostics, not evidence for acceptance. Run them only
+on relevant, trusted project inputs. Do not modify another writer's files
+to fix a project-wide error. Report missing generated prerequisites, an
+unexpected failure outside scope or a product defect in a test-only task
+to LEAD. Do not weaken assertions or retry an unchanged failure blindly.
+Stop all writes at READY until LEAD returns an issue for correction.
+
 ## Feature verification
 
 Each feature ships with tests. Select suites from the changed behavior and
@@ -89,6 +108,7 @@ selection is a test file. A shared file can exercise several behaviors.
 
 | Developer command | Purpose |
 | --- | --- |
+| `bun run verify --manifest` | Inspect candidate identity and sorted staged, unstaged and untracked paths. Compare with the approved file list; review actual diffs and new file contents separately. |
 | `bun run verify --plan shell execution` | Preview the deduplicated command list without running tests |
 | `bun run verify shell execution` | Test the named groups and write evidence |
 | `bun run verify --plan --affected` | Inspect all workspace changes against HEAD, including untracked files |
@@ -96,7 +116,8 @@ selection is a test file. A shared file can exercise several behaviors.
 | `bun run verify automation docs` | Check tooling and documentation without product suites |
 | `bun run verify --check UUID` | Compare an existing report with current files and commands without rerunning tests |
 
-Use explicit groups in concurrent sessions. Unknown paths, including shared
+L2 is the official verification of the frozen candidate. Use explicit
+groups in concurrent sessions. Unknown paths, including shared
 controls without a mapping, require LEAD to choose the relevant groups.
 Automatic selection stops on unmapped input. It cannot infer every dependency.
 Never substitute a full run for missing scope. Serialize route generation and
@@ -111,6 +132,13 @@ external services are outside the digest. Report matching detects drift and
 does not authenticate authorship. Review skipped tests and manual checks
 separately. LEAD supplies QC the report and freshness result. Bind final review
 to the proposed staged diff as well, since the workspace may include other edits.
+
+Use `results[].elapsedMs` in new reports to compare command durations
+across similar units (test-only, product fixes,
+integration or tooling). Separate fixture and preflight failures from product
+defects and review findings. Parallel durations overlap; do not sum them as
+delivery time or treat fewer reports as success. After acceptance, L3 is
+the full staged regression through the commit hook, not another diagnostic.
 
 ## Cross-feature verification
 

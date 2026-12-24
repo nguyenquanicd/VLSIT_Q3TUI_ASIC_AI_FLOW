@@ -46,9 +46,33 @@ export type Candidate = ReturnType<typeof snapshot>
 export type Result = {
   command: string[]
   exitCode: number
+  elapsedMs?: number
   passed?: number
   failed?: number
   skipped?: number
+}
+export function manifest() {
+  const names = (...args: string[]) =>
+    git(...args)
+      .split('\0')
+      .filter(Boolean)
+  return {
+    candidate: snapshot(),
+    paths: [
+      ...new Set([
+        ...names(
+          'diff',
+          '--name-only',
+          '--no-renames',
+          '-z',
+          '--cached',
+          'HEAD',
+        ),
+        ...names('diff', '--name-only', '--no-renames', '-z'),
+        ...names('ls-files', '--others', '--exclude-standard', '-z'),
+      ]),
+    ].sort(),
+  }
 }
 export function same(a: Candidate, b: Candidate) {
   return a.base === b.base && a.digest === b.digest

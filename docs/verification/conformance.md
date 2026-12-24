@@ -4,6 +4,8 @@ Target Linux and WSL 2. This review covers the [acceptance clauses](../../spec/c
 and identifies the related tests. A clause can require several independent
 assertions. Links point to the first and last bullet in each group. Read the
 intervening bullets too. The specification is authoritative for exact behavior.
+Where a group has a semantic acceptance ID, use it for review references.
+Find named cases in the linked test file rather than relying on shifting test lines.
 
 ## Reproduce the review
 
@@ -44,7 +46,9 @@ early approval, wrong file contents or unexpected reruns fails the check.
 | [L123](../../spec/application.md#L123) | Stale approvals leave the latest result unchanged. | [assistant-actor](../../tests/integration/assistant-actor.test.ts), [result-store](../../tests/integration/result-store.test.ts) | Covered |
 | [L125](../../spec/application.md#L125), [L127](../../spec/application.md#L127), [L129](../../spec/application.md#L129) | Over real IPC, the opening headless TUI reflects DV completion across an in-flight snapshot. After SSE interruption it refreshes state and resumes the already selected log at its last cursor without restarting the simulator. Quit and reopen preserve the session, override, and cost; End Session starts a fresh session on the next open, retaining project settings and costs. The cost fixture uses an injected offline model reply. | [execution: startup race](../../tests/runtime/execution.test.tsx#L493), [execution: SSE reconnect](../../tests/runtime/execution.test.tsx#L2887), [shell: session lifecycle](../../tests/runtime/shell.test.tsx#L3529), [listeners](../../tests/integration/listeners.test.ts), [background](../../tests/integration/background.test.ts), [connection](../../tests/runtime/connection.test.tsx), [execution](../../tests/runtime/execution.test.tsx) | Covered |
 
-### [Artifacts](../../spec/artifacts.md#acceptance)
+### Artifacts
+
+See [Artifacts acceptance](../../spec/artifacts.md#acceptance).
 
 | Clauses | Expected outcome | Related checks | Review |
 | --- | --- | --- | --- |
@@ -83,9 +87,9 @@ early approval, wrong file contents or unexpected reruns fails the check.
 
 | Clauses | Expected outcome | Related checks | Review |
 | --- | --- | --- | --- |
-| [L380](../../spec/engine.md#L380), [L382](../../spec/engine.md#L382) | Ready DV and Lint checks fork from the same unpublished RTL commit, then verify their own repairs in separate worktrees. Distinct RTL runs share a logical STEP session with serialized turns and worktree-scoped evidence. | [Unpublished fork](../../tests/integration/model-runtime.test.ts#L2865), [per-worktree handbacks and serialized RTL turns](../../tests/integration/model-runtime.test.ts#L1883), [scoped history](../../tests/integration/model-context.test.ts#L566), [scoped replay](../../tests/integration/model-context.test.ts#L695) | Covered |
-| [L385](../../spec/engine.md#L385), [L389](../../spec/engine.md#L389), [L392](../../spec/engine.md#L392) | Serialize per-step work and preserve queue order across waits. | [step-queue](../../tests/integration/step-queue.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts), [ticket-discussion](../../tests/integration/ticket-discussion.test.ts) | Partial |
-| [L395](../../spec/engine.md#L395), [L397](../../spec/engine.md#L397), [L400](../../spec/engine.md#L400) | A new assignment cannot inherit broader context or tool permissions. | [model-context](../../tests/integration/model-context.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
+| ENGINE-PARALLEL-HANDBACK · [L380](../../spec/engine.md#L380), [L382](../../spec/engine.md#L382) | Ready DV and Lint checks fork from the same unpublished RTL commit, then verify their own repairs in separate worktrees. Distinct RTL runs share a logical STEP session with serialized turns and worktree-scoped evidence. | [model-runtime](../../tests/integration/model-runtime.test.ts): “ready DV and Lint readers fork from the same approved RTL commit before target publication” and “Lint can start its own RTL repair while DV verifies the earlier handback”; [model-context](../../tests/integration/model-context.test.ts): scoped history and outbound replay. | Covered |
+| ENGINE-TICKET-CONTINUATION-QUEUE · [L385](../../spec/engine.md#L385), [L389](../../spec/engine.md#L389), [L392](../../spec/engine.md#L392) | Bind the Lint assignment and resumed repair to the correct evidence, answer and checkpoint. Process tickets serially while independent work continues; after an active tool, eligible tickets run FIFO before ordinary work and a waiting answer yields. | [model-runtime](../../tests/integration/model-runtime.test.ts): “Lint can start its own RTL repair while DV verifies the earlier handback” and “real RTL tool dispatches queued reports before ordinary work” (FIFO and waiting question); [model-context](../../tests/integration/model-context.test.ts): continuation provenance. | Covered |
+| ENGINE-NARROWED-STEP-SESSION · [L395](../../spec/engine.md#L395), [L397](../../spec/engine.md#L397), [L400](../../spec/engine.md#L400) | A new assignment cannot inherit broader context or tool permissions. | [model-context](../../tests/integration/model-context.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
 | [L404](../../spec/engine.md#L404), [L406](../../spec/engine.md#L406) | Preserve branch identity, revisions and ordered integration across stages. | [git-target](../../tests/integration/git-target.test.ts), [merge-state](../../tests/integration/merge-state.test.ts), [worktrees](../../tests/integration/worktrees.test.ts) | Partial |
 | [L409](../../spec/engine.md#L409), [L413](../../spec/engine.md#L413), [L415](../../spec/engine.md#L415) | Respect competing work, approvals and uncommitted changes. Recheck affected readers. | [merge-flow](../../tests/integration/merge-flow.test.ts), [merge-ticket](../../tests/integration/merge-ticket.test.ts), [merge-state](../../tests/integration/merge-state.test.ts), [manual](../../tests/integration/manual.test.ts) | Partial |
 | [L418](../../spec/engine.md#L418) | Import only the selected edits and retain the original draft. | [manual](../../tests/integration/manual.test.ts), [manual-transport](../../tests/integration/manual-transport.test.ts) | Covered |

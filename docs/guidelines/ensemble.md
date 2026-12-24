@@ -67,29 +67,14 @@ ID in the local LEAD checkpoint, not in tracked project state.
 
 ## Handoff and recovery
 
-LEAD maintains [project state](../STATE.md) and records durable decisions.
-Use the [sprint plans](../planning/README.md) and
-[verification reviews](../verification/README.md) for portable scope,
-candidate evidence and open work. Keep session IDs, board IDs, raw logs and
-recovery notes in a single local checkpoint per task and role under
-`.runtime/handoffs/`. Use the project task ID and agent name in the filename.
-The writer owns its checkpoint. LEAD records QC verdicts from direct messages
-because QC cannot edit. A developer checkpoint should fit in a short message.
-
-```yaml
-task: S06-E1
-role: dev-ui
-status: In Progress
-plan: docs/planning/S06-integration-acceptance.md
-decisions: []
-files: []
-completed: []
-remaining: []
-blockers: []
-candidate: null
-report: null
-next: Confirm file ownership with LEAD
-```
+Keep one compact local checkpoint per active unit and role under
+`.runtime/handoffs/`, targeting 2–4 KB. Record LEAD identity, task and role,
+base and candidate digest, file ownership, blockers and completion state,
+in-flight authorizations, reports and freshness, QC verdict, staging state
+and next action. Link older logs rather than pasting or deleting them. The
+writer owns its checkpoint; LEAD records QC verdicts from direct messages
+because QC cannot edit. Keep portable progress in
+[project state, plans and reviews](workflow.md#tracked-progress).
 
 Save at meaningful milestones, blockers, scope changes and before shutdown.
 Prefer compaction and resume for LEAD throughout the team's lifetime. For a
@@ -102,7 +87,11 @@ Idle is not completion. Wait for READY without polling. After writers freeze,
 send verification authorization to the assigned developer. Only if that
 developer has already reported completion and still owns the work may LEAD
 use `team_message` with `force: true` to reactivate them. Never wake a replaced
-writer or duplicate an authorization already being acted on.
+writer or duplicate an authorization already being acted on. Keep messages
+brief; while waiting, do only useful read-only lookahead within scope.
+
+After clean delivery, capture the reviewer's handoff before shutting down
+the reviewer. Preserve the team and its records; do not run team cleanup.
 
 Automatic compaction is enabled. On resume, follow the project instructions,
 read the checkpoint and reconcile it with the plan, diff and report freshness.

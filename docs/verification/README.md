@@ -12,6 +12,12 @@ Use the [testing guide](../guidelines/testing.md) to scope checks and the
 - [S05: Offline AI](reviews/S05.md)
 - [S06: Integration and acceptance](reviews/S06.md)
 
+Use stable case names and file links for evolving tests. L0/L1 diagnostics
+guide corrections but never replace frozen L2 reports. LEAD checks each
+report with `bun run verify --check UUID` and supplies QC one handoff with
+the complete diff (including new files), criteria, reports and freshness
+results. A manifest is a path inventory, not a substitute for that diff.
+
 For each review, identify the plan unit, candidate, environment, expected
 behavior, actual results, skipped checks and limitations. Link the evidence
 to the candidate it describes. Changes affecting that evidence require a new

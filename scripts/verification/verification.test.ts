@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,6 +13,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import { record, same } from './evidence'
+import { diagnostic, preflight } from './preflight'
 import { affected, commands, matrix } from './verify'
 
 const features = matrix(
@@ -97,6 +99,192 @@ test('evidence is invalid after drift or a failing or empty test run', () => {
       record(['example'], start, [{ ...result, ...patch }], start).passed,
     ).toBe(false)
   }
+})
+
+test('preflight uses explicit source files and installed read-only checks', () => {
+  const file = 'scripts/verification/verify.ts'
+  expect(preflight([file, `./${file}`])).toEqual([
+    ['./node_modules/.bin/biome', 'check', `./${file}`],
+    [
+      './node_modules/.bin/tsc',
+      '--project',
+      'tsconfig.json',
+      '--noEmit',
+      '--incremental',
+      'false',
+    ],
+  ])
+  expect(() => preflight([])).toThrow()
+  for (const path of [
+    '--write',
+    '/tmp/verify.ts',
+    'scripts/../package.json',
+    'scripts\\verification\\verify.ts',
+    'scripts/**/*.ts',
+    'scripts',
+    'missing.ts',
+    'docs/STATE.md',
+  ])
+    expect(() => preflight([path])).toThrow()
+})
+
+const verifier = fileURLToPath(new URL('./verify.ts', import.meta.url))
+const probe = 'tests/probe.test.ts'
+
+function withVerifierFixture(
+  check: (root: string, git: (...args: string[]) => void) => void,
+) {
+  const root = mkdtempSync(join(tmpdir(), 'q3-verify-'))
+  try {
+    for (const dir of ['scripts/verification', 'tests'])
+      mkdirSync(join(root, dir), { recursive: true })
+    writeFileSync(
+      join(root, 'scripts/verification/features.yaml'),
+      `automation: {paths: [tests/**], suites: [${probe}]}\n`,
+    )
+    writeFileSync(join(root, '.gitignore'), '.runtime/\n')
+    writeFileSync(
+      join(root, probe),
+      `import { test } from 'bun:test'
+test('literal [ok].+', () => {})
+test('literal oxx', () => { throw Error('unselected failure') })
+test.skip('only skipped', () => {})
+`,
+    )
+    check(root, (...args) => {
+      expect(
+        Bun.spawnSync(
+          [
+            'git',
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.invalid',
+            '-c',
+            'commit.gpgsign=false',
+            '-c',
+            'core.hooksPath=.fixture-hooks',
+            ...args,
+          ],
+          { cwd: root },
+        ).exitCode,
+      ).toBe(0)
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+function invokeVerifier(root: string, ...args: string[]) {
+  return Bun.spawnSync([process.execPath, verifier, ...args], { cwd: root })
+}
+
+test('diagnostic is literal, matrix-bound and never publishes evidence', () => {
+  withVerifierFixture((root) => {
+    const result = invokeVerifier(root, '--diagnose', probe, '[ok].+')
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.toString()).toContain('no verification evidence')
+    writeFileSync(join(root, 'tests/unlisted.test.ts'), '')
+    symlinkSync('probe.test.ts', join(root, 'tests/link.test.ts'))
+    symlinkSync('tests', join(root, 'linked'))
+    for (const args of [
+      [],
+      [probe],
+      [probe, 'missing name'],
+      [probe, 'only skipped'],
+      [probe, ''],
+      [probe, '--watch'],
+      [probe, 'literal', 'extra'],
+      ['tests/unlisted.test.ts'],
+      ['tests/../tests/probe.test.ts'],
+      ['--watch'],
+    ])
+      expect(invokeVerifier(root, '--diagnose', ...args).exitCode).not.toBe(0)
+    for (const path of ['tests/link.test.ts', 'linked/probe.test.ts']) {
+      for (const mode of ['--diagnose', '--preflight'])
+        expect(invokeVerifier(root, mode, path).stderr.toString()).toContain(
+          'Symlink not allowed',
+        )
+    }
+    expect(existsSync(join(root, '.runtime'))).toBe(false)
+  })
+  expect(() =>
+    diagnostic(['tests/integration/repair.test.ts'], new Set()),
+  ).toThrow('not in the matrix')
+})
+
+test('manifest retains staged rename sides, staged-only changes and deletions', () => {
+  withVerifierFixture((root, git) => {
+    const put = (name: string, contents = name) =>
+      writeFileSync(join(root, name), contents)
+    for (const name of ['old.ts', 'deleted.ts', 'staged.ts', 'restored.ts'])
+      put(name)
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'fixture')
+    git('mv', 'old.ts', 'new.ts')
+    git('rm', 'deleted.ts')
+    put('staged.ts', 'staged')
+    put('restored.ts', 'staged')
+    git('add', 'staged.ts', 'restored.ts')
+    put('restored.ts')
+    put('untracked.ts')
+    const result = invokeVerifier(root, '--manifest')
+    expect(result.exitCode).toBe(0)
+    const { candidate, paths } = JSON.parse(result.stdout.toString())
+    expect(candidate.digest).toMatch(/^[a-f0-9]{64}$/)
+    expect(paths).toEqual([
+      'deleted.ts',
+      'new.ts',
+      'old.ts',
+      'restored.ts',
+      'staged.ts',
+      'untracked.ts',
+    ])
+    expect(invokeVerifier(root, '--manifest', '--write').exitCode).not.toBe(0)
+    expect(existsSync(join(root, '.runtime'))).toBe(false)
+  })
+})
+
+test('official execution writes timed evidence checked against matrix and candidate', () => {
+  withVerifierFixture((root, git) => {
+    const run = (...args: string[]) => invokeVerifier(root, ...args)
+    writeFileSync(
+      join(root, probe),
+      `import { test } from 'bun:test'
+test('pass', () => {})
+test.skip('skip', () => {})
+`,
+    )
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'fixture')
+    const official = run('automation')
+    expect(official.exitCode).toBe(0)
+    const id = /reports\/([a-f0-9-]+)\.json/.exec(
+      official.stdout.toString(),
+    )?.[1]
+    if (!id) throw Error('No official report')
+    const path = join(root, `.runtime/reports/${id}.json`)
+    const report = JSON.parse(readFileSync(path, 'utf8'))
+    expect(report.results[0].elapsedMs).toBeGreaterThanOrEqual(0)
+    const checked = run('--check', id)
+    expect(checked.exitCode).toBe(0)
+    expect(checked.stdout.toString()).toContain('Features: automation')
+    expect(checked.stdout.toString()).toContain('1 passed, 0 failed, 1 skipped')
+    expect(checked.stdout.toString()).toContain('Limits:')
+    const [result] = report.results
+    delete result.elapsedMs
+    writeFileSync(path, JSON.stringify(report))
+    expect(run('--check', id).exitCode).toBe(0)
+    const original = JSON.stringify(report)
+    result.command.push('-t', 'pass')
+    writeFileSync(path, JSON.stringify(report))
+    expect(run('--check', id).exitCode).not.toBe(0)
+    writeFileSync(path, original)
+    writeFileSync(join(root, 'new.ts'), '// Candidate changed\n')
+    expect(run('--check', id).exitCode).not.toBe(0)
+  })
 })
 
 const sprintPlan = 'docs/planning/S03-example.md'
@@ -323,6 +511,25 @@ test('project roles keep QC read-only and delegation with the lead', () => {
     if (role !== 'lead') {
       expect(denied('subagent')).toBe(true)
       expect(denied('shell')).toBe(true)
+      expect(
+        rules
+          .filter(
+            (rule) =>
+              (rule.action === 'shell' || rule.action === '*') &&
+              rule.effect === 'allow',
+          )
+          .map((rule) => rule.resource)
+          .sort(),
+      ).toEqual(
+        role === 'qc'
+          ? []
+          : [
+              'bun run check:docs',
+              'bun run verify *',
+              'git diff',
+              'git status --short',
+            ],
+      )
     }
     if (role === 'qc') expect(denied('edit')).toBe(true)
     if (role === 'lead') expect(text).toContain('worktree: false')
