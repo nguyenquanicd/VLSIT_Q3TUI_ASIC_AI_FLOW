@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { StepRun } from '../../src/api/execution'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import { ProjectState } from '../../src/server/persistence/project-state'
 import {
   acceptChanges,
   recoverPublication,
@@ -336,6 +337,106 @@ afterEach(() => {
   if (process.platform === 'linux')
     rmSync(root, { recursive: true, force: true })
 })
+
+linux(
+  'retains fork ancestry across target advance and exact journal recovery',
+  async () => {
+    const files = output('result', 'approved bytes')
+    let staged = ''
+    const revision = await acceptChanges(
+      root,
+      run,
+      record,
+      files,
+      noop,
+      undefined,
+      {
+        stage(base, candidate) {
+          expect(base).toBe(run.revision)
+          staged = candidate
+        },
+      },
+    )
+    expect(staged).toBe(revision)
+    expect(git('rev-parse', 'HEAD')).toBe(run.revision)
+    expect(git('rev-parse', `refs/q3studio/comparisons/${revision}`)).toBe(
+      revision,
+    )
+    expect(readFileSync(join(root, 'result'), 'utf8')).toBe('initial')
+
+    writeFileSync(join(root, 'other'), 'independent')
+    git('add', 'other')
+    git('commit', '-qm', 'advance')
+    const target = git('rev-parse', 'HEAD')
+    writeFileSync(join(root, 'result'), 'uncommitted')
+    const publish = (prepare?: Parameters<typeof acceptChanges>[5]) =>
+      acceptChanges(root, run, record, files, noop, prepare, {
+        retained: { base: run.revision, revision },
+      })
+    let prepared = false
+    await expect(
+      publish(() => {
+        prepared = true
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONFLICT',
+      message: 'Local edits overlap output: result',
+    })
+    expect(prepared).toBe(false)
+    expect(git('rev-parse', 'HEAD')).toBe(target)
+    expect(readFileSync(join(root, 'result'), 'utf8')).toBe('uncommitted')
+    git('restore', '--worktree', '--', 'result')
+    git('add', '--refresh', '--', 'result')
+    expect(git('show', ':result')).toBe('initial')
+    expect(readFileSync(join(root, 'result'), 'utf8')).toBe('initial')
+
+    const state = ProjectState.open(root)
+    let merged: string
+    try {
+      merged = await publish((base, next, secondParent) => {
+        expect(base).toBe(target)
+        expect(secondParent).toBe(revision)
+        state.integration.begin({
+          ref: { stepRunId: run.id, revision: 'reviewed' },
+          executionId: run.executionId,
+          branch: 'main',
+          base,
+          next,
+          secondParent,
+        })
+      })
+    } finally {
+      state.close()
+    }
+    const reopened = ProjectState.open(root)
+    try {
+      const intent = reopened.integration.pending()
+      if (!intent) throw Error('Missing publication intent after reopen.')
+      expect(intent.next).toBe(merged)
+      expect(intent.secondParent).toBe(revision)
+      const recover = (secondParent?: string) =>
+        recoverPublication(
+          root,
+          intent.branch,
+          intent.base,
+          intent.next,
+          secondParent,
+        )
+      expect(recover()).toBe('conflict')
+      expect(recover(run.revision)).toBe('conflict')
+      expect(recover('0'.repeat(revision.length))).toBe('conflict')
+      expect(recover(intent.secondParent)).toBe('published')
+      expect(recover(intent.secondParent)).toBe('published')
+      expect(git('rev-list', '--parents', '--no-walk', 'HEAD')).toBe(
+        `${merged} ${target} ${revision}`,
+      )
+      expect(readFileSync(join(root, 'other'), 'utf8')).toBe('independent')
+      expect(readFileSync(join(root, 'result'), 'utf8')).toBe('approved bytes')
+    } finally {
+      reopened.close()
+    }
+  },
+)
 
 linux(
   'integrates only verified bytes while preserving unrelated staging and worktree edits',

@@ -156,3 +156,30 @@ export function readySteps(
     .slice(0, slots)
     .map((s) => s.stepId)
 }
+
+export function isForkReader(flow: Graph, producer: string, reader: string) {
+  // Publication can invalidate a reused prerequisite outside this fork.
+  const incoming = flow.dependencies.filter(({ to }) => to === reader)
+  return (
+    incoming.some(({ reason }) => reason === 'artifact') &&
+    incoming.every(({ from }) => from === producer)
+  )
+}
+
+// This is a local fork, not a grant to bypass other dependencies.
+export function forkReaders(
+  flow: Graph,
+  plan: ExecutionPreview,
+  states: ReadonlyMap<string, StepStatus>,
+  producer: string,
+  slots: number,
+  eligible: (reader: StepInstanceId) => boolean = () => true,
+) {
+  if (slots < 2 || states.get(producer) !== 'waiting') return []
+  const projected = new Map(states)
+  projected.set(producer, 'completed')
+  const readers = readySteps(flow, plan, projected, plan.steps.length)
+    .filter((id) => isForkReader(flow, producer, id) && eligible(id))
+    .slice(0, slots)
+  return readers.length >= 2 ? readers : []
+}

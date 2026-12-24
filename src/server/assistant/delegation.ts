@@ -5,6 +5,7 @@ import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { ResultRef } from '../../api/review'
 import type { Question } from '../../api/tickets'
+import { unpublishedParent } from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import type { Thread } from '../persistence/ticket-store'
@@ -217,6 +218,7 @@ function candidates(state: ProjectState) {
     }
     if (
       !grant.approval ||
+      unpublishedParent(record, run.id) ||
       !data?.approvable ||
       run.status !== 'waiting' ||
       step.status !== 'waiting'

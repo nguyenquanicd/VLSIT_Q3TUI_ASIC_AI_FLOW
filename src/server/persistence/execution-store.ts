@@ -32,6 +32,25 @@ export interface ExtensionCheckpoint {
 }
 
 export type ExecutionRecord = {
+  forks?: Record<
+    string,
+    {
+      result: ResultRef
+      workId: string
+      base: string
+      revision: string
+      children: Record<
+        string,
+        {
+          runId: string
+          workId: string
+          prepared?: true
+          settled?: true
+        } | null
+      >
+      merged?: true
+    }
+  >
   comparisons?: Record<
     string,
     { base: string; revision: string; commit: string }
@@ -79,6 +98,31 @@ export type ExecutionRecord = {
   runs: StepRun[]
   activities: Activity[]
   version: number
+}
+
+export function unpublishedParent(record: ExecutionRecord, runId: string) {
+  return Object.values(record.forks ?? {}).find(
+    (fork) =>
+      !fork.merged &&
+      Object.values(fork.children).some((child) => child?.runId === runId),
+  )
+}
+
+export function forkReadyToPublish(
+  record: ExecutionRecord,
+  fork: NonNullable<ExecutionRecord['forks']>[string],
+) {
+  const children = Object.values(fork.children).map((child) => ({
+    child,
+    run: record.runs.find((run) => child?.runId === run.id),
+  }))
+  const terminal = (status: string) =>
+    ['blocked', 'failed', 'skipped', 'completed'].includes(status)
+  return (
+    children.every(
+      ({ child, run }) => run && (child?.prepared || terminal(run.status)),
+    ) && children.some(({ child }) => child?.settled)
+  )
 }
 
 function flowKey({ source, id }: FlowKey) {

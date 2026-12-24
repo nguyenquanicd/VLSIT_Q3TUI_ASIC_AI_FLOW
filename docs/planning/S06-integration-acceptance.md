@@ -9,7 +9,8 @@ close the remaining acceptance gaps against the specification.
 
 Isolated Linux builds and terminal observations, real local IPC and Git,
 offline provider replies, conformance mapping and remaining verification.
-S06 through G5a is delivered; this does not close release acceptance.
+The G5a product baseline and S06-DOCS are delivered. Release acceptance
+remains open.
 
 ## Requirements
 
@@ -72,7 +73,9 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G4a | S06-G4 | DEV_BE | CLI evidence | Record standalone CLI coverage and its platform limits. | Delivered |
 | S06-G5 | - | DEV_BE | Site-specific add-ons | Resolve matching names by site and trust each revision independently. | Delivered |
 | S06-G5a | S06-G5 | DEV_BE | Add-on evidence | Link the scoped site resolution and trust result in the inventory. | Delivered |
-| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | Planned next |
+| S06-DOCS | - | DEV_UI, DEV_BE, LEAD | Portable sprint records and checker | Maintain linked state, roadmap, plans and reviews; verify the sprint checker and obtain independent review. | Delivered |
+| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | In progress |
+| S06-G6a | - | DEV_BE | Unpublished RTL fork | Under normal gates and limits, eligible siblings fork in distinct worktrees from retained RTL commit `R` before publication. Publish the parent before child approval, and check failure, disjoint target advance and durable restart controls. | In implementation; verification and QC pending |
 
 ## Exit criteria
 
@@ -101,7 +104,10 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G6 is next. [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
+First verify and independently review the fork boundary in G6a, then verify
+worktree-specific handbacks and shared-session serialization in G6. No handback or session
+evidence has been accepted yet.
+[Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
 and [conformance entries](../verification/conformance.md): 37 Covered,
@@ -116,7 +122,9 @@ flows. Push and release require separate owner approval.
 
 See the [S06 review](../verification/reviews/S06.md). The G5a baseline
 `4d4edf8` passed Linux offline staged regression: 900/900 tests across 82
-files. Separate source/headless results from native terminal observations,
+files. S06-DOCS at `348aa4b` passed independent review, docs and automation
+checks, and Linux staged regression: 922/922 tests across 82 files.
+Separate source/headless results from native terminal observations,
 and both from live provider evidence. See the
 [server tests](../../tests/integration/server.test.ts) and
 [Shell tests](../../tests/runtime/shell.test.tsx).

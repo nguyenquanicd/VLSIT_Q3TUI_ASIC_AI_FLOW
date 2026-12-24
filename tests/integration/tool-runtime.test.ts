@@ -3067,6 +3067,193 @@ pass: [{kind: exists, artifact: rtl}]
   45000,
 )
 
+linux(
+  'a fork candidate with a reused input waits for its replacement publication',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Reuse fan-in fixture\ngate: manual\n'
+    const rtl = `${header}outputs: {rtl: {paths: [design.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, with: {text: first}, write: [rtl]}
+---
+`
+    const index = `${header}inputs: [rtl]
+outputs: {index: {paths: [index.txt]}}
+tasks:
+  - index: {type: tool, tool: indexer, read: [rtl], write: [index]}
+---
+`
+    const dv = `${header}inputs: [rtl, index]
+outputs: {dv: {paths: [dv.txt]}}
+tasks:
+  - inspect: {type: tool, tool: dv, read: [rtl, index], write: [dv]}
+---
+`
+    const lint = `${header}inputs: [rtl]
+tasks:
+  - inspect: {type: tool, tool: reader, read: [rtl]}
+---
+`
+    const t = await setup(
+      `/bin/sh -c 'echo "$1" > design.sv' shell {text}`,
+      `    cwd: .
+  indexer:
+    cwd: .
+    cmd: "/bin/sh -c 'cat design.sv > index.txt'"
+  dv:
+    cwd: .
+    cmd: "/bin/sh -c 'cat design.sv index.txt > dv.txt'"
+  reader:
+    cwd: .
+    cmd: /bin/cat design.sv
+execution:
+  max_parallel_worktrees: 2
+`,
+      rtl,
+      index,
+    )
+    const { c, state, root } = t
+    const writer = 'chip.chip'
+    const indexed = 'verify.verify'
+    const dvId = 'dv.dv'
+    const lintId = 'lint.lint'
+    const git = (...args: string[]) =>
+      t
+        .git(...args)
+        .toString()
+        .trim()
+    const current = (id: string) => state.executions.get(id)
+    async function waiting(id: string, stepId: string) {
+      const active = () =>
+        current(id).runs.find(
+          (run) => run.stepId === stepId && run.status === 'waiting',
+        )
+      await until(() => !!active())
+      const run = active()
+      if (!run) throw Error(`Missing waiting ${stepId}.`)
+      return run
+    }
+    async function trust() {
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+    }
+    try {
+      await trust()
+      const initial = await t.start()
+      for (const id of [writer, indexed]) {
+        const run = await waiting(initial, id)
+        await c.review.approve(state.results.get(run.id).result.ref)
+      }
+      const stale = await c.execution.getState(initial)
+      const oldIndexId = stale.steps[indexed]?.currentRunId
+      if (!oldIndexId) throw Error('Missing approved index.')
+      const oldIndex = state.results.get(oldIndexId)
+      const base = git('rev-parse', 'refs/heads/main')
+      expect(git('show', `${base}:index.txt`)).toBe('first')
+
+      for (const [id, content] of [
+        ['dv', dv],
+        ['lint', lint],
+      ] as const) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id },
+          content,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id },
+          content: `${header.replace('gate: manual\n', '')}steps: [${id}]\n---\n`,
+        })
+      }
+      const stepKey = { ...flow, kind: 'step' } as const
+      const step = await c.workflow.getDefinition(stepKey)
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision: step.revision,
+        content: rtl.replace('text: first', 'text: second'),
+      })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `${header.replace('gate: manual\n', '')}stages: [chip, verify, dv, lint]\n---\n`,
+      })
+      await trust()
+      const preview = await c.execution.preview({ flow })
+      expect(
+        preview.steps.map(({ stepId, action }) => [stepId, action]),
+      ).toEqual([
+        [writer, 'run'],
+        [indexed, 'reuse'],
+        [dvId, 'run'],
+        [lintId, 'run'],
+      ])
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const approval = async (id: string) => {
+        const run = await waiting(executionId, id)
+        return state.results.get(run.id).result.ref
+      }
+      const assertNoDV = async () => {
+        const { items } = await c.execution.listStepRuns({ executionId })
+        expect(items.some((run) => run.stepId === dvId)).toBe(false)
+        const execution = await c.execution.getState(executionId)
+        expect(execution.steps[dvId]).toMatchObject({
+          status: 'pending',
+          currentRunId: null,
+        })
+      }
+      const rtlRef = await approval(writer)
+      await assertNoDV()
+      await c.review.approve(rtlRef)
+      const rtlCommit = git('rev-parse', 'refs/heads/main')
+      expect(rtlCommit).not.toBe(base)
+      expect(git('show', `${rtlCommit}:design.sv`)).toBe('second')
+      expect(current(executionId).forks).toBeUndefined()
+
+      const replacement = await waiting(executionId, indexed)
+      expect(replacement.id).not.toBe(oldIndexId)
+      expect(state.results.get(replacement.id).inputs.rtl).not.toBe(
+        oldIndex.inputs.rtl,
+      )
+      expect(
+        readFileSync(join(replacement.worktree, 'index.txt'), 'utf8'),
+      ).toBe('second\n')
+      const independent = await waiting(executionId, lintId)
+      expect(independent.revision).toBe(rtlCommit)
+      await c.review.approve(state.results.get(independent.id).result.ref)
+      await assertNoDV()
+      expect(readFileSync(join(root, 'index.txt'), 'utf8')).toBe('first\n')
+      expect(existsSync(join(root, 'dv.txt'))).toBe(false)
+
+      await c.review.approve(state.results.get(replacement.id).result.ref)
+      const indexCommit = git('rev-parse', 'refs/heads/main')
+      expect(indexCommit).not.toBe(rtlCommit)
+      const run = await waiting(executionId, dvId)
+      expect(run.revision).toBe(indexCommit)
+      expect(readFileSync(join(run.worktree, 'dv.txt'), 'utf8')).toBe(
+        'second\nsecond\n',
+      )
+      const result = state.results.get(run.id)
+      expect(result.inputs.index).toBe(
+        state.results.get(replacement.id).result.outputs[0]?.revision,
+      )
+      await c.review.approve(result.result.ref)
+      expect(readFileSync(join(root, 'dv.txt'), 'utf8')).toBe(
+        'second\nsecond\n',
+      )
+      expect((await c.execution.getState(executionId)).execution.status).toBe(
+        'completed',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 for (const publication of ['normal', 'recovered'] as const) {
   linux(
     `${publication} publication reruns only the reused reader with changed tracked inputs`,

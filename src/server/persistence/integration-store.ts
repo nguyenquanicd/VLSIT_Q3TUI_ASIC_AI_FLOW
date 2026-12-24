@@ -13,6 +13,8 @@ export interface Intent {
   branch: string
   base: string
   next: string
+  /** Retained fork commit, when an advanced target requires a merge commit. */
+  secondParent?: string
   /** Older intents predate Assistant approvals and were always user actions. */
   party?: ApprovalParty
 }

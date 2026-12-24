@@ -1762,3 +1762,236 @@ for (const mode of [
     },
     45000,
   )
+
+linux(
+  'ready DV and Lint readers fork from the same approved RTL commit before target publication',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Fork fixture\n'
+    const rtl = 'chip.chip'
+    const readers = ['dv.check', 'lint.check'] as const
+    const design = 'module generated_rtl; endmodule\n'
+    const releaseDV = Promise.withResolvers<void>()
+    const releaseLint = Promise.withResolvers<void>()
+    const entered: { step: string; revision: string; target: string }[] = []
+    let targetAtEntry: () => string
+    const t = await setup(
+      '/bin/sh -c \'echo "module generated_rtl; endmodule" > design.sv\'',
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      `${header}gate: manual
+outputs: {rtl: {paths: [design.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const input = JSON.parse(prompt)
+        if (!readers.some((reader) => reader === input.step))
+          throw Error('Unexpected fork fixture model call.')
+        entered.push({
+          step: input.step,
+          revision: input.workspace.head_revision,
+          target: targetAtEntry(),
+        })
+        const dv = input.step === readers[0]
+        await (dv ? releaseDV.promise : releaseLint.promise)
+        return {
+          ...reply,
+          text: JSON.stringify({ errors: dv ? ['DV failed'] : [] }),
+        }
+      },
+    )
+    const { c, observer, git, root, state } = t
+    const gitText = (...args: string[]) =>
+      git(...args)
+        .toString()
+        .trim()
+    try {
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      for (const id of ['dv', 'lint']) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: `${id}-check` },
+          content: `${header}gate: manual
+model: team/vendor/model
+inputs: [rtl]
+outputs: {${id}_report: {paths: [${id}.json]}}
+tasks:
+  - inspect:
+      type: llm
+      output_format: text
+      read: [rtl]
+      write: [{${id}_report: {from: response}}]
+pass:
+  - {kind: json, artifact: ${id}_report, select: $.errors, measure: length, operator: eq, value: 0}
+---
+<!-- inspect -->
+Inspect the generated RTL.
+<!-- /inspect -->
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id },
+          content: `${header}steps: [{${id}-check: {as: check}}]
+---
+<!-- SYSTEM PROMPT -->
+Read the RTL assigned to this worktree.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: `${header}stages: [chip, dv, lint]\n---\n`,
+      })
+      await t.trust()
+      const base = gitText('rev-parse', 'HEAD')
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.steps[rtl]?.status === 'waiting')
+      const { items: initial } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      expect(initial.map(({ stepId }) => stepId)).toEqual([rtl])
+      const [producer] = initial
+      if (!producer) throw Error('Missing waiting RTL result.')
+      const { branch } = current().target
+      const targetRef = `refs/heads/${branch}`
+      targetAtEntry = () => gitText('rev-parse', targetRef)
+      expect(gitText('rev-parse', targetRef)).toBe(base)
+      expect(existsSync(join(root, 'design.sv'))).toBe(false)
+      expect(entered).toEqual([])
+      const result = await observer.review.getResult({
+        stepRunId: producer.id,
+      })
+      expect(result).toMatchObject({ canApprove: true, approval: null })
+      expect(await observer.review.getChecks(result.ref)).toMatchObject([
+        { check: { kind: 'exists', artifact: 'rtl' }, status: 'passed' },
+      ])
+      const approval = await c.review.approve(result.ref)
+      expect(approval).toMatchObject({ actor: 'user', result: result.ref })
+      expect((await observer.review.getResult(result.ref)).approval).toEqual(
+        approval,
+      )
+      const staged = current().forks?.[producer.id]
+      if (!staged) throw Error('Approved RTL has no retained fork commit.')
+      const { revision } = staged
+      expect(staged).toMatchObject({
+        base,
+        workId: producer.workId,
+        result: result.ref,
+      })
+      expect(state.results.get(producer.id).commit).toBeUndefined()
+      expect(revision).not.toBe(base)
+      expect(gitText('rev-parse', `${revision}^{commit}`)).toBe(revision)
+      expect(git('show', `${revision}:design.sv`).toString()).toBe(design)
+
+      // Both readers stay in their first call until their fork is inspected.
+      await until(() =>
+        readers.every((id) => entered.some((p) => p.step === id)),
+      )
+      const execution = await observer.execution.getState(executionId)
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      const resolved = await observer.execution.getResolvedFlow(executionId)
+      expect(resolved.dependencies).toHaveLength(2)
+      expect(resolved.dependencies).toEqual(
+        expect.arrayContaining(
+          readers.map((to) => expect.objectContaining({ from: rtl, to })),
+        ),
+      )
+      const fork = runs.filter((run) =>
+        readers.some((reader) => reader === run.stepId),
+      )
+      expect(fork).toHaveLength(2)
+      expect(new Set(fork.map(({ id }) => id)).size).toBe(2)
+      expect(new Set(fork.map(({ workId }) => workId)).size).toBe(2)
+      expect(new Set(fork.map(({ worktree }) => worktree)).size).toBe(2)
+      for (const run of fork) {
+        expect(execution.steps[run.stepId]?.status).toBe('running')
+        expect(run.workId).not.toBe(producer.workId)
+        expect(run.revision).toBe(revision)
+        expect(current().forks?.[producer.id]?.children[run.stepId]).toEqual({
+          runId: run.id,
+          workId: run.workId,
+          prepared: true,
+        })
+        expect(gitText('-C', run.worktree, 'rev-parse', 'HEAD')).toBe(revision)
+        expect(readFileSync(join(run.worktree, 'design.sv'), 'utf8')).toBe(
+          design,
+        )
+      }
+      expect(entered.toSorted((a, b) => a.step.localeCompare(b.step))).toEqual(
+        readers.map((step) => ({ step, revision, target: base })),
+      )
+      const targetAtFork = gitText('rev-parse', targetRef)
+      expect(gitText('rev-list', targetAtFork).split('\n')).not.toContain(
+        revision,
+      )
+      writeFileSync(join(root, 'unrelated.txt'), 'unrelated advance\n')
+      git('add', 'unrelated.txt')
+      git('commit', '-qm', 'test: advance the target independently')
+      const advance = gitText('rev-parse', targetRef)
+      releaseDV.resolve()
+      await until(() => current().forks?.[producer.id]?.merged === true)
+      expect(current().state.steps[readers[0]]?.status).toBe('failed')
+      const dvRun = fork.find((run) => run.stepId === readers[0])
+      if (!dvRun) throw Error('Missing DV fork run.')
+      const dv = await observer.review.getResult({ stepRunId: dvRun.id })
+      expect(await observer.review.getChecks(dv.ref)).toMatchObject([
+        {
+          check: { kind: 'json', artifact: 'dv_report', select: '$.errors' },
+          status: 'failed',
+          reason: 'Comparison failed.',
+        },
+      ])
+      expect(current().state.steps[readers[1]]?.status).toBe('running')
+      const merged = gitText('rev-parse', targetRef)
+      expect(gitText('rev-list', '--parents', '--no-walk', merged)).toBe(
+        `${merged} ${advance} ${revision}`,
+      )
+      expect(git('show', `${merged}:design.sv`).toString()).toBe(design)
+      expect(gitText('show', `${merged}:unrelated.txt`)).toBe(
+        'unrelated advance',
+      )
+      expect(existsSync(join(root, 'dv.json'))).toBe(false)
+      expect(existsSync(join(root, 'lint.json'))).toBe(false)
+      expect(state.results.get(producer.id).commit).toBe(merged)
+      expect((await observer.review.getResult(result.ref)).approval).toEqual(
+        approval,
+      )
+      releaseLint.resolve()
+      await until(() => current().state.steps[readers[1]]?.status === 'waiting')
+      const lintRun = fork.find((run) => run.stepId === readers[1])
+      if (!lintRun) throw Error('Missing Lint fork run.')
+      const lint = await observer.review.getResult({ stepRunId: lintRun.id })
+      expect(await observer.review.getChecks(lint.ref)).toMatchObject([
+        {
+          check: { kind: 'json', artifact: 'lint_report', select: '$.errors' },
+          status: 'passed',
+        },
+      ])
+      await c.review.approve(lint.ref)
+      expect(gitText('rev-parse', `${targetRef}^`)).toBe(merged)
+      expect(existsSync(join(root, 'lint.json'))).toBe(true)
+      expect(existsSync(join(root, 'dv.json'))).toBe(false)
+      expect(current().state.execution.status).not.toBe('completed')
+    } finally {
+      releaseDV.resolve()
+      releaseLint.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)

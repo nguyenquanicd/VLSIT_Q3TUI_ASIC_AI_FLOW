@@ -18,9 +18,10 @@ import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
 import { finishResult, fresh } from '../artifacts/results'
 import { pinModelFiles } from '../definitions/resources'
 import type { DefinitionStore } from '../definitions/workflow'
-import type {
-  ExecutionRecord,
-  ExecutionStore,
+import {
+  type ExecutionRecord,
+  type ExecutionStore,
+  unpublishedParent,
 } from '../persistence/execution-store'
 import type { ModelCheckpoint } from '../persistence/model-store'
 import type { ProjectState } from '../persistence/project-state'
@@ -30,7 +31,7 @@ import { escalate } from '../tickets/questions'
 import { onOutputConflict } from '../workspace/acceptance'
 import { prepareWorktree } from '../workspace/worktrees'
 import { signature } from './definition-update'
-import { delegation, readySteps } from './plan'
+import { delegation, isForkReader, readySteps } from './plan'
 import type { executionPreviews } from './previews'
 import {
   finishRepair,
@@ -248,6 +249,8 @@ export function checkpointApproval(
   )
     throw new ApiError('CONFLICT', 'Step is no longer awaiting approval.')
   record.target.commit = commit
+  const fork = record.forks?.[runId]
+  if (fork) fork.merged = true
   run.finishedAt = now()
   run.status = step.status = 'completed'
   run.freshness = step.freshness = 'fresh'
@@ -750,6 +753,43 @@ export function scheduler(
     const ready = [
       ...new Set([
         ...priority.filter((id) => !held.has(id)),
+        ...Object.values(record.forks ?? {}).flatMap((fork) => {
+          if (fork.merged) return []
+          const producer = record.runs.find(
+            (run) => run.id === fork.result.stepRunId,
+          )
+          const parent = producer && state.steps[producer.stepId]
+          if (
+            !producer ||
+            producer.workId !== fork.workId ||
+            producer.status !== 'waiting' ||
+            parent?.currentRunId !== producer.id ||
+            parent.status !== 'waiting'
+          )
+            return []
+          const projected = new Map(statuses)
+          projected.set(producer.stepId, 'completed')
+          return readySteps(
+            record.flow,
+            preview,
+            projected,
+            preview.steps.length,
+            new Set(Object.keys(record.reusedPrerequisites ?? {})),
+          ).filter((id) => {
+            if (!isForkReader(record.flow, producer.stepId, id)) return false
+            const child = fork.children[id]
+            const active = state.steps[id]?.currentRunId
+            if (child === null) return !active
+            if (!child || child.runId !== active) return false
+            return record.runs.some(
+              (run) =>
+                run.id === child.runId &&
+                run.stepId === id &&
+                run.workId === child.workId &&
+                run.revision === fork.revision,
+            )
+          })
+        }),
         ...readySteps(
           record.flow,
           preview,
@@ -766,18 +806,22 @@ export function scheduler(
       let run = record.runs.find((r) => r.id === step.currentRunId)
       if (!run) {
         const workId = crypto.randomUUID()
+        const fork = Object.values(record.forks ?? {}).find(
+          (fork) => !fork.merged && fork.children[id] === null,
+        )
         run = {
           id: crypto.randomUUID(),
           executionId: execution.id,
           stepId: id,
           workId,
-          revision: record.target.commit,
+          revision: fork?.revision ?? record.target.commit,
           worktree: join(root, '.q3studio', 'state', 'worktrees', workId),
           status: 'running',
           freshness: 'missing',
           startedAt: now(),
           finishedAt: null,
         }
+        if (fork) fork.children[id] = { runId: run.id, workId }
         record.runs.unshift(run)
         // A replacement owns its own evidence, independent of the stale run.
         step.freshness = run.freshness
@@ -856,6 +900,18 @@ export function scheduler(
         if (path !== run.worktree)
           throw new ApiError('CONFLICT', 'The worktree location changed.')
         if (signal.aborted) return
+        const reservedFork = unpublishedParent(record, run.id)
+        const reservation = reservedFork?.children[run.stepId]
+        if (reservation && !reservation.prepared) {
+          const checkout = store.get(run.executionId)
+          const fork = unpublishedParent(checkout, run.id)
+          const child = fork?.children[run.stepId]
+          if (child && !child.prepared) {
+            child.prepared = true
+            store.save(checkout)
+            notify()
+          }
+        }
         result = await dispatch(run, record, signal)
       } catch (error) {
         if (error instanceof ApiError && error.code === 'PERMISSION_DENIED') {
@@ -881,6 +937,9 @@ export function scheduler(
         current.state.execution.status !== 'running'
       )
         return
+      const fork = unpublishedParent(current, run.id)
+      const child = fork?.children[run.stepId]
+      if (child) child.settled = true
       if (result.status === 'yielded') {
         step.status = saved.status = 'pending'
         advance(current)

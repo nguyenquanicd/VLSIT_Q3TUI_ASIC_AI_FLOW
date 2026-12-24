@@ -38,7 +38,11 @@ function conflict(message: string): never {
 }
 
 const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-type Prepare = (base: string, next: string) => void
+type Prepare = (base: string, next: string, secondParent?: string) => void
+type ForkPublication = {
+  stage?: (base: string, revision: string) => void
+  retained?: { base: string; revision: string }
+}
 type Verify = (
   changed: string[],
   head: string,
@@ -438,6 +442,8 @@ async function publish(
   next: string,
   check: () => Promise<void>,
   prepare?: Prepare,
+  stage?: ForkPublication['stage'],
+  secondParent?: string,
 ) {
   const ref = `refs/heads/${branch}`
   const child = Bun.spawn(
@@ -467,7 +473,14 @@ async function publish(
     }
     prepared = true
     await check()
-    prepare?.(old, next)
+    if (stage) {
+      retainComparison(root, next)
+      stage(old, next)
+      child.stdin.write('abort\n')
+      await child.stdin.flush()
+      return
+    }
+    prepare?.(old, next, secondParent)
     if (checkedOut(root, branch) !== local)
       conflict('Target checkout changed during acceptance.')
     if (local) await git(['read-tree', '-m', '-u', old, next])
@@ -511,6 +524,7 @@ async function integrate(
   files: Map<string, string | null>,
   verify: Verify,
   prepare?: Prepare,
+  fork?: ForkPublication,
 ) {
   const { branch, commit: recorded } = record.target
   const base = run.revision
@@ -530,6 +544,18 @@ async function integrate(
   await prepareWorktree(root, run.workId, base)
   const git = repository(root)
   const current = targetHead(root, branch)
+  const retained = fork?.retained
+  if (retained) {
+    for (const oid of [retained.base, retained.revision])
+      if (!commitId.test(oid) || oid.length !== current.length)
+        conflict('Invalid retained work revision.')
+    if (
+      (await git(['rev-list', '--parents', '--no-walk', retained.revision])) !==
+      `${retained.revision} ${retained.base}`
+    )
+      conflict('The retained work revision changed.')
+    await git(['merge-base', '--is-ancestor', retained.base, current])
+  }
   const local = checkedOut(root, branch)
   await git(['merge-base', '--is-ancestor', base, current])
   if (recorded !== base)
@@ -637,6 +663,7 @@ async function integrate(
     changes.push(`${before?.mode ?? '100644'} ${blob}\t${path}\0`)
   }
   if (unresolved.length || edits.length) {
+    if (retained) conflict('Target changes overlap the approved fork output.')
     const owners = controllers.get(root)
     const handler = owners?.size === 1 ? [...owners][0] : undefined
     if (targetHead(root, branch) !== current) throw new TargetAdvanced()
@@ -705,9 +732,15 @@ async function integrate(
     }
   }
   if (!changes.length) {
-    await check()
-    if (targetHead(root, branch) !== current) throw new TargetAdvanced()
-    return current
+    const included =
+      !retained ||
+      (await git(['merge-base', current, retained.revision])) ===
+        retained.revision
+    if (included) {
+      await check()
+      if (targetHead(root, branch) !== current) throw new TargetAdvanced()
+      return current
+    }
   }
 
   // Build from the committed target, never from either checkout's staging area.
@@ -740,14 +773,40 @@ async function integrate(
     commitId.test(saved.commit) &&
     (await git(['show', '--no-patch', '--format=%T %P', saved.commit])) ===
       `${tree} ${current}`
-  const next = reusable
-    ? saved.commit
-    : await git(
-        ['commit-tree', tree, '-p', current],
-        `feat(workflow): accept step outputs\n\nExecution: ${run.executionId}\nWork: ${run.workId}\nStep-Run: ${run.id}\n`,
-      )
+  const exactFork = retained && retained.base === current
+  if (
+    exactFork &&
+    (await git(['show', '-s', '--format=%T', retained.revision])) !== tree
+  )
+    conflict('Approved fork outputs changed.')
+  const secondParent = retained && !exactFork ? retained.revision : undefined
+  const next = exactFork
+    ? retained.revision
+    : reusable && !retained
+      ? saved.commit
+      : await git(
+          [
+            'commit-tree',
+            tree,
+            '-p',
+            current,
+            ...(secondParent ? ['-p', secondParent] : []),
+          ],
+          `feat(workflow): accept step outputs\n\nExecution: ${run.executionId}\nWork: ${run.workId}\nStep-Run: ${run.id}\n`,
+        )
   candidate = next
-  await publish(root, git, branch, local, current, next, check, prepare)
+  await publish(
+    root,
+    git,
+    branch,
+    local,
+    current,
+    next,
+    check,
+    prepare,
+    fork?.stage,
+    secondParent,
+  )
   return next
 }
 
@@ -758,6 +817,7 @@ export async function acceptChanges(
   files: Map<string, string | null>,
   verify: Verify,
   prepare?: Prepare,
+  fork?: ForkPublication,
 ): Promise<string> {
   const project = realpathSync(root)
   const scope = new Map(files)
@@ -765,11 +825,11 @@ export async function acceptChanges(
   const operation = (async () => {
     await previous?.catch(() => undefined)
     try {
-      return await integrate(project, run, record, scope, verify, prepare)
+      return await integrate(project, run, record, scope, verify, prepare, fork)
     } catch (error) {
       // A concurrent commit won the CAS before the journal was prepared.
       if (!(error instanceof TargetAdvanced)) throw error
-      return integrate(project, run, record, scope, verify, prepare)
+      return integrate(project, run, record, scope, verify, prepare, fork)
     }
   })()
   pending.set(project, operation)
@@ -787,6 +847,7 @@ export function recoverPublication(
   branch: string,
   base: string,
   next: string,
+  secondParent?: string,
 ): 'published' | 'aborted' | 'conflict' {
   try {
     if (
@@ -805,11 +866,22 @@ export function recoverPublication(
     const ref = `refs/heads/${branch}`
     if (git('rev-parse', '--show-prefix', '--is-inside-work-tree') !== '\ntrue')
       return 'conflict'
-    for (const oid of [base, next]) {
+    if (
+      secondParent !== undefined &&
+      (!commitId.test(secondParent) ||
+        secondParent.length !== base.length ||
+        secondParent === base ||
+        secondParent === next)
+    )
+      return 'conflict'
+    for (const oid of [base, next, ...(secondParent ? [secondParent] : [])]) {
       if (git('rev-parse', '--verify', `${oid}^{commit}`) !== oid)
         return 'conflict'
     }
-    if (git('rev-list', '--parents', '--no-walk', next) !== `${next} ${base}`)
+    const parents = secondParent ? `${base} ${secondParent}` : base
+    if (
+      git('rev-list', '--parents', '--no-walk', next) !== `${next} ${parents}`
+    )
       return 'conflict'
     const paths = git(
       'diff-tree',
@@ -823,7 +895,7 @@ export function recoverPublication(
     )
       .split('\0')
       .filter(Boolean)
-    if (!paths.length) return 'conflict'
+    if (!paths.length && !secondParent) return 'conflict'
     const changes = paths.map((path) => {
       validate(path, null)
       const at = (oid: string) =>

@@ -19,6 +19,7 @@ import type {
   StepInstanceId,
 } from '../../api/workflow'
 import { signature } from '../engine/definition-update'
+import { forkReaders } from '../engine/plan'
 import {
   checkpointApproval,
   competingWork,
@@ -26,7 +27,11 @@ import {
   type scheduler,
 } from '../engine/scheduler'
 import { resourcesFresh, type ToolResources } from '../engine/tool-resources'
-import type { ExecutionRecord } from '../persistence/execution-store'
+import {
+  type ExecutionRecord,
+  forkReadyToPublish,
+  unpublishedParent,
+} from '../persistence/execution-store'
 import type { ApprovalParty } from '../persistence/integration-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
@@ -243,7 +248,13 @@ export function recoverIntegration(root: string, state: ProjectState) {
     (!data.result.canApprove && data.mergeState !== 'pending')
   )
     return false
-  const status = recoverPublication(root, branch, base, next)
+  const status = recoverPublication(
+    root,
+    branch,
+    base,
+    next,
+    intent.secondParent,
+  )
   if (status === 'conflict') return false
   if (status === 'published') complete(state, ref, next, intent.party)
   else state.integration.clear()
@@ -392,6 +403,11 @@ export function resultService(
   }
   type ActiveResult = ReturnType<typeof active>
   function reviewCurrent({ run, record }: ActiveResult) {
+    if (unpublishedParent(record, run.id))
+      throw new ApiError(
+        'BLOCKED',
+        'The approved upstream work is not merged yet.',
+      )
     if (
       run.freshness === 'stale' ||
       record.state.steps[run.stepId]?.freshness === 'stale'
@@ -443,7 +459,9 @@ export function resultService(
   }
   const review: Omit<ReviewApi, 'previewRepair' | 'confirmRepair'> = {
     async getResult(r) {
-      const { result, manual } = store.get(r.stepRunId, r.revision)
+      const { result, manual, executionId } = store.get(r.stepRunId, r.revision)
+      if (unpublishedParent(state.executions.get(executionId), r.stepRunId))
+        return { ...result, canApprove: false }
       if (
         manual ||
         result.gate === 'manual' ||
@@ -578,6 +596,46 @@ export function resultService(
     }
     const parent = reviewedParent(current)
     requireDelegatedReview(current, party)
+    const fork = record.forks?.[run.id]
+    if (fork && !forkReadyToPublish(record, fork))
+      throw new ApiError(
+        'BLOCKED',
+        'Waiting for the forked checkouts to start.',
+      )
+    function eligibleReaders({ record, data, run }: ActiveResult) {
+      if (
+        data.manual ||
+        data.result.approval ||
+        record.repairs?.[run.id] ||
+        Object.values(record.forks ?? {}).some((fork) => !fork.merged) ||
+        competingWork(record, run).length
+      )
+        return []
+      const steps = Object.entries(record.state.steps)
+      const slots =
+        record.capacity -
+        (record.ticketPasses?.length ?? 0) -
+        steps.filter(([, step]) => step.status === 'running').length
+      // A competing modifier is not a read-only branch of this artifact.
+      const writes = new Set(step?.outputs ?? [])
+      return forkReaders(
+        record.flow,
+        record.preview,
+        new Map(steps.map(([id, step]) => [id, step.status])),
+        run.stepId,
+        slots,
+        (id) =>
+          !record.state.steps[id]?.currentRunId &&
+          record.flow.stages.some((stage) =>
+            stage.steps.some(
+              (reader) =>
+                reader.id === id &&
+                !reader.modifies.some((artifactId) => writes.has(artifactId)),
+            ),
+          ),
+      )
+    }
+    const staging = files.size > 0 && eligibleReaders(current).length >= 2
     // The reporter checked these exact files before the owner published them.
     const handedBack = new Set(
       parent?.evidence.flatMap((e) => Object.keys(e.hashes)),
@@ -635,6 +693,7 @@ export function resultService(
         )
           throw new ApiError('CONFLICT', `Target input changed: ${input.id}`)
       }
+      if (staging && candidate) return
       // Git calls this under the expected target lock after validating the checkout.
       const decision = state.tickets.atomic(() => {
         requireDelegatedReview(latest, party)
@@ -670,6 +729,7 @@ export function resultService(
     }
     let commit: string
     let prepared = false
+    let staged: Approval | undefined
     try {
       commit = await acceptChanges(
         root,
@@ -677,7 +737,7 @@ export function resultService(
         record,
         files,
         verify,
-        (base, next) => {
+        (base, next, secondParent) => {
           state.integration.begin({
             ref,
             party,
@@ -685,9 +745,40 @@ export function resultService(
             next,
             executionId: run.executionId,
             branch: record.target.branch,
+            secondParent,
           })
           prepared = true
         },
+        fork
+          ? { retained: { base: fork.base, revision: fork.revision } }
+          : staging
+            ? {
+                stage(base, revision) {
+                  state.tickets.atomic(() => {
+                    const latest = active(ref)
+                    const readers = eligibleReaders(latest)
+                    if (readers.length < 2)
+                      throw new ApiError(
+                        'CONFLICT',
+                        'Fork eligibility changed. Retry approval.',
+                      )
+                    requireDelegatedReview(latest, party)
+                    staged = store.reserveApproval(ref, party)
+                    latest.record.forks ??= {}
+                    latest.record.forks[run.id] = {
+                      result: ref,
+                      workId: run.workId,
+                      base,
+                      revision,
+                      children: Object.fromEntries(
+                        readers.map((reader) => [reader, null]),
+                      ),
+                    }
+                    state.executions.save(latest.record)
+                  })
+                },
+              }
+            : undefined,
       )
     } catch (error) {
       if (error === held && approval) {
@@ -707,6 +798,10 @@ export function resultService(
       engine.continueAfterApproval(run.executionId)
       await collect()
       return saved.result.approval
+    }
+    if (staged) {
+      engine.continueAfterApproval(run.executionId)
+      return staged
     }
     const accepted = complete(state, ref, commit, party)
     engine.continueAfterApproval(run.executionId)
@@ -733,6 +828,9 @@ export function resultService(
         continue
       }
       if (run.status !== 'waiting') continue
+      if (unpublishedParent(current, run.id)) continue
+      const fork = current.forks?.[run.id]
+      if (fork && !forkReadyToPublish(current, fork)) continue
       const party: ApprovalParty =
         approval.actor === 'user'
           ? { actor: 'user', authorization: null }
@@ -745,6 +843,7 @@ export function resultService(
         else if (
           error instanceof ApiError &&
           error.code === 'CONFLICT' &&
+          !fork &&
           !state.integration.pending() &&
           store.get(run.id).mergeState === 'pending'
         )

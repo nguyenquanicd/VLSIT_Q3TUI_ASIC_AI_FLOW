@@ -239,6 +239,39 @@ function start(decide: Decide, overrides: Partial<Decisions> = {}) {
 }
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
 
+test('a waiting fork reader is offered to the delegate only after its parent merges', async () => {
+  result('lint')
+  const record = state.executions.get('exec')
+  const fork: NonNullable<ExecutionRecord['forks']>[string] = {
+    result: { stepRunId: 'rtl', revision: 'rtl-result' },
+    workId: 'rtl',
+    base: 'base',
+    revision: 'fork',
+    children: { 'chip.lint': { runId: 'lint', workId: 'other' } },
+  }
+  record.forks = { rtl: fork }
+  state.executions.save(record)
+  const { prompts, events } = start(async () => approve)
+  await settle()
+  expect(prompts).toEqual([])
+  expect(events).toEqual([])
+  expect(
+    worker.reviewReason(state.results.get('lint').result.ref),
+  ).toBeUndefined()
+
+  fork.merged = true
+  state.executions.save(record)
+  worker.scan()
+  worker.scan()
+  await settle()
+  expect(prompts).toHaveLength(1)
+  expect(events).toHaveLength(1)
+  expect(state.results.get('lint').result.approval).toMatchObject({
+    actor: 'assistant',
+    authorization: auth,
+  })
+})
+
 test('only the recorded auto grant approves an eligible result once, with evidence and an exact target', async () => {
   result('lint')
   result('rtl')

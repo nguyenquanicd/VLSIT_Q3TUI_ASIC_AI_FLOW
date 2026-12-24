@@ -10,9 +10,10 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { StepRun } from '../../src/api/execution'
+import type { ExecutionPreview, StepRun } from '../../src/api/execution'
 import { connectProject } from '../../src/api/transport/project-client'
 import { workflow } from '../../src/server/definitions/workflow'
+import { delegation, forkReaders } from '../../src/server/engine/plan'
 import { executionPreviews } from '../../src/server/engine/previews'
 import { scheduler } from '../../src/server/engine/scheduler'
 import { selectTickets } from '../../src/server/engine/step-queue'
@@ -25,7 +26,55 @@ import { settings } from '../../src/server/workspace/settings'
 const linux = test.skipIf(process.platform !== 'linux')
 const source = { kind: 'project' as const }
 const flow = { source, id: 'chip' }
-async function setup() {
+
+test('fork eligibility preserves gates, spare capacity and fan-in', () => {
+  const producer = 'rtl.generate'
+  const dv = 'dv.check'
+  const lint = 'lint.check'
+  const fanIn = 'extra.check'
+  const prerequisite = 'setup.input'
+  const graph = {
+    key: flow,
+    stages: [],
+    dependencies: [
+      { from: producer, to: dv, reason: 'artifact', artifactId: 'rtl' },
+      { from: producer, to: lint, reason: 'artifact', artifactId: 'rtl' },
+      { from: producer, to: lint, reason: 'run_after' },
+      { from: producer, to: fanIn, reason: 'artifact', artifactId: 'rtl' },
+      { from: prerequisite, to: fanIn, reason: 'run_after' },
+    ],
+  } as const
+  const plan: ExecutionPreview = {
+    id: 'fork',
+    flow,
+    mode: 'default',
+    scope: { type: 'all' },
+    force: false,
+    blockers: [],
+    steps: ([producer, fanIn, dv, lint, prerequisite] as const).map((id) =>
+      delegation(id, 'manual', id === prerequisite ? 'reuse' : 'run'),
+    ),
+  }
+  const select = (
+    slots: number,
+    producerStatus: 'waiting' | 'failed',
+    eligible?: Parameters<typeof forkReaders>[5],
+  ) =>
+    forkReaders(
+      { ...graph, stages: [], dependencies: [...graph.dependencies] },
+      plan,
+      new Map([[producer, producerStatus]]),
+      producer,
+      slots,
+      eligible,
+    )
+  expect(select(2, 'waiting')).toEqual([dv, lint])
+  expect(select(1, 'waiting')).toEqual([])
+  expect(select(2, 'failed')).toEqual([])
+  expect(select(2, 'waiting', (id) => id !== dv)).toEqual([])
+})
+
+async function setup(fork = false) {
   const root = mkdtempSync(join(tmpdir(), 'q3-scheduler-'))
   const project = await initializeProject(root)
   const home = join(root, 'user')
@@ -47,17 +96,35 @@ async function setup() {
   git('init', '-q', '-b', 'main')
   git('commit', '--allow-empty', '-qm', 'base')
   const definitions = workflow(root, home)
+  const header = '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
   const step = await definitions.createDefinition({
     key: { kind: 'step', source, id: 'lint' },
-    content: await definitions.getDefinitionTemplate('step'),
+    content: fork
+      ? `${header}outputs: {report: {paths: [report.md]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [report]}
+---
+`
+      : await definitions.getDefinitionTemplate('step'),
   })
+  if (fork)
+    await definitions.createDefinition({
+      key: { kind: 'step', source, id: 'reader' },
+      content: `${header}inputs: [report]
+tasks:
+  - inspect: {type: tool, tool: lint, read: [report]}
+---
+`,
+    })
   for (const id of ['first', 'second', 'third'])
     await definitions.createDefinition({
       key: { kind: 'stage', source, id },
-      content: await definitions.getDefinitionTemplate('stage'),
+      content:
+        fork && id !== 'first'
+          ? `${header}steps: [{reader: {as: lint}}]\n---\n`
+          : await definitions.getDefinitionTemplate('stage'),
     })
-  const content =
-    '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\nstages: [first, second, third]\n---\n'
+  const content = `${header}stages: [first, second, third]\n---\n`
   await definitions.createDefinition({
     key: { ...flow, kind: 'flow' },
     content,
@@ -68,6 +135,7 @@ async function setup() {
     definitions,
     project,
     step,
+    git,
     cleanup: () => rmSync(root, { force: true, recursive: true }),
   }
 }
@@ -150,6 +218,118 @@ linux(
       expect(
         state.executions.get(executionId).state.execution.progress.completed,
       ).toBe(3)
+    } finally {
+      await engine.close()
+      state.close()
+      cleanup()
+    }
+  },
+  45000,
+)
+
+linux(
+  'resume both persisted fork readers before parent publication',
+  async () => {
+    const { root, home, definitions, git, cleanup } = await setup(true)
+    let state = ProjectState.open(root)
+    const started: StepRun[] = []
+    const start = () => {
+      const config = settings(root, home, state)
+      const plans = executionPreviews(root, definitions, config)
+      const engine = scheduler(
+        root,
+        state.executions,
+        plans,
+        definitions,
+        config,
+        () => {},
+        async (run, _, signal) => {
+          if (run.stepId === 'first.lint')
+            return { status: 'waiting' as const, reason: 'Awaiting approval.' }
+          started.push(run)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          )
+          return { status: 'completed' as const }
+        },
+      )
+      return { engine, plans }
+    }
+    const initial = start()
+    let engine = initial.engine
+    try {
+      const plan = await initial.plans.preview(
+        { flow, mode: 'unattended' },
+        true,
+      )
+      const { executionId } = await engine.execute(plan.id, () => true)
+      const current = () => state.executions.get(executionId)
+      const [producer] = current().runs
+      if (!producer) throw Error('Missing producer.')
+      await engine.settled(producer.id)
+      const record = current()
+      expect(record.runs.map(({ stepId }) => stepId)).toEqual(['first.lint'])
+      expect(record.state.steps['first.lint']?.status).toBe('waiting')
+      const base = record.target.commit
+      const revision = git(
+        'commit-tree',
+        `${base}^{tree}`,
+        '-p',
+        base,
+        '-m',
+        'fork',
+      )
+        .toString()
+        .trim()
+      git('update-ref', `refs/q3studio/comparisons/${revision}`, revision)
+      // Provide the scheduler with the persisted cohort that approval creates.
+      record.forks = {
+        [producer.id]: {
+          result: { stepRunId: producer.id, revision: 'fixture-approval' },
+          workId: producer.workId,
+          base,
+          revision,
+          children: { 'second.lint': null, 'third.lint': null },
+        },
+      }
+      state.executions.save(record)
+      engine.continueAfterApproval(executionId)
+      await until(() => started.length === 2)
+      const original = started.splice(0)
+      const fork = current().forks?.[producer.id]
+      for (const run of original)
+        expect(fork?.children[run.stepId]).toEqual({
+          runId: run.id,
+          workId: run.workId,
+          prepared: true,
+        })
+      await engine.pause(executionId)
+      await engine.close()
+      state.close()
+      state = ProjectState.open(root)
+      engine = start().engine
+      expect(current().state.execution.status).toBe('paused')
+      expect(started).toEqual([])
+      await engine.resume(executionId)
+      await until(() => started.length === 2)
+      const identity = ({ id, workId, worktree, revision }: StepRun) => ({
+        id,
+        workId,
+        worktree,
+        revision,
+      })
+      expect(started.map(identity)).toEqual(
+        expect.arrayContaining(original.map(identity)),
+      )
+      expect(current().runs).toHaveLength(3)
+      expect(current().forks?.[producer.id]?.merged).toBeUndefined()
+      expect(git('rev-parse', 'HEAD').toString().trim()).toBe(base)
+      for (const run of started) {
+        expect(run.revision).toBe(revision)
+        expect(
+          git('-C', run.worktree, 'rev-parse', 'HEAD').toString().trim(),
+        ).toBe(revision)
+      }
     } finally {
       await engine.close()
       state.close()
