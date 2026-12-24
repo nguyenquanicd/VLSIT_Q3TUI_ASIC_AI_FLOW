@@ -58,6 +58,7 @@ async function start(
   consumer: boolean | string = false,
   userConfig = '',
   priorReport: boolean | 'different tree' = false,
+  beforeStart?: (t: Awaited<ReturnType<typeof setup>>) => Promise<void>,
 ) {
   const t = await setup(
     '/bin/true',
@@ -92,6 +93,7 @@ async function start(
         t.git('commit', '-qm', 'unrelated baseline change')
       }
     }
+    await beforeStart?.(t)
     const id = await t.start()
     const current = () => t.state.executions.get(id)
     const run = current().runs[0]
@@ -1839,6 +1841,7 @@ for (const mode of [
   'edit',
   'commit',
   'commit with unrelated history',
+  'commit across pause and resume',
   'explanation',
   'stale',
 ] as const)
@@ -1847,7 +1850,8 @@ for (const mode of [
     async () => {
       const manual = mode === 'manual' || mode === 'stale'
       const differentTree = mode === 'commit with unrelated history'
-      const priorCommit = mode === 'commit' || differentTree
+      const pausedCommit = mode === 'commit across pause and resume'
+      const priorCommit = mode === 'commit' || differentTree || pausedCommit
       const intervention = priorCommit || mode === 'edit'
       const gate = manual
         ? 'manual'
@@ -1856,6 +1860,10 @@ for (const mode of [
           : mode
       const recipient = 'chip.chip'
       const requests: string[] = []
+      const atLimit = mode === 'limit' || pausedCommit
+      const control = 'control.control'
+      const controlRelease = Promise.withResolvers<void>()
+      const retryRelease = Promise.withResolvers<void>()
       const proposal = JSON.stringify({
         tool: 'propose_repair',
         artifact: 'report',
@@ -1890,6 +1898,10 @@ for (const mode of [
       const t = await start(
         async ({ prompt }) => {
           const request = JSON.parse(prompt)
+          if (atLimit && request.step === control) {
+            await controlRelease.promise
+            return { ...reply, text: 'Independent task completed.' }
+          }
           if (
             request.target?.kind === 'result' &&
             request.delegation?.stepId === recipient
@@ -1902,6 +1914,7 @@ for (const mode of [
             }
           const text = replies[requests.length]
           requests.push(prompt)
+          if (atLimit && requests.length === 7) await retryRelease.promise
           if (!text) throw Error('Unexpected model request')
           return { ...reply, text }
         },
@@ -1915,6 +1928,32 @@ for (const mode of [
           ? 'tickets:\n  max_repair_rounds: 1\n'
           : '',
         differentTree ? 'different tree' : priorCommit,
+        atLimit
+          ? async ({ c }) => {
+              const header =
+                '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Independent work\n'
+              await c.workflow.createDefinition({
+                key: { ...flow, kind: 'step', id: 'control' },
+                content: step.replaceAll('report', 'control'),
+              })
+              await c.workflow.createDefinition({
+                key: { ...flow, kind: 'stage', id: 'control' },
+                content: `${header}steps: [control]
+---
+<!-- SYSTEM PROMPT -->
+Run the independent check.
+<!-- /SYSTEM PROMPT -->
+`,
+              })
+              const key = { ...flow, kind: 'flow' } as const
+              const doc = await c.workflow.getDefinition(key)
+              await c.workflow.saveDefinition({
+                key,
+                revision: doc.revision,
+                content: doc.content.replace('\n---\n', '\n  - control\n---\n'),
+              })
+            }
+          : undefined,
       )
       try {
         if (manual) {
@@ -1999,6 +2038,80 @@ for (const mode of [
           const question = await t.c.tickets.getQuestion(escalation.questionId)
           const { workId, revision, stepRunId } = question.context
           const checkout = t.state.executions.run(stepRunId).worktree
+          async function checkHeldLimit() {
+            const original = thread()
+            if (!original) throw Error('Missing rejected repair history.')
+            const {
+              id: ticketId,
+              discussionTurns,
+              repairRounds,
+            } = original.ticket
+            const counts = { discussionTurns, repairRounds }
+            const checkoutHead = () =>
+              t.git('-C', checkout, 'rev-parse', 'HEAD').toString().trim()
+            const beforeHead = checkoutHead()
+            const controlRun = t
+              .current()
+              .runs.find((run) => run.stepId === control)
+            if (!controlRun) throw Error('Missing independent work.')
+            expect(controlRun.workId).not.toBe(workId)
+            expect(controlRun.status).toBe('running')
+            controlRelease.resolve()
+            await until(
+              () => t.state.executions.run(controlRun.id).status === 'waiting',
+            )
+            expect(requests).toHaveLength(6)
+            const publicTicket = () => t.observer.tickets.getTicket(ticketId)
+            const before = await publicTicket()
+            expect(before).toMatchObject({
+              ...counts,
+              status: 're-open',
+              queuedAt: expect.any(String),
+              escalation: { questionId: question.id },
+            })
+            expect(question).toMatchObject({
+              status: 'open',
+              recipient: { type: 'user' },
+            })
+            const resolution = await t.observer.tickets.getResolution(ticketId)
+            expect(resolution?.reopenReason).toBe('Comparison failed.')
+            const messages = () => t.observer.tickets.listMessages({ ticketId })
+            const originalMessages = await messages()
+            await t.c.execution.pause(t.id)
+            expect(
+              (await t.observer.execution.getState(t.id)).execution.status,
+            ).toBe('paused')
+            await t.c.execution.resume(t.id)
+            expect(await publicTicket()).toMatchObject({
+              ...counts,
+              context: before.context,
+              status: 're-open',
+              escalation: before.escalation,
+            })
+            expect(await t.observer.tickets.getQuestion(question.id)).toEqual(
+              question,
+            )
+            expect(await t.observer.tickets.getResolution(ticketId)).toEqual(
+              resolution,
+            )
+            expect(await messages()).toEqual(originalMessages)
+            expect(
+              (await t.observer.execution.getStepRun(stepRunId)).worktree,
+            ).toBe(checkout)
+            expect(checkoutHead()).toBe(beforeHead)
+            expect(requests).toHaveLength(6)
+            return {
+              counts,
+              before,
+              resolution,
+              messages,
+              originalMessages,
+              checkoutHead,
+              ticketId,
+              publicTicket,
+            }
+          }
+          const held = atLimit ? await checkHeldLimit() : undefined
           const commit = priorCommit
             ? t
                 .git(
@@ -2035,6 +2148,46 @@ for (const mode of [
           const answer = await t.c.tickets.submitAnswer(request)
           expect(answer.intervention).toEqual(request.intervention)
           await expect(t.c.tickets.submitAnswer(request)).rejects.toThrow()
+          if (held) {
+            await until(() => requests.length === 7)
+            const {
+              counts,
+              before,
+              resolution,
+              messages,
+              originalMessages,
+              checkoutHead,
+              ticketId,
+              publicTicket,
+            } = held
+            const handling = await publicTicket()
+            expect(handling).toMatchObject({
+              ...counts,
+              context: before.context,
+              recipient: before.recipient,
+            })
+            if (commit) expect(checkoutHead()).toBe(commit)
+            if (!intervention) {
+              expect(handling.status).toBe('in-progress')
+              expect(await t.observer.tickets.getResolution(ticketId)).toEqual(
+                resolution,
+              )
+              expect(JSON.parse(requests[6] ?? '{}')).toMatchObject({
+                step: recipient,
+                work_id: workId,
+                assignment: { ticket_id: ticketId },
+              })
+            }
+            const savedMessages = (await messages()).items
+            for (const { answers, ...message } of originalMessages.items) {
+              const current = savedMessages.find(({ id }) => id === message.id)
+              expect(current).toMatchObject(message)
+              expect(current?.answers.slice(0, answers.length)).toEqual(answers)
+              if (message.id === question.messageId)
+                expect(current?.answers).toEqual([answer])
+            }
+            retryRelease.resolve()
+          }
           await until(
             () =>
               thread()?.ticket.status === 'done' ||
@@ -2075,6 +2228,14 @@ for (const mode of [
             throw Error('Missing successful retry lineage.')
           const work = t.current().workChains?.[ticket.context.workId]
           if (!work) throw Error('Missing retry work.')
+          const originalRunId = JSON.parse(requests[0] ?? '{}').assignment
+            ?.step_run_id
+          const producer = t
+            .current()
+            .runs.find(
+              ({ id, stepId }) => id === originalRunId && stepId === recipient,
+            )
+          if (!producer) throw Error('Missing original producer assignment.')
           expect(work.entries).toHaveLength(1)
           const goal = t.state.results.get(passed.context.stepRunId).result.ref
           const verifier = t.state.executions.run(goal.stepRunId)
@@ -2100,6 +2261,20 @@ for (const mode of [
                 .trim()
             expect(head()).toBe(selected)
             expect(selected).not.toBe(work.head)
+            if (pausedCommit) {
+              expect(work.entries[0]?.ref.stepRunId).toBe(producer.id)
+              expect(t.state.executions.run(successfulRepair)).toMatchObject({
+                stepId: recipient,
+                workId: ticket.context.workId,
+                worktree: verifier.worktree,
+                revision: selected,
+              })
+              expect(verifier).toMatchObject({
+                stepId: 'verify.verify',
+                workId: ticket.context.workId,
+                revision: selected,
+              })
+            }
             if (differentTree) {
               await expect(
                 t.c.review.approve(repairResult),
@@ -2132,6 +2307,14 @@ for (const mode of [
               )
               return
             }
+          }
+          if (priorCommit && !pausedCommit) {
+            const selected = verifier.revision
+            const head = () =>
+              t
+                .git('-C', verifier.worktree, 'rev-parse', 'HEAD')
+                .toString()
+                .trim()
             const draft = join(verifier.worktree, 'unrelated-draft.txt')
             writeFileSync(draft, 'keep this draft')
             await expect(
@@ -2187,11 +2370,11 @@ for (const mode of [
           const published = t.current().workChains?.[ticket.context.workId]
           expect(published?.published).toBe(true)
           expect(published?.entries.map(({ ref }) => ref.stepRunId)).toEqual([
-            t.run.id,
+            producer.id,
             successfulRepair,
             goal.stepRunId,
           ])
-          if (mode === 'commit') {
+          if (mode === 'commit' || pausedCommit) {
             const repair = published?.entries[1]
             if (!repair) throw Error('Missing selected repair commit.')
             expect(repair.parent).toBe(work.head)
@@ -2209,17 +2392,45 @@ for (const mode of [
             ).toBe(ticket.context.revision)
           }
           expect(t.git('show', 'main:report.md').toString()).toBe(
-            mode === 'commit'
+            priorCommit
               ? 'Earlier reviewed version'
               : mode === 'edit'
                 ? 'Manually fixed'
                 : 'Second',
           )
+          if (pausedCommit) {
+            if (!published) throw Error('Missing published selected lineage.')
+            expect(t.git('rev-parse', 'main').toString().trim()).toBe(
+              published.head,
+            )
+            expect(
+              published.entries.map(({ ref }) => {
+                const { id, stepId, workId } = t.state.executions.run(
+                  ref.stepRunId,
+                )
+                return { id, stepId, workId }
+              }),
+            ).toEqual([
+              { id: producer.id, stepId: recipient, workId: producer.workId },
+              {
+                id: successfulRepair,
+                stepId: recipient,
+                workId: ticket.context.workId,
+              },
+              {
+                id: goal.stepRunId,
+                stepId: 'verify.verify',
+                workId: ticket.context.workId,
+              },
+            ])
+          }
           expect(t.state.executions.run(verifier.id).revision).toBe(
             verifier.revision,
           )
         }
       } finally {
+        controlRelease.resolve()
+        retryRelease.resolve()
         await t.close()
       }
     },
@@ -2415,6 +2626,7 @@ tasks:
 
 linux.each([
   'both verified',
+  'Lint hands over before RTL takes DV work',
   'public discussion routing and authorized answer',
   'DV first',
   'Lint first',
@@ -2427,6 +2639,8 @@ linux.each([
   'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
   async (firstReview) => {
     const lintFirst = firstReview === 'Lint first'
+    const lintHandoff =
+      firstReview === 'Lint hands over before RTL takes DV work'
     const discussionRouting =
       firstReview === 'public discussion routing and authorized answer'
     const discussionPrompts: string[] = []
@@ -2619,7 +2833,7 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
                 }),
               }
             if (turn === (resumeLint ? 3 : 2)) {
-              if (lane === 'dv') await reportDV.promise
+              if (lane === 'dv' && !lintHandoff) await reportDV.promise
               if (independent && lane === 'lint') await reportLint.promise
               return {
                 ...reply,
@@ -2899,6 +3113,60 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
           result: { stepRunId: issue.context.stepRunId },
         })
         return c.review.confirmRepair({ previewId: preview.id })
+      }
+      if (lintHandoff) {
+        open.lint.resolve()
+        await until(() => current().forks?.[producer.id]?.merged === true)
+        const lintRepair = await confirm('lint')
+        await until(() => checked.has('lint'))
+        const lintThread = thread('lint')
+        const report = checked.get('lint')
+        if (!lintThread || !report) throw Error('Missing Lint handback.')
+        const id = lintThread.ticket.id
+        const handoff = await observer.tickets.getResolution(id)
+        const result = await observer.review.getResult({
+          stepRunId: lintRepair.stepRunId,
+        })
+        expect(await observer.tickets.getTicket(id)).toMatchObject({
+          status: 'resolved',
+        })
+        expect(handoff?.verification?.outcome).toBe('pending')
+        expect(report).toMatchObject({
+          workId: lintThread.ticket.context.workId,
+          input: result.outputs[0]?.revision,
+          bytes: bytesFor('lint'),
+        })
+        open.dv.resolve()
+        const dvRepair = await confirm('dv')
+        await until(() => checked.has('dv'))
+        expect(turns).toEqual([
+          'lint:1',
+          'lint:2',
+          'lint:3',
+          'dv:1',
+          'dv:2',
+          'dv:3',
+        ])
+        expect(dvRepair.stepRunId).not.toBe(lintRepair.stepRunId)
+        expect(await observer.tickets.getResolution(id)).toEqual(handoff)
+        finish.lint.resolve()
+        await until(() => thread('lint')?.ticket.status === 'done')
+        const verified = await observer.review.getResult({
+          stepRunId: report.runId,
+        })
+        expect(await observer.tickets.getResolution(id)).toMatchObject({
+          verification: {
+            outcome: 'passed',
+            context: {
+              stepRunId: report.runId,
+              workId: report.workId,
+              revision: verified.ref.revision,
+            },
+          },
+        })
+        expect(verified.approval).toBeNull()
+        expect(targetHead()).toBe(revision)
+        return
       }
       open.dv.resolve()
       await until(() => current().forks?.[producer.id]?.merged === true)

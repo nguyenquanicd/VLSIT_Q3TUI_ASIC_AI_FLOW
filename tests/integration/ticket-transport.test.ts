@@ -941,11 +941,12 @@ test.skipIf(process.platform !== 'linux').each(['limit', 'question'] as const)(
     const statement = 'The reset convention is still unresolved.'
     const questionText = 'Which reset convention should this use?'
     const gate = Promise.withResolvers<void>()
+    const independent = Promise.withResolvers<void>()
     const actors: string[] = []
     const decisionTargets: string[] = []
     const t = await setup(
       '/bin/true',
-      `    cwd: .\ntickets:\n  max_discussion_turns: ${kind === 'limit' ? 2 : 4}\n`,
+      `    cwd: .\nexecution:\n  max_parallel_worktrees: 2\ntickets:\n  max_discussion_turns: ${kind === 'limit' ? 2 : 4}\n`,
       `---
 schema_version: 1
 version: "1.0.0"
@@ -956,10 +957,27 @@ tasks:
   - verify: {type: tool, tool: lint}
 ---
 `,
-      false,
+      kind === 'limit' &&
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Independent task
+gate: manual
+model: team/vendor/model
+tasks:
+  - examine: {type: llm, output_format: text}
+---
+<!-- examine -->
+Complete independently of the reset ticket.
+<!-- /examine -->
+`,
       '',
       async ({ prompt }) => {
         const request = JSON.parse(prompt)
+        if (request.kind === 'invocation' && request.step === 'verify.verify') {
+          await independent.promise
+          return { text: 'Independent check complete.', tokens: {} }
+        }
         if (request.delegation) {
           decisionTargets.push(request.target.kind)
           await gate.promise
@@ -986,7 +1004,7 @@ tasks:
       },
     )
     try {
-      const { c, observer, root, state } = t
+      const { c, git, observer, root, state } = t
       const home = join(root, 'user')
       await mkdir(home, { recursive: true })
       await writeFile(
@@ -1010,18 +1028,23 @@ tasks:
         previewId: preview.id,
       })
       await until(() => decisionTargets.length > 0)
-      const [run] = state.executions.get(executionId).runs
+      const runs = () => state.executions.get(executionId).runs
+      const run = runs().find(({ stepId }) => stepId === 'chip.chip')
       if (!run) throw Error('Missing unattended step.')
       const scope = await observer.execution.getState(executionId)
       expect(scope.execution.mode).toBe('unattended')
-      expect(scope.delegation).toEqual([
-        {
-          stepId: run.stepId,
-          gate: 'unattended',
+      const expectedSteps: (typeof run.stepId)[] = ['chip.chip']
+      if (kind === 'limit') expectedSteps.push('verify.verify')
+      expect(
+        scope.delegation.toSorted((a, b) => a.stepId.localeCompare(b.stepId)),
+      ).toEqual(
+        expectedSteps.map((stepId) => ({
+          stepId,
+          gate: 'unattended' as const,
           approval: true,
           questions: true,
-        },
-      ])
+        })),
+      )
       const context = {
         stepRunId: run.id,
         workId: run.workId,
@@ -1071,6 +1094,43 @@ tasks:
           openQuestions: [id],
         })
         expect(state.tickets.pendingDiscussions()).toEqual([])
+        await until(() =>
+          runs().some(
+            ({ stepId, status }) =>
+              stepId === 'verify.verify' && status === 'running',
+          ),
+        )
+        const other = runs().find(({ stepId }) => stepId === 'verify.verify')
+        if (!other) throw Error('Missing independent run.')
+        expect(other.workId).not.toBe(run.workId)
+        independent.resolve()
+        await until(() => state.executions.run(other.id).status === 'waiting')
+        expect(actors).toEqual([run.stepId, 'Assistant'])
+        const original = await observer.tickets.getTicket(ticket.id)
+        const history = () =>
+          observer.tickets.listMessages({ ticketId: ticket.id })
+        const before = await history()
+        const head = () =>
+          git('-C', run.worktree, 'rev-parse', 'HEAD').toString()
+        const originalHead = head()
+        await c.execution.pause(executionId)
+        expect(
+          (await observer.execution.getState(executionId)).execution.status,
+        ).toBe('paused')
+        await c.execution.resume(executionId)
+        expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+          context,
+          escalation: original.escalation,
+          discussionTurns: 2,
+          repairRounds: 0,
+        })
+        expect(await observer.tickets.getQuestion(id)).toEqual(q)
+        expect(await history()).toEqual(before)
+        expect((await observer.execution.getStepRun(run.id)).worktree).toBe(
+          run.worktree,
+        )
+        expect(head()).toBe(originalHead)
+        expect(state.tickets.pendingDiscussions()).toEqual([])
       } else {
         expect(waiting.escalation).toBeNull()
         expect(q).toMatchObject({ asker: assistant, content: questionText })
@@ -1108,6 +1168,7 @@ tasks:
       expect(decisionTargets.every((target) => target === 'result')).toBe(true)
     } finally {
       gate.resolve()
+      independent.resolve()
       await t.close()
     }
   },
