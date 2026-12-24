@@ -2348,6 +2348,8 @@ linux.each([
   'both verified',
   'DV first',
   'Lint first',
+  'merge now with competing verifier held',
+  'merge now with target draft',
   'Lint continuation',
   'independent progress',
   'narrowed STEP session during repair',
@@ -2358,7 +2360,10 @@ linux.each([
     const continuation = firstReview === 'Lint continuation'
     const independent = firstReview === 'independent progress'
     const nested = firstReview === 'narrowed STEP session during repair'
-    const comparesPending = lintFirst || firstReview === 'DV first'
+    const draft = firstReview === 'merge now with target draft'
+    const mergeNow =
+      draft || firstReview === 'merge now with competing verifier held'
+    const comparesPending = lintFirst || firstReview === 'DV first' || mergeNow
     const rtl = 'chip.chip'
     const lanes = ['dv', 'lint'] as const
     const initial = reply.text
@@ -3248,7 +3253,12 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
         const incomingResult = await observer.review.getResult({
           stepRunId: incoming.stepRunId,
         })
-        await c.review.approve(incomingResult.ref)
+        expect(incomingResult).toMatchObject({ gate: 'manual', approval: null })
+        const approval = await c.review.approve(incomingResult.ref)
+        expect(approval).toMatchObject({
+          actor: 'user',
+          result: incomingResult.ref,
+        })
         expect(state.results.get(incoming.stepRunId).mergeState).toBe('pending')
         expect(targetHead()).toBe(revision)
         const comparison = comparisonForIncoming()
@@ -3288,7 +3298,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
         )
         await expect(c.review.approve(otherResult.ref)).rejects.toThrow()
         expect(thread(otherLane)?.ticket.status).toBe('resolved')
-        await c.tickets.submitAnswer({
+        const decision: SubmitAnswerRequest = {
           questions: [
             {
               questionId: q.id,
@@ -3296,8 +3306,155 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
               revision: q.context.revision,
             },
           ],
-          content: 'Wait',
+          content: mergeNow ? 'Merge current' : 'Wait',
+        }
+        const winningReporter = reporters.find(
+          ({ stepId }) => stepId === `${incomingLane}.${incomingLane}`,
+        )
+        if (!winningReporter) throw Error('Missing winning reporter.')
+        const goal = await observer.review.getResult({
+          stepRunId: winningReporter.id,
         })
+        if (mergeNow) {
+          expect(goal).toMatchObject({ approval: null, gate: 'manual' })
+          await expect(c.review.approve(goal.ref)).rejects.toMatchObject({
+            code: 'BLOCKED',
+          })
+        }
+        const targetPath = join(root, 'report.md')
+        if (draft) {
+          writeFileSync(targetPath, 'Staged target draft.\n')
+          git('add', 'report.md')
+          writeFileSync(targetPath, 'Working target draft.\n')
+        }
+        const answer = await c.tickets.submitAnswer(decision)
+        expect(answer).toMatchObject({
+          author: { type: 'user' },
+          content: decision.content,
+          targets: [
+            {
+              questionId: q.id,
+              workId: q.context.workId,
+              revision: q.context.revision,
+              evidence: q.evidence,
+            },
+          ],
+        })
+        if (mergeNow) {
+          expect(thread(otherLane)?.ticket.status).toBe('resolved')
+          if (draft) {
+            expect(targetHead()).toBe(revision)
+            expect(state.results.get(incoming.stepRunId)).toMatchObject({
+              mergeState: 'pending',
+              result: { approval },
+            })
+            expect(git('show', ':report.md').toString()).toBe(
+              'Staged target draft.\n',
+            )
+            expect(readFileSync(targetPath, 'utf8')).toBe(
+              'Working target draft.\n',
+            )
+            await expect(c.review.approve(goal.ref)).rejects.toMatchObject({
+              code: 'BLOCKED',
+            })
+            // Explicitly restore only the test fixture path and retry the exact
+            // already approved result, not the branch or the losing work.
+            git(
+              'restore',
+              '--source=HEAD',
+              '--staged',
+              '--worktree',
+              '--',
+              'report.md',
+            )
+            expect(await c.review.approve(incomingResult.ref)).toEqual(approval)
+          }
+          await until(() => !!state.results.get(incoming.stepRunId).commit)
+          expect(git('show', `${target}:report.md`).toString()).toBe(
+            bytesFor(incomingLane),
+          )
+          expect(state.results.get(other.stepRunId).commit).toBeUndefined()
+          expect(thread(otherLane)?.ticket.status).toBe('resolved')
+          expect(gitText('ls-tree', target, '--', `${incomingLane}.txt`)).toBe(
+            '',
+          )
+          expect(
+            (await observer.review.getResult(goal.ref)).approval,
+          ).toBeNull()
+          const winnerHead = targetHead()
+          const goalApproval = await c.review.approve(goal.ref)
+          expect(goalApproval).toMatchObject({
+            actor: 'user',
+            result: goal.ref,
+          })
+          expect(targetHead()).toBe(winnerHead)
+          const goalComparison = state.tickets
+            .all()
+            .find(
+              ({ ticket }) =>
+                ticket.context.stepRunId === winningReporter.id &&
+                ticket.evidence[0]?.kind === 'merge_decision',
+            )
+          const questionId = goalComparison?.ticket.openQuestions[0]
+          if (!questionId) throw Error('Missing dependent merge decision.')
+          const goalQuestion = await observer.tickets.getQuestion(questionId)
+          expect(goalQuestion).toMatchObject({
+            status: 'open',
+            blocking: true,
+            context: {
+              stepRunId: winningReporter.id,
+              workId: winningReporter.workId,
+              revision: goal.ref.revision,
+            },
+            options: ['Merge current', 'Wait'],
+          })
+          expect(goalQuestion.evidence).toEqual(
+            expect.arrayContaining([
+              {
+                kind: 'merge_target',
+                id: current().target.branch,
+                revision: winnerHead,
+              },
+              {
+                kind: 'result',
+                id: goal.ref.stepRunId,
+                revision: goal.ref.revision,
+              },
+              { kind: 'merge_competitor', id: other.stepRunId, revision },
+              {
+                kind: 'result',
+                id: other.stepRunId,
+                revision: otherResult.ref.revision,
+              },
+            ]),
+          )
+          await c.tickets.submitAnswer({
+            questions: [
+              {
+                questionId,
+                workId: goalQuestion.context.workId,
+                revision: goalQuestion.context.revision,
+              },
+            ],
+            content: 'Merge current',
+          })
+          await until(() => !!state.results.get(winningReporter.id).commit)
+          expect(
+            git('show', `${target}:${incomingLane}.txt`).toString().trimEnd(),
+          ).toBe(bytesFor(incomingLane).trimEnd())
+          expect(gitText('ls-tree', target, '--', `${otherLane}.txt`)).toBe('')
+          expect(state.results.get(other.stepRunId).commit).toBeUndefined()
+          expect(gitText('diff', '--name-only', revision, target)).toBe(
+            `${incomingLane}.txt\nreport.md`,
+          )
+          expect(state.results.get(incoming.stepRunId).result.approval).toEqual(
+            approval,
+          )
+          expect(state.results.get(winningReporter.id).result.approval).toEqual(
+            goalApproval,
+          )
+          return
+        }
         // The public answer awaits the pending-merge pass while the verifier
         // is still held, so an early follow-up cannot hide behind timing.
         const held = state.tickets.get(comparison.ticket.id)

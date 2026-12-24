@@ -3490,6 +3490,24 @@ tasks:
         const next = await waiting(id, writer)
         const result = state.results.get(next.id)
         const { ref } = result.result
+        const head = () => t.git('rev-parse', 'main').toString().trim()
+        const before = head()
+        if (publication === 'normal') {
+          expect(result.result).toMatchObject({
+            gate: 'manual',
+            approval: null,
+          })
+          expect(current(id).state.steps[tracked]).toMatchObject({
+            currentRunId: trackedId,
+            reused: true,
+          })
+          expect(current(id).state.steps[untracked]).toMatchObject({
+            currentRunId: untrackedId,
+            reused: true,
+          })
+          expect(current(id).runs.map(({ id }) => id)).toEqual([next.id])
+          expect(t.git('show', 'main:report.md').toString()).toBe('first\n')
+        }
         if (publication === 'recovered') {
           await c.execution.pause(id)
           t.git('switch', '-c', 'other')
@@ -3545,6 +3563,23 @@ tasks:
         const rerun = state.results.get(replacement.id)
         expect(rerun.inputs.report).not.toBe(previous.inputs.report)
         expect(rerun.inputs.report).toBe(result.result.outputs[0]?.revision)
+        if (publication === 'normal') {
+          expect(commit).not.toBe(before)
+          expect(t.git('diff', '--name-only', before, commit).toString()).toBe(
+            'report.md\n',
+          )
+          const calls = (await c.tools.listHistory()).items.filter(
+            (call) => call.executionId === id && call.tool === 'read',
+          )
+          expect(calls).toHaveLength(1)
+          const [call] = calls
+          if (!call) throw Error('Missing changed-input reader call.')
+          expect(call.stepId).toBe(tracked)
+          expect(await c.tools.getCall(call.id)).toMatchObject({
+            inputRevisions: { report: rerun.inputs.report },
+          })
+          expect((await c.tools.readLog(call.id)).text).toBe('second\n')
+        }
         expect(rerun.result.gate).toBe('manual')
         expect(rerun.result.approval).toBeNull()
         await c.review.approve(rerun.result.ref)
@@ -3562,7 +3597,24 @@ tasks:
         const unchanged = await waiting(same, writer)
         const unchangedResult = state.results.get(unchanged.id).result
         expect(unchangedResult.outputs[0]?.revision).toBe(rerun.inputs.report)
+        const beforeUnchanged = head()
+        expect(unchangedResult).toMatchObject({
+          gate: 'manual',
+          approval: null,
+        })
         await c.review.approve(unchangedResult.ref)
+        expect(head()).toBe(beforeUnchanged)
+        if (publication === 'normal') {
+          expect(
+            (await c.tools.listHistory()).items.filter(
+              (call) => call.executionId === same && call.tool === 'read',
+            ),
+          ).toEqual([])
+          expect(state.results.get(replacement.id)).toMatchObject({
+            inputs: rerun.inputs,
+            result: { ref: rerun.result.ref },
+          })
+        }
         expect(current(same).state.execution.status).toBe('completed')
         expect(current(same).runs).toHaveLength(1)
         expect(current(same).state.steps[tracked]?.currentRunId).toBe(
