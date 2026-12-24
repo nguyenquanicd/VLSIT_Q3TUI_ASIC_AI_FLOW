@@ -1746,6 +1746,347 @@ pass: [{kind: exists, artifact: lint_report}]
 )
 
 linux(
+  'Assistant Lint feedback holds approval and a separate RTL mention shares only scoped discussion evidence',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const rtl = { type: 'step', stepId: 'rtl.chip' } as const
+    const lint = { type: 'step', stepId: 'dv.lint' } as const
+    const assistantActor = { type: 'assistant' } as const
+    const requestMarker = 'private-request-azurite'
+    const answerMarker = 'private-answer-citrine'
+    const unrelated = 'unrelated-content-vermillion'
+    const request = `Request a Lint change. Private note: ${requestMarker}.`
+    const privateAnswer = `Feedback posted. Private note: ${answerMarker}.`
+    const relayRequest = 'Ask RTL to discuss the requested change.'
+    const feedbackText = 'Please clarify the reset warning on line two.'
+    const mentionText = 'RTL, can you explain the selected reset warning?'
+    const response = 'RTL recommends clarifying the reset warning.'
+    const report = 'Lint report\nReset warning\n'
+    const privatePrompts: string[] = []
+    const rtlPrompts: string[] = []
+    const release = Promise.withResolvers<void>()
+    let feedbackInput: unknown
+    let mentionInput: unknown
+    const t = await setup(
+      "/bin/sh -c 'echo generated-rtl > design.sv'",
+      `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'test -f design.sv && echo Lint report > lint.txt && echo Reset warning >> lint.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+model: team/vendor/model
+outputs: {rtl: {paths: [design.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        const input = JSON.parse(prompt)
+        if (input.discussion) {
+          rtlPrompts.push(prompt)
+          await release.promise
+          return { text: JSON.stringify({ content: response }), tokens: {} }
+        }
+        privatePrompts.push(prompt)
+        const feedback = input.user === request
+        if (!feedback && input.user !== relayRequest)
+          throw Error('Unexpected Assistant request.')
+        const text = input.observations.length
+          ? feedback
+            ? privateAnswer
+            : 'RTL was asked in the existing ticket.'
+          : `Q3_ACTION ${JSON.stringify({
+              operation: feedback
+                ? 'tickets/createFeedback'
+                : 'tickets/sendMessage',
+              input: feedback ? feedbackInput : mentionInput,
+            })}`
+        return { text, tokens: {} }
+      },
+    )
+    const { c, observer, git, root, state } = t
+    const api = c.assistant
+    const tickets = observer.tickets
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    function turnState(turn: AssistantTurn) {
+      return state.assistant
+        .messages(turn.sessionId)
+        .find((message) => message.turnId === turn.turnId)?.state
+    }
+    async function confirmation(turn: AssistantTurn) {
+      await until(() => turnState(turn)?.status === 'confirmation')
+      const pending = turnState(turn)
+      if (pending?.status !== 'confirmation')
+        throw Error('Missing Assistant confirmation.')
+      return pending
+    }
+    try {
+      const localHome = join(root, 'user')
+      mkdirSync(localHome, { recursive: true })
+      writeFileSync(
+        join(localHome, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      writeFileSync(join(root, 'unrelated.txt'), unrelated)
+      git('add', 'unrelated.txt')
+      git('commit', '-qm', 'test: track unrelated discussion data')
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'lint' },
+        content: `${header}gate: manual
+inputs: [rtl]
+outputs: {lint_report: {paths: [lint.txt]}}
+tasks:
+  - report: {type: tool, tool: report, read: [rtl], write: [lint_report]}
+pass: [{kind: exists, artifact: lint_report}]
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'dv' },
+        content: `${header}steps: [lint]\n---\n`,
+      })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: `${header}stages: [{chip: {as: rtl}}, dv]\n---\n`,
+      })
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      async function waiting(stepId: string) {
+        const find = () =>
+          current().runs.find(
+            (run) => run.stepId === stepId && run.status === 'waiting',
+          )
+        await until(() => !!find())
+        const run = find()
+        if (!run) throw Error(`Missing waiting ${stepId} run.`)
+        return run
+      }
+      const rtlRun = await waiting(rtl.stepId)
+      const rtlResult = await c.review.getResult({ stepRunId: rtlRun.id })
+      const rtlApproval = await c.review.approve(rtlResult.ref)
+      const lintRun = await waiting(lint.stepId)
+      expect(lintRun.workId).not.toBe(rtlRun.workId)
+      const lintResult = await observer.review.getResult({
+        stepRunId: lintRun.id,
+      })
+      const [output] = lintResult.outputs
+      if (!output) throw Error('Missing Lint report evidence.')
+      expect(output.artifactId).toBe('lint_report')
+      expect(lintResult).toMatchObject({ canApprove: true, approval: null })
+      const checks = await observer.review.getChecks(lintResult.ref)
+      expect(checks).toMatchObject([
+        {
+          check: { kind: 'exists', artifact: 'lint_report' },
+          status: 'passed',
+        },
+      ])
+      const context = {
+        stepRunId: lintRun.id,
+        workId: lintRun.workId,
+        revision: lintRun.revision,
+      }
+      const target = {
+        kind: 'output',
+        artifactId: output.artifactId,
+        artifactRevision: output.revision,
+        path: 'lint.txt',
+      } as const
+      const selection = { kind: 'lines', first: 2, last: 2 } as const
+      const feedback = { intent: 'request_changes', target, selection } as const
+      feedbackInput = { context, ...feedback, content: feedbackText }
+      const commit = head()
+      const calls = await observer.tools.listHistory()
+      const runs = await observer.execution.listStepRuns({ executionId })
+      const { id: sessionId } = await api.setModel('team/vendor/model')
+      const turn = await api.send({
+        sessionId,
+        message: request,
+        context: {
+          workbench: 'execution',
+          executionId,
+          stepRunId: context.stepRunId,
+          revision: lintResult.ref.revision,
+        },
+      })
+      const create = await confirmation(turn)
+      expect(create).toMatchObject({
+        confirmLabel: 'Request changes',
+        target: { kind: 'tickets/createFeedback', id: lintRun.id },
+      })
+      expect((await tickets.listTickets({ flow })).items).toEqual([])
+      expect((await tickets.listMessages({ flow })).items).toEqual([])
+      expect(rtlPrompts).toEqual([])
+      expect(await observer.review.getResult(lintResult.ref)).toEqual(
+        lintResult,
+      )
+
+      await api.confirm(create.confirmationId, 'confirm')
+      await until(() => turnState(turn)?.status === 'completed')
+      const { items: opened } = await tickets.listTickets({ flow })
+      expect(opened).toHaveLength(1)
+      const [ticket] = opened
+      if (!ticket) throw Error('Missing blocking Lint feedback.')
+      const ticketId = ticket.id
+      const shared = async () =>
+        (await tickets.listMessages({ ticketId })).items
+      const [opening] = await shared()
+      if (!opening) throw Error('Missing opening feedback.')
+      const resultRef = {
+        kind: 'result',
+        id: lintRun.id,
+        revision: lintResult.ref.revision,
+      }
+      expect(await tickets.getTicket(ticketId)).toMatchObject({
+        context,
+        recipient: lint,
+        requester: { type: 'user' },
+        status: 'open',
+        blocking: true,
+        feedback,
+      })
+      expect(opening).toMatchObject({
+        sender: assistantActor,
+        recipients: [lint],
+        context,
+        ticketId,
+        content: feedbackText,
+      })
+      const expectHeld = async () => {
+        expect(await observer.review.getResult(lintResult.ref)).toMatchObject({
+          ref: lintResult.ref,
+          approval: null,
+          repairStarted: false,
+          blockingTickets: [ticketId],
+        })
+        await expect(c.review.approve(lintResult.ref)).rejects.toMatchObject({
+          code: 'BLOCKED',
+        })
+      }
+      await expectHeld()
+      expect(rtlPrompts).toEqual([])
+      expect(await shared()).toEqual([opening])
+      expect(await observer.tools.listHistory()).toEqual(calls)
+
+      mentionInput = {
+        ticketId,
+        replyTo: opening.id,
+        content: mentionText,
+        recipients: [rtl],
+        mentions: [{ participant: rtl, workId: lintRun.workId }],
+      }
+      const relay = await api.send({
+        sessionId,
+        message: relayRequest,
+        context: { workbench: 'group_chat', ticketId, messageId: opening.id },
+      })
+      const post = await confirmation(relay)
+      expect(post.target).toMatchObject({
+        kind: 'tickets/sendMessage',
+        id: ticketId,
+      })
+      expect(await shared()).toEqual([opening])
+      expect(rtlPrompts).toEqual([])
+      expect(await observer.tools.listHistory()).toEqual(calls)
+      expect(privatePrompts[2]).toContain(requestMarker)
+      expect(privatePrompts[2]).toContain(answerMarker)
+      await api.confirm(post.confirmationId, 'confirm')
+      await until(() => rtlPrompts.length === 1)
+      const [, message] = await shared()
+      if (!message) throw Error('Missing confirmed RTL mention.')
+      expect(message).toMatchObject({
+        ticketId,
+        sender: assistantActor,
+        recipients: [rtl],
+        mentions: [{ participant: rtl, workId: lintRun.workId }],
+        context,
+        replyTo: opening.id,
+        content: mentionText,
+      })
+      const prompt = rtlPrompts[0] ?? ''
+      expect(JSON.parse(prompt).discussion).toMatchObject({
+        actor: rtl.stepId,
+        context,
+        replyTo: message.id,
+        ticket: { id: ticketId, context, feedback, blocking: true },
+        result: {
+          stepId: lint.stepId,
+          ref: lintResult.ref,
+          outputs: [output],
+          checks: checks.map(({ status, evidence }) => ({ status, evidence })),
+        },
+        messages: [
+          { id: opening.id, content: feedbackText },
+          { id: message.id, replyTo: opening.id, content: mentionText },
+        ],
+      })
+      const evidence = (await tickets.getTicket(ticketId)).evidence
+      expect(evidence).toMatchObject([
+        resultRef,
+        { kind: 'assistant_confirmation', id: create.confirmationId },
+        { kind: 'message', id: opening.id, revision: create.confirmationId },
+        { kind: 'assistant_confirmation', id: post.confirmationId },
+        { kind: 'message', id: message.id, revision: post.confirmationId },
+      ])
+      expect(JSON.parse(prompt).discussion.ticket.evidence).toEqual(evidence)
+      release.resolve()
+      await until(
+        () => state.tickets.get(ticketId).ticket.discussionTurns === 1,
+      )
+      await until(() => turnState(relay)?.status === 'completed')
+      const thread = await shared()
+      expect(thread).toHaveLength(3)
+      expect(thread.slice(0, 2)).toEqual([opening, message])
+      expect(thread[2]).toMatchObject({
+        ticketId,
+        sender: rtl,
+        recipients: [assistantActor],
+        context,
+        replyTo: message.id,
+        content: response,
+      })
+      for (const marker of [requestMarker, answerMarker, unrelated]) {
+        expect(prompt).not.toContain(marker)
+        expect(JSON.stringify(thread)).not.toContain(marker)
+      }
+      expect(rtlPrompts).toHaveLength(1)
+      await expectHeld()
+      expect(await tickets.getResolution(ticketId)).toBeNull()
+      expect(await observer.execution.listStepRuns({ executionId })).toEqual(
+        runs,
+      )
+      expect(await observer.tools.listHistory()).toEqual(calls)
+      expect((await observer.review.getResult(rtlResult.ref)).approval).toEqual(
+        rtlApproval,
+      )
+      expect(await Bun.file(join(lintRun.worktree, 'lint.txt')).text()).toBe(
+        report,
+      )
+      expect(await Bun.file(join(root, 'design.sv')).text()).toBe(
+        'generated-rtl\n',
+      )
+      expect(await Bun.file(join(root, 'unrelated.txt')).text()).toBe(unrelated)
+      expect(await Bun.file(join(root, 'lint.txt')).exists()).toBe(false)
+      expect(head()).toBe(commit)
+    } finally {
+      release.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'Assistant checks tools after a Project edit and waits for separate authorization before changing User',
   async () => {
     const t = await fixture(({ prompt }) => {
