@@ -101,6 +101,7 @@ function expectRtlPrompt(
   expect(context.assignment.inputs).toEqual([
     { artifact_id: 'rtl', files: [{ path: 'design.v', content: rtlText }] },
   ])
+  expect(context.access.tools).toContain('read_evidence')
   expect(context.evidence).toEqual([
     {
       kind: 'tool',
@@ -110,7 +111,10 @@ function expectRtlPrompt(
       task_id: 'edit',
       worktree_id: run.workId,
       revision: run.revision,
+      ref: call.id,
       tool_call_id: call.id,
+      report_refs: [`report:${call.id}:0`],
+      log_ref: `log:${call.id}`,
       tool: 'lint',
       exit_code: 0,
       errors: call.errors,

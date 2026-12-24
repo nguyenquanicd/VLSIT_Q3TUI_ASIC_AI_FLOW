@@ -8,6 +8,7 @@ import {
 import { createStepTicket } from '../../tickets/service'
 import { applyResponse, buildPrompt } from './context'
 import { requestModel } from './requests'
+import { displayedEvidence } from './tool-evidence'
 import { toolFeedback, turnPrompt } from './turn'
 import type { ModelContext, ModelSend } from './types'
 
@@ -41,7 +42,13 @@ export async function dispatchModel(
         save()
         return { status: 'waiting' as const, reason: outcome.held.reason }
       }
-      const feedback = toolFeedback(ctx, outcome.text)
+      const feedback = toolFeedback(
+        ctx,
+        outcome.text,
+        displayedEvidence(
+          JSON.parse(state.models.get(invocation.id)?.prompt ?? '{}').evidence,
+        ),
+      )
       if (feedback) {
         if (!('ask' in feedback) && !('report' in feedback)) {
           state.models.followUp(invocation.id, feedback)

@@ -169,6 +169,10 @@ const migrations = [
     id TEXT NOT NULL UNIQUE,
     PRIMARY KEY (flow_key, step_id)
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS tool_evidence (
+    call_id TEXT PRIMARY KEY REFERENCES tool_calls(id),
+    record TEXT NOT NULL CHECK (json_valid(record))
+  ) STRICT;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {

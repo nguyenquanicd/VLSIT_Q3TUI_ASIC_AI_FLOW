@@ -81,6 +81,31 @@ assigned checkout. Native SDK tool calls are disabled. The final response must
 pass the task format, branch and applicable JSON schema checks before publication.
 An authorized return beyond the loop limit applies once for that run and ordinal.
 
+### Scoped tool evidence
+
+After a successful tool process closes, capture its declared output snapshots
+before parsing and before another invocation can overwrite them. SQLite schema
+14 records the private manifest with the call outcome, using the existing
+immutable artifact blobs. Older calls retain their recorded summaries but do
+not acquire reconstructed reports or log grants.
+
+Within the same step run and Work, a model can receive a successful call's
+`ref`, `report_refs`, and `log_ref` when its read grants cover all the call's
+declared inputs and outputs, and its input fingerprints still match. Evidence
+references are not paths. `read_evidence` opens a displayed reference, with
+bounded report file listings and text pages or bounded log pages. The server
+rechecks current authorization on every request. A closed log must still match
+the original file identity, size and timestamps; opened files are checked
+before and after reading. Missing, invalid and unauthorized references return
+the same denial. The operation cannot call the user-facing Tools API.
+
+When restoring a checkpoint, the same scope receipt and history lineage must
+still apply. The server reauthorizes and compares the bounded evidence response
+before replaying it. If the response can no longer be reproduced, it drops that
+exchange and turns that depended on it.
+
+### Accounting
+
 Each attempt starts with unknown usage. A completed stream updates that record.
 A reported charge takes precedence over estimates. Preserve the pricing source,
 reference API rates for subscriptions and totals by currency. Incomplete totals

@@ -2,8 +2,21 @@ import type { Database } from 'bun:sqlite'
 import { ApiError } from '../../api/error'
 import type { TaskInvocation } from '../../api/execution'
 import type { ToolCallDetails } from '../../api/tools'
+import type { Evidence } from '../artifacts/evidence'
 
 type Row = { record: string }
+
+export interface ToolEvidence {
+  workId: string
+  revision: string
+  log?: string
+  reports: {
+    artifactId: string
+    paths: string[]
+    excludes: string[]
+    evidence: Evidence
+  }[]
+}
 
 export class ToolStore {
   constructor(private readonly db: Database) {}
@@ -92,15 +105,38 @@ export class ToolStore {
       .immediate()
   }
 
-  finish(call: ToolCallDetails, invocation: TaskInvocation) {
-    if (call.taskInvocationId !== invocation.id || !call.endedAt)
+  finish(
+    call: ToolCallDetails,
+    invocation: TaskInvocation,
+    evidence?: ToolEvidence,
+  ) {
+    if (
+      call.taskInvocationId !== invocation.id ||
+      !call.endedAt ||
+      (evidence &&
+        (call.status !== 'completed' || invocation.status !== 'completed'))
+    )
       throw new ApiError('CONFLICT', 'Missing tool outcome.')
     this.db
       .transaction(() => {
         this.putCall(call)
         this.putInvocation(invocation)
+        if (evidence)
+          this.db.run(
+            'INSERT INTO tool_evidence (call_id, record) VALUES (?, ?)',
+            [call.id, JSON.stringify(evidence)],
+          )
       })
       .immediate()
+  }
+
+  evidence(callId: string): ToolEvidence | undefined {
+    const row = this.db
+      .query<Row, [string]>(
+        'SELECT record FROM tool_evidence WHERE call_id = ?',
+      )
+      .get(callId)
+    return row ? JSON.parse(row.record) : undefined
   }
 
   unresolved(): ToolCallDetails[] {

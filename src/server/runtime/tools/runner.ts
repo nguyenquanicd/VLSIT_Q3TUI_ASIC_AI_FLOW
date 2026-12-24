@@ -3,6 +3,7 @@ import { ApiError } from '../../../api/error'
 import type { StepRun, TaskInvocation } from '../../../api/execution'
 import type { ToolCallDetails } from '../../../api/tools'
 import type { ResolvedInvocation, ResolvedStep } from '../../../api/workflow'
+import { capture } from '../../artifacts/evidence'
 import {
   captureToolInputs,
   finishResult,
@@ -13,6 +14,7 @@ import { allowLoop } from '../../engine/loop-limit'
 import type { Dispatch, scheduler } from '../../engine/scheduler'
 import { recordTools } from '../../engine/tool-resources'
 import type { ProjectState } from '../../persistence/project-state'
+import type { ToolEvidence } from '../../persistence/tool-store'
 import { createStepTicket, type StepReport } from '../../tickets/service'
 import { newFiles, untracked } from '../../workspace/generated'
 import { finishExtensionResult } from '../extensions/checks'
@@ -593,6 +595,7 @@ export function tools(
         const finished = Promise.withResolvers<void>()
         let failed = false
         let interrupted = false
+        let closedLog: string | undefined
         try {
           if (prepared.resources.length) {
             const latest = state.executions.get(run.executionId)
@@ -653,7 +656,43 @@ export function tools(
         } finally {
           finished.resolve()
           active.delete(id)
-          log.close()
+          closedLog = log.close()
+        }
+        let evidence: ToolEvidence | undefined
+        if (
+          !interrupted &&
+          !failed &&
+          (task.read.length || task.write.length)
+        ) {
+          const reports: ToolEvidence['reports'] = []
+          for (const artifactId of new Set(
+            task.write.map((w) => w.artifactId),
+          )) {
+            const artifact = record.flow.artifacts.find(
+              (a) => a.id === artifactId,
+            )
+            if (!artifact) continue
+            try {
+              const snapshot = capture(root, run.worktree, artifact)
+              if (snapshot.files.length)
+                reports.push({
+                  artifactId,
+                  paths: artifact.paths,
+                  excludes: artifact.excludes,
+                  evidence: snapshot,
+                })
+            } catch (error) {
+              // Missing or unsafe output is not model evidence. The step's own
+              // output validation still decides whether the result can pass.
+              if (!(error instanceof ApiError)) throw error
+            }
+          }
+          evidence = {
+            workId: run.workId,
+            revision: run.revision,
+            log: closedLog,
+            reports,
+          }
         }
         if (!interrupted && !failed && binding.parser) {
           try {
@@ -686,7 +725,7 @@ export function tools(
             ? 'failed'
             : 'completed'
         if (!interrupted) invocation.finishedAt = now()
-        store.finish(call, invocation)
+        store.finish(call, invocation, evidence)
         taskSignal.throwIfAborted()
         const latest = state.executions.get(run.executionId)
         const generated = record.generated?.[run.id]

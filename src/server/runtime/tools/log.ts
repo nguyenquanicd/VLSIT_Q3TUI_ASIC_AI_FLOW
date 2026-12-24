@@ -124,7 +124,11 @@ export function openLog(root: string, executionId: string, callId: string) {
     close() {
       if (closed) return
       closed = true
-      closeSync(fd)
+      try {
+        return logIdentity(fd)
+      } finally {
+        closeSync(fd)
+      }
     },
   }
 }
@@ -229,12 +233,19 @@ export function checkedLog(root: string, executionId: string, callId: string) {
   return { path, entry }
 }
 
-export async function readLog(
+function logIdentity(fd: number) {
+  const stat = fstatSync(fd, { bigint: true })
+  if (!stat.isFile() || stat.nlink !== 1n) return
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+}
+
+function openRead(
   root: string,
   executionId: string,
   callId: string,
   read: LogRead = { tail: maxLines },
-): Promise<LogChunk> {
+  identity?: string,
+) {
   const { path, entry } = checkedLog(root, executionId, callId)
   const fd = openSync(
     path,
@@ -251,8 +262,39 @@ export async function readLog(
       stat.ino !== entry.ino
     )
       throw new ApiError('CONFLICT', 'Tool log changed during open.')
-    return chunk(fd, stat.size, `${executionId}:${callId}:`, read)
+    const verify = () => {
+      if (identity !== undefined && logIdentity(fd) !== identity)
+        throw new ApiError('CONFLICT', 'Tool log changed after completion.')
+    }
+    verify()
+    const scope = `${executionId}:${callId}:`
+    const result = chunk(fd, stat.size, scope, read)
+    verify()
+    return { result, more: result.next !== scope + stat.size }
   } finally {
     closeSync(fd)
+  }
+}
+
+export async function readLog(
+  root: string,
+  executionId: string,
+  callId: string,
+  read?: LogRead,
+): Promise<LogChunk> {
+  return openRead(root, executionId, callId, read).result
+}
+
+export function readClosedLog(
+  root: string,
+  executionId: string,
+  callId: string,
+  identity: string,
+  read: LogRead,
+) {
+  const { result, more } = openRead(root, executionId, callId, read, identity)
+  return {
+    text: result.text,
+    ...(more && result.text ? { next_cursor: result.next } : {}),
   }
 }

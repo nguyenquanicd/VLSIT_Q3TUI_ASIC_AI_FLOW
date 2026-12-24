@@ -28,6 +28,7 @@ import type { Thread } from '../../persistence/ticket-store'
 import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
 import { active, grant, readText, writeResponse } from './plugin'
 import { priorOutputs, sameFlow, stepSession } from './step-session'
+import { currentToolEvidence } from './tool-evidence'
 import type { ModelContext } from './types'
 
 export const repairCoordinator = '$repair'
@@ -291,6 +292,7 @@ function history(
   scope: Scope,
   sessionId: string,
   instructions: Instructions,
+  references: ReturnType<typeof currentToolEvidence>,
 ) {
   const { state, task } = ctx
   const evidence: unknown[] = []
@@ -332,7 +334,6 @@ function history(
       if (prior.type === 'tool') {
         const writes = prior.write.map((w) => w.artifactId)
         const writeOnly = sameRun && !prior.read.length && writes.length > 0
-        if (writes.length && !writeOnly) continue
         const files = [...prior.read, ...writes]
         if (files.some((id) => !task.read.includes(id))) continue
         if (
@@ -350,6 +351,7 @@ function history(
           continue
         for (const id of invocation.toolCallIds) {
           const call = state.tools.call(id)
+          const refs = sameRun ? references.get(id) : undefined
           if (
             call.executionId !== run.executionId ||
             call.tool !== prior.tool ||
@@ -357,7 +359,8 @@ function history(
             call.stepId !== step.id ||
             call.worktree !== run.worktree ||
             !call.endedAt ||
-            (writeOnly && call.status !== 'completed') ||
+            call.status !== 'completed' ||
+            (writes.length && !writeOnly && !refs) ||
             prior.read.some(
               (id) => call.inputRevisions?.[id] !== scope.artifactInputs[id],
             )
@@ -371,6 +374,11 @@ function history(
             exit_code: call.exitCode,
             errors: call.errors,
             warnings: call.warnings,
+            ...(refs ? { ref: id } : {}),
+            ...(refs?.reports.length
+              ? { report_refs: refs.reports.map(({ ref }) => ref) }
+              : {}),
+            ...(refs?.log ? { log_ref: refs.log.ref } : {}),
             ...(prior.read.length
               ? {
                   input_fingerprints: Object.fromEntries(
@@ -763,6 +771,7 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
     output_format: task.outputFormat,
     output_schema: schema(ctx)?.value,
   }
+  const references = currentToolEvidence(ctx)
   const context = {
     kind: proposal ? 'ticket' : 'invocation',
     work_id: run.workId,
@@ -799,6 +808,7 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
         'list',
         'read',
         'search',
+        ...(references.size ? ['read_evidence'] : []),
         ...(task.write.some((w) => w.from === 'direct') ? ['write'] : []),
       ],
     },
@@ -846,7 +856,7 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
           : 'Return only the complete response in the requested format.',
     },
     evidence: [
-      ...history(ctx, scope, sessionId, promptScope),
+      ...history(ctx, scope, sessionId, promptScope, references),
       ...priorOutputs(state, record, step.id, run.workId, artifactInputs),
     ],
   }

@@ -135,7 +135,7 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 13 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 14 })
 })
 
 test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
@@ -153,11 +153,13 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   first.close()
   // Recreate the populated pre-v13 schema without changing pre-existing rows.
   const db = inspect()
-  db.run('DROP TABLE step_sessions; PRAGMA user_version = 12;')
+  db.run(
+    'DROP TABLE tool_evidence; DROP TABLE step_sessions; PRAGMA user_version = 12;',
+  )
   const state = open()
   expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
   expect(state.session.id).toBe(oldSession)
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 13 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 14 })
   const flow = { source: { kind: 'project' }, id: 'chip' } as const
   const id = state.models.stepSession(flow, 'design.rtl')
   expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
@@ -178,6 +180,73 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   } finally {
     other.close()
   }
+})
+
+test('v14 preserves legacy tool calls without reconstructing their evidence', () => {
+  const first = ProjectState.open(root)
+  const invocation = {
+    id: 'invoke',
+    toolCallIds: ['call'],
+    stepRunId: 'step-run',
+    taskId: 'lint',
+    declarationId: 'lint',
+    type: 'tool',
+    status: 'completed',
+    startedAt: '2026-01-01T00:00:00Z',
+    finishedAt: '2026-01-01T00:01:00Z',
+  } as const
+  const call = {
+    id: 'call',
+    retryOf: null,
+    executionId: 'execute',
+    taskInvocationId: invocation.id,
+    stepId: 'chip.lint',
+    tool: 'lint',
+    worktree: 'fixture-worktree',
+    cpuCores: null,
+    ramBytes: null,
+    readBytesPerSecond: null,
+    writeBytesPerSecond: null,
+    status: 'completed',
+    statusAt: invocation.finishedAt,
+    lastLogAt: null,
+    progress: null,
+    waitReason: null,
+    actions: [],
+    startedAt: invocation.startedAt,
+    endedAt: invocation.finishedAt,
+    exitCode: 0,
+    errors: 0,
+    warnings: 1,
+  } satisfies import('../../src/api/tools').ToolCallDetails
+  const parent = { ...invocation, toolCallIds: [...invocation.toolCallIds] }
+  first.tools.putInvocation(parent)
+  first.tools.finish(call, parent)
+  first.close()
+  const db = inspect()
+  db.run('DROP TABLE tool_evidence; PRAGMA user_version = 13;')
+  const upgraded = open()
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 14 })
+  expect(upgraded.tools.call(call.id)).toEqual(call)
+  expect(upgraded.tools.evidence(call.id)).toBeUndefined()
+
+  const next = { ...call, id: 'next-call' }
+  const evidence = {
+    workId: 'work',
+    revision: 'revision',
+    log: 'closed-log-fixture',
+    reports: [],
+  }
+  upgraded.tools.finish(next, parent, evidence)
+  expect(open().tools.evidence(next.id)).toEqual(evidence)
+  expect(() =>
+    upgraded.tools.finish({ ...next, warnings: 2 }, parent, evidence),
+  ).toThrow()
+  expect(upgraded.tools.call(next.id)).toEqual(next)
+  expect(upgraded.tools.invocation(parent.id).toolCallIds).toEqual([
+    call.id,
+    next.id,
+  ])
 })
 
 test('refuses future schemas without overwriting their version', () => {

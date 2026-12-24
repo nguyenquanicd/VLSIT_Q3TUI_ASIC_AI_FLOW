@@ -283,23 +283,60 @@ linux(
     const s = await setup()
     try {
       await s.open()
+      await s.waitFor('Open settings')
       const stale = Promise.withResolvers<{ items: ProblemDetails[] }>()
-      let calls = 0
-      s.client.problems.list = async () =>
-        ++calls === 1 ? stale.promise : { items: [diagnostic] }
-      s.client.problems.get = async () => ({
-        ...diagnostic,
-        actions: ['select_model'],
-      })
+      const started = Promise.withResolvers<AbortSignal>()
+      let phase: 'hold' | 'reconnecting' | 'connected' = 'hold'
+      let oldSignal: AbortSignal | undefined
+      let freshLists = 0
+      const freshDetails: string[] = []
+      s.client.problems.list = async (_filter, options) => {
+        if (phase === 'hold' && !oldSignal) {
+          if (!options?.signal) throw Error('Missing list abort signal')
+          oldSignal = options.signal
+          started.resolve(oldSignal)
+          return stale.promise
+        }
+        if (phase === 'connected') freshLists++
+        return { items: [diagnostic] }
+      }
+      s.client.problems.get = async (id) => {
+        if (phase !== 'connected') return diagnostic
+        freshDetails.push(id)
+        return { ...diagnostic, actions: ['select_model'] }
+      }
       await act(async () => {
         s.showProblem(diagnostic)
       })
+      const signal = await started.promise
+      expect(signal.aborted).toBe(false)
       await act(async () => {
+        phase = 'reconnecting'
         s.setConnection('reconnecting')
+      })
+      await act(async () => {
+        phase = 'connected'
         s.setConnection('connected')
       })
-      await act(async () => stale.resolve({ items: [] }))
+      await s.waitFor('Select model')
+      expect(freshLists).toBeGreaterThan(0)
+      expect(freshDetails).toContain(diagnostic.id)
+      expect(signal.aborted).toBe(true)
+      expect(s.screen()).not.toContain('Open settings')
+
+      let staleRead = false
+      await act(async () => {
+        // Deliberately deliver the aborted request, and observe consumption
+        // of its page rather than just resolution of the fixture promise.
+        stale.resolve({
+          get items() {
+            staleRead = true
+            return []
+          },
+        })
+      })
       await s.frame()
+      expect(staleRead).toBe(true)
       expect(s.screen()).toContain('Select model')
       expect(s.screen()).not.toContain('Open settings')
     } finally {

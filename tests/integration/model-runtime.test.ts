@@ -110,6 +110,229 @@ async function start(
   }
 }
 linux(
+  'STEP analysis opens scoped lint evidence from each overwritten report',
+  async () => {
+    const requests: string[] = []
+    let logRef = ''
+    let held = false
+    const request = (fields: Record<string, unknown>) => ({
+      text: `Q3_TOOL ${JSON.stringify({ tool: 'read_evidence', ...fields })}`,
+      tokens: {},
+    })
+    const send: ModelSend = async ({ prompt, signal }) => {
+      const turn = JSON.parse(prompt)
+      requests.push(prompt)
+      if (turn.assignment.task_id === 'narrow')
+        return turn.history?.length ? reply : request({ ref: logRef })
+      const [first, second] = turn.evidence.filter(
+        (e: { kind: string }) => e.kind === 'tool',
+      )
+      if (!first?.report_refs?.[0] || !second?.report_refs?.[0])
+        throw Error('Missing per-call lint report references.')
+      const a = first.report_refs[0]
+      const b = second.report_refs[0]
+      logRef = first.log_ref
+      if (turn.history?.length === 6 && !held) {
+        held = true
+        if (!signal.aborted)
+          await new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+        throw new ModelFailure('interrupted')
+      }
+      return (
+        [
+          request({ ref: a }),
+          request({ ref: a, file: 0 }),
+          request({
+            ref: a,
+            file: 0,
+            cursor: turn.history?.[1]?.feedback?.result?.next_cursor,
+          }),
+          request({ ref: b, file: 0 }),
+          request({ ref: logRef }),
+          request({ ref: second.log_ref }),
+          request({ ref: logRef, path: 'report.md' }),
+          request({ ref: a, file: 1 }),
+          request({
+            ref: b,
+            file: 0,
+            cursor: turn.history?.[1]?.feedback?.result?.next_cursor,
+          }),
+          reply,
+        ][turn.history?.length ?? 0] ?? reply
+      )
+    }
+    const lintDefinition = `---
+schema_version: 1
+version: "1.0.0"
+description: Analyze lint evidence
+gate: manual
+model: team/vendor/model
+inputs: [rtl]
+outputs:
+  report: {paths: [report.md]}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      read: [rtl]
+      write: [report]
+      with: {source: {artifact: rtl}, report: {artifact: report}}
+  - analyze: {type: llm, output_format: text, read: [rtl, report]}
+  - narrow: {type: llm, output_format: text, read: [report]}
+run:
+  - lint: {as: first, with: {label: first}}
+  - lint: {as: second, with: {label: second}}
+  - analyze
+  - narrow
+---
+<!-- analyze -->
+Inspect the lint calls.
+<!-- /analyze -->
+<!-- narrow -->
+Summarize the current report.
+<!-- /narrow -->
+`
+    const t = await start(
+      send,
+      step,
+      '',
+      false,
+      '',
+      false,
+      async ({ c, git, root }) => {
+        const key = { ...flow, kind: 'flow' } as const
+        const definition = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: definition.revision,
+          content: definition.content.replace(
+            '\n---\n',
+            '\nsources: {rtl: {paths: [chip.v]}}\n---\n',
+          ),
+        })
+        const stepKey = { ...flow, kind: 'step' } as const
+        await c.workflow.saveDefinition({
+          key: stepKey,
+          revision: (await c.workflow.getDefinition(stepKey)).revision,
+          content: lintDefinition,
+        })
+        writeFileSync(join(root, 'chip.v'), 'module chip; endmodule\n')
+        git('add', 'chip.v')
+        git('commit', '-qm', 'fixture RTL')
+        const cmd =
+          '/bin/sh -c \'test -s "$1" || exit 1; : > "$2"; if test "$3" = first; then printf "%8192s" "" >> "$2"; fi; echo "$3 report" >> "$2"; echo "$3 detailed diagnostics"\' fixture {source} {report} {label}'
+        writeFileSync(
+          join(root, '.q3studio', 'config.yaml'),
+          `tools:\n  lint:\n    cmd: ${JSON.stringify(cmd)}\n    parse: lint-log\n`,
+        )
+        writeFileSync(
+          join(root, '.q3studio', 'steps', 'chip', 'addons.ts'),
+          `export default {parsers: {async 'lint-log'({lines, diagnostic}) {
+            for await (const line of lines) {
+              diagnostic({severity: 'warning', message: line})
+              if (line.startsWith('second'))
+                diagnostic({severity: 'warning', message: 'another finding'})
+            }
+          }}}`,
+        )
+        for (let i = 0; i < 2; i++) {
+          const [check] = await c.tools.check()
+          if (check?.status !== 'untrusted')
+            throw Error('Missing fixture trust.')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+        }
+      },
+    )
+    try {
+      await until(() => held)
+      await t.c.execution.pause(t.id)
+      expect((await t.observer.execution.getState(t.id)).execution.status).toBe(
+        'paused',
+      )
+      await t.c.execution.resume(t.id)
+      expect(await t.settled()).toMatchObject({ status: 'waiting' })
+      const prompts = requests.map((prompt) => JSON.parse(prompt))
+      const replay = prompts.filter(
+        (p) => p.assignment.task_id === 'analyze' && p.history?.length === 6,
+      )
+      expect(replay).toHaveLength(2)
+      expect(replay[1]).toEqual(replay[0])
+      const { items } = await t.observer.execution.listInvocations({
+        stepRunId: t.run.id,
+      })
+      const calls = ['first', 'second'].map((id) => {
+        const i = items.find(({ declarationId }) => declarationId === id)
+        const call = i?.toolCallIds[0]
+        if (!i || !call) throw Error(`Missing ${id} lint call.`)
+        return { invocation: i.id, call }
+      })
+      const [firstTurn] = prompts
+      if (!firstTurn) throw Error('Missing analysis turn.')
+      expect(firstTurn.access.tools).toContain('read_evidence')
+      expect(firstTurn.evidence).toMatchObject(
+        calls.map(({ invocation, call }, index) => ({
+          kind: 'tool',
+          ref: call,
+          tool_call_id: call,
+          invocation_id: invocation,
+          worktree_id: t.run.workId,
+          revision: t.run.revision,
+          exit_code: 0,
+          errors: 0,
+          warnings: index + 1,
+          report_refs: [expect.any(String)],
+          log_ref: expect.any(String),
+        })),
+      )
+      const [first, second] = firstTurn.evidence
+      expect(first.report_refs).not.toEqual(second.report_refs)
+      expect(first.log_ref).not.toBe(second.log_ref)
+      expect(JSON.stringify(firstTurn)).not.toContain('detailed diagnostics')
+      expect(JSON.stringify(firstTurn)).not.toContain('first report')
+      const denied = { error: 'Invalid or unauthorized tool request.' }
+      const late = prompts.find(
+        (p) => p.assignment.task_id === 'analyze' && p.history?.length === 9,
+      )
+      expect(
+        late?.history.map((turn: { feedback: unknown }) => turn.feedback),
+      ).toMatchObject([
+        {
+          result: {
+            artifact_id: 'report',
+            files: [{ file: 0, path: 'report.md' }],
+          },
+        },
+        { result: { text: ' '.repeat(8192), next_cursor: expect.any(String) } },
+        { result: { text: 'first report\n' } },
+        { result: { text: 'second report\n' } },
+        { result: { text: 'first detailed diagnostics\n' } },
+        { result: { text: 'second detailed diagnostics\n' } },
+        denied,
+        denied,
+        denied,
+      ])
+      const narrow = prompts.filter((p) => p.assignment.task_id === 'narrow')
+      expect(narrow).toHaveLength(2)
+      expect(narrow[0]?.access.tools).not.toContain('read_evidence')
+      expect(narrow[0]?.evidence).toEqual([])
+      expect(narrow[1]?.history[0].feedback).toEqual(denied)
+      expect(JSON.stringify(narrow)).not.toContain('first detailed diagnostics')
+      for (const { call } of calls) {
+        expect(await t.observer.tools.getCall(call)).not.toHaveProperty(
+          'reports',
+        )
+        expect(await t.observer.tools.getCall(call)).not.toHaveProperty('log')
+      }
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'model dispatch records a streamed turn, preserves slash IDs and passes its response through the ordinary gate',
   async () => {
     const calls: string[] = []

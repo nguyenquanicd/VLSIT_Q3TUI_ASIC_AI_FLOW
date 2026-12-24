@@ -22,8 +22,10 @@ import {
   buildTicketContext,
 } from '../../src/server/runtime/models/context'
 import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
+import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence'
 import { toolFeedback, turnPrompt } from '../../src/server/runtime/models/turn'
 import type { ModelContext } from '../../src/server/runtime/models/types'
+import { checkedLog, openLog } from '../../src/server/runtime/tools/log'
 
 let ctx: ModelContext
 let root: string
@@ -1008,11 +1010,139 @@ test('later turns only receive structured results from authorized completed tool
     { tool_call_id: 'call-1', warnings: 1 },
     { tool_call_id: 'call-2', warnings: 1 },
   ])
+  for (const item of JSON.parse(prompt).evidence) {
+    expect(item).not.toHaveProperty('ref')
+    expect(item).not.toHaveProperty('log_ref')
+    expect(item).not.toHaveProperty('report_refs')
+  }
   expect(prompt).not.toContain('Hidden')
   writeFileSync(join(work, input), 'changed since the tool call')
   expect(JSON.parse(await buildPrompt(ctx)).evidence).toEqual([])
   ctx.task.read = []
   expect(JSON.parse(await buildPrompt(ctx)).evidence).toEqual([])
+})
+
+test('tool evidence replay rechecks input grants and the closed log identity', async () => {
+  const { state, step, run, invocation } = ctx
+  const artifact = ctx.record.flow.artifacts.find(({ id }) => id === 'reports')
+  if (!artifact) throw Error('Missing fixture artifact.')
+  step.tasks.push({
+    id: 'lint',
+    type: 'tool',
+    tool: 'lint',
+    read: ['reports'],
+    write: [],
+    arguments: {},
+  })
+  const producer = {
+    ...invocation,
+    id: 'lint-invocation',
+    type: 'tool',
+    declarationId: 'lint',
+    taskId: 'lint',
+    status: 'completed',
+    finishedAt: time,
+  } as const
+  const log = openLog(root, run.executionId, 'lint-call')
+  const page = 'lint detail\n'.repeat(200)
+  log.write(Buffer.from(`${page}last detail\n`))
+  const identity = log.close()
+  if (!identity) throw Error('Expected a closed log identity.')
+  state.tools.putInvocation(producer)
+  state.tools.finish(
+    {
+      id: 'lint-call',
+      retryOf: null,
+      taskInvocationId: producer.id,
+      executionId: run.executionId,
+      stepId,
+      tool: 'lint',
+      worktree: run.worktree,
+      cpuCores: null,
+      ramBytes: null,
+      readBytesPerSecond: null,
+      writeBytesPerSecond: null,
+      status: 'completed',
+      statusAt: time,
+      lastLogAt: null,
+      progress: null,
+      waitReason: null,
+      actions: [],
+      startedAt: time,
+      endedAt: time,
+      exitCode: 0,
+      errors: 0,
+      warnings: 1,
+      inputRevisions: { reports: fingerprint(work, artifact) },
+    },
+    producer,
+    { workId: run.workId, revision: run.revision, log: identity, reports: [] },
+  )
+  state.tools.putInvocation(invocation)
+  const base = await buildPrompt(ctx)
+  const displayed = displayedEvidence(JSON.parse(base).evidence)
+  expect(displayed).toEqual(new Set(['log:lint-call']))
+  const read = `Q3_TOOL {"tool":"read_evidence","ref":"log:lint-call"}`
+  const denied = { error: 'Invalid or unauthorized tool request.' }
+  expect(toolFeedback(ctx, read)).toEqual(denied)
+  const foreign = `Q3_TOOL {"tool":"read_evidence","ref":"log:other-call"}`
+  expect(toolFeedback(ctx, foreign, new Set(['log:other-call']))).toEqual(
+    denied,
+  )
+  const result = toolFeedback(ctx, read, displayed)
+  if (!result || !('result' in result)) throw Error('Missing log page.')
+  const chunk = result.result as { text: string; next_cursor: string }
+  expect(chunk.text).toBe(page)
+  const next = `Q3_TOOL ${JSON.stringify({
+    tool: 'read_evidence',
+    ref: 'log:lint-call',
+    cursor: chunk.next_cursor,
+  })}`
+  expect(toolFeedback(ctx, next, displayed)).toEqual({
+    result: { text: 'last detail\n' },
+  })
+  const save = (text: string, feedback?: unknown) => {
+    state.models.put({
+      ...(state.models.get(invocation.id) ?? {
+        invocationId: invocation.id,
+        stepRunId: run.id,
+        requestId: 'fixture-request',
+        connectionId: 'offline',
+        modelId: 'fixture',
+        retries: 0,
+      }),
+      prompt: turnPrompt(ctx, base),
+      text,
+    })
+    state.models.followUp(invocation.id, feedback)
+  }
+  save(read, result)
+  save('Derived confidential finding')
+  expect(JSON.parse(turnPrompt(ctx, base)).history).toHaveLength(2)
+  // Reauthorization also applies to responses from a turn which already
+  // displayed the reference, not just to a newly constructed prompt.
+  ctx.task.read = []
+  expect(toolFeedback(ctx, read, displayed)).toEqual(denied)
+  expect(JSON.parse(turnPrompt(ctx, await buildPrompt(ctx))).history).toEqual(
+    [],
+  )
+  ctx.task.read = ['reports']
+  writeFileSync(join(work, input), 'changed lint input')
+  expect(toolFeedback(ctx, read, displayed)).toEqual(denied)
+  writeFileSync(join(work, input), 'lint: warning')
+  expect(JSON.parse(turnPrompt(ctx, base)).history).toHaveLength(2)
+
+  const path = checkedLog(root, run.executionId, 'lint-call').path
+  const originalWorkId = run.workId
+  run.workId = 'other-work'
+  expect(toolFeedback(ctx, read, displayed)).toEqual(denied)
+  run.workId = originalWorkId
+  rmSync(path)
+  writeFileSync(path, `${page}last detail\n`)
+  expect(toolFeedback(ctx, read, displayed)).toEqual(denied)
+  const replay = turnPrompt(ctx, base)
+  expect(JSON.parse(replay).history).toEqual([])
+  expect(replay).not.toContain('Derived confidential finding')
 })
 
 test('resource fallback is confined to the selected resource and rejects traversal', async () => {
