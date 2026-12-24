@@ -1763,6 +1763,533 @@ for (const mode of [
     45000,
   )
 
+linux.each(['both verified', 'DV first', 'Lint first'] as const)(
+  'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
+  async (firstReview) => {
+    const lintFirst = firstReview === 'Lint first'
+    const comparesPending = firstReview !== 'both verified'
+    const rtl = 'chip.chip'
+    const lanes = ['dv', 'lint'] as const
+    const initial = reply.text
+    const open = {
+      dv: Promise.withResolvers<void>(),
+      lint: Promise.withResolvers<void>(),
+    }
+    const reportDV = Promise.withResolvers<void>()
+    const finish = {
+      dv: Promise.withResolvers<void>(),
+      lint: Promise.withResolvers<void>(),
+    }
+    const initialHeads = new Map<string, string>()
+    const reporterCalls = new Map<string, number>()
+    const rtlCalls = new Map<string, number>()
+    const work = new Map<string, (typeof lanes)[number]>()
+    const turns: string[] = []
+    const checked = new Map<
+      string,
+      {
+        workId: string
+        runId: string
+        head: string
+        input: string
+        bytes: string
+      }
+    >()
+    const bytesFor = (lane: string) => `Repair for ${lane}.\n`
+    let targetHead: () => string
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 3\n',
+      step,
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.step === rtl) {
+          if (request.kind === 'invocation') return reply
+          const lane = work.get(request.work_id)
+          if (!lane) throw Error('RTL received an unknown checkout.')
+          const turn = (rtlCalls.get(lane) ?? 0) + 1
+          rtlCalls.set(lane, turn)
+          turns.push(`${lane}:${turn}`)
+          if (turn === 1)
+            return {
+              ...reply,
+              text: JSON.stringify({
+                tool: 'propose_repair',
+                artifact: 'report',
+                recipient: rtl,
+                reason: `Incorrect ${lane} input`,
+                change: `Repair the report for ${lane}.`,
+              }),
+            }
+          if (turn === 2) {
+            if (lane === 'dv') await reportDV.promise
+            return {
+              ...reply,
+              text:
+                'Q3_TOOL ' +
+                JSON.stringify({
+                  tool: 'write',
+                  path: 'report.md',
+                  content: bytesFor(lane),
+                }),
+            }
+          }
+          if (turn === 3) return { ...reply, text: `Fixed for ${lane}.` }
+          throw Error('Unexpected RTL repair turn.')
+        }
+        const lane = lanes.find((id) => request.step === `${id}.${id}`)
+        if (!lane) throw Error('Unexpected reporter.')
+        const turn = (reporterCalls.get(lane) ?? 0) + 1
+        reporterCalls.set(lane, turn)
+        if (turn === 1) {
+          work.set(request.work_id, lane)
+          initialHeads.set(lane, targetHead())
+          await open[lane].promise
+          return {
+            ...reply,
+            text:
+              'Q3_TOOL ' +
+              JSON.stringify({
+                tool: 'create_ticket',
+                recipient: rtl,
+                title: `${lane} input mismatch`,
+                content: 'Investigate the report in this checkout.',
+                artifacts: ['report'],
+              }),
+          }
+        }
+        if (turn !== 2) throw Error('Unexpected reporter verification turn.')
+        const input = request.workspace.input_fingerprints.report
+        const bytes = request.assignment.inputs.find(
+          (item: { artifact_id: string }) => item.artifact_id === 'report',
+        )?.files[0]?.content
+        checked.set(lane, {
+          workId: request.work_id,
+          runId: request.assignment.step_run_id,
+          head: request.workspace.head_revision,
+          input,
+          bytes,
+        })
+        await finish[lane].promise
+        return {
+          ...reply,
+          text: bytes === bytesFor(lane) ? bytes : '',
+        }
+      },
+    )
+    const { c, git, observer, root, state } = t
+    const gitText = (...args: string[]) =>
+      git(...args)
+        .toString()
+        .trim()
+    const thread = (lane: (typeof lanes)[number]) =>
+      state.tickets
+        .all()
+        .find(({ ticket }) => ticket.title === `${lane} input mismatch`)
+    try {
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Parallel handback fixture\n'
+      for (const lane of lanes) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: lane },
+          content: dv
+            .replaceAll('summary:', `${lane}_proof:`)
+            .replaceAll('summary.md', `${lane}.txt`)
+            .replaceAll('artifact: summary', `artifact: ${lane}_proof`),
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: lane },
+          content: `${header}steps: [${lane}]
+---
+<!-- SYSTEM PROMPT -->
+Check the report in this checkout.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: `${header}stages: [chip, dv, lint]\n---\n`,
+      })
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      const target = `refs/heads/${current().target.branch}`
+      targetHead = () => gitText('rev-parse', target)
+      const base = targetHead()
+      await until(() => current().state.steps[rtl]?.status === 'waiting')
+      const producer = current().runs.find((run) => run.stepId === rtl)
+      if (!producer) throw Error('Missing producer.')
+      await c.review.approve(state.results.get(producer.id).result.ref)
+      await until(() => initialHeads.size === 2)
+      const fork = current().forks?.[producer.id]
+      if (!fork) throw Error('Missing retained RTL fork.')
+      const revision = fork.revision
+      expect(revision).not.toBe(base)
+      expect(lanes.map((lane) => initialHeads.get(lane))).toEqual([base, base])
+      const reporters = lanes.map((lane) => {
+        const run = current().runs.find(
+          (run) => run.stepId === `${lane}.${lane}`,
+        )
+        if (!run) throw Error(`Missing ${lane} reporter.`)
+        expect(run.revision).toBe(revision)
+        expect(gitText('-C', run.worktree, 'rev-parse', 'HEAD')).toBe(revision)
+        expect(readFileSync(join(run.worktree, 'report.md'), 'utf8')).toBe(
+          initial,
+        )
+        return run
+      })
+      async function confirm(lane: (typeof lanes)[number]) {
+        await until(() => !!thread(lane)?.ticket.proposal)
+        const issue = thread(lane)?.ticket
+        if (!issue) throw Error('Missing proposal ticket.')
+        const preview = await c.review.previewRepair(issue.id)
+        expect(preview).toMatchObject({
+          source: 'invocation',
+          result: { stepRunId: issue.context.stepRunId },
+        })
+        return c.review.confirmRepair({ previewId: preview.id })
+      }
+      open.dv.resolve()
+      await until(() => current().forks?.[producer.id]?.merged === true)
+      const first = await confirm('dv')
+      await until(() => turns.includes('dv:2'))
+      open.lint.resolve()
+      await until(() => !!thread('lint')?.ticket.queuedAt)
+      expect(turns).toEqual(['dv:1', 'dv:2'])
+      expect(thread('lint')?.ticket.proposal).toBeUndefined()
+      reportDV.resolve()
+      await until(() => checked.has('dv'))
+      expect(thread('dv')?.ticket.status).toBe('resolved')
+      expect(thread('dv')?.resolutions.at(-1)?.verification?.outcome).toBe(
+        'pending',
+      )
+      const firstResult = await observer.review.getResult({
+        stepRunId: first.stepRunId,
+      })
+      await expect(c.review.approve(firstResult.ref)).rejects.toThrow()
+      expect(targetHead()).toBe(revision)
+      expect(git('show', `${target}:report.md`).toString()).toBe(initial)
+
+      // The first RTL turn is over, but its reporter is still held in verification.
+      const second = await confirm('lint')
+      await until(() => checked.has('lint'))
+      expect(turns).toEqual([
+        'dv:1',
+        'dv:2',
+        'dv:3',
+        'lint:1',
+        'lint:2',
+        'lint:3',
+      ])
+      expect(first.stepRunId).not.toBe(second.stepRunId)
+      expect(current().state.steps[rtl]?.currentRunId).toBe(second.stepRunId)
+      const secondResult = await observer.review.getResult({
+        stepRunId: second.stepRunId,
+      })
+      expect(secondResult.ref.revision).not.toBe(firstResult.ref.revision)
+      expect(
+        (await observer.review.getResult({ stepRunId: first.stepRunId }))
+          .canApprove,
+      ).toBe(false)
+      await expect(c.review.approve(firstResult.ref)).rejects.toThrow()
+      expect(new Set(reporters.map((run) => run.workId)).size).toBe(2)
+      const fingerprints = new Set<string>()
+      for (const [i, assigned] of [first, second].entries()) {
+        const lane = lanes[i]
+        const reporter = reporters[i]
+        if (!lane || !reporter) throw Error('Missing reporter lane.')
+        const repair = state.executions.run(assigned.stepRunId)
+        const result = state.results.get(repair.id).result
+        const input = result.outputs.find(
+          (item) => item.artifactId === 'report',
+        )
+        if (!input) throw Error('Missing repaired output.')
+        fingerprints.add(input.revision)
+        expect(repair).toMatchObject({
+          stepId: rtl,
+          workId: reporter.workId,
+          worktree: reporter.worktree,
+          revision,
+        })
+        expect(checked.get(lane)).toEqual({
+          runId: reporter.id,
+          workId: reporter.workId,
+          head: revision,
+          input: input.revision,
+          bytes: bytesFor(lane),
+        })
+        expect(readFileSync(join(reporter.worktree, 'report.md'), 'utf8')).toBe(
+          bytesFor(lane),
+        )
+        expect(thread(lane)?.ticket.status).toBe('resolved')
+        expect(thread(lane)?.resolutions.at(-1)?.verification?.outcome).toBe(
+          'pending',
+        )
+        expect(result.approval).toBeNull()
+      }
+      expect(fingerprints.size).toBe(2)
+      expect(targetHead()).toBe(revision)
+      const incoming = lintFirst ? second : first
+      const other = lintFirst ? first : second
+      const incomingLane = lintFirst ? 'lint' : 'dv'
+      const otherLane = lintFirst ? 'dv' : 'lint'
+      const otherResult = lintFirst ? firstResult : secondResult
+      const comparisonForIncoming = () =>
+        state.tickets
+          .all()
+          .find(
+            ({ ticket }) =>
+              ticket.context.stepRunId === incoming.stepRunId &&
+              ticket.evidence[0]?.kind === 'merge_decision',
+          )
+      let initialQuestionId: string | undefined
+      let comparisonId: string | undefined
+      if (comparesPending) {
+        finish[incomingLane].resolve()
+        await until(() => thread(incomingLane)?.ticket.status === 'done')
+        const incomingResult = await observer.review.getResult({
+          stepRunId: incoming.stepRunId,
+        })
+        await c.review.approve(incomingResult.ref)
+        expect(state.results.get(incoming.stepRunId).mergeState).toBe('pending')
+        expect(targetHead()).toBe(revision)
+        const comparison = comparisonForIncoming()
+        const q = comparison?.questions.at(-1)
+        if (!comparison || !q) throw Error('Missing merge comparison.')
+        expect(comparison.ticket.blocking).toBe(true)
+        expect(q).toMatchObject({
+          context: {
+            stepRunId: incoming.stepRunId,
+            workId: state.executions.run(incoming.stepRunId).workId,
+            revision: incomingResult.ref.revision,
+          },
+          blocking: true,
+          status: 'open',
+          options: ['Merge current', 'Wait'],
+        })
+        expect(q.evidence).toEqual(
+          expect.arrayContaining([
+            { kind: 'merge_target', id: current().target.branch, revision },
+            { kind: 'merge_competitor', id: other.stepRunId, revision },
+            {
+              kind: 'work',
+              id: state.executions.run(other.stepRunId).workId,
+              revision,
+            },
+            {
+              kind: 'merge_status',
+              id: other.stepRunId,
+              revision: 'in progress',
+            },
+            {
+              kind: 'result',
+              id: other.stepRunId,
+              revision: otherResult.ref.revision,
+            },
+          ]),
+        )
+        await expect(c.review.approve(otherResult.ref)).rejects.toThrow()
+        expect(thread(otherLane)?.ticket.status).toBe('resolved')
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: q.id,
+              workId: q.context.workId,
+              revision: q.context.revision,
+            },
+          ],
+          content: 'Wait',
+        })
+        // The public answer awaits the pending-merge pass while the verifier
+        // is still held, so an early follow-up cannot hide behind timing.
+        const held = state.tickets.get(comparison.ticket.id)
+        expect(
+          held.questions.map(({ id, status }) => ({ id, status })),
+        ).toEqual([{ id: q.id, status: 'answered' }])
+        expect(held.ticket.blocking).toBe(true)
+        expect(thread(otherLane)?.ticket.status).toBe('resolved')
+        expect(targetHead()).toBe(revision)
+        initialQuestionId = q.id
+        comparisonId = comparison.ticket.id
+      }
+      finish.dv.resolve()
+      finish.lint.resolve()
+      await until(() =>
+        lanes.every((lane) => thread(lane)?.ticket.status === 'done'),
+      )
+      for (const [i, reporter] of reporters.entries()) {
+        const lane = lanes[i]
+        if (!lane) throw Error('Missing verification lane.')
+        expect(thread(lane)?.resolutions.at(-1)?.verification?.outcome).toBe(
+          'passed',
+        )
+        expect(state.results.get(reporter.id).inputs.report).toBe(
+          checked.get(lane)?.input,
+        )
+        const verified = state.results.get(reporter.id).result
+        expect(await observer.review.getChecks(verified.ref)).toMatchObject([
+          { status: 'passed' },
+        ])
+        expect(
+          readFileSync(
+            join(reporter.worktree, `${lane}.txt`),
+            'utf8',
+          ).trimEnd(),
+        ).toBe(bytesFor(lane).trimEnd())
+      }
+      expect(targetHead()).toBe(revision)
+      if (comparesPending) {
+        if (!comparisonId) throw Error('Missing original comparison.')
+        await until(() => {
+          const next = state.tickets.get(comparisonId).questions.at(-1)
+          return (
+            !!next && next.id !== initialQuestionId && next.status === 'open'
+          )
+        })
+        const followUp = state.tickets.get(comparisonId).questions.at(-1)
+        if (!followUp || !initialQuestionId) throw Error('Missing follow-up.')
+        expect(followUp.options).toContain(`Merge ${rtl} (${other.stepRunId})`)
+        expect(followUp.evidence).toContainEqual({
+          kind: 'merge_status',
+          id: other.stepRunId,
+          revision: 'available',
+        })
+        await expect(
+          c.tickets.submitAnswer({
+            questions: [
+              {
+                questionId: initialQuestionId,
+                workId: followUp.context.workId,
+                revision: followUp.context.revision,
+              },
+            ],
+            content: 'Merge current',
+          }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        expect(targetHead()).toBe(revision)
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: followUp.id,
+              workId: followUp.context.workId,
+              revision: followUp.context.revision,
+            },
+          ],
+          content: 'Merge current',
+        })
+        await until(() => !!state.results.get(incoming.stepRunId).commit)
+        expect(git('show', `${target}:report.md`).toString()).toBe(
+          bytesFor(incomingLane),
+        )
+        expect(state.results.get(other.stepRunId).commit).toBeUndefined()
+        expect(current().state.steps[rtl]?.currentRunId).toBe(second.stepRunId)
+        expect(current().state.execution.status).not.toBe('completed')
+        return
+      }
+      const laterBefore = state.executions.run(second.stepRunId)
+      const earlier = await observer.review.getResult({
+        stepRunId: first.stepRunId,
+      })
+      expect(earlier.canApprove).toBe(true)
+      await expect(
+        c.review.approve({
+          stepRunId: first.stepRunId,
+          revision: secondResult.ref.revision,
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      const firstRun = state.executions.run(first.stepRunId)
+      const firstPath = join(firstRun.worktree, 'report.md')
+      writeFileSync(firstPath, 'Changed after verification.')
+      try {
+        await expect(c.review.approve(earlier.ref)).rejects.toMatchObject({
+          code: 'CONFLICT',
+          message: 'Review evidence changed. Run the step again.',
+        })
+        expect(targetHead()).toBe(revision)
+      } finally {
+        writeFileSync(firstPath, bytesFor('dv'))
+      }
+      const approval = await c.review.approve(earlier.ref)
+      expect(approval).toMatchObject({ actor: 'user', result: earlier.ref })
+      expect(current().state.steps[rtl]?.currentRunId).toBe(second.stepRunId)
+      expect(state.executions.run(second.stepRunId)).toEqual(laterBefore)
+      if (targetHead() === revision) {
+        expect(state.results.get(first.stepRunId).mergeState).toBe('pending')
+        const comparison = state.tickets
+          .all()
+          .find(
+            ({ ticket }) =>
+              ticket.context.stepRunId === first.stepRunId &&
+              ticket.evidence[0]?.kind === 'merge_decision',
+          )
+        expect(comparison?.ticket.context).toEqual({
+          stepRunId: first.stepRunId,
+          workId: firstRun.workId,
+          revision: earlier.ref.revision,
+        })
+        const question = comparison?.questions.at(-1)
+        expect(question?.status).toBe('open')
+        expect(question?.evidence).toEqual(
+          expect.arrayContaining([
+            { kind: 'merge_target', id: current().target.branch, revision },
+            {
+              kind: 'work',
+              id: firstRun.workId,
+              revision,
+            },
+            {
+              kind: 'merge_competitor',
+              id: second.stepRunId,
+              revision,
+            },
+            {
+              kind: 'work',
+              id: laterBefore.workId,
+              revision,
+            },
+            {
+              kind: 'result',
+              id: second.stepRunId,
+              revision: secondResult.ref.revision,
+            },
+          ]),
+        )
+        expect(git('show', `${target}:report.md`).toString()).toBe(initial)
+      } else {
+        expect(git('show', `${target}:report.md`).toString()).toBe(
+          bytesFor('dv'),
+        )
+        const later = await observer.review.getResult({
+          stepRunId: second.stepRunId,
+        })
+        await expect(c.review.approve(later.ref)).rejects.toThrow()
+        expect(git('show', `${target}:report.md`).toString()).toBe(
+          bytesFor('dv'),
+        )
+      }
+    } finally {
+      open.dv.resolve()
+      open.lint.resolve()
+      reportDV.resolve()
+      finish.dv.resolve()
+      finish.lint.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'ready DV and Lint readers fork from the same approved RTL commit before target publication',
   async () => {

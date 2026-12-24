@@ -10,6 +10,7 @@ import type { ClientEvent } from '../../src/api/sync'
 import type { Participant, TicketContext } from '../../src/api/tickets'
 import { connectProject } from '../../src/api/transport/project-client'
 import type { StepInstanceId } from '../../src/api/workflow'
+import { fingerprint } from '../../src/server/artifacts/evidence'
 import { delegation } from '../../src/server/assistant/delegation'
 import { Hold } from '../../src/server/assistant/model'
 import type { Decide, Decisions } from '../../src/server/assistant/types'
@@ -238,6 +239,157 @@ function start(decide: Decide, overrides: Partial<Decisions> = {}) {
   return { events, prompts }
 }
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test('only fresh verified detached repair work is offered for delegated approval', async () => {
+  const record = state.executions.get('exec')
+  const old = run('older', 'lint')
+  const verifier = state.executions.run('dv')
+  const owner = 'chip.lint'
+  const artifact: ExecutionRecord['flow']['artifacts'][number] = {
+    id: 'rtl',
+    paths: ['rtl.txt'],
+    excludes: [],
+    source: { kind: 'output', stepId: owner, mode: 'create' },
+    modifiers: [],
+    consumers: ['chip.dv'],
+  }
+  record.flow.artifacts = [artifact]
+  record.flow.stages = [
+    {
+      id: 'chip',
+      definition: { ...flow, kind: 'stage' },
+      displayName: 'Chip',
+      parameters: {},
+      steps: [
+        {
+          id: owner,
+          definition: { ...flow, kind: 'step', id: 'lint' },
+          path: 'STEP.md',
+          displayName: 'Lint',
+          parameters: {},
+          inputs: [],
+          outputs: ['rtl'],
+          modifies: [],
+          tasks: [],
+          taskFlow: { runner: 'builtin', invocations: [] },
+          checks: [],
+          model: null,
+          gate: 'auto',
+        },
+      ],
+    },
+  ]
+  mkdirSync(old.worktree)
+  const path = join(old.worktree, 'rtl.txt')
+  writeFileSync(path, 'Repaired')
+  const revision = fingerprint(old.worktree, artifact)
+  record.runs.push(old)
+  state.executions.save(record)
+  result(old.id, revision)
+  result(verifier.id)
+  const repaired = state.results.get(old.id)
+  repaired.result.gate = 'auto'
+  state.results.put(repaired)
+  const verified = state.results.get(verifier.id)
+  verified.inputs.rtl = revision
+  verified.approvable = false
+  state.results.put(verified)
+  thread('handback', step('dv'))
+  const issue = state.tickets.get('handback')
+  issue.ticket.recipient = step('lint')
+  const proposal = {
+    runId: old.id,
+    recipient: owner,
+    artifactId: 'rtl',
+    mode: 'auto',
+    revision: 'original',
+    reason: 'Correct RTL',
+    change: 'Repair RTL',
+  } as const
+  issue.ticket.proposal = proposal
+  const evidence = [
+    { kind: 'result', id: old.id, revision: repaired.result.ref.revision },
+    { kind: 'artifact', id: 'rtl', revision },
+  ]
+  issue.resolutions.push({
+    ticketId: issue.ticket.id,
+    answerIds: [],
+    evidence,
+    summary: 'Repaired RTL',
+    repair: {
+      assignedTo: owner,
+      artifactId: 'rtl',
+      handback: true,
+      context: issue.ticket.context,
+    },
+    verification: {
+      outcome: 'pending',
+      context: { ...issue.ticket.context, ...repaired.result.ref },
+      evidence,
+    },
+  })
+  record.repairs = {
+    [old.id]: {
+      original: verified.result.ref,
+      ticketId: issue.ticket.id,
+      proposal,
+      verifier: verifier.id,
+      stopped: [],
+      kept: [],
+    },
+  }
+  state.executions.save(record)
+  issue.ticket.status = 'resolved'
+  state.tickets.put(issue)
+  const { prompts } = start(async () => approve)
+  await settle()
+  expect(prompts).toEqual([])
+
+  verified.approvable = true
+  state.results.put(verified)
+  issue.ticket.status = 'done'
+  const resolution = issue.resolutions[0]
+  if (!resolution) throw Error('Missing handback resolution.')
+  resolution.verification = {
+    outcome: 'passed',
+    context: { ...issue.ticket.context, ...verified.result.ref },
+    evidence: [
+      ...evidence,
+      {
+        kind: 'result',
+        id: verifier.id,
+        revision: verified.result.ref.revision,
+      },
+    ],
+  }
+  state.tickets.put(issue)
+  const dvGrant = record.state.delegation.find(
+    (grant) => grant.stepId === 'chip.dv',
+  )
+  if (!dvGrant) throw Error('Missing reporter grant.')
+  dvGrant.approval = false
+  state.executions.save(record)
+  writeFileSync(path, 'Changed after verification')
+  worker.scan()
+  await settle()
+  expect(prompts).toEqual([])
+
+  writeFileSync(path, 'Repaired')
+  worker.scan()
+  await until(() => !!state.results.get(old.id).result.approval)
+  expect(prompts).toHaveLength(1)
+  expect(JSON.parse(prompts[0] ?? '{}')).toMatchObject({
+    context: { stepRunId: old.id, workId: old.workId },
+    target: {
+      kind: 'result',
+      id: old.id,
+      revision: repaired.result.ref.revision,
+    },
+  })
+  expect(state.executions.get('exec').state.steps[owner]?.currentRunId).toBe(
+    'lint',
+  )
+})
 
 test('a waiting fork reader is offered to the delegate only after its parent merges', async () => {
   result('lint')

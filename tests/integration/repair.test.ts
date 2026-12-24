@@ -8,6 +8,7 @@ import { capture, fingerprint } from '../../src/server/artifacts/evidence'
 import { workflow } from '../../src/server/definitions/workflow'
 import { delegation } from '../../src/server/engine/plan'
 import { executionPreviews } from '../../src/server/engine/previews'
+import { proposalAdmission } from '../../src/server/engine/repair-run'
 import { scheduler } from '../../src/server/engine/scheduler'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { StoredResult } from '../../src/server/persistence/result-store'
@@ -345,6 +346,49 @@ linux('changed output cannot be dispatched', async () => {
   await expect(api.confirmRepair({ previewId: id })).rejects.toEqual(conflict)
   expect(state.results.get(run.id).result.repairStarted).toBe(false)
 })
+
+linux(
+  'another checkout cannot take a pending or unproven repair turn',
+  async () => {
+    const { state, executionId, run, original, thread } = await setup(true)
+    const record = state.executions.get(executionId)
+    const step = record.state.steps[producer]
+    if (!step) throw Error('Missing producer.')
+    const proposal: NonNullable<typeof thread.ticket.proposal> = {
+      artifactId: 'rtl',
+      recipient: producer,
+      reason: 'Fix RTL',
+      change: 'Correct output',
+      mode: 'auto',
+      revision: original.inputs.rtl ?? '',
+    }
+    thread.ticket.proposal = proposal
+    const old: StepRun = {
+      ...run,
+      id: 'old-repair',
+      stepId: producer,
+      status: 'pending',
+    }
+    record.runs.push(old)
+    step.currentRunId = old.id
+    step.status = 'pending'
+    record.repairs = {
+      [old.id]: {
+        ticketId: 'foreign',
+        original: original.result.ref,
+        proposal: { ...proposal, runId: old.id },
+        verifier: run.id,
+        stopped: [],
+        kept: [],
+      },
+    }
+    const other = { ...run, id: 'other-reporter', workId: 'other-work' }
+    expect(proposalAdmission(state, record, thread, other)).toBeUndefined()
+    step.status = old.status = 'waiting'
+    expect(proposalAdmission(state, record, thread, other)).toBeUndefined()
+    expect(proposalAdmission(state, record, thread, run)).toBeUndefined()
+  },
+)
 
 linux(
   'handback requires both grants in active and new executions',

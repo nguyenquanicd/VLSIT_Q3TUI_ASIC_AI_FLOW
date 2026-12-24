@@ -5,7 +5,12 @@ import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { ResultRef } from '../../api/review'
 import type { Question } from '../../api/tickets'
-import { unpublishedParent } from '../persistence/execution-store'
+import { fresh } from '../artifacts/results'
+import { resourcesFresh } from '../engine/tool-resources'
+import {
+  detachedRepairReview,
+  unpublishedParent,
+} from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import type { Thread } from '../persistence/ticket-store'
@@ -115,28 +120,31 @@ function candidates(state: ProjectState) {
     .filter(
       (t) => t.ticket.executionId === executionId && t.ticket.status !== 'done',
     )
-  for (const grant of record.state.delegation) {
+  const granted = record.state.delegation.flatMap((grant) => {
+    const step = record.state.steps[grant.stepId]
+    if (grant.gate === 'manual' || !step) return []
+    return record.runs.flatMap((run) => {
+      if (
+        run.stepId !== grant.stepId ||
+        run.executionId !== executionId ||
+        run.freshness === 'stale'
+      )
+        return []
+      const isCurrent = run.id === step.currentRunId
+      if (isCurrent) {
+        if (
+          step.reused ||
+          step.freshness === 'stale' ||
+          !['running', 'waiting', 'blocked'].includes(run.status)
+        )
+          return []
+      } else if (!grant.approval || !detachedRepairReview(state, record, run))
+        return []
+      return [{ grant, step, run, isCurrent }]
+    })
+  })
+  for (const { grant, step, run, isCurrent } of granted) {
     const { stepId } = grant
-    const step = record.state.steps[stepId]
-    if (
-      grant.gate === 'manual' ||
-      !step ||
-      step.reused ||
-      step.freshness === 'stale'
-    )
-      continue
-    const run = record.runs.find(
-      (r) =>
-        r.id === step.currentRunId &&
-        r.stepId === stepId &&
-        r.executionId === executionId,
-    )
-    if (
-      !run ||
-      run.freshness === 'stale' ||
-      !['running', 'waiting', 'blocked'].includes(run.status)
-    )
-      continue
     const data = currentResult(state, run)
     const context = {
       stepRunId: run.id,
@@ -183,7 +191,7 @@ function candidates(state: ProjectState) {
       })
     }
     const related = threads.filter((t) => t.ticket.context.stepRunId === run.id)
-    if (grant.gate === 'unattended' && grant.questions) {
+    if (isCurrent && grant.gate === 'unattended' && grant.questions) {
       for (const thread of related) {
         for (const q of thread.questions) {
           if (!eligible(thread, q, run, data)) continue
@@ -221,7 +229,7 @@ function candidates(state: ProjectState) {
       unpublishedParent(record, run.id) ||
       !data?.approvable ||
       run.status !== 'waiting' ||
-      step.status !== 'waiting'
+      (isCurrent && step.status !== 'waiting')
     )
       continue
     const { result, checks } = data
@@ -232,6 +240,9 @@ function candidates(state: ProjectState) {
       result.repairStarted ||
       result.blockingTickets.length ||
       checks.some((c) => c.status !== 'passed' && c.status !== 'warning') ||
+      (!isCurrent &&
+        (!fresh(run.worktree, record.flow, data) ||
+          !resourcesFresh(run.worktree, record, run.id, run.stepId))) ||
       related.some(
         (t) =>
           t.ticket.blocking ||

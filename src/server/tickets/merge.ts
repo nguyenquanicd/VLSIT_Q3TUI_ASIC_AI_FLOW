@@ -4,7 +4,12 @@ import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { ResultRef } from '../../api/review'
 import type { Question } from '../../api/tickets'
-import type { ExecutionRecord } from '../persistence/execution-store'
+import {
+  detachedRepair,
+  detachedRepairReview,
+  type ExecutionRecord,
+  handbackEvidence,
+} from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { Thread } from '../persistence/ticket-store'
 import { targetHead } from '../workspace/acceptance'
@@ -94,13 +99,14 @@ function result(state: ProjectState, run: StepRun) {
   }
 }
 
-function active(record: ExecutionRecord, run: StepRun) {
+function active(state: ProjectState, record: ExecutionRecord, run: StepRun) {
   const row = record.state.steps[run.stepId]
   return (
     run.executionId === record.state.execution.id &&
-    row?.currentRunId === run.id &&
-    !row.reused &&
-    row.freshness !== 'stale' &&
+    ((row?.currentRunId === run.id &&
+      !row.reused &&
+      row.freshness !== 'stale') ||
+      detachedRepairReview(state, record, run)) &&
     run.freshness !== 'stale' &&
     !['failed', 'skipped', 'completed'].includes(run.status)
   )
@@ -148,17 +154,20 @@ function snapshot(
   let pending = false
   for (const other of [...others].sort((a, b) => a.id.localeCompare(b.id))) {
     const data = result(state, other)
+    const reported = handbackEvidence(state, record, other) === 'reported'
     const stopped =
-      !active(record, other) ||
+      (!active(state, record, other) &&
+        !(reported && detachedRepair(state, record, other))) ||
       data?.mergeState === 'withdrawn' ||
       !!data?.commit
     const revision = data?.result.ref.revision
-    const available = !stopped && data?.approvable && !data.result.repairStarted
+    const available =
+      !stopped && !reported && data?.approvable && !data.result.repairStarted
     const status = stopped
       ? 'stopped'
       : available
         ? 'available'
-        : revision
+        : revision && !reported
           ? 'not eligible'
           : 'in progress'
     evidence.push(
@@ -171,7 +180,7 @@ function snapshot(
       `Competing work ${other.stepId} (${other.id}) in ${other.workId} at ${other.revision} is ${status}.${revision ? ` Result ${revision}.` : ''}`,
     )
     if (available && followUp) options.push(choice(other))
-    if (!stopped && !revision) pending = true
+    if (!stopped && (!revision || reported)) pending = true
   }
   if (!followUp || pending) options.push(wait)
   lines.push(
@@ -211,7 +220,7 @@ export function validateMergeQuestion(
     !['running', 'waiting', 'blocked', 'paused'].includes(
       record.state.execution.status,
     ) ||
-    !active(record, run) ||
+    !active(state, record, run) ||
     q !== thread.questions.at(-1) ||
     q.asker.type !== 'step' ||
     q.asker.stepId !== run.stepId ||
@@ -374,7 +383,7 @@ export function mergeDecision(
       ref.revision !== prepared.result.ref.revision ||
       prepared.commit ||
       prepared.mergeState === 'withdrawn' ||
-      !active(record, run)
+      !active(state, record, run)
     )
       return 'hold'
     const seen = new Set<string>()
@@ -398,7 +407,7 @@ export function mergeDecision(
       const data = owner && result(state, owner)
       if (
         !owner ||
-        !active(record, owner) ||
+        !active(state, record, owner) ||
         !data ||
         data.commit ||
         data.mergeState === 'withdrawn' ||

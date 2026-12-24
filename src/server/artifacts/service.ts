@@ -28,6 +28,7 @@ import {
 } from '../engine/scheduler'
 import { resourcesFresh, type ToolResources } from '../engine/tool-resources'
 import {
+  detachedRepairReview,
   type ExecutionRecord,
   forkReadyToPublish,
   unpublishedParent,
@@ -238,7 +239,11 @@ export function recoverIntegration(root: string, state: ProjectState) {
     current?.state.execution.id !== executionId ||
     current.target.branch !== branch ||
     !current.runs.some(
-      (run) => run.id === ref.stepRunId && run.status === 'waiting',
+      (run) =>
+        run.id === ref.stepRunId &&
+        run.status === 'waiting' &&
+        (current.state.steps[run.stepId]?.currentRunId === run.id ||
+          detachedRepairReview(state, current, run)),
     )
   )
     return false
@@ -280,13 +285,21 @@ export function resultService(
   function reason(run: StepRun, message: string) {
     const latest = state.executions.get(run.executionId)
     const step = latest.state.steps[run.stepId]
+    const saved = latest.runs.find((row) => row.id === run.id)
+    if (!saved) return
+    const current = step?.currentRunId === run.id && step.status === 'waiting'
     if (
-      step?.currentRunId !== run.id ||
-      step.status !== 'waiting' ||
-      step.reason === message
+      !current &&
+      (!detachedRepairReview(state, latest, saved) ||
+        latest.activities.some(
+          (item) => item.stepRunId === run.id && item.message === message,
+        ))
     )
       return
-    step.reason = message
+    if (current) {
+      if (step.reason === message) return
+      step.reason = message
+    }
     latest.activities.unshift({
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
@@ -382,7 +395,8 @@ export function resultService(
       !run ||
       run.status !== 'waiting' ||
       !ownsSlot(record.state.execution.status) ||
-      record.state.steps[run.stepId]?.currentRunId !== run.id ||
+      (record.state.steps[run.stepId]?.currentRunId !== run.id &&
+        !detachedRepairReview(state, record, run)) ||
       data.result.ref.revision !== ref.revision
     )
       throw new ApiError(
@@ -410,7 +424,8 @@ export function resultService(
       )
     if (
       run.freshness === 'stale' ||
-      record.state.steps[run.stepId]?.freshness === 'stale'
+      (record.state.steps[run.stepId]?.currentRunId === run.id &&
+        record.state.steps[run.stepId]?.freshness === 'stale')
     )
       throw new ApiError('CONFLICT', 'Stale work requires a fresh result.')
     if (
@@ -460,7 +475,15 @@ export function resultService(
   const review: Omit<ReviewApi, 'previewRepair' | 'confirmRepair'> = {
     async getResult(r) {
       const { result, manual, executionId } = store.get(r.stepRunId, r.revision)
-      if (unpublishedParent(state.executions.get(executionId), r.stepRunId))
+      const record = state.executions.get(executionId)
+      const run = record.runs.find(({ id }) => id === r.stepRunId)
+      if (
+        unpublishedParent(record, r.stepRunId) ||
+        (run &&
+          record.repairs?.[run.id]?.proposal &&
+          record.state.steps[run.stepId]?.currentRunId !== run.id &&
+          !detachedRepairReview(state, record, run))
+      )
         return { ...result, canApprove: false }
       if (
         manual ||
@@ -608,7 +631,7 @@ export function resultService(
         data.result.approval ||
         record.repairs?.[run.id] ||
         Object.values(record.forks ?? {}).some((fork) => !fork.merged) ||
-        competingWork(record, run).length
+        competingWork(record, run, state).length
       )
         return []
       const steps = Object.entries(record.state.steps)
@@ -704,7 +727,7 @@ export function resultService(
           run,
           ref,
           head,
-          competingWork(latest.record, run),
+          competingWork(latest.record, run, state),
         )
         if (outcome === 'hold' && candidate) {
           const previous = latest.record.comparisons?.[run.id]
@@ -823,7 +846,11 @@ export function resultService(
       const { ref, approval } = data.result
       if (!approval || publishing.has(ref.stepRunId)) continue
       const run = current.runs.find((r) => r.id === ref.stepRunId)
-      if (!run || current.state.steps[run.stepId]?.currentRunId !== run.id) {
+      if (
+        !run ||
+        (current.state.steps[run.stepId]?.currentRunId !== run.id &&
+          !detachedRepairReview(state, current, run))
+      ) {
         store.withdrawApproval(ref)
         continue
       }

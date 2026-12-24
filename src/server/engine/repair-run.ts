@@ -11,7 +11,10 @@ import type { StepInstanceId } from '../../api/workflow'
 import { fingerprint } from '../artifacts/evidence'
 import { validateTicketCheckout } from '../artifacts/manual'
 import { artifact, finishResult, recordInputs } from '../artifacts/results'
-import type { ExecutionRecord } from '../persistence/execution-store'
+import {
+  type ExecutionRecord,
+  handbackEvidence,
+} from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import { repairQuestion, type Thread } from '../persistence/ticket-store'
@@ -231,6 +234,73 @@ export function reserveProposal(
   return startProposal(state, record, thread, source)
 }
 
+export function proposalAdmission(
+  state: ProjectState,
+  record: ExecutionRecord,
+  thread: Thread,
+  source: StepRun,
+) {
+  const { ticket } = thread
+  const proposal = ticket.proposal
+  const step = proposal && record.state.steps[proposal.recipient]
+  if (!proposal || !step) return
+  const current = record.runs.find((run) => run.id === step.currentRunId)
+  const previous = current && record.repairs?.[current.id]
+  const retry =
+    current &&
+    previous?.ticketId === ticket.id &&
+    current.workId === source.workId &&
+    (previous.verifier === source.id ||
+      (!previous.verifier && previous.original.stepRunId === source.id)) &&
+    (step.status === 'waiting' || step.status === 'failed') &&
+    thread.resolutions.at(-1)?.verification?.outcome === 'failed'
+  if (retry) return { retry: current.id }
+  const released =
+    step.status === 'waiting' &&
+    current?.status === 'waiting' &&
+    current.stepId === proposal.recipient &&
+    current.workId !== source.workId &&
+    previous?.ticketId !== ticket.id &&
+    handbackEvidence(state, record, current)
+  if (
+    !released &&
+    step.status !== 'completed' &&
+    !(step.status === 'pending' && !step.currentRunId)
+  )
+    return
+  const sameWork = record.runs.find(
+    (run) =>
+      run.workId === source.workId &&
+      run.stepId === proposal.recipient &&
+      record.repairs?.[run.id]?.proposal &&
+      ['pending', 'running', 'waiting', 'failed', 'paused', 'blocked'].includes(
+        run.status,
+      ),
+  )
+  if (!sameWork) return {}
+  const old = record.repairs?.[sameWork.id]
+  const verification = thread.resolutions.at(-1)?.verification
+  if (
+    old?.ticketId !== ticket.id ||
+    old.verifier !== source.id ||
+    !['waiting', 'failed'].includes(sameWork.status) ||
+    verification?.outcome !== 'failed' ||
+    verification.context.stepRunId !== source.id ||
+    verification.context.workId !== source.workId
+  )
+    return
+  const oldResult = state.results.get(sameWork.id).result
+  if (
+    verification.evidence.some(
+      (ref) =>
+        ref.kind === 'result' &&
+        ref.id === sameWork.id &&
+        ref.revision === oldResult.ref.revision,
+    )
+  )
+    return { retry: sameWork.id }
+}
+
 function startProposal(
   state: ProjectState,
   record: ExecutionRecord,
@@ -255,19 +325,8 @@ function startProposal(
     )
   )
     conflict()
-  const previous = step.currentRunId && record.repairs?.[step.currentRunId]
-  const retry =
-    previous &&
-    previous.ticketId === ticketId &&
-    (previous.verifier === source.id ||
-      (!previous.verifier && previous.original.stepRunId === source.id)) &&
-    (step.status === 'waiting' || step.status === 'failed') &&
-    thread.resolutions.at(-1)?.verification?.outcome === 'failed'
-  if (
-    !retry &&
-    step.status !== 'completed' &&
-    !(step.status === 'pending' && !step.currentRunId)
-  )
+  const admission = proposalAdmission(state, record, thread, source)
+  if (!admission)
     throw new ApiError('BLOCKED', 'The repair step still has unfinished work.')
   const now = new Date().toISOString()
   const run: StepRun = {
@@ -279,8 +338,8 @@ function startProposal(
     finishedAt: null,
     freshness: 'missing',
   }
-  if (retry && step.currentRunId) {
-    state.results.startRepair(state.results.get(step.currentRunId).result.ref)
+  if (admission.retry) {
+    state.results.startRepair(state.results.get(admission.retry).result.ref)
   }
   proposal.runId = run.id
   record.repairs ??= {}

@@ -19,6 +19,8 @@ import { finishResult, fresh } from '../artifacts/results'
 import { pinModelFiles } from '../definitions/resources'
 import type { DefinitionStore } from '../definitions/workflow'
 import {
+  detachedRepair,
+  detachedRepairReview,
   type ExecutionRecord,
   type ExecutionStore,
   unpublishedParent,
@@ -35,6 +37,7 @@ import { delegation, isForkReader, readySteps } from './plan'
 import type { executionPreviews } from './previews'
 import {
   finishRepair,
+  proposalAdmission,
   type RepairRequest,
   reconcileConsumers,
   reserveProposal,
@@ -134,6 +137,7 @@ function suspend(record: ExecutionRecord, message: string) {
 export function competingWork(
   record: ExecutionRecord,
   incoming: StepRun,
+  state: ProjectState,
 ): StepRun[] {
   const steps = new Map(
     record.flow.stages.flatMap((stage) =>
@@ -150,7 +154,8 @@ export function competingWork(
   return record.runs.filter((other) => {
     if (
       other.workId === incoming.workId ||
-      record.state.steps[other.stepId]?.currentRunId !== other.id ||
+      (record.state.steps[other.stepId]?.currentRunId !== other.id &&
+        !detachedRepair(state, record, other)) ||
       !['running', 'waiting', 'paused', 'blocked', 'pending'].includes(
         other.status,
       )
@@ -242,7 +247,8 @@ export function checkpointApproval(
     !record ||
     !run ||
     !step ||
-    step.currentRunId !== run.id ||
+    (step.currentRunId !== run.id &&
+      !detachedRepairReview(project, record, run)) ||
     run.status !== 'waiting' ||
     (!ownsSlot(record.state.execution.status) &&
       record.state.execution.status !== 'paused')
@@ -252,9 +258,13 @@ export function checkpointApproval(
   const fork = record.forks?.[runId]
   if (fork) fork.merged = true
   run.finishedAt = now()
-  run.status = step.status = 'completed'
-  run.freshness = step.freshness = 'fresh'
-  delete step.reason
+  run.status = 'completed'
+  run.freshness = 'fresh'
+  if (step.currentRunId === run.id) {
+    step.status = run.status
+    step.freshness = run.freshness
+    delete step.reason
+  }
   log(record, 'Step approved.', run)
   recheckReusedReaders(project, record, ref)
   // Stopped calls retain their evidence. Replacements start at the accepted revision.
@@ -268,7 +278,10 @@ export function checkpointApproval(
     delete waiting.reason
   }
   const p = progress(record.state)
-  if (p.completed + p.skipped === p.total) {
+  if (
+    p.completed + p.skipped === p.total &&
+    !record.runs.some((other) => detachedRepairReview(project, record, other))
+  ) {
     record.state.execution.status = 'completed'
     record.state.execution.finishedAt = run.finishedAt
     delete record.state.execution.reason
@@ -674,7 +687,8 @@ export function scheduler(
           )
         )
           continue
-        const ticket = repairTicket(project.tickets.get(item.id))
+        const thread = project.tickets.get(item.id)
+        const ticket = repairTicket(thread)
         const proposal = ticket.proposal
         if (
           !proposal ||
@@ -699,12 +713,7 @@ export function scheduler(
           record.ticketPasses?.some((p) => p.stepId === proposal.recipient)
         )
           continue
-        if (
-          receiver?.currentRunId &&
-          record.repairs?.[receiver.currentRunId]?.proposal &&
-          record.repairs[receiver.currentRunId]?.ticketId !== item.id &&
-          receiver.status !== 'completed'
-        )
+        if (!source || !proposalAdmission(project, record, thread, source))
           continue
         try {
           reserveProposal(project, record, item.id, false)
@@ -842,8 +851,15 @@ export function scheduler(
       execution.status = 'failed'
       execution.finishedAt = now()
     } else if (p.completed + p.skipped === p.total) {
-      execution.status = 'completed'
-      execution.finishedAt = now()
+      if (
+        project &&
+        record.runs.some((run) => detachedRepairReview(project, record, run))
+      )
+        execution.status = 'waiting'
+      else {
+        execution.status = 'completed'
+        execution.finishedAt = now()
+      }
     } else {
       execution.status = 'blocked'
       execution.reason = 'No eligible step.'

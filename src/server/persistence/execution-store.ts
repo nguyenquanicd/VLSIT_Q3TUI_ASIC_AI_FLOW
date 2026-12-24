@@ -14,7 +14,8 @@ import type { FieldPath, SettingField } from '../../api/settings'
 import type { Ticket } from '../../api/tickets'
 import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
 import type { Source } from '../runtime/tools/source'
-import type { AnswerApplication } from './ticket-store'
+import type { ProjectState } from './project-state'
+import { type AnswerApplication, repairTicket } from './ticket-store'
 
 export interface ExtensionOperation {
   key: string
@@ -106,6 +107,156 @@ export function unpublishedParent(record: ExecutionRecord, runId: string) {
       !fork.merged &&
       Object.values(fork.children).some((child) => child?.runId === runId),
   )
+}
+
+// A reported handback can outlive the receiving STEP's active turn. The
+// persisted ticket, result and verification must still describe that same work.
+export function handbackEvidence(
+  state: ProjectState,
+  record: ExecutionRecord,
+  run: StepRun,
+) {
+  const entry = record.repairs?.[run.id]
+  const proposal = entry?.proposal
+  const reporter = record.runs.find(
+    (row) => row.id === entry?.original.stepRunId,
+  )
+  const verifier = record.runs.find((row) => row.id === entry?.verifier)
+  if (
+    !entry ||
+    proposal?.runId !== run.id ||
+    proposal.recipient !== run.stepId ||
+    !reporter ||
+    !verifier ||
+    verifier.stepId !== reporter.stepId ||
+    run.executionId !== record.state.execution.id ||
+    [reporter, verifier].some(
+      (row) =>
+        row.executionId !== run.executionId ||
+        row.workId !== run.workId ||
+        row.worktree !== run.worktree ||
+        row.revision !== run.revision,
+    ) ||
+    record.state.steps[reporter.stepId]?.currentRunId !== verifier.id
+  )
+    return
+
+  try {
+    const thread = state.tickets.get(entry.ticketId)
+    const ticket = repairTicket(thread)
+    const resolution = thread.resolutions.at(-1)
+    const verification = resolution?.verification
+    const data = state.results.get(run.id)
+    const output = data.result.outputs.find(
+      (item) => item.artifactId === proposal.artifactId,
+    )
+    const recorded = ticket.proposal
+    if (
+      ticket.executionId !== run.executionId ||
+      flowKey(ticket.flow) !== flowKey(record.flow.key) ||
+      ticket.requester.type !== 'step' ||
+      ticket.requester.stepId !== reporter.stepId ||
+      ticket.recipient.type !== 'step' ||
+      ticket.recipient.stepId !== run.stepId ||
+      ticket.context.stepRunId !== reporter.id ||
+      ticket.context.workId !== run.workId ||
+      ticket.context.revision !== reporter.revision ||
+      recorded?.runId !== run.id ||
+      recorded.recipient !== run.stepId ||
+      recorded.artifactId !== proposal.artifactId ||
+      recorded.revision !== proposal.revision ||
+      recorded.mode !== proposal.mode ||
+      recorded.reason !== proposal.reason ||
+      recorded.change !== proposal.change ||
+      resolution?.ticketId !== ticket.id ||
+      resolution.repair?.handback !== true ||
+      resolution.repair.assignedTo !== run.stepId ||
+      resolution.repair.artifactId !== proposal.artifactId ||
+      resolution.repair.context.stepRunId !== reporter.id ||
+      resolution.repair.context.workId !== run.workId ||
+      resolution.repair.context.revision !== reporter.revision ||
+      !verification ||
+      verification.context.workId !== run.workId ||
+      data.executionId !== run.executionId ||
+      data.workId !== run.workId ||
+      flowKey(data.flow) !== flowKey(record.flow.key) ||
+      data.result.stepId !== run.stepId ||
+      data.result.ref.stepRunId !== run.id ||
+      !data.approvable ||
+      data.result.repairStarted ||
+      !output ||
+      output.revision === proposal.revision ||
+      !verification.evidence.some(
+        (item) =>
+          item.kind === 'result' &&
+          item.id === run.id &&
+          item.revision === data.result.ref.revision,
+      ) ||
+      !verification.evidence.some(
+        (item) =>
+          item.kind === 'artifact' &&
+          item.id === proposal.artifactId &&
+          item.revision === output.revision,
+      )
+    )
+      return
+
+    if (
+      ticket.status === 'resolved' &&
+      verification.outcome === 'pending' &&
+      verification.context.stepRunId === run.id &&
+      verification.context.revision === data.result.ref.revision
+    )
+      return 'reported'
+    if (
+      ticket.status !== 'done' ||
+      verification.outcome !== 'passed' ||
+      verification.context.stepRunId !== verifier.id
+    )
+      return
+    const proof = state.results.get(verifier.id)
+    if (
+      proof.executionId === run.executionId &&
+      proof.workId === run.workId &&
+      flowKey(proof.flow) === flowKey(record.flow.key) &&
+      proof.result.stepId === verifier.stepId &&
+      proof.result.ref.stepRunId === verifier.id &&
+      proof.result.ref.revision === verification.context.revision &&
+      proof.approvable &&
+      !proof.result.repairStarted &&
+      proof.inputs[proposal.artifactId] === output.revision &&
+      verification.evidence.some(
+        (item) =>
+          item.kind === 'result' &&
+          item.id === verifier.id &&
+          item.revision === proof.result.ref.revision,
+      )
+    )
+      return 'verified'
+  } catch (error) {
+    if (!(error instanceof ApiError && error.code === 'NOT_FOUND')) throw error
+  }
+}
+
+export function detachedRepairReview(
+  state: ProjectState,
+  record: ExecutionRecord,
+  run: StepRun,
+) {
+  return detachedRepair(state, record, run) === 'verified'
+}
+
+export function detachedRepair(
+  state: ProjectState,
+  record: ExecutionRecord,
+  run: StepRun,
+) {
+  if (
+    run.status === 'waiting' &&
+    run.freshness !== 'stale' &&
+    record.state.steps[run.stepId]?.currentRunId !== run.id
+  )
+    return handbackEvidence(state, record, run)
 }
 
 export function forkReadyToPublish(
