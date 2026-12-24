@@ -5,11 +5,14 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
+import type { ToolCheck } from '../../src/api/tools'
 import type { StepInstanceId } from '../../src/api/workflow'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -1604,6 +1607,329 @@ linux(
     }
   },
 )
+linux(
+  'flow selection and Check tools prepare only trusted setup, not flow tasks',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Isolated tool check\n'
+    const t = await setup(
+      '/bin/true',
+      '',
+      `${header}gate: manual
+tasks:
+  - simulate: {type: tool, tool: simulate}
+---
+`,
+      `${header}gate: manual
+tasks:
+  - inspect: {type: tool, tool: other}
+---
+`,
+    )
+    try {
+      const { c, observer, root } = t
+      const dv = 'chip.chip'
+      const sibling = 'verify.verify'
+      await c.workflow.selectFlow(flow)
+      async function problem(code: string, tool: string, stepId: string) {
+        const { items } = await observer.problems.list({ flow })
+        for (const candidate of items.filter((item) => item.code === code)) {
+          const detail = await observer.problems.get(candidate.id)
+          if (detail.target.kind === 'tool' && detail.target.tool === tool) {
+            expect(detail.scope).toMatchObject({ flow, stepIds: [stepId] })
+            return detail
+          }
+        }
+        throw Error(`Missing ${code} for ${tool}.`)
+      }
+      expect(await problem('TOOL_BLOCKED', 'simulate', dv)).toMatchObject({
+        message: 'No command configured for tool simulate',
+      })
+      const bin = join(root, 'fixture-bin')
+      mkdirSync(bin)
+      const simulator = join(bin, 'q3-fixture-simulator')
+      const simLaunch = join(root, 'sim-launched')
+      const otherLaunch = join(root, 'other-launched')
+      writeFileSync(
+        simulator,
+        `#!/bin/sh\n: > "${simLaunch}"\nprintf '%s\\n' "$EDA_MODE" "$SIM_ONLY"\n`,
+        { mode: 0o755 },
+      )
+      const setupScript = join(root, '.q3studio', 'env.sh')
+      const otherScript = join(root, '.q3studio', 'other.sh')
+      const simMarker = join(root, 'sim-setup')
+      const otherMarker = join(root, 'other-setup')
+      const simSetup = `: > "${simMarker}"\nexport PATH="${bin}:$PATH" EDA_MODE=interactive SIM_ONLY=sim-scope\n`
+      writeFileSync(setupScript, simSetup)
+      writeFileSync(otherScript, `: > "${otherMarker}"\nreturn 1\n`)
+      writeFileSync(
+        join(root, '.q3studio', 'config.yaml'),
+        `tools:
+  simulate:
+    cmd: q3-fixture-simulator
+    setup_script: env.sh
+    env: {EDA_MODE: batch}
+  other:
+    cmd: ${JSON.stringify(`/bin/sh -c ': > "${otherLaunch}"; printf "%s\\n" "$EDA_MODE" "$SIM_ONLY"'`)}
+    setup_script: other.sh
+`,
+      )
+      await c.workflow.selectFlow(flow)
+      const noDispatch = async () => {
+        expect(
+          (await observer.execution.listExecutions({ flow })).items,
+        ).toEqual([])
+        expect((await observer.tools.listHistory()).items).toEqual([])
+        expect(existsSync(simLaunch)).toBe(false)
+        expect(existsSync(otherLaunch)).toBe(false)
+      }
+      await noDispatch()
+      async function untrusted(
+        tool: string,
+        source: string,
+        stepId: string,
+        results?: ToolCheck[],
+      ) {
+        const check = (results ?? (await c.tools.check())).find(
+          (row) => row.tool === tool,
+        )
+        if (check?.status !== 'untrusted')
+          throw Error(
+            `Expected trust gate for ${tool}: ${JSON.stringify(check)}`,
+          )
+        expect(check).toMatchObject({ source, stepIds: [stepId] })
+        await expect(
+          observer.workspace.trustExternalSource(check.source, check.revision),
+        ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+        return check
+      }
+      for (const [tool, stepId] of [
+        ['simulate', dv],
+        ['other', sibling],
+      ] as const) {
+        const check = await untrusted(tool, `tool:${tool}`, stepId)
+        await c.workspace.trustExternalSource(check.source, check.revision)
+      }
+      const stale = await untrusted('simulate', setupScript, dv)
+      writeFileSync(setupScript, `${simSetup}# current revision\n`)
+      await expect(
+        c.workspace.trustExternalSource(stale.source, stale.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      const current = await untrusted('simulate', setupScript, dv)
+      expect(current.revision).not.toBe(stale.revision)
+      const other = await untrusted('other', otherScript, sibling)
+      await c.workspace.trustExternalSource(current.source, current.revision)
+      await c.workspace.trustExternalSource(other.source, other.revision)
+      expect(await problem('TOOL_UNCHECKED', 'simulate', dv)).toMatchObject({
+        severity: 'info',
+      })
+      expect(existsSync(simMarker)).toBe(false)
+      expect(existsSync(otherMarker)).toBe(false)
+      await noDispatch()
+      const checked = await c.tools.check()
+      const blocked: ToolCheck = {
+        tool: 'other',
+        status: 'blocked',
+        stepIds: [sibling],
+        reason: 'Tool setup failed or changed.',
+      }
+      const executable = await untrusted('simulate', simulator, dv, checked)
+      expect(checked).toEqual([executable, blocked])
+      expect(existsSync(simMarker)).toBe(true)
+      expect(existsSync(otherMarker)).toBe(true)
+      await noDispatch()
+      await c.workspace.trustExternalSource(
+        executable.source,
+        executable.revision,
+      )
+      const checks = await c.tools.check()
+      expect(checks).toEqual([
+        { tool: 'simulate', status: 'ready', stepIds: [dv] },
+        blocked,
+      ])
+      await noDispatch()
+      writeFileSync(otherScript, 'export EDA_MODE=other-scope\n')
+      const changed = await untrusted('other', otherScript, sibling)
+      expect(changed.revision).not.toBe(other.revision)
+      await c.workspace.trustExternalSource(changed.source, changed.revision)
+      expect(await c.tools.check()).toEqual([
+        { tool: 'simulate', status: 'ready', stepIds: [dv] },
+        { tool: 'other', status: 'ready', stepIds: [sibling] },
+      ])
+      await noDispatch()
+      const id = await t.start()
+      await until(
+        () => t.state.executions.get(id).state.execution.status === 'waiting',
+      )
+      const { items } = await observer.tools.listHistory()
+      expect(items).toHaveLength(2)
+      for (const [tool, stepId, log] of [
+        ['simulate', dv, 'batch\nsim-scope\n'],
+        ['other', sibling, 'other-scope\n\n'],
+      ] as const) {
+        const call = items.find((item) => item.tool === tool)
+        if (!call) throw Error(`Missing launched ${tool}.`)
+        expect(call).toMatchObject({
+          executionId: id,
+          stepId,
+          status: 'completed',
+        })
+        expect((await observer.tools.readLog(call.id)).text).toBe(log)
+      }
+      expect(existsSync(simLaunch)).toBe(true)
+      expect(existsSync(otherLaunch)).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'same-step tools isolate default call directories and map worktree reports',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'printf "%s" "$1" > simv; printf "%s" "$1 report" > "$2"; pwd' fixture {label} {out}`,
+      '  checkout:\n    cmd: /bin/pwd\n    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Isolated calls
+gate: manual
+outputs:
+  alpha: {paths: [alpha.txt]}
+  beta: {paths: [beta.txt]}
+tasks:
+  - alpha:
+      type: tool
+      tool: lint
+      with: {label: alpha, out: {artifact: alpha}}
+      write: [alpha]
+  - beta:
+      type: tool
+      tool: lint
+      with: {label: beta, out: {artifact: beta}}
+      write: [beta]
+  - checkout: {type: tool, tool: checkout}
+---
+`,
+    )
+    try {
+      const { c, observer, root, state } = t
+      const checks = await c.tools.check()
+      expect(checks).toHaveLength(2)
+      for (const row of checks) {
+        if (row.status !== 'untrusted') throw Error('Missing binding trust.')
+        await c.workspace.trustExternalSource(row.source, row.revision)
+      }
+      const executionId = await t.start()
+      await until(
+        () =>
+          state.executions.get(executionId).state.execution.status ===
+          'waiting',
+      )
+      const [run] = (await observer.execution.listStepRuns({ executionId }))
+        .items
+      if (!run) throw Error('Missing assigned step run.')
+      const { items: invocations } = await observer.execution.listInvocations({
+        stepRunId: run.id,
+      })
+      expect(invocations).toHaveLength(3)
+      expect((await observer.tools.listHistory()).items).toHaveLength(3)
+      const callDirectories = new Set<string>()
+      for (const taskId of ['alpha', 'beta', 'checkout']) {
+        const invocation = invocations.find((item) => item.taskId === taskId)
+        const [callId] = invocation?.toolCallIds ?? []
+        if (!invocation || !callId) throw Error(`Missing ${taskId} call.`)
+        expect(invocation.toolCallIds).toEqual([callId])
+        expect(await observer.tools.getCall(callId)).toMatchObject({
+          executionId,
+          stepId: 'chip.chip',
+          taskInvocationId: invocation.id,
+          worktree: run.worktree,
+          status: 'completed',
+        })
+        const cwd = (await observer.tools.readLog(callId)).text.trim()
+        if (taskId === 'checkout') {
+          expect(cwd).toBe(run.worktree)
+          continue
+        }
+        expect(cwd).toBe(
+          join(
+            root,
+            '.q3studio',
+            'state',
+            'executions',
+            executionId,
+            'tools',
+            callId,
+            'work',
+          ),
+        )
+        callDirectories.add(cwd)
+        expect(readFileSync(join(cwd, 'simv'), 'utf8')).toBe(taskId)
+        const report = `${taskId}.txt`
+        expect(readFileSync(join(run.worktree, report), 'utf8')).toBe(
+          `${taskId} report`,
+        )
+        expect(existsSync(join(cwd, report))).toBe(false)
+        expect(existsSync(join(root, report))).toBe(false)
+      }
+      expect(callDirectories.size).toBe(2)
+      expect(existsSync(join(run.worktree, 'simv'))).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'tool cwd refuses a symlink outside the assigned worktree before launch',
+  async () => {
+    const t = await setup('/bin/touch must-not-launch', '    cwd: escape\n')
+    try {
+      const { observer, root, state } = t
+      const outside = join(root, '.q3studio', 'outside')
+      mkdirSync(outside)
+      symlinkSync(outside, join(root, 'escape'))
+      t.git('add', 'escape')
+      t.git('commit', '-qm', 'add cwd fixture')
+      await t.trust()
+      const executionId = await t.start()
+      await until(
+        () =>
+          state.executions.get(executionId).state.execution.progress.blocked ===
+          1,
+      )
+      const [run] = (await observer.execution.listStepRuns({ executionId }))
+        .items
+      if (!run) throw Error('Missing assigned step run.')
+      expect(realpathSync(join(run.worktree, 'escape'))).toBe(
+        realpathSync(outside),
+      )
+      expect(
+        (await observer.execution.listActivities({ executionId })).items,
+      ).toContainEqual(
+        expect.objectContaining({
+          stepId: 'chip.chip',
+          stepRunId: run.id,
+          message: 'Tool working directory must exist inside the worktree.',
+        }),
+      )
+      const { items } = await observer.execution.listInvocations({
+        stepRunId: run.id,
+      })
+      expect(items).toEqual([])
+      expect((await observer.tools.listHistory()).items).toEqual([])
+      expect(existsSync(join(outside, 'must-not-launch'))).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'denial rechecks trusted setup content without running it or revoking stale trust',
   async () => {

@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { RGBA } from '@opentui/core'
 import type { PropsWithChildren } from 'react'
@@ -6220,6 +6221,136 @@ test('Check tools shows all outcomes from Flow and the palette without starting 
     await s.close()
   }
 })
+test('Selecting a flow exposes tool readiness before real Check tools without launching tasks', async () => {
+  await using project = await openTestProject()
+  const { client, home } = project
+  const source = { kind: 'project' } as const
+  const flow = { source, id: 'check' }
+  const name = 'Preflight'
+  const setupMarker = join(home, 'simulate-setup-ran')
+  const failureMarker = join(home, 'sibling-setup-ran')
+  const taskMarker = join(home, 'simulate-task-ran')
+  const siblingTask = join(home, 'sibling-task-ran')
+  const simulator = join(home, 'q3-fixture-simulator')
+  const readyScript = join(home, 'simulate-setup.sh')
+  const failingScript = join(home, 'sibling-setup.sh')
+  // Provision only the disposable definitions, scripts and trust through
+  // fixture setup and public APIs. Flow selection and checking use the TUI.
+  await Bun.write(
+    readyScript,
+    `: > ${JSON.stringify(setupMarker)}\nexport PATH=${JSON.stringify(home)}:$PATH\n`,
+  )
+  await Bun.write(
+    failingScript,
+    `: > ${JSON.stringify(failureMarker)}\nexit 7\n`,
+  )
+  await symlink('/bin/touch', simulator)
+  for (const [kind, id, body] of [
+    ['step', 'simulate', 'tasks:\n  - run: {type: tool, tool: simulate}'],
+    ['step', 'check', 'tasks:\n  - run: {type: tool, tool: sibling}'],
+    ['stage', 'dv', 'steps: [simulate, check]'],
+    ['flow', flow.id, `display_name: ${name}\nstages: [dv]`],
+  ] as const)
+    await client.workflow.createDefinition({
+      key: { source, kind, id },
+      content: definition(body),
+    })
+  const s = await renderShell(projectManifest(client), 150, 44)
+  try {
+    await s.key('F6')
+    await s.click(name)
+    await s.waitFor(new RegExp(`${cod.error} [1-9]`))
+    await s.click(cod.error)
+    await s.waitFor('No command configured for tool simulate')
+    const problems = async () => (await client.problems.list({ flow })).items
+    expect(await problems()).toContainEqual(
+      expect.objectContaining({
+        code: 'TOOL_BLOCKED',
+        target: { kind: 'tool', tool: 'simulate' },
+        scope: { flow, stepIds: ['dv.simulate'] },
+      }),
+    )
+    expect((await client.execution.listExecutions({ flow })).items).toEqual([])
+
+    const configure = async (
+      edits: Parameters<typeof client.settings.apply>[0]['edits'],
+    ) =>
+      client.settings.apply({
+        layer: 'user',
+        revision: (await client.settings.get('user')).revision,
+        edits,
+      })
+    async function trust(path: string) {
+      const problem = (await problems()).find(
+        ({ target }) => target.kind === 'source' && target.source === path,
+      )
+      if (problem?.target.kind !== 'source')
+        throw Error(`Missing fixture trust diagnostic for ${path}`)
+      await client.workspace.trustExternalSource(path, problem.target.revision)
+    }
+    await act(async () => {
+      // Pre-authorize the simulator by absolute path without running it.
+      // The final binding resolves the same executable by name via setup PATH.
+      await configure([
+        {
+          op: 'set',
+          path: ['tools', 'simulate', 'cmd'],
+          value: `${JSON.stringify(simulator)} ${JSON.stringify(taskMarker)}`,
+        },
+      ])
+      await trust(simulator)
+      await configure([
+        {
+          op: 'set',
+          path: ['tools', 'simulate', 'cmd'],
+          value: `q3-fixture-simulator ${JSON.stringify(taskMarker)}`,
+        },
+        {
+          op: 'set',
+          path: ['tools', 'simulate', 'setup_script'],
+          value: 'simulate-setup.sh',
+        },
+        {
+          op: 'set',
+          path: ['tools', 'sibling', 'cmd'],
+          value: `/bin/touch ${JSON.stringify(siblingTask)}`,
+        },
+        {
+          op: 'set',
+          path: ['tools', 'sibling', 'setup_script'],
+          value: 'sibling-setup.sh',
+        },
+      ])
+      await trust(readyScript)
+      await trust(failingScript)
+    })
+    await s.waitFor(/simulate.*Executable check requires/)
+    expect(await problems()).toContainEqual(
+      expect.objectContaining({
+        code: 'TOOL_UNCHECKED',
+        target: { kind: 'tool', tool: 'simulate' },
+        scope: { flow, stepIds: ['dv.simulate'] },
+      }),
+    )
+    for (const path of [setupMarker, failureMarker, taskMarker, siblingTask])
+      expect(await Bun.file(path).exists()).toBe(false)
+
+    await s.key('F6')
+    await s.click('Check tools')
+    await s.waitFor(/simulate[^\n]*Ready[^\n]*dv\.simulate/)
+    await s.waitFor(/sibling[^\n]*Blocked[^\n]*dv\.check/)
+    await s.waitFor(/setup.*(?:failed|exited)/i)
+    for (const path of [setupMarker, failureMarker])
+      expect(await Bun.file(path).exists()).toBe(true)
+    for (const path of [taskMarker, siblingTask])
+      expect(await Bun.file(path).exists()).toBe(false)
+    expect((await client.execution.listExecutions({ flow })).items).toEqual([])
+    expect((await client.tools.listHistory()).items).toEqual([])
+  } finally {
+    s.close()
+  }
+}, 15000)
+
 test('Tools discards an unsaved tool without losing a separate draft', async () => {
   await using project = await openTestProject()
   const c = project.client
