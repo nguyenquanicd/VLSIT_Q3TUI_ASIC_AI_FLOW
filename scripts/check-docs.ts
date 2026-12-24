@@ -6,34 +6,75 @@ import { parse } from 'yaml'
 const errors: string[] = []
 const lengths = new Map<string, number>()
 const anchors = new Map<string, Set<string>>()
-const links: { file: string; href: string }[] = []
+const links: { file: string; href: string; image: boolean }[] = []
 const decisions = new Map<string, string>()
-const plans = new Set<string>()
+const plans = new Map<string, string>()
 const referenced = new Set<string>()
+const planIndex = 'docs/planning/README.md'
+const reviewIndex = 'docs/verification/README.md'
+const state = 'docs/STATE.md'
+const taskColumns = [
+  'Task',
+  'Depends on',
+  'Owner',
+  'Scope',
+  'Acceptance criteria',
+  'Status',
+]
 
 function projectPath(directory: string, name: string) {
   return relative('.', resolve(directory, name)).replaceAll(sep, '/')
 }
 
-function checkPlan(file: string, tables: Tokens.Table[]) {
-  const tasks = new Map<string, string[]>()
-  for (const table of tables) {
-    const [first, second] = table.header.map((cell) => cell.text)
-    for (const row of table.rows) {
-      const id = row[0]?.text.trim() ?? ''
-      if (first !== 'Task' || second !== 'Depends on') continue
-      if (!row[2]?.text.trim() || !row[3]?.text.trim())
-        errors.push(`${file}: missing scope or evidence for ${id}`)
-      const deps = row[1]?.text.trim() ?? ''
-      if (!id || tasks.has(id))
-        errors.push(`${file}: invalid or duplicate task ${id}`)
-      tasks.set(
-        id,
-        deps === '-' ? [] : deps.split(',').map((value) => value.trim()),
-      )
-    }
+function countCells(line: string) {
+  const row = line.trim()
+  let cells = 1
+  // Marked pads short rows and drops extra cells. Count source delimiters,
+  // ignoring escaped pipes and optional leading/trailing pipes.
+  for (const match of row.matchAll(/\\.|(\|)/g)) {
+    if (match[1] && match.index > 0 && match.index < row.length - 1) cells++
   }
-  if (!tasks.size) errors.push(`${file}: missing task table`)
+  return cells
+}
+
+function checkPlan(file: string, sprint: string, tables: Tokens.Table[]) {
+  const [table] = tables
+  if (
+    tables.length !== 1 ||
+    !table ||
+    table.header.length !== taskColumns.length ||
+    table.header.some((cell, index) => cell.text !== taskColumns[index])
+  ) {
+    errors.push(`${file}: expected one task table: ${taskColumns.join(' | ')}`)
+    return
+  }
+  if (!table.rows.length) errors.push(`${file}: empty sprint task table`)
+  const rawRows = table.raw.trimEnd().split(/\r?\n/).slice(2)
+  const taskId = new RegExp(`^${sprint}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$`)
+  const tasks = new Map<string, string[]>()
+  for (const [index, row] of table.rows.entries()) {
+    const id = row[0]?.text.trim() ?? ''
+    const deps = row[1]?.text.trim() ?? ''
+    if (
+      countCells(rawRows[index] ?? '') !== taskColumns.length ||
+      row.some((cell) => !cell.text.trim())
+    )
+      errors.push(
+        `${file}: task row ${index + 1} must have six nonempty fields`,
+      )
+    if (!taskId.test(id)) {
+      errors.push(`${file}: invalid task ID ${id || '(empty)'} for ${sprint}`)
+      continue
+    }
+    if (tasks.has(id)) {
+      errors.push(`${file}: duplicate task ${id}`)
+      continue
+    }
+    tasks.set(
+      id,
+      deps === '-' ? [] : deps.split(',').map((value) => value.trim()),
+    )
+  }
   const visiting = new Set<string>()
   const done = new Set<string>()
   function visit(id: string) {
@@ -44,7 +85,7 @@ function checkPlan(file: string, tables: Tokens.Table[]) {
     }
     const deps = tasks.get(id)
     if (!deps) {
-      errors.push(`${file}: unknown task ${id}`)
+      errors.push(`${file}: unknown task ${id || '(empty)'}`)
       return
     }
     visiting.add(id)
@@ -81,7 +122,7 @@ function inspect(file: string) {
   const tables: Tokens.Table[] = []
   marked.walkTokens(marked.lexer(source), (token) => {
     if (token.type === 'link' || token.type === 'image')
-      links.push({ file, href: token.href })
+      links.push({ file, href: token.href, image: token.type === 'image' })
     if (token.type === 'table') tables.push(token as Tokens.Table)
     if (token.type === 'heading') {
       const base = token.text
@@ -94,9 +135,18 @@ function inspect(file: string) {
     }
   })
   anchors.set(file, headings)
-  if (file.startsWith('docs/planning/active/')) {
-    plans.add(file)
-    checkPlan(file, tables)
+  if (dirname(file) === 'docs/planning' && file !== planIndex) {
+    const sprint =
+      /^docs\/planning\/(S\d{2})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.exec(file)?.[1]
+    if (!sprint) {
+      errors.push(
+        `${file}: invalid sprint plan filename (expected SNN-slug.md)`,
+      )
+      return
+    }
+    if (plans.has(sprint)) errors.push(`${file}: duplicate sprint ID ${sprint}`)
+    plans.set(sprint, file)
+    checkPlan(file, sprint, tables)
   }
 }
 
@@ -116,7 +166,8 @@ function validFragment(target: string, fragment: string) {
   const end = Number(lines[2] ?? start)
   return start >= 1 && end >= start && end <= (lengths.get(target) ?? 0)
 }
-for (const { file, href } of links) {
+const linkTargets = new Map<string, Set<string>>()
+for (const { file, href, image } of links) {
   if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(href)) continue
   const [path, fragment] = href.split('#')
   const target = path
@@ -130,21 +181,38 @@ for (const { file, href } of links) {
     !validFragment(target, decodeURIComponent(fragment))
   )
     errors.push(`${file}: invalid fragment ${href}`)
+  if (!image) {
+    const targets = linkTargets.get(file) ?? new Set<string>()
+    targets.add(target)
+    linkTargets.set(file, targets)
+  }
   if (
-    (file === 'docs/STATE.md' && plans.has(target)) ||
-    (file === 'docs/decisions/README.md' &&
-      target.startsWith('docs/decisions/'))
+    file === 'docs/decisions/README.md' &&
+    target.startsWith('docs/decisions/')
   )
     referenced.add(target)
 }
-for (const file of [...plans, ...decisions.values()]) {
-  if (!referenced.has(file))
-    errors.push(`${file}: missing state or index reference`)
+for (const file of decisions.values()) {
+  if (!referenced.has(file)) errors.push(`${file}: missing index reference`)
 }
+function requireLink(from: string, to: string) {
+  if (!linkTargets.get(from)?.has(to))
+    errors.push(`${from}: missing link to ${to}`)
+}
+if (!plans.size) errors.push('docs/planning: no sprint plans found')
+for (const [sprint, plan] of plans) {
+  const review = `docs/verification/reviews/${sprint}.md`
+  requireLink(planIndex, plan)
+  requireLink(reviewIndex, review)
+  requireLink(plan, review)
+  requireLink(review, plan)
+}
+if (![...plans.values()].some((plan) => linkTargets.get(state)?.has(plan)))
+  errors.push(`${state}: missing link to a sprint plan`)
 if (errors.length) {
   console.error(errors.join('\n'))
   process.exitCode = 1
 } else
   console.log(
-    `Checked ${anchors.size} Markdown files, ${decisions.size} decisions and ${plans.size} active plan(s).`,
+    `Checked ${anchors.size} Markdown files, ${decisions.size} decisions and ${plans.size} sprint plan(s).`,
   )

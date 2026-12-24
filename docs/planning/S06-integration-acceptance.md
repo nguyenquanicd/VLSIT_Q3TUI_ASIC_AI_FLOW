@@ -1,0 +1,122 @@
+# S06 · Integration and acceptance
+
+## Objective
+
+Verify selected real workbench journeys and the packaged executable, then
+close the remaining acceptance gaps against the specification.
+
+## Scope
+
+Isolated Linux builds and terminal observations, real local IPC and Git,
+offline provider replies, conformance mapping and remaining verification.
+S06 through G5a is delivered; this does not close release acceptance.
+
+## Requirements
+
+Use the [specification](../../SPEC.md), especially
+[Conformance](../../spec/conformance.md), [Application](../../spec/application.md),
+[Engine](../../spec/engine.md) and [Assistant](../../spec/assistant.md).
+Check outcomes through the [client contract](../../src/api/client.ts), not
+through test-only shortcuts. Preserve project, flow, execution, worktree,
+session and revision identity.
+
+## Dependencies
+
+Build on S01–S05 scoped deliveries. Use the
+[contract checks](../verification/backend.md#contract-checks) and the
+[conformance inventory](../verification/conformance.md) to choose the next
+unverified slice. A delivered slice is not a blanket dependency sign-off.
+
+## Work items
+
+| Task | Depends on | Owner | Scope | Acceptance criteria | Status |
+| --- | --- | --- | --- | --- | --- |
+| S06-A | - | DEV_BE, LEAD | Packaged Linux readiness | Isolate the executable and report baseline blockers with exact observed outcomes. | Assessment complete |
+| S06-A1 | S06-A | DEV_BE | Missing-project startup | Report diagnostics and exit promptly without creating a project. | Delivered |
+| S06-B | S06-A1 | DEV_UI, LEAD | Packaged chip journey | Verify trust, gates, approval, publication and reuse with an isolated fixture in a native Linux terminal. | Evidence accepted |
+| S06-C | - | DEV_BE, DEV_UI | Coverage assessment | Map existing evidence and gaps without promoting partial entries by association. | Assessment complete |
+| S06-D1 | - | DEV_BE | Partial substitution validation | Reject mandatory combined writes to supplied and remaining outputs without rejecting valid optional paths. | Delivered |
+| S06-D2 | - | DEV_BE | Supplied outputs at runtime | Retain supplied bytes and evidence through generation and publication. | Delivered |
+| S06-D3 | - | DEV_BE | Cross-stage dependency | Gate downstream readers on validation of a partially supplied output. | Delivered |
+| S06-D4 | - | DEV_BE | Cached reader validation | Withhold cached readers until supplied outputs pass validation. | Delivered |
+| S06-D5a | - | DEV_BE | Supplied output views | Preserve supplied output views and resolve schema checks from their declaring step. | Delivered |
+| S06-D5b | - | DEV_BE | Fully supplied outputs | Run validation and gates without regenerating supplied outputs. | Delivered |
+| S06-D6a | - | DEV_BE | Repairs and proposal grants | Protect supplied outputs during repair and validate grants before setup. | Delivered |
+| S06-D6b | - | DEV_BE | Extension validation and replay | Preserve supplied outputs during extension validation and checkpoint replay. | Delivered |
+| S06-D6c | - | DEV_BE | Optional mixed writes | Cover the selected branch and recorded result without changing protected outputs. | Delivered |
+| S06-E1 | - | DEV_UI | Detach and reattach during execution | Keep the simulator running, lazily open its log and answer Lint without interrupting DV. | Delivered |
+| S06-E2a | - | DEV_UI | Observer startup | Observe DV completion during the initial snapshot boundary without missing the transition. | Delivered |
+| S06-E2b | S06-E2a | DEV_UI | Log restoration after SSE interruption | Continue the selected simulator log from its own cursor after reconnect. | Delivered |
+| S06-E3a | - | DEV_UI | Quit versus End Session | Distinguish settings and cost recovery for detach and explicit session end. | Delivered |
+| S06-F1 | - | DEV_BE | Model access to supplied outputs | Permit only explicitly scoped reads of supplied STEP outputs. | Delivered |
+| S06-F2a | - | DEV_BE | Shared supplied evidence | Apply the same authorized evidence checks to reporting and investigation. | Delivered |
+| S06-G1 | - | DEV_BE | Application and supplied-flow mapping | Link the verified offline cases to their exact acceptance clauses. | Delivered |
+| S06-G2a | - | DEV_BE | Repeated step parameters | Isolate definition updates to the affected step instance. | Delivered |
+| S06-G2b | - | DEV_BE | Modifier writes and freshness | Track downstream reader freshness across approved artifact changes. | Delivered |
+| S06-G2c | - | DEV_BE | Missing required input | Block the affected work without losing the producer's history. | Delivered |
+| S06-G2d | - | DEV_BE | Failed synthesis evidence | Keep failed evidence inspectable and gate fresh execution. | Delivered |
+| S06-G2e | - | DEV_BE | Interrupted synthesis retry | Verify retry and report consistency on the tested fixture. | Delivered |
+| S06-G2f | S06-G2a, S06-G2b, S06-G2c, S06-G2d, S06-G2e | DEV_BE | Artifact evidence mapping | Link freshness and recovery evidence without closing unresolved retry semantics. | Delivered |
+| S06-G3a | - | DEV_UI, DEV_BE | Private explanation and explicit relay | Preserve shared state for private explanation; route a confirmed relay and its reply through the correct thread. | Delivered |
+| S06-G3b | - | DEV_UI, DEV_BE | Execute to Lint parity | Match the direct preview's scope, prerequisites and gates; start only after confirmation. | Delivered |
+| S06-G3c | - | DEV_BE | DV and Lint evidence | Compare authorized reports at the exact revisions through IPC. | Delivered |
+| S06-G3d | - | DEV_BE | Blocking Lint feedback | Distinguish blocking feedback from scoped discussion with RTL. | Delivered |
+| S06-G3e | - | DEV_UI | Context across navigation | Preserve a real Lint binding through Simulation navigation; bind the next turn to the selected Settings item and layer. | Delivered |
+| S06-G3f | - | DEV_BE | Assessment versus approval | Require clarification or exact authorization; do not approve from assessment alone. | Delivered |
+| S06-G3g | - | DEV_BE | Delegated DV answers | Verify scoped delegated answers, including refusal and fallback boundaries. | Delivered |
+| S06-G3g-R | - | DEV_UI | Original worktree draft readiness | Restore the focused draft before typing; preserve the exact original run and result revision after submission. | Delivered with S06-G3g |
+| S06-G3h | S06-G3a, S06-G3b, S06-G3c, S06-G3d, S06-G3e, S06-G3f, S06-G3g | DEV_BE | Assistant evidence mapping | Link verified offline journeys and leave the project reopen gap open. | Delivered |
+| S06-G3i | - | DEV_UI | Full project reopen and history | Reopen on the same state, preserve the conversation across flow changes, and verify real `/new` and history selection. | Delivered |
+| S06-G3j | S06-G3i | DEV_BE | Continuity evidence | Record exact offline evidence for Assistant continuity and history after reopen. | Delivered |
+| S06-G4 | - | DEV_BE | Standalone CLI | Verify discovery from a subdirectory and initialization of an explicit nested project. | Delivered |
+| S06-G4a | S06-G4 | DEV_BE | CLI evidence | Record standalone CLI coverage and its platform limits. | Delivered |
+| S06-G5 | - | DEV_BE | Site-specific add-ons | Resolve matching names by site and trust each revision independently. | Delivered |
+| S06-G5a | S06-G5 | DEV_BE | Add-on evidence | Link the scoped site resolution and trust result in the inventory. | Delivered |
+| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | Planned next |
+
+## Exit criteria
+
+- Verify typed identities and outcomes at the real boundary: empty versus
+  unavailable, rejection versus post-acceptance failure, and validation versus
+  permission denial. Verify discovery and competing opens, manager/observer
+  access, stale sockets, End Session delivery, snapshot ordering and event
+  recovery. Verify SQLite reopen, transaction rollback and future-schema
+  rejection; distinguish detach from ending a session.
+- Verify project/user/site workflow resolution and conflicts, active task
+  declarations, scope and prerequisite resolution, gates, modes, Pause,
+  Resume, stale detection, process supervision, cancellation, log positions
+  and retry. Check artifacts, freshness, failed evidence, approvals and
+  ticket discussions, questions, handbacks and repair against exact revisions.
+- Walk through Shell menus, command palette, status and About; project open,
+  switch and end; Home draft, streaming and failed sends; Flow Manager browse,
+  edit, diagram and diagnostics; execution and stale runs; Outputs and review;
+  Group Chat; Task Manager log, interrupt and retry; Settings layers,
+  overrides and model connections. Include Cost, Problems and Assistant as
+  applicable. Check read-only access, focus, keyboard, pointer, resize, live
+  updates and context across screens.
+- Verify Settings inheritance and atomic Apply, authorized Assistant requests
+  and decisions, model isolation and recovery, and attribution of reported,
+  estimated and unknown cost. Keep quota, budgets and live authentication
+  evidence distinct. Verify executable launch outside the checkout.
+
+## Outstanding items
+
+G6 is next. [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
+remain open separately from G6; the synthesis retry fixture does not close
+all retry behavior. See the remaining [release checks](../verification/backend.md)
+and [conformance entries](../verification/conformance.md): 37 Covered,
+42 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+
+Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
+macOS are deferred, not dropped. Run live AI verification last: API key,
+ChatGPT and Claude paths for both Assistant and STEP. Do not migrate private
+flows. Push and release require separate owner approval.
+
+## Verification
+
+See the [S06 review](../verification/reviews/S06.md). The G5a baseline
+`4d4edf8` passed Linux offline staged regression: 900/900 tests across 82
+files. Separate source/headless results from native terminal observations,
+and both from live provider evidence. See the
+[server tests](../../tests/integration/server.test.ts) and
+[Shell tests](../../tests/runtime/shell.test.tsx).

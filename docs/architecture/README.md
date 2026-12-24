@@ -18,10 +18,10 @@ command or check described here may still need implementation.
 | 10. Testing and acceptance | [Verification and review](../guidelines/testing.md) |
 | 11. Development conventions | [Code and delivery rules](../guidelines/conventions.md) |
 
-## Delivery order
+## Delivery and verification
 
 See [backend design](backend/README.md) for subsystem details.
-The [backend plan](../planning/active/backend-delivery.md) tracks implementation of the reviewed client API.
+The [sprint plans](../planning/README.md) track delivery of the reviewed client API.
 Keep the existing TUI and fixtures available for comparison. Verify real operations
 through the same client contract before switching the corresponding screen.
 Record contract corrections with evidence and review product changes with the owner.

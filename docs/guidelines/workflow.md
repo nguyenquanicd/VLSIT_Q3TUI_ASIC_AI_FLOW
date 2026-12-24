@@ -50,6 +50,20 @@ missing or fails, stop delivery. Never bypass it. A changed candidate requires
 fresh affected evidence and QC acceptance before retrying. Push and release
 each require separate explicit owner authorization.
 
+## Tracked progress
+
+At delivery, handoff and whenever blockers change, LEAD synchronizes
+[project state](../STATE.md), the applicable plan, and verification links.
+Record the scoped outcome, what remains open, the responsible role and the
+next action. Link durable evidence by commit, specification section and
+tracked review path. Keep session-local identifiers, logs, names and machine
+paths out of these portable records.
+
+Record completed independent QC and its evidence in a subsequent candidate.
+A candidate must not claim that its own review or regression has already
+passed. Track changes after acceptance as a new candidate and distinguish
+scoped delivery from release acceptance.
+
 ## Session recovery
 
 Keep the original LEAD session for the lifetime of the team, even across

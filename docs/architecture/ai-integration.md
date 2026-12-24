@@ -73,7 +73,7 @@ connect. The SDK must report usable models before the connection is ready.
 No gateway URL is needed. Custom endpoints and environment keys remain
 unavailable in this adapter.
 
-Verify both providers with a live account before accepting B4. Offline
+Verify both providers' live sign-in and requests in the final live checks. Offline
 tests cover the SDK browser prompt, cancellation, manager access and adapter
 responses. They do not establish provider access or inference.
 

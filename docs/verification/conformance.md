@@ -8,7 +8,7 @@ intervening bullets too. The specification is authoritative for exact behavior.
 ## Reproduce the review
 
 Use an isolated Linux checkout with the dependencies installed. Follow the
-[verification commands](../guidelines/testing.md) and [binary checks](backend.md#b11-release-checks).
+[verification commands](../guidelines/testing.md) and [binary checks](backend.md#standalone-and-release-checks).
 Run the [chip flow](../../tests/fixtures/flows/chip/README.md) with both the test
 server and the standalone application. The test uses an isolated Git repository,
 local tools, a manual review and two publication commits. Failure to reject

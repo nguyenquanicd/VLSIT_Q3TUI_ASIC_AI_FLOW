@@ -8,5 +8,5 @@
 | [Collaboration](collaboration.md) | Tickets, group discussions, answers or repairs |
 | [Assistant](assistant.md) | Project Assistant sessions and operations |
 
-Use the [delivery plan](../../planning/active/backend-delivery.md) for dependencies
-and the [verification record](../../verification/backend.md) for evidence.
+Use the [sprint plans](../../planning/README.md) for task dependencies and the
+[verification records](../../verification/README.md) for evidence.

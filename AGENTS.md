@@ -10,6 +10,44 @@ For OpenCode, use the [Ensemble role and recovery guide](docs/guidelines/ensembl
 After compaction or session replacement, recover the task checkpoint and check
 the current diff before resuming. Keep verification evidence bound to the candidate.
 
+## Project structure
+
+- `README.md` introduces the project, `SPEC.md` and `spec/` define product
+  behavior, `CONTRIBUTING.md` explains contribution checks, and `AGENTS.md`
+  records repository instructions. `CHANGELOG.md` records released changes.
+- `src/` contains the product, including the client contract, server, CLI and
+  TUI. `tests/` holds tests and isolated fixtures; `scripts/` holds project tools.
+
+| Where | What belongs there |
+| --- | --- |
+| [Documentation index](docs/README.md) | Navigation only. |
+| [Project state](docs/STATE.md) | Resume checkpoint, blockers and next action. |
+| [Roadmap](docs/ROADMAP.md) | Sprint order, scope and exit criteria. |
+| [Sprint plans](docs/planning/README.md) | Tasks, dependencies, assigned roles and status. |
+| [Architecture](docs/architecture/README.md) | Implementation design and boundaries. |
+| [Decisions](docs/decisions/README.md) | Durable choices and their rationale. |
+| [Verification](docs/verification/README.md) | Sprint review evidence and coverage against the specification. |
+| [Guidelines](docs/guidelines/workflow.md) | Team process, engineering conventions and review rules. |
+
+- `.opencode/` and `opencode.json` configure project-local OpenCode; `.agents/`
+  contains shared agent resources and skills; `.githooks/` contains versioned
+  Git hooks.
+- `.tcn/` contains TCN registry and schema metadata; `.tcn-router/` contains
+  generated routes. `.codegraph/` is a local analysis index.
+- `.runtime/` contains transient reports, logs and handoffs, never the
+  authoritative project record. `.q3studio-dev/` is local trial state.
+  `dist/` holds build output and `node_modules/` installed dependencies.
+
+## Documentation responsibilities
+
+LEAD keeps tracked [state](docs/STATE.md), the [roadmap](docs/ROADMAP.md) and
+[sprint plans](docs/planning/README.md) synchronized at delivery, handoff and
+when blockers change. Developers update assigned documentation with the work;
+QC independently reviews the candidate and evidence. Record completed review
+in a subsequent candidate. Use stable roles, relative links and durable
+evidence, not local tool paths or agent/session identifiers. Discuss uncertain
+deletions with the owner through LEAD; do not automatically archive plans.
+
 ## Before editing
 
 1. Confirm the requested scope. Discussion and review do not authorize edits.

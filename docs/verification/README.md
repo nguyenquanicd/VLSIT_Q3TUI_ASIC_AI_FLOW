@@ -3,8 +3,14 @@
 Use the [testing guide](../guidelines/testing.md) to scope checks and the
 [conformance inventory](conformance.md) to identify required outcomes.
 
-- [Backend checks and open items](backend.md#review-record)
-- [Phase 01 mock client acceptance](reviews/phase-01.md)
+- [Backend checks and evidence limits](backend.md#contract-checks)
+- [Standalone and release evidence](backend.md#standalone-and-release-checks)
+- [S01: Workflow validation](reviews/S01.md)
+- [S02: Engine, artifacts and recovery](reviews/S02.md)
+- [S03: TUI workbenches](reviews/S03.md)
+- [S04: Assistant and collaboration](reviews/S04.md)
+- [S05: Offline AI](reviews/S05.md)
+- [S06: Integration and acceptance](reviews/S06.md)
 
 For each review, identify the plan unit, candidate, environment, expected
 behavior, actual results, skipped checks and limitations. Link the evidence

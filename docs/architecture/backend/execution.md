@@ -2,8 +2,8 @@
 
 ## Execution preview
 
-B4 live account checks remain independent of local scheduling work. Use isolated
-Git repositories and offline evidence to verify B5 without a provider login.
+Live account checks run last and are independent of local scheduling work.
+Verify scheduling with isolated Git repositories and offline evidence, without a provider login.
 A provider-dependent invocation still requires its selected connection.
 
 The server resolves the active definitions and checks the Git checkout on

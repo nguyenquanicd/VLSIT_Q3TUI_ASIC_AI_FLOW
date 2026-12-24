@@ -1,44 +1,19 @@
-# Q3 Studio v2.0.0 roadmap
+# Q3 Studio delivery roadmap
 
-See [project state](STATE.md) for active work.
-The table records the original delivery order.
+The [project checkpoint](STATE.md) identifies the current candidate and next
+action. Sprints deliver scoped work against the [specification](../SPEC.md);
+they do not constitute whole-product or release acceptance.
 
-| Phase | Lead and collaborators | Deliverable | Exit criteria |
-| --- | --- | --- | --- |
-| 01 · [API contract](planning/archive/phase-01-api.md) | Product owner and technical lead | Complete TypeScript client contract, fixtures and mock client | Review every product operation and state transition exposed to the client. Accept API-01 through API-13 before starting product screens. |
-| 02 · Terminal interface | Product owner and technical lead, working together | Interactive workbenches backed by the mock client | Walk through the agreed user journeys in a terminal, including failures and read-only access. Record any agreed contract corrections in types and fixtures. |
-| 03 · Backend | Technical lead assigns and reviews developer work | Project server implementing the reviewed contract | Verify real operations, persistence, process supervision and recovery independently of the TUI. Run applicable contract scenarios against the real client. |
-| 04 · Integration | Technical lead and developer | One executable with a connected TUI | Replace mock bindings by capability. Verify end-to-end workflows, disconnects, reconnects and failure paths through the executable. |
-| 05 · Release acceptance | Technical lead verifies, product owner makes the release decision | Candidate and evidence for the full release scope | Meet the [conformance requirements](../spec/conformance.md). Record unresolved or unverified cases explicitly. |
+| Sprint | Objective and scope | Exit criteria | Status | Plan and review |
+| --- | --- | --- | --- | --- |
+| S01 | Validate runnable workflow definitions and access declarations. | Reject invalid branches, prompts and artifact access; preserve valid execution and runtime navigation. | Scoped delivery complete. | [Plan](planning/S01-workflow-validation.md) · [Review](verification/reviews/S01.md) |
+| S02 | Recover parallel execution and keep artifacts and sessions consistent. | Reopen and explicitly resume genuine parallel work; preserve detach, freshness and reuse rules. | Scoped delivery complete. | [Plan](planning/S02-engine-artifacts-recovery.md) · [Review](verification/reviews/S02.md) |
+| S03 | Connect and harden TUI workbench interactions. | Exercise normal, failure and read-only paths against the client contract; preserve selection, focus and state across transitions. | Scoped delivery complete; remaining walkthroughs tracked in S06. | [Plan](planning/S03-tui-workbenches.md) · [Review](verification/reviews/S03.md) |
+| S04 | Preserve exact workbench, ticket and Assistant targets. | Verify revision-bound decisions, collaboration, drafts and safe fallback after rejected or stale operations. | Scoped delivery complete. | [Plan](planning/S04-assistant-collaboration.md) · [Review](verification/reviews/S04.md) |
+| S05 | Verify offline model isolation, accounting and recovery. | Exercise reauthentication, budgets and interrupted work without live accounts or provider calls. | Scoped offline delivery complete; live checks remain in S06. | [Plan](planning/S05-offline-ai.md) · [Review](verification/reviews/S05.md) |
+| S06 | Verify packaged operation and reconcile remaining acceptance criteria. | Complete end-to-end [conformance](../spec/conformance.md), record evidence by platform and resolve or explicitly retain open blockers. | Delivered through G5a offline; G6 is next. Release acceptance remains open. | [Plan](planning/S06-integration-acceptance.md) · [Review](verification/reviews/S06.md) |
 
-## Phase 02 working order
-
-Use the [ten feature owners](architecture/tui.md#feature-ownership) across screens.
-The order below groups user journeys for review. It does not define new feature directories.
-
-| Milestone | Terminal walkthrough |
-| --- | --- |
-| M01 · Shell | Navigate menus and the command palette, inspect status and open About. |
-| M02 · Projects | Open and switch projects, distinguish managing and read-only clients, and end a session. |
-| M03 · Home and Assistant | Restore a draft, send a message, inspect streaming output and recover a failed submission. |
-| M04 · Flow Manager | Browse without changing the selected flow, edit definitions, follow diagnostics and inspect diagrams. |
-| M05 · Flow execution | Choose a scope, inspect gates, run, pause, resume and investigate a stale execution. |
-| M06 · Results and review | Inspect artifact revisions and checks, approve an eligible result or request changes. |
-| M07 · Group Chat | Follow a ticket from question through answer, repair and verification. |
-| M08 · Task Manager | Inspect concurrent calls, open a specific log, interrupt and retry. |
-| M09 · Settings | Inspect configuration sources, apply overrides and manage model connections. |
-| M10 · Cross-screen review | Verify focus, keyboard navigation, resizing, live updates and context preservation across workbenches. |
-
-Include Cost, Problems and Assistant where each journey needs them. Review
-screens against a real project server with representative fixture data.
-
-## Planning and acceptance
-
-Detail later phases when their inputs are available. For each backend assignment,
-provide the relevant spec sections, contract, fixture scenarios, bounded scope,
-acceptance criteria and verification instructions. The developer submits evidence.
-QC independently reviews it under the [delivery rules](guidelines/conventions.md#delivery-and-review).
-
-Start implementation and verification on Linux and WSL 2. Track native Windows and
-macOS separately under the [platform commitment](../spec/scope.md#supported-platforms-and-prerequisites).
-Record actual outcomes per platform and live provider. An unrun check remains open.
+Current evidence is Linux-only; WSL 2 verification is pending. Native Windows
+and macOS are deferred, not removed from the
+[platform commitment](../spec/scope.md#supported-platforms-and-prerequisites).
+Live AI verification comes last. Private flows are not migrated.

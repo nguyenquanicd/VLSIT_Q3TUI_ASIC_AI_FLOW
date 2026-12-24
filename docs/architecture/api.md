@@ -1,8 +1,9 @@
 # Client API conventions
 
-[Phase 01](../planning/archive/phase-01-api.md) tracks delivery. The [application contract](../../spec/application.md)
-defines behavior. The [communication design](client-server.md) covers transport.
-These conventions apply to the client and project server.
+The [application contract](../../spec/application.md) defines behavior. The
+[communication design](client-server.md) covers transport, and the
+[contract checks](../verification/backend.md#contract-checks) map behavioral
+regressions to tests. These conventions apply to the client and project server.
 
 ## Operations
 

@@ -28,12 +28,12 @@ UI task after replacing the placeholders.
 
 ```json
 {
-  "name": "ui-t17",
+  "name": "ui-s06-e1",
   "agent": "dev-ui",
   "model": "openai/gpt-6.2-sol#medium",
   "worktree": false,
   "claim_task": "<returned task ID>",
-  "prompt": "T17. Read the assigned plan and checkpoint. Edit only the listed files. Verify shell. Hand off to LEAD."
+  "prompt": "S06-E1. Read the assigned plan and checkpoint. Edit only the listed files. Send READY to LEAD and wait for verification authorization."
 }
 ```
 
@@ -47,8 +47,8 @@ cannot be read. Avoid broadcasting logs. Do not auto-merge or clean up branches.
 ## Resume the original LEAD
 
 Use OpenCode and Ensemble for session and team management. Give sessions
-searchable titles such as `Q3 | LEAD | M03 | Backend Delivery` or
-`Q3 | DEV_BE | T41 | Execution Validation`. Titles help locate sessions;
+searchable titles such as `Q3 | LEAD | S06 | Integration and Acceptance` or
+`Q3 | DEV_BE | S06-G6 | Parallel Handbacks`. Titles help locate sessions;
 they do not establish identity. Keep the team name and original LEAD session
 ID in the local LEAD checkpoint, not in tracked project state.
 
@@ -68,16 +68,19 @@ ID in the local LEAD checkpoint, not in tracked project state.
 ## Handoff and recovery
 
 LEAD maintains [project state](../STATE.md) and records durable decisions.
-Keep transient details in a single local file per task and role under
+Use the [sprint plans](../planning/README.md) and
+[verification reviews](../verification/README.md) for portable scope,
+candidate evidence and open work. Keep session IDs, board IDs, raw logs and
+recovery notes in a single local checkpoint per task and role under
 `.runtime/handoffs/`. Use the project task ID and agent name in the filename.
 The writer owns its checkpoint. LEAD records QC verdicts from direct messages
 because QC cannot edit. A developer checkpoint should fit in a short message.
 
 ```yaml
-task: T17
+task: S06-E1
 role: dev-ui
 status: In Progress
-plan: docs/planning/active/example.md
+plan: docs/planning/S06-integration-acceptance.md
 decisions: []
 files: []
 completed: []
@@ -92,8 +95,8 @@ Save at meaningful milestones, blockers, scope changes and before shutdown.
 Prefer compaction and resume for LEAD throughout the team's lifetime. For a
 developer replacement, confirm handoff and stop the outgoing writer with
 `team_shutdown` before the replacement takes ownership. Use the same role,
-task ID and checkpoint path with a new member name, for example `be-t41-02`
-after `be-t41-01`. Check the existing work before continuing.
+task ID and checkpoint path with a new member name, for example `be-s06-g6-02`
+after `be-s06-g6-01`. Check the existing work before continuing.
 
 Idle is not completion. Wait for READY without polling. After writers freeze,
 send verification authorization to the assigned developer. Only if that

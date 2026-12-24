@@ -53,7 +53,7 @@ The Linux tool-runtime suite uses local tools, real Git checkouts and Unix
 sockets. Its handback case seeds an authorized step assignment in SQLite.
 The repair, ticket-store, ticket-service, ticket-discussion, questions and ticket-transport suites
 exercise revision conflicts, persistence, access control and answer routing.
-Delegated Assistant decisions belong to B10.
+Verify delegated decisions with the [Assistant runtime](assistant.md).
 
 ## Questions from a running task
 
