@@ -1878,11 +1878,13 @@ linux.each([
   'DV first',
   'Lint first',
   'Lint continuation',
+  'independent progress',
 ] as const)(
   'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
   async (firstReview) => {
     const lintFirst = firstReview === 'Lint first'
     const continuation = firstReview === 'Lint continuation'
+    const independent = firstReview === 'independent progress'
     const comparesPending = lintFirst || firstReview === 'DV first'
     const rtl = 'chip.chip'
     const lanes = ['dv', 'lint'] as const
@@ -1892,6 +1894,21 @@ linux.each([
       lint: Promise.withResolvers<void>(),
     }
     const reportDV = Promise.withResolvers<void>()
+    const reportLint = Promise.withResolvers<void>()
+    const control = 'control.control'
+    const controlBarriers = {
+      prepare: Promise.withResolvers<void>(),
+      inspect: Promise.withResolvers<void>(),
+    }
+    const controlTurns = new Map<
+      string,
+      {
+        executionId: string
+        runId: string
+        workId: string
+        invocationId: string
+      }
+    >()
     const finish = {
       dv: Promise.withResolvers<void>(),
       lint: Promise.withResolvers<void>(),
@@ -1925,7 +1942,7 @@ linux.each([
       '/bin/true',
       `    cwd: .
 ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}execution:
-  max_parallel_worktrees: 3
+  max_parallel_worktrees: ${independent ? 4 : 3}
 `,
       continuation
         ? step.replace(
@@ -1940,6 +1957,22 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
         const identities = sessions.get(request.step) ?? new Set<string>()
         identities.add(request.step_session_id)
         sessions.set(request.step, identities)
+        if (independent && request.step === control) {
+          const task: unknown = request.assignment.task_id
+          if (
+            (task !== 'prepare' && task !== 'inspect' && task !== 'draft') ||
+            controlTurns.has(task)
+          )
+            throw Error('Unexpected independent control turn.')
+          controlTurns.set(task, {
+            executionId: request.flow_execution_id,
+            runId: request.assignment.step_run_id,
+            workId: request.work_id,
+            invocationId: request.assignment.invocation_id,
+          })
+          if (task !== 'draft') await controlBarriers[task].promise
+          return { ...reply, text: `Control ${task}\n` }
+        }
         if (request.step === rtl) {
           rtlPrompts.push(prompt)
           rtlPeak = Math.max(rtlPeak, ++rtlActive)
@@ -1972,6 +2005,7 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
               }
             if (turn === (resumeLint ? 3 : 2)) {
               if (lane === 'dv') await reportDV.promise
+              if (independent && lane === 'lint') await reportLint.promise
               return {
                 ...reply,
                 text:
@@ -2085,12 +2119,36 @@ Check the report in this checkout.
 `,
         })
       }
+      if (independent) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'control' },
+          content: step
+            .replaceAll('report', 'control')
+            .replace(
+              '  - draft:',
+              '  - prepare: {type: llm, output_format: text}\n  - inspect: {type: llm, output_format: text}\n  - draft:',
+            )
+            .replace(
+              '<!-- draft -->',
+              '<!-- prepare -->\nPrepare.\n<!-- /prepare -->\n<!-- draft -->',
+            ),
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'control' },
+          content: `${header}steps: [control]
+---
+<!-- SYSTEM PROMPT -->
+Work only on the independent control output.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
       const key = { ...flow, kind: 'flow' } as const
       const doc = await c.workflow.getDefinition(key)
       await c.workflow.saveDefinition({
         key,
         revision: doc.revision,
-        content: `${header}stages: [chip, dv, lint]\n---\n`,
+        content: `${header}stages: [chip, dv, lint${independent ? ', control' : ''}]\n---\n`,
       })
       if (continuation)
         for (const check of await c.tools.check())
@@ -2123,6 +2181,57 @@ Check the report in this checkout.
         )
         return run
       })
+      const controlRun = independent
+        ? current().runs.find((run) => run.stepId === control)
+        : undefined
+      if (independent && !controlRun) throw Error('Missing independent run.')
+      async function advanceControl(
+        task: keyof typeof controlBarriers,
+        next: 'inspect' | 'draft',
+      ) {
+        if (!controlRun) throw Error('Missing independent run.')
+        const run = controlRun
+        await until(() => controlTurns.has(task))
+        const call = controlTurns.get(task)
+        const invocations = () => state.tools.invocations(run.id)
+        expect(controlTurns.has(next)).toBe(false)
+        expect(invocations()).toContainEqual(
+          expect.objectContaining({
+            id: call?.invocationId,
+            taskId: task,
+            status: 'running',
+          }),
+        )
+        controlBarriers[task].resolve()
+        await until(() => controlTurns.has(next))
+        for (const id of [task, next]) {
+          expect(controlTurns.get(id)).toMatchObject({
+            executionId,
+            runId: run.id,
+            workId: run.workId,
+          })
+        }
+        expect(invocations()).toContainEqual(
+          expect.objectContaining({
+            id: call?.invocationId,
+            taskId: task,
+            status: 'completed',
+          }),
+        )
+        expect(controlTurns.get(next)?.invocationId).not.toBe(
+          call?.invocationId,
+        )
+      }
+      if (controlRun) {
+        await until(() => controlTurns.has('prepare'))
+        for (const other of [producer, ...reporters]) {
+          expect(controlRun.workId).not.toBe(other.workId)
+          expect(controlRun.worktree).not.toBe(other.worktree)
+        }
+        expect(gitText('-C', controlRun.worktree, 'rev-parse', 'HEAD')).toBe(
+          controlRun.revision,
+        )
+      }
       async function confirm(lane: (typeof lanes)[number]) {
         await until(() => !!thread(lane)?.ticket.proposal)
         const issue = thread(lane)?.ticket
@@ -2142,6 +2251,13 @@ Check the report in this checkout.
       await until(() => !!thread('lint')?.ticket.queuedAt)
       expect(turns).toEqual(['dv:1', 'dv:2'])
       expect(thread('lint')?.ticket.proposal).toBeUndefined()
+      if (controlRun) {
+        await advanceControl('prepare', 'inspect')
+        expect(turns).toEqual(['dv:1', 'dv:2'])
+        expect(state.executions.run(first.stepRunId).status).toBe('running')
+        expect(thread('lint')?.ticket.queuedAt).toBeDefined()
+        expect(thread('lint')?.ticket.proposal).toBeUndefined()
+      }
       reportDV.resolve()
       await until(() => checked.has('dv'))
       expect(thread('dv')?.ticket.status).toBe('resolved')
@@ -2181,6 +2297,17 @@ Check the report in this checkout.
         ? await answer(clarify, direction)
         : undefined
       const second = await confirm('lint')
+      if (controlRun) {
+        await until(() => turns.includes('lint:2'))
+        await advanceControl('inspect', 'draft')
+        expect(turns).toEqual(['dv:1', 'dv:2', 'dv:3', 'lint:1', 'lint:2'])
+        expect(state.executions.run(second.stepRunId).status).toBe('running')
+        expect(thread('dv')?.ticket.status).toBe('resolved')
+        expect(thread('dv')?.resolutions.at(-1)?.verification?.outcome).toBe(
+          'pending',
+        )
+        reportLint.resolve()
+      }
       if (clarification) {
         const lint = reporters[1]
         const lintThread = thread('lint')
@@ -2703,10 +2830,29 @@ Check the report in this checkout.
           bytesFor('dv'),
         )
       }
+      if (controlRun) {
+        await until(() => current().state.steps[control]?.status === 'waiting')
+        expect([...controlTurns.keys()]).toEqual([
+          'prepare',
+          'inspect',
+          'draft',
+        ])
+        const result = await observer.review.getResult({
+          stepRunId: controlRun.id,
+        })
+        expect(result.approval).toBeNull()
+        expect(
+          readFileSync(join(controlRun.worktree, 'control.md'), 'utf8'),
+        ).toBe('Control draft\n')
+        expect(gitText('ls-tree', target, '--', 'control.md')).toBe('')
+      }
     } finally {
       open.dv.resolve()
       open.lint.resolve()
       reportDV.resolve()
+      reportLint.resolve()
+      controlBarriers.prepare.resolve()
+      controlBarriers.inspect.resolve()
       finish.dv.resolve()
       finish.lint.resolve()
       await t.close()
@@ -2942,6 +3088,335 @@ Read the RTL assigned to this worktree.
     } finally {
       releaseDV.resolve()
       releaseLint.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux.each(['FIFO', 'waiting question'] as const)(
+  'real RTL tool dispatches queued reports before ordinary work (%s)',
+  async (mode) => {
+    const waiting = mode === 'waiting question'
+    const lanes = ['dv', 'lint'] as const
+    const rtl = 'chip.chip'
+    const clarification = 'Which reference should DV use?'
+    const answer = 'Use the committed reference.'
+    const reference = 'Committed queue probe input.\n'
+    const report = {
+      dv: Promise.withResolvers<void>(),
+      lint: Promise.withResolvers<void>(),
+    }
+    const handle = {
+      dv: Promise.withResolvers<void>(),
+      lint: Promise.withResolvers<void>(),
+    }
+    const resume = Promise.withResolvers<void>()
+    const opened = new Set<string>()
+    const trace: string[] = []
+    const prompts: string[] = []
+    let inspectToolBoundary: () => void = () => {
+      throw Error('RTL dispatched before the running tool was observed.')
+    }
+    let active = 0
+    let peak = 0
+    let connections = 0
+    let release = () => {}
+    // The supervised tool blocks on a local socket, not on timing or a
+    // mocked tool reply. EOF or its own deadline also unblocks cleanup.
+    const barrier = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open(socket) {
+          connections++
+          release = () => {
+            socket.write('release\n')
+          }
+        },
+        data() {},
+      },
+    })
+    const command = `/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/${barrier.port} || exit 1; echo queue-probe-ready; read -r -t 30 permit <&3 || exit 2; test "$permit" = release || exit 3; echo queue-probe-completed'`
+    const t = await setup(
+      command,
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 3\n',
+      step,
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.step !== rtl) {
+          const lane = lanes.find((id) => request.step === `${id}.${id}`)
+          if (!lane) throw Error('Unexpected reporting step.')
+          if (opened.has(lane)) return reply
+          opened.add(lane)
+          await report[lane].promise
+          return {
+            ...reply,
+            text: `Q3_TOOL ${JSON.stringify({
+              tool: 'create_ticket',
+              recipient: rtl,
+              title: `${lane} queue probe`,
+              content: `Investigate the ${lane} finding.`,
+              artifacts: ['reference'],
+            })}`,
+          }
+        }
+        inspectToolBoundary()
+        peak = Math.max(peak, ++active)
+        try {
+          if (request.kind === 'invocation') {
+            expect(request.assignment.task_id).toBe('draft')
+            trace.push('ordinary')
+            return reply
+          }
+          const lane = lanes.find(
+            (id) => request.assignment.requester === `${id}.${id}`,
+          )
+          if (!lane) throw Error('Missing queue assignment.')
+          prompts.push(prompt)
+          if (trace.includes(lane)) {
+            if (!waiting || lane !== 'dv' || trace.includes('dv-resumed'))
+              throw Error('Unexpected repeated ticket dispatch.')
+            trace.push('dv-resumed')
+            await resume.promise
+          } else {
+            trace.push(lane)
+            await handle[lane].promise
+            if (waiting && lane === 'dv')
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  content: clarification,
+                  question: { to: 'User', blocking: true },
+                }),
+              }
+          }
+          return {
+            ...reply,
+            text: JSON.stringify({ content: `Reviewed ${lane} reference.` }),
+          }
+        } finally {
+          active--
+        }
+      },
+    ).catch((error) => {
+      barrier.stop(true)
+      throw error
+    })
+    try {
+      const { c, observer, root, git, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      writeFileSync(join(root, 'reference.txt'), reference)
+      git('add', 'reference.txt')
+      git('commit', '-qm', 'Queue probe reference')
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Real tool queue fixture\n'
+      for (const lane of lanes) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: lane },
+          content: step
+            .replaceAll('report', `${lane}_proof`)
+            .replace('outputs:', 'inputs: [reference]\noutputs:')
+            .replace('      write:', '      read: [reference]\n      write:'),
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: lane },
+          content: `${header}steps: [${lane}]
+---
+<!-- SYSTEM PROMPT -->
+Report the finding from this checkout.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: `${header}stages: [chip, dv, lint]
+sources:
+  reference: {paths: [reference.txt]}
+---
+`,
+      })
+      const ownerKey = { ...flow, kind: 'step' } as const
+      const ownerDoc = await c.workflow.getDefinition(ownerKey)
+      await c.workflow.saveDefinition({
+        key: ownerKey,
+        revision: ownerDoc.revision,
+        content: step
+          .replace('outputs:', 'inputs: [reference]\noutputs:')
+          .replace(
+            '  - draft:',
+            '  - hold: {type: tool, tool: lint, read: [reference]}\n  - draft:',
+          ),
+      })
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      const liveTool = () =>
+        state.tools.live().find((call) => call.executionId === executionId)
+      await until(() => opened.size === 2 && connections === 1 && !!liveTool())
+      const call = liveTool()
+      const owner = current().runs.find((run) => run.stepId === rtl)
+      if (!call || !owner) throw Error('Missing running RTL tool.')
+      expect(call).toMatchObject({ stepId: rtl, worktree: owner.worktree })
+      const invocations = () => state.tools.invocations(owner.id)
+      const hold = {
+        id: call.taskInvocationId,
+        taskId: 'hold',
+        toolCallIds: [call.id],
+      }
+      const ordinaryHeld = () =>
+        expect(invocations().map(({ taskId }) => taskId)).toEqual(['hold'])
+      inspectToolBoundary = () => {
+        expect(state.tools.call(call.id).status).toBe('completed')
+        expect(invocations()[0]).toMatchObject({ ...hold, status: 'completed' })
+      }
+      const thread = (lane: (typeof lanes)[number]) =>
+        state.tickets
+          .all()
+          .find(({ ticket }) => ticket.title === `${lane} queue probe`)
+      for (const lane of lanes) {
+        report[lane].resolve()
+        await until(() => !!thread(lane)?.ticket.queuedAt)
+        expect(liveTool()?.id).toBe(call.id)
+        expect(invocations()).toMatchObject([{ ...hold, status: 'running' }])
+        expect(trace).toEqual([])
+        ordinaryHeld()
+      }
+      const first = thread('dv')
+      const second = thread('lint')
+      const issue = first?.questions[0]
+      if (!first || !second || !issue) throw Error('Missing queued reports.')
+      const reporterWorktrees = new Set([owner.worktree])
+      for (const [lane, { ticket }] of [
+        ['dv', first],
+        ['lint', second],
+      ] as const) {
+        const reporter = state.executions.run(ticket.context.stepRunId)
+        expect(reporter).toMatchObject({
+          stepId: `${lane}.${lane}`,
+          executionId,
+          workId: ticket.context.workId,
+          revision: ticket.context.revision,
+        })
+        reporterWorktrees.add(reporter.worktree)
+        expect(
+          git('-C', reporter.worktree, 'rev-parse', 'HEAD').toString().trim(),
+        ).toBe(reporter.revision)
+      }
+      expect(reporterWorktrees.size).toBe(3)
+      expect(state.tickets.stepQueue(executionId)).toMatchObject([
+        { id: first.ticket.id, stepId: rtl, status: 'pending' },
+        { id: second.ticket.id, stepId: rtl, status: 'pending' },
+      ])
+      release()
+      await until(() => trace.includes('dv'))
+      expect(trace).toEqual(['dv'])
+      ordinaryHeld()
+      handle.dv.resolve()
+      await until(() => trace.includes('lint'))
+      expect(trace).toEqual(['dv', 'lint'])
+      const question = thread('dv')?.questions.find(
+        (q) => q.content === clarification,
+      )
+      if (waiting) {
+        expect(question).toMatchObject({ status: 'open', blocking: true })
+        expect(thread('dv')?.ticket.status).toBe('in-progress')
+      } else {
+        expect(thread('dv')?.ticket.status).toBe('resolved')
+      }
+      ordinaryHeld()
+      handle.lint.resolve()
+      await until(() => thread('lint')?.ticket.status === 'resolved')
+      if (waiting) {
+        if (!question) throw Error('Missing blocking clarification.')
+        expect(trace).toEqual(['dv', 'lint'])
+        expect(thread('dv')?.ticket.needsUserReply).toBe(true)
+        ordinaryHeld()
+        const { id: answerId } = await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: question.id,
+              workId: question.context.workId,
+              revision: question.context.revision,
+            },
+          ],
+          content: answer,
+        })
+        await until(() => trace.includes('dv-resumed'))
+        expect(trace).toEqual(['dv', 'lint', 'dv-resumed'])
+        ordinaryHeld()
+        expect(JSON.parse(prompts[2] ?? '{}')).toMatchObject({
+          discussion: { replyTo: issue.messageId },
+          continuation: {
+            checkpoint: {
+              ticket_id: first.ticket.id,
+              message_id: issue.messageId,
+              question_id: question.id,
+            },
+            completed_tool_calls: [],
+            new_answers: [
+              {
+                question_id: question.id,
+                answer_id: answerId,
+                content: answer,
+              },
+            ],
+          },
+        })
+        resume.resolve()
+      }
+      await until(() => current().state.steps[rtl]?.status === 'waiting')
+      expect(trace).toEqual([
+        'dv',
+        'lint',
+        ...(waiting ? ['dv-resumed'] : []),
+        'ordinary',
+      ])
+      expect(thread('dv')?.ticket.status).toBe('resolved')
+      expect(peak).toBe(1)
+      for (const [index, prompt] of prompts.entries()) {
+        const { ticket } = index === 1 ? second : first
+        expect(JSON.parse(prompt)).toMatchObject({
+          flow_execution_id: executionId,
+          work_id: ticket.context.workId,
+          assignment: {
+            ticket_id: ticket.id,
+            step_run_id: ticket.context.stepRunId,
+          },
+          workspace: { head_revision: ticket.context.revision },
+          discussion: {
+            investigation: {
+              inputs: [{ artifactId: 'reference', content: reference }],
+            },
+          },
+        })
+      }
+      expect(connections).toBe(1)
+      expect(invocations()).toMatchObject([
+        { ...hold, status: 'completed' },
+        { taskId: 'draft', status: 'completed' },
+      ])
+      expect((await observer.tools.readLog(call.id)).text).toBe(
+        'queue-probe-ready\nqueue-probe-completed\n',
+      )
+    } finally {
+      for (const lane of lanes) {
+        report[lane].resolve()
+        handle[lane].resolve()
+      }
+      resume.resolve()
+      barrier.stop(true)
       await t.close()
     }
   },

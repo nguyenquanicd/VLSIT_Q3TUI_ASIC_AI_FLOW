@@ -78,7 +78,10 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G6a | - | DEV_BE | Unpublished RTL fork | Under normal gates and limits, eligible siblings fork in distinct worktrees from retained RTL commit `R` before publication. Publish the parent before child approval, and check failure, disjoint target advance and durable restart controls. | Delivered |
 | S06-G6b | S06-G6a | DEV_BE | Authorized handbacks in separate worktrees | Route DV and Lint handbacks to the same RTL step in their respective worktrees. Verify distinct RTL run identities, each lane's repaired bytes and input fingerprint, and run-specific approval isolation. | Delivered |
 | S06-G6c | S06-G6b | DEV_BE | Shared logical RTL STEP session | Verify durable identity by project, full flow key and resolved STEP, independent of provider attempts. Serialize turns and scope history to the active work context with authorized provenance across turns and worktrees. Exclude derived content whose provenance cannot be established under a narrower scope. | Delivered |
-| S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 385–388](../../spec/engine.md#L385): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | In implementation; verification and QC pending |
+| S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 385–388](../../spec/engine.md#L385): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | Delivered |
+| S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 389–394](../../spec/engine.md#L389) with separate evidence for independent progress and ticket ordering. | Verification underway; combined checks and QC pending |
+| S06-G8a | - | DEV_BE | Independent progress during handbacks | Verify that independent work completes a task and starts another during each RTL handback without publishing unapproved output. | Isolated diagnostic complete |
+| S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Separate test in progress |
 
 ## Exit criteria
 
@@ -108,8 +111,9 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 ## Outstanding items
 
 G6a–c establish the scoped fork, handback and shared-session journey for
-Engine lines 380–384. G7 implementation is underway; the assignment and continuation clause
-and broader queue behavior remain Partial.
+Engine lines 380–384. G7 covers the scoped assignment and continuation
+journey in lines 385–388. G8 verification work is underway; the grouped Engine entry for
+lines 385, 389 and 392 remains Partial.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
@@ -129,7 +133,8 @@ files. S06-DOCS at `348aa4b` passed independent review, docs and automation
 checks, and Linux staged regression: 922/922 tests across 82 files. The
 independently accepted G6a slice at `dc5c513` passed Linux staged regression:
 928/928 tests across 82 files, and G6b at `812dabb` passed 933/933 across
-82 files. G6c at `e40c468` passed 937/937 across 82 files. Separate source/headless results from native
-terminal observations, and both from live provider evidence. See the
+82 files. G6c at `e40c468` passed 937/937 and G7 at `302ccba` passed
+945/945, each across 82 files. Separate source/headless results from
+native terminal observations and live provider evidence. See the
 [server tests](../../tests/integration/server.test.ts) and
 [Shell tests](../../tests/runtime/shell.test.tsx).
