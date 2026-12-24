@@ -1218,6 +1218,238 @@ linux(
 )
 
 linux(
+  'ambiguous Lint approval asks for a choice and an exact confirmed approval leaves the other gate waiting',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
+    const ambiguous = 'Approve the Lint result.'
+    const assess = 'Does this selected Lint result look acceptable?'
+    const approve = 'Approve this selected Lint result.'
+    const question = 'Which Lint result: main.lint or other.lint?'
+    const checked = 'The selected Lint report exists and its check passed.'
+    const request = (operation: string, input: unknown) =>
+      `Q3_ACTION ${JSON.stringify({ operation, input })}`
+    const prompts: string[] = []
+    const t = await setup(
+      "/bin/sh -c 'echo main-lint > main.txt'",
+      `    cwd: .
+  other:
+    cmd: "/bin/sh -c 'echo other-lint > other.txt'"
+    cwd: .
+execution:
+  max_parallel_worktrees: 2
+`,
+      `${header}gate: manual
+outputs: {main_report: {paths: [main.txt]}}
+tasks:
+  - inspect: {type: tool, tool: lint, write: [main_report]}
+pass: [{kind: exists, artifact: main_report}]
+---
+`,
+      false,
+      '',
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        const { user, binding, observations } = JSON.parse(prompt)
+        let text: string
+        if (user === ambiguous) text = request('clarify', question)
+        else if (user === assess) {
+          if (!observations.length)
+            text = request('review/getChecks', binding.result.ref)
+          else {
+            const [check] = observations[0].result
+            if (
+              check?.status !== 'passed' ||
+              check.check.artifact !== 'main_report'
+            )
+              throw Error('Missing selected Lint check evidence.')
+            text = checked
+          }
+        } else if (user === approve)
+          text = observations.length
+            ? 'Approved the selected Lint result.'
+            : request('review/approve', binding.result.ref)
+        else throw Error('Unexpected Assistant approval request.')
+        return { text, tokens: { input: 2, output: 1 } }
+      },
+    )
+    const { c, observer, git, root, state } = t
+    const api = c.assistant
+    const head = () => git('rev-parse', 'HEAD').toString().trim()
+    function turnState(turn: AssistantTurn) {
+      return state.assistant
+        .messages(turn.sessionId)
+        .find((message) => message.turnId === turn.turnId)?.state
+    }
+    try {
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'other' },
+        content: `${header}gate: manual
+outputs: {other_report: {paths: [other.txt]}}
+tasks:
+  - inspect: {type: tool, tool: other, write: [other_report]}
+pass: [{kind: exists, artifact: other_report}]
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'other' },
+        content: `${header}steps: [{other: {as: lint}}]\n---\n`,
+      })
+      const stageKey = { ...flow, kind: 'stage' } as const
+      const stage = await c.workflow.getDefinition(stageKey)
+      await c.workflow.saveDefinition({
+        key: stageKey,
+        revision: stage.revision,
+        content: `${header}steps: [{chip: {as: lint}}]\n---\n`,
+      })
+      const key = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: `${header}stages: [{chip: {as: main}}, other]\n---\n`,
+      })
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const sessionId = (await api.setModel('team/vendor/model')).id
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(
+        () =>
+          current().runs.length === 2 &&
+          current().runs.every(({ status }) => status === 'waiting'),
+      )
+      const main = current().runs.find(({ stepId }) => stepId === 'main.lint')
+      const other = current().runs.find(({ stepId }) => stepId === 'other.lint')
+      if (!main || !other) throw Error('Missing simultaneous Lint results.')
+      const selected = await observer.review.getResult({ stepRunId: main.id })
+      const sibling = await observer.review.getResult({ stepRunId: other.id })
+      expect(selected.ref.revision).not.toBe(sibling.ref.revision)
+      for (const result of [selected, sibling])
+        expect(result).toMatchObject({
+          gate: 'manual',
+          canApprove: true,
+          approval: null,
+        })
+      const checks = await observer.review.getChecks(selected.ref)
+      expect(checks.map(({ status }) => status)).toEqual(['passed'])
+      const before = head()
+      const runs = await observer.execution.listStepRuns({ executionId })
+      const calls = await observer.tools.listHistory()
+      const unchanged = async () => {
+        expect(await observer.review.getResult(selected.ref)).toEqual(selected)
+        expect(await observer.review.getResult(sibling.ref)).toEqual(sibling)
+        expect(await observer.execution.listStepRuns({ executionId })).toEqual(
+          runs,
+        )
+        expect(await observer.tools.listHistory()).toEqual(calls)
+        expect(head()).toBe(before)
+        expect(await Bun.file(join(root, 'main.txt')).exists()).toBe(false)
+        expect(await Bun.file(join(root, 'other.txt')).exists()).toBe(false)
+      }
+      const reply = async (turn: AssistantTurn) =>
+        (await observer.assistant.listMessages(sessionId)).items.find(
+          (m) => m.turnId === turn.turnId && m.role === 'assistant',
+        )
+      const noSelection = { workbench: 'execution', executionId } as const
+      const unclear = await api.send({
+        sessionId,
+        message: ambiguous,
+        context: noSelection,
+      })
+      await until(() => turnState(unclear)?.status === 'clarification')
+      const clarification = await reply(unclear)
+      if (clarification?.role !== 'assistant')
+        throw Error('Missing Assistant clarification.')
+      expect(clarification).toMatchObject({
+        text: question,
+        state: { status: 'clarification', question },
+      })
+      expect(clarification.operations ?? []).toEqual([])
+      const unbound = JSON.parse(prompts[0] ?? '{}').binding
+      expect(unbound.binding).toEqual(noSelection)
+      expect(unbound.result).toBeUndefined()
+      await unchanged()
+
+      const context = {
+        ...noSelection,
+        stepRunId: main.id,
+        revision: selected.ref.revision,
+      }
+      const assessment = await api.send({ sessionId, message: assess, context })
+      await until(() => turnState(assessment)?.status === 'completed')
+      expect(await reply(assessment)).toMatchObject({
+        text: checked,
+        operations: [{ status: 'completed' }],
+      })
+      expect(JSON.parse(prompts[1] ?? '{}').binding).toMatchObject({
+        binding: context,
+        run: { id: main.id, workId: main.workId, revision: main.revision },
+        result: { ref: selected.ref },
+      })
+      expect(JSON.parse(prompts[2] ?? '{}').observations).toEqual([
+        { request: request('review/getChecks', selected.ref), result: checks },
+      ])
+      await unchanged()
+
+      const explicit = await api.send({ sessionId, message: approve, context })
+      await until(() => turnState(explicit)?.status === 'confirmation')
+      const pending = turnState(explicit)
+      if (pending?.status !== 'confirmation')
+        throw Error('Missing exact approval confirmation.')
+      expect(pending.confirmLabel).toBe('Approve')
+      expect(pending.target).toEqual({
+        kind: 'result',
+        id: main.id,
+        revision: selected.ref.revision,
+      })
+      const userMessage = (await api.listMessages(sessionId)).items.find(
+        (m) => m.turnId === explicit.turnId && m.role === 'user',
+      )
+      if (!userMessage) throw Error('Missing explicit user approval request.')
+      await unchanged()
+      await expect(
+        observer.assistant.confirm(pending.confirmationId, 'confirm'),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await api.confirm(pending.confirmationId, 'confirm')
+      await until(() => turnState(explicit)?.status === 'completed')
+      expect(await observer.review.getResult(selected.ref)).toMatchObject({
+        approval: {
+          actor: 'assistant',
+          result: selected.ref,
+          authorization: {
+            kind: 'assistant_confirmation',
+            id: pending.confirmationId,
+            revision: userMessage.id,
+          },
+        },
+      })
+      expect(await reply(explicit)).toMatchObject({
+        text: 'Approved the selected Lint result.',
+        operations: [{ status: 'completed' }],
+      })
+      expect(await observer.review.getResult(sibling.ref)).toEqual(sibling)
+      const execution = await observer.execution.getState(executionId)
+      expect(execution.steps[other.stepId]).toMatchObject({
+        currentRunId: other.id,
+        status: 'waiting',
+      })
+      expect(execution.steps[main.stepId]?.status).toBe('completed')
+      expect(execution.execution.status).toBe('waiting')
+      expect(await observer.tools.listHistory()).toEqual(calls)
+      expect(head()).not.toBe(before)
+      expect(await Bun.file(join(root, 'main.txt')).text()).toBe('main-lint\n')
+      expect(await Bun.file(join(root, 'other.txt')).exists()).toBe(false)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'a confirmed discussion records the Assistant sender separately from the user request',
   async () => {
     let context: unknown
