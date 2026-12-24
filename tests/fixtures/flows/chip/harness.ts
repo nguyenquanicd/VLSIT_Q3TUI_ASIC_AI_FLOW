@@ -62,6 +62,7 @@ export async function checkChipFixture(root: string, client: ProjectClient) {
   for (const check of checks)
     assert.equal(check.status, 'ready', JSON.stringify(check))
   const preview = await execution.preview({ flow })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
   assert.deepEqual(preview.blockers, [])
   assert.deepEqual(
     preview.steps.map((s) => s.action),
@@ -77,6 +78,7 @@ export async function checkChipFixture(root: string, client: ProjectClient) {
       await Bun.sleep(100)
     }
   }
+  let lint: { workId: string; worktree: string; commit: string } | undefined
   for (const [id, path, contents] of [
     ['verify.lint', 'lint.txt', 'chip PASS\n'],
     [
@@ -90,6 +92,7 @@ export async function checkChipFixture(root: string, client: ProjectClient) {
     assert.equal(step?.status, 'waiting', JSON.stringify(state.steps))
     const stepRunId = step?.currentRunId
     assert.ok(stepRunId)
+    const run = await execution.getStepRun(stepRunId)
     const calls = (await execution.listInvocations({ stepRunId })).items
     assert.equal(calls.length, 1)
     assert.equal(calls[0]?.type, 'tool')
@@ -113,6 +116,10 @@ export async function checkChipFixture(root: string, client: ProjectClient) {
     if (id === 'verify.lint') {
       assert.equal(state.steps['verify.report']?.currentRunId, null)
     } else {
+      assert.ok(lint)
+      assert.equal(run.workId, lint.workId)
+      assert.equal(run.worktree, lint.worktree)
+      assert.equal(run.revision, lint.commit)
       assert.equal(result.review.remaining, 1)
       await assert.rejects(review.approve(result.ref), { code: 'BLOCKED' })
       const ready = await review.confirmAll(result.ref)
@@ -121,14 +128,43 @@ export async function checkChipFixture(root: string, client: ProjectClient) {
     }
     assert.equal(existsSync(join(root, path)), false)
     assert.equal((await review.approve(result.ref)).actor, 'user')
-    assert.equal(git(root, 'show', `HEAD:${path}`), contents)
-    assert.equal(await Bun.file(join(root, path)).text(), contents)
+    if (id === 'verify.lint') {
+      const commit = git(run.worktree, 'rev-parse', 'HEAD').trim()
+      assert.notEqual(commit, base)
+      assert.equal(git(run.worktree, 'rev-parse', 'HEAD^').trim(), base)
+      assert.equal(git(run.worktree, 'show', `HEAD:${path}`), contents)
+      assert.equal(
+        git(run.worktree, 'diff', '--name-only', base, commit).trim(),
+        path,
+      )
+      assert.equal(git(root, 'rev-parse', 'HEAD').trim(), base)
+      assert.equal(existsSync(join(root, path)), false)
+      lint = { workId: run.workId, worktree: run.worktree, commit }
+    }
   }
   const final = await settled()
   assert.equal(final.execution.status, 'completed', JSON.stringify(final.steps))
   for (const step of Object.values(final.steps))
     assert.equal(step.status, 'completed')
-  assert.equal(git(root, 'rev-list', '--count', 'HEAD').trim(), '3')
+  assert.equal(git(root, 'rev-parse', 'HEAD^^').trim(), base)
+  assert.equal(
+    git(root, 'diff', '--name-only', base, 'HEAD^').trim(),
+    'lint.txt',
+  )
+  assert.equal(
+    git(root, 'diff', '--name-only', 'HEAD^', 'HEAD').trim(),
+    'report.md',
+  )
+  assert.equal(git(root, 'show', 'HEAD:lint.txt'), 'chip PASS\n')
+  assert.equal(
+    git(root, 'show', 'HEAD:report.md'),
+    '<!-- section: lint -->\n# Lint\nchip PASS\n',
+  )
+  assert.equal(await Bun.file(join(root, 'lint.txt')).text(), 'chip PASS\n')
+  assert.equal(
+    await Bun.file(join(root, 'report.md')).text(),
+    '<!-- section: lint -->\n# Lint\nchip PASS\n',
+  )
   assert.deepEqual(
     (await execution.preview({ flow })).steps.map((s) => s.action),
     ['reuse', 'reuse'],

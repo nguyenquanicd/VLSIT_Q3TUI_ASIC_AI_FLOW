@@ -894,7 +894,7 @@ pass: [{kind: exists, artifact: rtl}]
         return { text, tokens: { input: 2, output: 1 } }
       },
     )
-    const { c, observer, git, state } = t
+    const { c, observer, git, root, state } = t
     const head = () => git('rev-parse', 'HEAD').toString().trim()
     const producer = 'chip.chip'
     const lint = input.scope.to
@@ -1072,13 +1072,31 @@ tasks:
       expect(current().runs.map(({ stepId }) => stepId)).toEqual([producer])
       expect((await calls()).map(({ stepId }) => stepId)).toEqual([producer])
       expect(head()).toBe(initialHead)
-      await c.review.approve(result.ref)
+      const approval = await c.review.approve(result.ref)
       await until(() => current().state.steps[lint]?.status === 'waiting')
       const lintRun = current().runs.find(({ stepId }) => stepId === lint)
       const lintCall = (await calls()).find(({ stepId }) => stepId === lint)
       if (!lintRun || !lintCall) throw Error('Lint did not consume its input.')
-      expect(head()).not.toBe(initialHead)
-      expect(lintRun.revision).toBe(head())
+      expect(lintRun.id).not.toBe(generated.id)
+      expect(lintRun.workId).toBe(generated.workId)
+      expect(lintRun.worktree).toBe(generated.worktree)
+      const local = lintRun.revision
+      expect(head()).toBe(initialHead)
+      expect(await Bun.file(join(root, 'source.sv')).exists()).toBe(false)
+      expect(git('rev-parse', `${local}^`).toString().trim()).toBe(initialHead)
+      expect(git('diff', '--name-only', initialHead, local).toString()).toBe(
+        'source.sv\n',
+      )
+      expect(git('show', `${local}:source.sv`).toString()).toBe(
+        'approved-rtl\n',
+      )
+      expect(git('show', '-s', '--format=%B', local).toString()).toContain(
+        `Step-Run: ${generated.id}`,
+      )
+      expect(state.results.get(generated.id)).toMatchObject({
+        mergeState: 'pending',
+        result: { approval },
+      })
       expect((await observer.tools.readLog(lintCall.id)).text).toBe(
         'approved-rtl\n',
       )
@@ -1088,10 +1106,18 @@ tasks:
       const lintResult = await observer.review.getResult({
         stepRunId: lintRun.id,
       })
+      expect(lintResult).toMatchObject({ gate: 'manual', approval: null })
       await c.review.approve(lintResult.ref)
       expect(
         (await observer.execution.getState(executionId)).execution.status,
       ).toBe('completed')
+      expect(head()).toBe(local)
+      expect(git('rev-list', `${initialHead}..HEAD`).toString()).toBe(
+        `${local}\n`,
+      )
+      expect(await Bun.file(join(root, 'source.sv')).text()).toBe(
+        'approved-rtl\n',
+      )
       expect(
         current()
           .runs.map(({ stepId }) => stepId)
@@ -2067,6 +2093,7 @@ pass: [{kind: exists, artifact: rtl}]
       writeFileSync(join(root, 'unrelated.txt'), unrelated)
       git('add', 'unrelated.txt')
       git('commit', '-qm', 'test: track unrelated discussion data')
+      const initialHead = head()
       await c.workflow.createDefinition({
         key: { ...flow, kind: 'step', id: 'lint' },
         content: `${header}gate: manual
@@ -2108,7 +2135,23 @@ pass: [{kind: exists, artifact: lint_report}]
       const rtlResult = await c.review.getResult({ stepRunId: rtlRun.id })
       const rtlApproval = await c.review.approve(rtlResult.ref)
       const lintRun = await waiting(lint.stepId)
-      expect(lintRun.workId).not.toBe(rtlRun.workId)
+      expect(lintRun.workId).toBe(rtlRun.workId)
+      expect(lintRun.worktree).toBe(rtlRun.worktree)
+      expect(lintRun.id).not.toBe(rtlRun.id)
+      expect(head()).toBe(initialHead)
+      expect(git('rev-parse', `${lintRun.revision}^`).toString().trim()).toBe(
+        initialHead,
+      )
+      expect(
+        git('diff', '--name-only', initialHead, lintRun.revision).toString(),
+      ).toBe('design.sv\n')
+      expect(
+        git('show', '-s', '--format=%B', lintRun.revision).toString(),
+      ).toContain(`Step-Run: ${rtlRun.id}`)
+      expect(state.results.get(rtlRun.id)).toMatchObject({
+        mergeState: 'pending',
+        result: { approval: rtlApproval },
+      })
       const lintResult = await observer.review.getResult({
         stepRunId: lintRun.id,
       })
@@ -2137,7 +2180,6 @@ pass: [{kind: exists, artifact: lint_report}]
       const selection = { kind: 'lines', first: 2, last: 2 } as const
       const feedback = { intent: 'request_changes', target, selection } as const
       feedbackInput = { context, ...feedback, content: feedbackText }
-      const commit = head()
       const calls = await observer.tools.listHistory()
       const runs = await observer.execution.listStepRuns({ executionId })
       const { id: sessionId } = await api.setModel('team/vendor/model')
@@ -2271,6 +2313,9 @@ pass: [{kind: exists, artifact: lint_report}]
         { kind: 'message', id: message.id, revision: post.confirmationId },
       ])
       expect(JSON.parse(prompt).discussion.ticket.evidence).toEqual(evidence)
+      expect(evidence).not.toContainEqual(
+        expect.objectContaining({ kind: 'result', id: rtlRun.id }),
+      )
       release.resolve()
       await until(
         () => state.tickets.get(ticketId).ticket.discussionTurns === 1,
@@ -2304,12 +2349,13 @@ pass: [{kind: exists, artifact: lint_report}]
       expect(await Bun.file(join(lintRun.worktree, 'lint.txt')).text()).toBe(
         report,
       )
-      expect(await Bun.file(join(root, 'design.sv')).text()).toBe(
+      expect(await Bun.file(join(lintRun.worktree, 'design.sv')).text()).toBe(
         'generated-rtl\n',
       )
+      expect(await Bun.file(join(root, 'design.sv')).exists()).toBe(false)
       expect(await Bun.file(join(root, 'unrelated.txt')).text()).toBe(unrelated)
       expect(await Bun.file(join(root, 'lint.txt')).exists()).toBe(false)
-      expect(head()).toBe(commit)
+      expect(head()).toBe(initialHead)
     } finally {
       release.resolve()
       await t.close()

@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
 import {
   existsSync,
@@ -9,6 +10,8 @@ import {
 import { join } from 'node:path'
 import type { ConnectionInfo } from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
+import { recoverIntegration } from '../../src/server/artifacts/service'
+import { ProjectState } from '../../src/server/persistence/project-state'
 import {
   ModelFailure,
   type ModelSend,
@@ -54,7 +57,7 @@ async function start(
   extra = '',
   consumer: boolean | string = false,
   userConfig = '',
-  priorReport = false,
+  priorReport: boolean | 'different tree' = false,
 ) {
   const t = await setup(
     '/bin/true',
@@ -83,6 +86,11 @@ async function start(
       writeFileSync(join(t.root, 'report.md'), 'Earlier reviewed version')
       t.git('add', 'report.md')
       t.git('commit', '-qm', 'previous report')
+      if (priorReport === 'different tree') {
+        writeFileSync(join(t.root, 'keep.txt'), 'new baseline')
+        t.git('add', 'keep.txt')
+        t.git('commit', '-qm', 'unrelated baseline change')
+      }
     }
     const id = await t.start()
     const current = () => t.state.executions.get(id)
@@ -1241,7 +1249,9 @@ for (const outbound of [false, true])
           expect(current().state.steps[reader]?.currentRunId).toBeNull()
           expect(current().runs).toHaveLength(1)
         } else {
-          expect(reportingRun.workId).not.toBe(validatorRun.workId)
+          expect(reportingRun.workId).toBe(validatorRun.workId)
+          expect(reportingRun.worktree).toBe(validatorRun.worktree)
+          expect(reportingRun.id).not.toBe(validatorRun.id)
           expect(
             JSON.parse(reports[2] ?? '{}').history[1].feedback.result,
           ).toMatchObject({
@@ -1344,7 +1354,9 @@ linux(
           revision: reporter.revision,
         },
       })
-      expect(ticket.context.workId).not.toBe(t.run.workId)
+      expect(ticket.context.workId).toBe(t.run.workId)
+      expect(reporter.worktree).toBe(t.run.worktree)
+      expect(reporter.id).not.toBe(t.run.id)
       expect(
         JSON.parse(prompts[2] ?? '{}').history[0].feedback.error,
       ).toContain('recorded input')
@@ -1417,8 +1429,11 @@ for (const scenario of [
             request.target?.kind === 'result'
           ) {
             producerGates.push(request.target.id)
-            // Publish the original input, then leave the verified repair for review.
-            const decision = producerGates.length === 1 ? 'approve' : 'ask_user'
+            // Accept the original input locally; auto demonstrates user fallback.
+            const decision =
+              producerGates.length === 1 || mode === 'unattended'
+                ? 'approve'
+                : 'ask_user'
             return { ...reply, text: JSON.stringify({ decision }) }
           }
           prompts.push(prompt)
@@ -1587,7 +1602,8 @@ for (const scenario of [
           workId: reporter.workId,
           worktree: reporter.worktree,
         })
-        expect(repair.workId).not.toBe(t.run.workId)
+        expect(repair.workId).toBe(t.run.workId)
+        expect(repair.id).not.toBe(t.run.id)
         const repaired = await t.c.review.getResult({ stepRunId: repairId })
         expect(await t.c.review.getChecks(repaired.ref)).toMatchObject([
           { status: 'passed' },
@@ -1632,6 +1648,112 @@ for (const scenario of [
         expect(t.state.tools.invocations(reporter.id)).toHaveLength(1)
         expect(t.current().runs).toHaveLength(3)
         expect(prompts).toHaveLength(6)
+        const retained = t.current().workChains?.[reporter.workId]
+        if (!retained) throw Error('Missing local handback work.')
+        const start = retained.base
+        const head = () => t.git('rev-parse', 'main').toString().trim()
+        expect(head()).toBe(start)
+        expect(existsSync(join(t.root, 'report.md'))).toBe(false)
+        const first = retained.entries[0]
+        if (!first) throw Error('Missing original STEP commit.')
+        expect(first.ref.stepRunId).toBe(t.run.id)
+        expect(reporter.revision).toBe(first.head)
+        if (mode === 'manual')
+          await expect(t.c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'BLOCKED',
+            message:
+              'Approve the repaired output before the verification result.',
+          })
+        if (mode === 'unattended')
+          await until(() => !!t.state.results.get(repairId).result.approval)
+        if (mode === 'auto')
+          await until(() =>
+            t
+              .current()
+              .activities.some(
+                (a) => a.stepRunId === repairId && /-review-/.test(a.id),
+              ),
+          )
+        const acceptedRepair =
+          mode === 'unattended'
+            ? t.state.results.get(repairId).result.approval
+            : await t.c.review.approve(repaired.ref)
+        const beforeGoal = t.current().workChains?.[reporter.workId]
+        const repairEntry = beforeGoal?.entries.at(-1)
+        if (!acceptedRepair || !repairEntry)
+          throw Error('Missing exact local repair approval.')
+        expect(repairEntry).toMatchObject({
+          ref: repaired.ref,
+          approval: acceptedRepair,
+        })
+        expect(head()).toBe(start)
+        if (mode === 'manual') {
+          const path = join(reporter.worktree, 'report.md')
+          writeFileSync(path, 'draft after verification')
+          await expect(t.c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+          })
+          expect(head()).toBe(start)
+          expect(readFileSync(path, 'utf8')).toBe('draft after verification')
+          writeFileSync(path, 'Active low.')
+          const db = new Database(
+            join(t.root, '.q3studio', 'state', 'project.sqlite'),
+          )
+          try {
+            db.run(`CREATE TRIGGER hold_handback_publication
+              BEFORE DELETE ON integration_intent
+              WHEN json_extract(OLD.record, '$.work.phase') = 'publish'
+              BEGIN SELECT RAISE(FAIL, 'interrupted handback publication'); END`)
+            await expect(t.c.review.approve(result.ref)).rejects.toMatchObject({
+              code: 'INTERNAL_ERROR',
+            })
+            expect(t.state.integration.pending()?.ref).toEqual(result.ref)
+          } finally {
+            db.run('DROP TRIGGER IF EXISTS hold_handback_publication')
+            db.close()
+          }
+          const reopened = ProjectState.open(t.root)
+          try {
+            expect(recoverIntegration(t.root, reopened)).toBe(true)
+            expect(reopened.integration.pending()).toBeNull()
+          } finally {
+            reopened.close()
+          }
+        } else await t.c.review.approve(result.ref)
+        const reporterApproval = t.state.results.get(reporter.id).result
+          .approval
+        expect(reporterApproval?.result).toEqual(result.ref)
+        const published = t.current().workChains?.[reporter.workId]
+        expect(published).toMatchObject({
+          published: true,
+          steps: [recipient, recipient, reporter.stepId],
+        })
+        expect(published?.entries.map(({ ref }) => ref.stepRunId)).toEqual([
+          t.run.id,
+          repairId,
+          reporter.id,
+        ])
+        expect(published?.entries.at(-1)).toMatchObject({
+          parent: repairEntry.head,
+          approval: reporterApproval,
+        })
+        const commits = published?.entries.map(({ head }) => head) ?? []
+        for (const [i, commit] of commits.entries()) {
+          const parent = commits[i - 1] ?? start
+          expect(t.git('rev-parse', `${commit}^`).toString().trim()).toBe(
+            parent,
+          )
+          expect(
+            t.git('diff', '--name-only', parent, commit).toString().trim(),
+          ).toBe(i < 2 ? 'report.md' : 'summary.md')
+        }
+        expect(commits).toHaveLength(3)
+        expect(commits.at(-1)).toBe(head())
+        expect(t.state.results.get(t.run.id).result.approval).toEqual(
+          first.approval,
+        )
+        expect(t.git('show', 'main:report.md').toString()).toBe('Active low.')
+        expect(t.state.executions.run(reporter.id).revision).toBe(first.head)
       } finally {
         finishDV.resolve()
         await t.close()
@@ -1647,6 +1769,7 @@ for (const mode of [
   'limit',
   'edit',
   'commit',
+  'commit with unrelated history',
   'explanation',
   'stale',
 ] as const)
@@ -1654,7 +1777,9 @@ for (const mode of [
     `failed DV verification reopens the same ticket (${mode})`,
     async () => {
       const manual = mode === 'manual' || mode === 'stale'
-      const intervention = mode === 'commit' || mode === 'edit'
+      const differentTree = mode === 'commit with unrelated history'
+      const priorCommit = mode === 'commit' || differentTree
+      const intervention = priorCommit || mode === 'edit'
       const gate = manual
         ? 'manual'
         : mode === 'limit' || intervention || mode === 'explanation'
@@ -1720,7 +1845,7 @@ for (const mode of [
         mode === 'limit' || intervention
           ? 'tickets:\n  max_repair_rounds: 1\n'
           : '',
-        mode === 'commit',
+        differentTree ? 'different tree' : priorCommit,
       )
       try {
         if (manual) {
@@ -1805,10 +1930,17 @@ for (const mode of [
           const question = await t.c.tickets.getQuestion(escalation.questionId)
           const { workId, revision, stepRunId } = question.context
           const checkout = t.state.executions.run(stepRunId).worktree
-          const commit =
-            mode === 'commit'
-              ? t.git('-C', checkout, 'rev-parse', 'HEAD^').toString().trim()
-              : undefined
+          const commit = priorCommit
+            ? t
+                .git(
+                  '-C',
+                  checkout,
+                  'rev-parse',
+                  differentTree ? 'HEAD~2' : 'HEAD^',
+                )
+                .toString()
+                .trim()
+            : undefined
           const request: SubmitAnswerRequest = {
             questions: [{ questionId: question.id, workId, revision }],
             content: 'Recheck polarity',
@@ -1866,12 +1998,351 @@ for (const mode of [
             ? ['failed', 'failed', 'passed']
             : ['failed', 'passed'],
         )
+        if (manual || intervention) {
+          const ticket = thread()?.ticket
+          const passed = thread()?.resolutions.at(-1)?.verification
+          const successfulRepair = ticket?.proposal?.runId
+          if (!ticket || !passed || !successfulRepair)
+            throw Error('Missing successful retry lineage.')
+          const work = t.current().workChains?.[ticket.context.workId]
+          if (!work) throw Error('Missing retry work.')
+          expect(work.entries).toHaveLength(1)
+          const goal = t.state.results.get(passed.context.stepRunId).result.ref
+          const verifier = t.state.executions.run(goal.stepRunId)
+          const repairResult = t.state.results.get(successfulRepair).result.ref
+          await expect(t.c.review.approve(goal)).rejects.toMatchObject({
+            code: 'BLOCKED',
+          })
+          if (intervention)
+            await until(() =>
+              t
+                .current()
+                .activities.some(
+                  (a) =>
+                    a.stepRunId === successfulRepair && /-review-/.test(a.id),
+                ),
+            )
+          if (priorCommit) {
+            const selected = verifier.revision
+            const head = () =>
+              t
+                .git('-C', verifier.worktree, 'rev-parse', 'HEAD')
+                .toString()
+                .trim()
+            expect(head()).toBe(selected)
+            expect(selected).not.toBe(work.head)
+            if (differentTree) {
+              await expect(
+                t.c.review.approve(repairResult),
+              ).rejects.toMatchObject({
+                code: 'CONFLICT',
+                message: expect.stringContaining(
+                  'Selected commit changes unapproved path: keep.txt. Keep this work unpublished',
+                ),
+              })
+              expect(head()).toBe(selected)
+              expect(t.git('rev-parse', 'main').toString().trim()).toBe(
+                work.base,
+              )
+              expect(t.state.integration.pending()).toBeNull()
+              expect(t.current().workChains?.[ticket.context.workId]).toEqual(
+                work,
+              )
+              expect(
+                t.state.results.get(successfulRepair).result,
+              ).toMatchObject({
+                ref: repairResult,
+                approval: null,
+              })
+              expect(thread()?.resolutions.at(-1)?.verification).toEqual(passed)
+              expect(
+                readFileSync(join(verifier.worktree, 'report.md'), 'utf8'),
+              ).toBe('Earlier reviewed version')
+              expect(readFileSync(join(t.root, 'keep.txt'), 'utf8')).toBe(
+                'new baseline',
+              )
+              return
+            }
+            const draft = join(verifier.worktree, 'unrelated-draft.txt')
+            writeFileSync(draft, 'keep this draft')
+            await expect(
+              t.c.review.approve(repairResult),
+            ).rejects.toMatchObject({
+              code: 'CONFLICT',
+              message: expect.stringContaining(
+                'Preserve unrelated checkout changes',
+              ),
+            })
+            expect(head()).toBe(selected)
+            expect(readFileSync(draft, 'utf8')).toBe('keep this draft')
+            expect(t.state.integration.pending()).toBeNull()
+            unlinkSync(draft)
+            const db = new Database(
+              join(t.root, '.q3studio', 'state', 'project.sqlite'),
+            )
+            try {
+              db.run(`CREATE TRIGGER hold_selected_acceptance
+                BEFORE DELETE ON integration_intent
+                WHEN json_extract(OLD.record, '$.work.phase') = 'accept'
+                BEGIN SELECT RAISE(FAIL, 'interrupted selected repair'); END`)
+              await expect(
+                t.c.review.approve(repairResult),
+              ).rejects.toMatchObject({
+                code: 'INTERNAL_ERROR',
+              })
+              expect(t.state.integration.pending()?.ref).toEqual(repairResult)
+              expect(head()).not.toBe(selected)
+            } finally {
+              db.run('DROP TRIGGER IF EXISTS hold_selected_acceptance')
+              db.close()
+            }
+            const reopened = ProjectState.open(t.root)
+            try {
+              const proof = join(verifier.worktree, 'summary.md')
+              const bytes = readFileSync(proof)
+              writeFileSync(proof, 'draft after repair checkpoint')
+              expect(recoverIntegration(t.root, reopened)).toBe(false)
+              expect(reopened.integration.pending()?.ref).toEqual(repairResult)
+              expect(readFileSync(proof, 'utf8')).toBe(
+                'draft after repair checkpoint',
+              )
+              writeFileSync(proof, bytes)
+              expect(recoverIntegration(t.root, reopened)).toBe(true)
+              expect(reopened.integration.pending()).toBeNull()
+            } finally {
+              reopened.close()
+            }
+          } else await t.c.review.approve(repairResult)
+          expect(t.git('rev-parse', 'main').toString().trim()).toBe(work.base)
+          await t.c.review.approve(goal)
+          const published = t.current().workChains?.[ticket.context.workId]
+          expect(published?.published).toBe(true)
+          expect(published?.entries.map(({ ref }) => ref.stepRunId)).toEqual([
+            t.run.id,
+            successfulRepair,
+            goal.stepRunId,
+          ])
+          if (mode === 'commit') {
+            const repair = published?.entries[1]
+            if (!repair) throw Error('Missing selected repair commit.')
+            expect(repair.parent).toBe(work.head)
+            expect(
+              t
+                .git('diff', '--name-only', work.head, repair.head)
+                .toString()
+                .trim(),
+            ).toBe('report.md')
+            expect(t.state.executions.run(successfulRepair).revision).toBe(
+              verifier.revision,
+            )
+            expect(
+              t.state.executions.run(ticket.context.stepRunId).revision,
+            ).toBe(ticket.context.revision)
+          }
+          expect(t.git('show', 'main:report.md').toString()).toBe(
+            mode === 'commit'
+              ? 'Earlier reviewed version'
+              : mode === 'edit'
+                ? 'Manually fixed'
+                : 'Second',
+          )
+          expect(t.state.executions.run(verifier.id).revision).toBe(
+            verifier.revision,
+          )
+        }
       } finally {
         await t.close()
       }
     },
     45000,
   )
+
+linux.each(['unattended', 'manual'] as const)(
+  'a report to an earlier supplied-artifact modifier requires intervention without publishing (%s)',
+  async (gate) => {
+    const recipient = 'chip.chip'
+    const middle = 'middle.middle'
+    const reporter = 'verify.verify'
+    const toolStep = (task: string) => `---
+schema_version: 1
+version: "1.0.0"
+description: Prepare the shared artifact
+${task}
+---
+`
+    const original = toolStep(`gate: ${gate}
+outputs:
+  report: {paths: [report.md]}
+tasks:
+  - write:
+      type: tool
+      tool: lint
+      with: {role: first}
+      write: [report]`)
+    const t = await setup(
+      `/bin/sh -c 'if test "$1" = first; then echo first > shared.txt; echo report > report.md; else echo second > shared.txt; fi' sh {role}`,
+      '    cwd: .\n',
+      original,
+      dv,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        if (request.delegation)
+          return {
+            ...reply,
+            text:
+              request.target?.kind === 'result'
+                ? '{"decision":"approve"}'
+                : '{"decision":"ask_user"}',
+          }
+        if (request.kind === 'ticket')
+          return {
+            ...reply,
+            text: JSON.stringify({
+              tool: 'propose_repair',
+              recipient,
+              artifact: 'shared',
+              reason: 'Review the first modification',
+              change:
+                'Correct the value before applying the second modification',
+            }),
+          }
+        return {
+          ...reply,
+          text: `Q3_TOOL ${JSON.stringify({
+            tool: 'create_ticket',
+            recipient,
+            title: 'Review shared input',
+            content: 'The shared artifact needs an upstream correction.',
+            artifacts: ['shared'],
+          })}`,
+        }
+      },
+    )
+    try {
+      const { root, git, c, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm:\n  model: team/vendor/model\n  connections:\n    team:\n      provider: openai\n      models:\n        vendor/model: {}\n',
+      )
+      const save = async (
+        key: Parameters<typeof c.workflow.saveDefinition>[0]['key'],
+        content: string,
+      ) => {
+        const previous = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: previous.revision,
+          content,
+        })
+      }
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'middle' },
+        content: toolStep(`gate: manual
+inputs: [report]
+tasks:
+  - write: {type: tool, tool: lint, with: {role: second}, read: [report]}`),
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'middle' },
+        content: toolStep('steps: [middle]'),
+      })
+      await save(
+        { ...flow, kind: 'flow' },
+        toolStep(`stages: [chip, middle, verify]
+sources:
+  shared: {paths: [shared.txt], writable: true}`),
+      )
+      await save(
+        { ...flow, kind: 'step' },
+        original
+          .replace('outputs:', 'modifies: [shared]\noutputs:')
+          .replace('write: [report]', 'write: [report, shared]'),
+      )
+      await save(
+        { ...flow, kind: 'step', id: 'middle' },
+        toolStep(`gate: manual
+inputs: [report]
+modifies: [shared]
+tasks:
+  - write: {type: tool, tool: lint, with: {role: second}, read: [report], write: [shared]}`),
+      )
+      await save(
+        { ...flow, kind: 'step', id: 'verify' },
+        dv.replaceAll('[report]', '[shared]'),
+      )
+      writeFileSync(join(root, 'shared.txt'), 'base\n')
+      git('add', 'shared.txt')
+      git('commit', '-qm', 'fix(flow): seed shared artifact')
+      await t.trust()
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      const run = (stepId: string) =>
+        current().runs.find((item) => item.stepId === stepId)
+      if (gate === 'manual') {
+        await until(() => run(recipient)?.status === 'waiting')
+        const first = run(recipient)
+        if (!first) throw Error('Missing first modifier.')
+        await c.review.approve(state.results.get(first.id).result.ref)
+      }
+      await until(() => run(middle)?.status === 'waiting')
+      const intermediate = run(middle)
+      if (!intermediate) throw Error('Missing intermediate step.')
+      await c.review.approve(state.results.get(intermediate.id).result.ref)
+      const issue = () => state.tickets.all()[0]?.ticket
+      await until(() => !!issue()?.escalation)
+      const ticket = issue()
+      const reader = run(reporter)
+      if (!ticket?.escalation || !reader)
+        throw Error('Missing exact intervention context.')
+      expect(reader.workId).toBe(intermediate.workId)
+      expect(ticket.context).toEqual({
+        stepRunId: reader.id,
+        workId: reader.workId,
+        revision: reader.revision,
+      })
+      const evidence = {
+        kind: 'artifact',
+        id: 'shared',
+        revision: current().inputs?.[reader.id]?.shared,
+      }
+      expect(evidence.revision).toBeTruthy()
+      expect(ticket.evidence).toContainEqual(evidence)
+      expect(ticket.proposal).toBeUndefined()
+      const question = await c.tickets.getQuestion(ticket.escalation.questionId)
+      expect(question).toMatchObject({
+        status: 'open',
+        blocking: true,
+        context: ticket.context,
+        content: expect.stringContaining('rerun the affected steps'),
+      })
+      expect(question.evidence).toContainEqual(evidence)
+      const chain = current().workChains?.[reader.workId]
+      const first = run(recipient)
+      if (!chain || !first) throw Error('Missing accepted work.')
+      expect(chain.steps).toEqual([recipient, middle, reporter])
+      expect(chain.entries.map(({ ref }) => ref.stepRunId)).toEqual([
+        first.id,
+        intermediate.id,
+      ])
+      expect(current().repairs).toBeUndefined()
+      expect(chain.published).not.toBe(true)
+      expect(chain.base).toBe(git('rev-parse', 'main').toString().trim())
+      expect(git('show', 'main:shared.txt').toString()).toBe('base\n')
+      expect(
+        git('-C', reader.worktree, 'rev-parse', 'HEAD').toString().trim(),
+      ).toBe(reader.revision)
+      expect(readFileSync(join(reader.worktree, 'shared.txt'), 'utf8')).toBe(
+        'second\n',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
 
 linux.each([
   'both verified',

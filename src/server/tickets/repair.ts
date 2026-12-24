@@ -110,6 +110,23 @@ export function route(
   return step.id
 }
 
+export function precedingWorkRepairBlock(
+  record: ExecutionRecord,
+  source: StepRun,
+  recipient: StepInstanceId,
+) {
+  const chain = record.workChains?.[source.workId]
+  if (
+    chain &&
+    !chain.published &&
+    chain.steps[chain.entries.length] === source.stepId &&
+    source.revision === chain.head &&
+    chain.steps[chain.entries.length - 1] !== recipient &&
+    chain.steps.slice(0, chain.entries.length - 1).includes(recipient)
+  )
+    return `Repairing ${recipient} would invalidate the accepted steps before ${source.stepId}. Review the proposed change and rerun the affected steps before publishing this work.`
+}
+
 export function stepProposal(
   root: string,
   record: ExecutionRecord,
@@ -174,6 +191,8 @@ export function stepProposal(
     ) !== revision
   )
     changed()
+  const workBlock = precedingWorkRepairBlock(record, source, grant.stepId)
+  if (workBlock) blocked(workBlock)
   const limit = record.settings?.find(
     ([, f]) => f.path[0] === 'tickets' && f.path[1] === 'max_repair_rounds',
   )?.[1].value

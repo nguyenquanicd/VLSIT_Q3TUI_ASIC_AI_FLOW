@@ -84,7 +84,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Delivered |
 | S06-WF | - | DEV_BE, DEV_UI, LEAD | Lean development workflow and verifier | Bundle related work and allow scoped corrections before READY. Bound preflight and diagnostics, keep feature coverage in the verification manifest, and record evidence timing without changing freeze, independent review or staged regression. Preserve compact local handoffs and portable evidence. | Delivered |
 | S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395) in separate journeys: a waiting task resumes under its narrower grants after a wider ticket pass; a downstream repair coordinator invokes a narrower task and regains its own grants on return. | Scoped delivery; grouped coverage remains Partial |
-| S06-G10 | - | DEV_BE | Multi-stage commits and integration target | Verify [Engine lines 404–408](../../spec/engine.md#L404): commit only each step's accepted changes across stages, retain failed partials, keep the captured target after checkout changes, and keep stale-netlist integration pending until evidence fits the prepared inputs. | Verification underway; L2 and QC pending |
+| S06-G10 | - | DEV_BE | Scoped commit and integration target | Verify [Engine lines 404–408](../../spec/engine.md#L404) for a single managed netlist commit, retained failed partials and a captured target where stale-netlist integration stays pending despite disjoint changes. | Scoped delivery; grouped coverage remains Partial |
+| S06-G10a | S06-G10 | DEV_BE | Same-work cross-stage commits and handbacks | First verify ordinary cross-stage continuation, then handback follow-through: retain Work ID and checkout, commit each accepted STEP delta locally, and publish only after the Work goal and all applicable checks and gates are met. Verify the reporter's recheck and required approvals for handbacks. | Underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -116,7 +117,10 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 G6–G8 establish the scoped fork, handback, continuation and queue journeys
 for Engine lines 380–394. G9's separate journeys do not establish the
 exact combined sequence, so `ENGINE-NARROWED-STEP-SESSION` remains Partial.
-G10 verification work is underway.
+G10a is underway, starting with ordinary cross-stage continuation before
+handback follow-through. Validate intervention after historical selection
+and non-adjacent repair eligibility separately. G10 did not demonstrate two unpublished stage
+commits in one worktree or publication after refreshed evidence.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)

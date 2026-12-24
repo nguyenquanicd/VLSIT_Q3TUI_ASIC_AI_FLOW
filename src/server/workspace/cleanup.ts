@@ -1,10 +1,14 @@
 import { realpathSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { same } from '../../api/definition-preview'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { ToolCallDetails } from '../../api/tools'
 import { readPage } from '../artifacts/evidence'
-import type { ExecutionRecord } from '../persistence/execution-store'
+import {
+  type ExecutionRecord,
+  handbackEvidence,
+} from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import { removeToolWork } from '../runtime/tools/log'
@@ -53,6 +57,8 @@ function plan(state: ProjectState, executionId: string, workId: string) {
     (r) => r.workId === workId && r.status === 'completed',
   )
   if (!owner || !work || state.integration.pending()) return
+  const chain = owner.workChains?.[workId]
+  if (chain && !chain.published) return
   const calls: ToolCallDetails[] = []
   const results: StoredResult[] = []
   const commits: string[] = []
@@ -122,7 +128,46 @@ function plan(state: ProjectState, executionId: string, workId: string) {
     }
   }
   if (!commits.length) return
-  return { work, branch: owner.target.branch, commits, results, calls }
+  if (
+    chain &&
+    (chain.steps.length === 0 ||
+      chain.entries.length !== chain.steps.length ||
+      chain.entries.at(-1)?.head !== chain.head ||
+      !chain.entries.every((entry, index) => {
+        const member = owner.runs.find(({ id }) => id === entry.ref.stepRunId)
+        const data = results.find(
+          ({ result }) => result.ref.stepRunId === entry.ref.stepRunId,
+        )
+        const prior = chain.entries[index - 1]
+        const parent = prior?.head ?? chain.base
+        const repair = owner.runs.find(({ id }) => id === prior?.ref.stepRunId)
+        return (
+          member?.workId === workId &&
+          member.stepId === chain.steps[index] &&
+          (entry.parent === undefined
+            ? member.revision === parent
+            : entry.parent === parent &&
+              ((owner.repairs?.[member.id]?.intervention?.commit ===
+                member.revision &&
+                handbackEvidence(state, owner, member) === 'verified') ||
+                (repair &&
+                  owner.repairs?.[repair.id]?.verifier === member.id &&
+                  handbackEvidence(state, owner, repair) === 'verified'))) &&
+          data?.commit === entry.head &&
+          isDeepStrictEqual(data.result.ref, entry.ref) &&
+          isDeepStrictEqual(data.result.approval, entry.approval)
+        )
+      }))
+  )
+    throw Error('Inconsistent published work chain.')
+  return {
+    work,
+    checkoutHead: chain?.head,
+    branch: owner.target.branch,
+    commits,
+    results,
+    calls,
+  }
 }
 
 function recordCleanup(
@@ -175,6 +220,7 @@ export async function cleanupMerged(
             throw new ApiError('CONFLICT', 'Work changed during cleanup.')
         },
         generated,
+        job.checkoutHead,
       )
       for (const call of job.calls) removeToolWork(root, call)
       save({ status: 'done' })

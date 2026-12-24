@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { artifactConflict, matchesArtifact } from '../../api/artifact-claims'
 import type {
   ArtifactApi,
@@ -19,7 +20,7 @@ import type {
   StepInstanceId,
 } from '../../api/workflow'
 import { signature } from '../engine/definition-update'
-import { forkReaders } from '../engine/plan'
+import { forkReaders, linearWork } from '../engine/plan'
 import {
   checkpointApproval,
   competingWork,
@@ -31,15 +32,20 @@ import {
   detachedRepairReview,
   type ExecutionRecord,
   forkReadyToPublish,
+  handbackEvidence,
   unpublishedParent,
+  type WorkChain,
 } from '../persistence/execution-store'
-import type { ApprovalParty } from '../persistence/integration-store'
+import type { ApprovalParty, Intent } from '../persistence/integration-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import { mergeDecision } from '../tickets/merge'
 import {
   acceptChanges,
+  advanceWorkCheckout,
   CheckoutBlocked,
+  prepareWorkCommit,
+  publishWork,
   recoverPublication,
   retainComparison,
   targetCheckout,
@@ -63,6 +69,15 @@ import {
   recordInputs,
 } from './results'
 import { buildView } from './views'
+import {
+  finishWorkAcceptance,
+  finishWorkPublication,
+  recoverWork,
+  selectedWork,
+  verifyWorkPrefix,
+  workFiles,
+  workPlacement,
+} from './work-chain'
 
 function page<T>(items: T[], { cursor, limit = 100 }: PageRequest) {
   const start = Number(cursor ?? 0)
@@ -235,6 +250,16 @@ export function recoverIntegration(root: string, state: ProjectState) {
   if (!intent) return true
   const { ref, base, next, executionId, branch } = intent
   const current = state.executions.latest()
+  if (intent.work) {
+    if (
+      current?.state.execution.id !== executionId ||
+      current.target.branch !== branch
+    )
+      return false
+    return recoverWork(root, state, current, intent, (accepted, commit) =>
+      checkpointApproval(state, accepted, commit),
+    )
+  }
   if (
     current?.state.execution.id !== executionId ||
     current.target.branch !== branch ||
@@ -429,20 +454,54 @@ export function resultService(
     )
       throw new ApiError('CONFLICT', 'Stale work requires a fresh result.')
     if (
-      Object.entries(record.repairs ?? {}).some(
-        ([id, entry]) =>
-          entry.kept.includes(run.id) &&
-          record.runs.find((r) => r.id === id)?.status !== 'completed',
-      )
+      Object.entries(record.repairs ?? {}).some(([id, entry]) => {
+        const repair = record.runs.find((r) => r.id === id)
+        return (
+          repair?.status !== 'completed' &&
+          (entry.kept.includes(run.id) ||
+            (entry.feedbackPrefix?.successor === run.stepId &&
+              repair?.workId === run.workId))
+        )
+      })
     )
       throw new ApiError('BLOCKED', 'Approve the upstream repair first.')
+    const chain = record.workChains?.[run.workId]
+    if (!chain || chain.published) return
+    const feedback = record.repairs?.[run.id]
+    for (const { ref } of chain.entries) {
+      const saved = store.get(ref.stepRunId, ref.revision)
+      for (const ticketId of saved.result.blockingTickets) {
+        if (feedback?.feedbackPrefix && feedback.ticketId === ticketId) continue
+        if (state.tickets.get(ticketId).ticket.feedback)
+          throw new ApiError(
+            'BLOCKED',
+            'Resolve feedback on the accepted step before approving its continuation.',
+          )
+      }
+    }
   }
   function reviewedParent({ run, record }: ActiveResult) {
-    const parentId = Object.entries(record.repairs ?? {}).find(
-      ([, entry]) => entry.verifier === run.id,
-    )?.[0]
+    const parents = record.runs.filter(
+      (candidate) => record.repairs?.[candidate.id]?.verifier === run.id,
+    )
+    const parentId = (
+      parents.find(
+        (candidate) =>
+          handbackEvidence(state, record, candidate) === 'verified',
+      ) ?? parents[0]
+    )?.id
     const parent = parentId ? store.get(parentId) : undefined
-    if (parent && !parent.commit)
+    const accepted = record.workChains?.[run.workId]?.entries.at(-1)
+    if (
+      parent &&
+      !parent.commit &&
+      !(
+        accepted &&
+        accepted.ref.stepRunId === parentId &&
+        isDeepStrictEqual(accepted.ref, parent.result.ref) &&
+        isDeepStrictEqual(accepted.approval, parent.result.approval)
+      )
+    )
       throw new ApiError(
         'BLOCKED',
         'Approve the repaired output before the verification result.',
@@ -591,34 +650,37 @@ export function resultService(
         'Supplied output validation snapshot is missing or invalid. Run the step again.',
       )
     checkSuppliedOutputs(run.worktree, record.flow, supplied, data.inputs)
-    const protectedSelectors = supplied.map((id) =>
-      matchesArtifact(artifact(record.flow, id)),
-    )
-    const protectedPath = (path: string) =>
-      protectedSelectors.some((matches) => matches(path))
-    const files = new Map<string, string | null>()
-    for (const [index, evidence] of data.evidence.entries()) {
-      const output = data.result.outputs[index]
-      if (output && supplied.includes(output.artifactId)) continue
-      for (const [path, hash] of Object.entries(evidence.hashes)) {
-        if (protectedPath(path))
-          throw new ApiError(
-            'CONFLICT',
-            'Generated output overlaps supplied files.',
-          )
-        files.set(path, hash)
-      }
-    }
-    for (const path of data.deleted ?? []) {
-      if (protectedPath(path))
-        throw new ApiError(
-          'CONFLICT',
-          'Generated deletion overlaps supplied files.',
-        )
-      files.set(path, null)
-    }
+    const files = workFiles(record, run, data)
     const parent = reviewedParent(current)
     requireDelegatedReview(current, party)
+    const chain = record.workChains?.[run.workId]
+    if (chain && !chain.published)
+      return acceptWork(current, files, party, chain)
+    const linear =
+      !data.manual &&
+      !data.result.approval &&
+      !record.forks?.[run.id] &&
+      !record.repairs?.[run.id] &&
+      !parent &&
+      !competingWork(record, run, state).length
+        ? linearWork(record.flow, record.preview, run.stepId)
+        : []
+    if (
+      linear.length > 1 &&
+      linear
+        .slice(1)
+        .every(
+          (id) =>
+            record.state.steps[id]?.status === 'pending' &&
+            !record.state.steps[id]?.currentRunId,
+        )
+    )
+      return acceptWork(current, files, party, {
+        base: run.revision,
+        head: run.revision,
+        steps: linear,
+        entries: [],
+      })
     const fork = record.forks?.[run.id]
     if (fork && !forkReadyToPublish(record, fork))
       throw new ApiError(
@@ -831,6 +893,219 @@ export function resultService(
     await collect()
     return accepted
   }
+  async function publishAccepted(
+    run: StepRun,
+    branch: string,
+    chain: WorkChain,
+  ) {
+    const finish = (ref: ResultRef, head: string) =>
+      checkpointApproval(state, ref, head)
+    const last = chain.entries.at(-1)
+    if (!last || last.ref.stepRunId !== run.id)
+      throw new ApiError('CONFLICT', 'Missing work goal approval.')
+    const latest = () => {
+      const record = state.executions.get(run.executionId)
+      if (
+        state.executions.latest()?.state.execution.id !== run.executionId ||
+        record.target.branch !== branch ||
+        !ownsSlot(record.state.execution.status) ||
+        !isDeepStrictEqual(record.workChains?.[run.workId], chain)
+      )
+        throw new ApiError('CONFLICT', 'Work integration assignment changed.')
+      return record
+    }
+    try {
+      if (last.head !== chain.head)
+        throw new ApiError('CONFLICT', 'Work goal revision changed.')
+      const next = await publishWork(
+        root,
+        branch,
+        chain.base,
+        chain.entries.map((e) => e.head),
+        (position, before, after) => {
+          verifyWorkPrefix(
+            state,
+            latest(),
+            run.workId,
+            chain,
+            position,
+            before,
+            after,
+          )
+        },
+        (base, next, secondParent) => {
+          const record = latest()
+          const competitors = new Map<string, StepRun>()
+          for (const entry of chain.entries) {
+            const member = record.runs.find(
+              ({ id }) => id === entry.ref.stepRunId,
+            )
+            if (!member) throw new ApiError('CONFLICT', 'Missing work member.')
+            for (const other of competingWork(record, member, state))
+              competitors.set(other.id, other)
+          }
+          const decision = state.tickets.atomic(() => {
+            const outcome = mergeDecision(state, record, run, last.ref, base, [
+              ...competitors.values(),
+            ])
+            if (outcome === 'hold') {
+              const previous = record.comparisons?.[run.id]
+              if (previous?.base !== base || previous.commit !== next) {
+                retainComparison(root, next)
+                record.comparisons ??= {}
+                record.comparisons[run.id] = {
+                  base,
+                  revision: last.ref.revision,
+                  commit: next,
+                }
+                state.executions.save(record)
+              }
+            } else
+              state.integration.begin({
+                ref: last.ref,
+                executionId: run.executionId,
+                branch,
+                base,
+                next,
+                secondParent,
+                work: { id: run.workId, chain, phase: 'publish' },
+              })
+            return outcome
+          })
+          if (decision === 'hold')
+            throw new ApiError(
+              'BLOCKED',
+              'Approved. Waiting for a merge decision in Group Chat.',
+            )
+        },
+      )
+      finishWorkPublication(state, latest(), run.workId, chain, next, finish)
+    } catch (error) {
+      if (
+        !state.integration.pending() ||
+        !recoverIntegration(root, state) ||
+        store.get(run.id).mergeState !== 'merged'
+      )
+        throw error
+    }
+    engine.continueAfterApproval(run.executionId)
+    await collect()
+  }
+  async function acceptWork(
+    current: ActiveResult,
+    files: Map<string, string | null>,
+    party: ApprovalParty,
+    work: WorkChain,
+  ) {
+    const { run, record, data } = current
+    const ref = data.result.ref
+    if (work.published || state.integration.pending())
+      throw new ApiError('CONFLICT', 'Work acceptance is not available.')
+    const last = work.entries.at(-1)
+    let approval: Approval
+    let chain = work
+    if (
+      last?.ref.stepRunId === run.id &&
+      work.entries.length === work.steps.length
+    ) {
+      approval = store.reserveApproval(ref, party)
+    } else {
+      const steps = workPlacement(state, record, run, work)
+      const overlap = artifactConflict(
+        record.flow.artifacts,
+        files.keys(),
+        run.stepId,
+      )
+      if (overlap) throw new ApiError('CONFLICT', overlap.message)
+      const step = record.flow.stages
+        .flatMap((stage) => stage.steps)
+        .find(({ id }) => id === run.stepId)
+      if (step && targetCheckout(root, record.target.branch))
+        checkSuppliedOutputs(
+          root,
+          record.flow,
+          protectedSuppliedOutputs(record, run.id, step),
+          data.inputs,
+        )
+      const checkout = { ...run, revision: work.head }
+      const selected = selectedWork(state, record, run, data)
+      const next = await prepareWorkCommit(root, checkout, files, selected)
+      const latest = active(ref)
+      if (
+        latest.run.workId !== run.workId ||
+        latest.run.revision !== run.revision ||
+        latest.record.target.branch !== record.target.branch ||
+        !isDeepStrictEqual(
+          latest.record.workChains?.[run.workId],
+          record.workChains?.[run.workId],
+        )
+      )
+        throw new ApiError('CONFLICT', 'Work continuation changed.')
+      reviewCurrent(latest)
+      reviewedParent(latest)
+      if (
+        !isDeepStrictEqual(
+          workPlacement(state, latest.record, latest.run, work),
+          steps,
+        )
+      )
+        throw new ApiError('CONFLICT', 'Work continuation changed.')
+      // Refuse Git/index conflicts before recording authority. Recovery may
+      // finish an interrupted acceptance, not turn a failed request into one.
+      advanceWorkCheckout(
+        root,
+        checkout,
+        next,
+        files,
+        selectedWork(state, latest.record, latest.run, latest.data),
+        true,
+      )
+      const intent = state.tickets.atomic(() => {
+        requireDelegatedReview(latest, party)
+        const accepted = store.reserveApproval(ref, party)
+        chain = {
+          ...work,
+          steps,
+          head: next,
+          entries: [
+            ...work.entries,
+            {
+              ref,
+              head: next,
+              approval: accepted,
+              ...(work.head !== run.revision ? { parent: work.head } : {}),
+            },
+          ],
+        }
+        const intent: Intent = {
+          ref,
+          executionId: run.executionId,
+          branch: record.target.branch,
+          base: work.head,
+          next,
+          work: { id: run.workId, chain, phase: 'accept' },
+        }
+        state.integration.begin(intent)
+        return intent
+      })
+      finishWorkAcceptance(root, state, latest.record, intent)
+      const accepted = chain.entries.at(-1)?.approval
+      if (!accepted) throw new ApiError('CONFLICT', 'Missing local approval.')
+      approval = accepted
+    }
+    if (chain.entries.length < chain.steps.length) {
+      engine.continueAfterApproval(run.executionId)
+    } else {
+      try {
+        await publishAccepted(run, record.target.branch, chain)
+      } catch (error) {
+        if (!(error instanceof ApiError) || state.integration.pending())
+          throw error
+        reason(run, error.message)
+      }
+    }
+    return approval
+  }
   async function retryPending() {
     if (state.integration.pending()) return false
     let attempted = false
@@ -846,6 +1121,31 @@ export function resultService(
       const { ref, approval } = data.result
       if (!approval || publishing.has(ref.stepRunId)) continue
       const run = current.runs.find((r) => r.id === ref.stepRunId)
+      const chain = run && current.workChains?.[run.workId]
+      if (run && chain && !chain.published) {
+        if (
+          chain.entries.length !== chain.steps.length ||
+          chain.entries.at(-1)?.ref.stepRunId !== run.id ||
+          run.status !== 'waiting'
+        )
+          continue
+        attempted = true
+        publishing.add(run.id)
+        try {
+          await publishAccepted(run, current.target.branch, chain)
+        } catch (error) {
+          if (error instanceof CheckoutBlocked) blocked = true
+          reason(
+            run,
+            error instanceof ApiError
+              ? error.message
+              : 'Work integration failed.',
+          )
+        } finally {
+          publishing.delete(run.id)
+        }
+        continue
+      }
       if (
         !run ||
         (current.state.steps[run.stepId]?.currentRunId !== run.id &&
@@ -1030,6 +1330,14 @@ export function resultService(
         )
         if (!data) continue
         try {
+          const chain = record.workChains?.[data.workId]
+          if (
+            !chain?.published &&
+            chain?.entries.some((entry) =>
+              isDeepStrictEqual(entry.ref, data.result.ref),
+            )
+          )
+            continue
           const owner =
             data.executionId === record.state.execution.id
               ? record

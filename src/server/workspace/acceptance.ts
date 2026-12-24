@@ -15,7 +15,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { ExecutionRecord } from '../persistence/execution-store'
-import { prepareWorktree } from './worktrees'
+import { filterOverrides, prepareWorktree } from './worktrees'
 
 const pending = new Map<string, Promise<string>>()
 const hash = (data: Buffer | string) =>
@@ -500,17 +500,23 @@ async function publish(
     )
 }
 
-function checkGitState(admin: string) {
+function checkGitState(admin: string, targetLockHeld = false) {
+  // Keep in sync with the registration and cleanup guard in worktrees.ts.
   for (const marker of [
     'MERGE_HEAD',
     'CHERRY_PICK_HEAD',
     'REVERT_HEAD',
+    'BISECT_START',
     'rebase-merge',
     'rebase-apply',
     'sequencer',
     'index.lock',
+    'HEAD.lock',
   ]) {
-    if (lstatSync(join(admin, marker), { throwIfNoEntry: false }))
+    if (
+      !(targetLockHeld && marker === 'HEAD.lock') &&
+      lstatSync(join(admin, marker), { throwIfNoEntry: false })
+    )
       conflict(`Finish the pending Git operation first: ${marker}`)
   }
   if (!lstatSync(join(admin, 'index')).isFile())
@@ -840,6 +846,497 @@ export async function acceptChanges(
   }
 }
 
+type OutputSet = ReadonlyMap<string, string | null>
+
+export function verifyWorkWriteScope(
+  directory: string,
+  scope: (path: string) => boolean,
+  previous: OutputSet,
+) {
+  const git = (...args: string[]) => readGit(directory, ...args)
+  checkGitState(git('rev-parse', '--absolute-git-dir'))
+  const overrides = filterOverrides(
+    git('config', '--null', '--name-only', '--list'),
+  )
+  function preserve(path: string): never {
+    conflict(
+      `Preserve local changes to ${path} before running this step, then pause and resume.`,
+    )
+  }
+  for (const line of git('ls-files', '-svz').split('\0')) {
+    if (!line) continue
+    const tab = line.indexOf('\t')
+    const path = line.slice(tab + 1)
+    if (!scope(path)) continue
+    const baseline = treeEntry(git('ls-tree', '-z', 'HEAD', '--', path), path)
+    if (!baseline || line !== `H ${baseline.mode} ${baseline.oid} 0\t${path}`)
+      preserve(path)
+    const material = file(directory, path)
+    if (!material) {
+      if (previous.get(path) !== null) preserve(path)
+      continue
+    }
+    const digest = createHash(baseline.oid.length === 64 ? 'sha256' : 'sha1')
+      .update(`blob ${material.bytes.length}\0`)
+      .update(material.bytes)
+      .digest('hex')
+    if (
+      material.mode !== baseline.mode ||
+      (digest !== baseline.oid && previous.get(path) !== hash(material.bytes))
+    )
+      preserve(path)
+  }
+  for (const line of git(
+    ...overrides,
+    'status',
+    '--porcelain=v1',
+    '-z',
+    '--no-renames',
+    '--ignored',
+    '--untracked-files=all',
+  ).split('\0')) {
+    if (!line) continue
+    const path = line.slice(3)
+    if (!scope(path)) continue
+    const digest = previous.get(path)
+    if (
+      digest === undefined ||
+      (!line.startsWith(' ') && !line.startsWith('?? '))
+    )
+      preserve(path)
+    try {
+      evidence(directory, path, digest ?? null)
+      if (line.startsWith('?? ') && file(directory, path)?.mode !== '100644')
+        preserve(path)
+    } catch {
+      preserve(path)
+    }
+  }
+}
+
+export type SelectedWork = {
+  checkout: string
+  scope: (path: string) => boolean
+  reporterFiles: OutputSet
+  verifyRepair: (before: string, after: string) => void
+}
+
+export async function prepareWorkCommit(
+  root: string,
+  run: StepRun,
+  files: OutputSet,
+  selected?: SelectedWork,
+) {
+  await prepareWorktree(root, run.workId, selected?.checkout ?? run.revision)
+  const git = repository(root)
+  const updates: string[] = []
+  for (const [path, digest] of files) {
+    validate(path, digest)
+    const material = evidence(run.worktree, path, digest)
+    const prior = treeEntry(
+      await git(['ls-tree', '-z', run.revision, '--', path]),
+      path,
+    )
+    if (selected?.scope(path)) {
+      const chosen = treeEntry(
+        await git(['ls-tree', '-z', selected.checkout, '--', path]),
+        path,
+      )
+      const blob = material
+        ? await git(['hash-object', '--stdin', '--no-filters'], material)
+        : null
+      if (
+        (chosen?.oid ?? null) !== blob ||
+        (chosen && chosen.mode !== file(run.worktree, path)?.mode)
+      )
+        conflict(`Selected commit evidence changed: ${path}`)
+    }
+    if (material === null) {
+      if (!prior) conflict(`Deletion requires a tracked output: ${path}`)
+      updates.push(`0 ${'0'.repeat(run.revision.length)}\t${path}\0`)
+    } else {
+      const blob = await git(
+        ['hash-object', '-w', '--stdin', '--no-filters'],
+        material,
+      )
+      const mode = prior?.mode ?? '100644'
+      if (file(run.worktree, path)?.mode !== mode)
+        conflict(`Output mode changed: ${path}`)
+      if (prior?.oid !== blob) updates.push(`${mode} ${blob}\t${path}\0`)
+    }
+  }
+  if (!updates.length && !selected) return run.revision
+  const temp = mkdtempSync(join(tmpdir(), 'q3-work-commit-'))
+  try {
+    const index = join(temp, 'index')
+    await git(['read-tree', run.revision], undefined, index)
+    if (updates.length)
+      await git(['update-index', '-z', '--index-info'], updates.join(''), index)
+    const tree = await git(['write-tree'], undefined, index)
+    if (selected) {
+      const before = mkdtempSync(join(temp, 'base-'))
+      const after = mkdtempSync(join(temp, 'repair-'))
+      selected.verifyRepair(
+        await snapshot(git, before, run.revision),
+        await snapshot(git, after, tree),
+      )
+    }
+    if (!updates.length) return run.revision
+    const commit = await git(
+      ['commit-tree', tree, '-p', run.revision],
+      `feat(workflow): accept step outputs\n\nExecution: ${run.executionId}\nWork: ${run.workId}\nStep-Run: ${run.id}\n`,
+    )
+    retainComparison(root, commit)
+    return commit
+  } finally {
+    rmSync(temp, { force: true, recursive: true })
+  }
+}
+
+// The reviewed bytes already exist in the worktree. Update only scoped index
+// entries and the detached HEAD; never check out over the reviewed files.
+export function advanceWorkCheckout(
+  root: string,
+  run: StepRun,
+  next: string,
+  files: OutputSet,
+  selected?: SelectedWork,
+  checkOnly = false,
+) {
+  if (
+    !/^[\w-]+$/.test(run.workId) ||
+    !commitId.test(run.revision) ||
+    !commitId.test(next) ||
+    run.worktree !==
+      join(root, '.q3studio', 'state', 'worktrees', run.workId) ||
+    realpathSync(run.worktree) !== run.worktree ||
+    !lstatSync(join(run.worktree, '.git')).isFile()
+  )
+    conflict('Invalid managed work checkout.')
+  const git = (...args: string[]) => readGit(run.worktree, ...args)
+  const admin = git('rev-parse', '--absolute-git-dir')
+  if (
+    realpathSync(admin) !== admin ||
+    git('rev-parse', '--show-toplevel') !== run.worktree ||
+    git('rev-parse', '--path-format=absolute', '--git-common-dir') !==
+      readGit(
+        root,
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-common-dir',
+      ) ||
+    resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd()) !==
+      join(run.worktree, '.git')
+  )
+    conflict('Managed work registration changed.')
+  checkGitState(admin)
+  const indexPath = join(admin, 'index')
+  const originalIndex = readFileSync(indexPath)
+  const head = readFileSync(join(admin, 'HEAD'), 'utf8').trimEnd()
+  const checkout = selected?.checkout ?? run.revision
+  if (
+    !commitId.test(checkout) ||
+    (head !== checkout && head !== next) ||
+    (next !== run.revision &&
+      (git('rev-list', '--parents', '--no-walk', next) !==
+        `${next} ${run.revision}` ||
+        readGit(root, 'rev-parse', `refs/q3studio/comparisons/${next}`) !==
+          next))
+  )
+    conflict('Local acceptance revision changed.')
+  const paths = new Set(
+    git(
+      'diff-tree',
+      '--no-commit-id',
+      '--no-renames',
+      '--name-only',
+      '-r',
+      '-z',
+      run.revision,
+      next,
+    )
+      .split('\0')
+      .filter(Boolean),
+  )
+  if ([...paths].some((path) => !files.has(path)))
+    conflict('Local commit includes unapproved paths.')
+  const selectedPaths = new Set<string>()
+  if (selected) {
+    git('merge-base', '--is-ancestor', checkout, run.revision)
+    for (const path of git(
+      'diff-tree',
+      '--no-commit-id',
+      '--no-renames',
+      '--name-only',
+      '-r',
+      '-z',
+      checkout,
+      run.revision,
+    ).split('\0')) {
+      if (!path) continue
+      if (!selected.scope(path) || !files.has(path))
+        conflict(
+          `Selected commit changes unapproved path: ${path}. Keep this work unpublished and rerun the affected steps with a selection limited to the assigned artifact.`,
+        )
+      selectedPaths.add(path)
+    }
+    if ([...paths].some((path) => !selected.scope(path)))
+      conflict('Selected repair would change an unrelated output.')
+    if (
+      git('ls-files', '-v', '-z')
+        .split('\0')
+        .some((line) => line && !line.startsWith('H '))
+    )
+      conflict('Selected repair requires an ordinary checkout index.')
+    const config = filterOverrides(
+      git('config', '--null', '--name-only', '--list'),
+    )
+    for (const line of git(
+      ...config,
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--no-renames',
+      '--ignored',
+      '--untracked-files=all',
+      '--ignore-submodules=none',
+    ).split('\0')) {
+      if (!line) continue
+      const path = line.slice(3)
+      if (files.has(path) && selected.scope(path)) continue
+      const reviewed = selected.reporterFiles.get(path)
+      if (
+        reviewed === undefined ||
+        (!line.startsWith(' ') && !line.startsWith('?? '))
+      )
+        conflict(
+          `Preserve unrelated checkout changes before accepting the repair: ${path}`,
+        )
+      evidence(run.worktree, path, reviewed)
+    }
+  }
+  const updates: string[] = []
+  for (const [path, digest] of files) {
+    validate(path, digest)
+    const bytes = evidence(run.worktree, path, digest)
+    const blob =
+      bytes &&
+      createHash(next.length === 64 ? 'sha256' : 'sha1')
+        .update(`blob ${bytes.length}\0`)
+        .update(bytes)
+        .digest('hex')
+    const entry = (commit: string) =>
+      treeEntry(git('ls-tree', '-z', commit, '--', path), path)
+    const after = entry(next)
+    const index = git('ls-files', '-svz', '--', path)
+    const line = (e: ReturnType<typeof entry>) =>
+      e ? `H ${e.mode} ${e.oid} 0\t${path}\0` : ''
+    if (
+      (index !== line(after) &&
+        (head === next || index !== line(entry(checkout)))) ||
+      (after
+        ? blob !== after.oid || file(run.worktree, path)?.mode !== after.mode
+        : blob !== null)
+    )
+      conflict(`Local index or accepted output changed: ${path}`)
+    if (paths.has(path) || selectedPaths.has(path))
+      updates.push(
+        `${after ? `${after.mode} ${after.oid}` : `0 ${'0'.repeat(next.length)}`}\t${path}\0`,
+      )
+  }
+  if (!checkOnly && head !== next) {
+    const lock = `${indexPath}.lock`
+    writeFileSync(lock, originalIndex, { flag: 'wx' })
+    try {
+      if (
+        !readFileSync(indexPath).equals(originalIndex) ||
+        readFileSync(join(admin, 'HEAD'), 'utf8').trimEnd() !== head
+      )
+        conflict('Local index or HEAD changed.')
+      execFileSync('git', [...flags, 'update-index', '-z', '--index-info'], {
+        cwd: run.worktree,
+        env: { ...environment(), GIT_INDEX_FILE: lock },
+        input: updates.join(''),
+      })
+      renameSync(lock, indexPath)
+    } catch (error) {
+      rmSync(lock, { force: true })
+      throw error
+    }
+    git('update-ref', '--no-deref', 'HEAD', next, head)
+  }
+}
+
+export async function publishWork(
+  root: string,
+  branch: string,
+  base: string,
+  heads: string[],
+  verify: (position: number, before: string, after: string) => void,
+  prepare: Prepare,
+) {
+  const git = repository(root)
+  const current = targetHead(root, branch)
+  const local = checkedOut(root, branch)
+  await git(['merge-base', '--is-ancestor', base, current])
+  const temp = mkdtempSync(join(tmpdir(), 'q3-work-merge-'))
+  const index = join(temp, 'index')
+  const paths = new Set<string>()
+  const snapshots: string[] = []
+  let prefix = base
+  let next = current
+  let secondParent: string | undefined
+  try {
+    await git(['read-tree', current], undefined, index)
+    const materialize = async (tree: string) =>
+      snapshot(git, mkdtempSync(join(temp, 'prefix-')), tree)
+    snapshots.push(await materialize(current))
+    for (const head of heads) {
+      if (!commitId.test(head)) conflict('Invalid local work commit.')
+      if (
+        head !== prefix &&
+        ((await git(['rev-list', '--parents', '--no-walk', head])) !==
+          `${head} ${prefix}` ||
+          readGit(root, 'rev-parse', `refs/q3studio/comparisons/${head}`) !==
+            head)
+      )
+        conflict('Local work ancestry changed.')
+      const changes = (
+        await git([
+          'diff-tree',
+          '--no-commit-id',
+          '--no-renames',
+          '--name-only',
+          '-r',
+          '-z',
+          prefix,
+          head,
+        ])
+      )
+        .split('\0')
+        .filter(Boolean)
+      const updates: string[] = []
+      const entry = async (revision: string, path: string) =>
+        treeEntry(await git(['ls-tree', '-z', revision, '--', path]), path)
+      for (const path of changes) {
+        validate(path, null)
+        if (!paths.has(path)) {
+          const [old, latest] = await Promise.all([
+            entry(base, path),
+            entry(current, path),
+          ])
+          if (old?.oid !== latest?.oid || old?.mode !== latest?.mode)
+            conflict(`Target changed an accepted output: ${path}`)
+          paths.add(path)
+        }
+        const after = await entry(head, path)
+        updates.push(
+          `${after ? `${after.mode} ${after.oid}` : `0 ${'0'.repeat(head.length)}`}\t${path}\0`,
+        )
+      }
+      if (updates.length)
+        await git(
+          ['update-index', '-z', '--index-info'],
+          updates.join(''),
+          index,
+        )
+      snapshots.push(
+        await materialize(await git(['write-tree'], undefined, index)),
+      )
+      prefix = head
+    }
+    if (prefix !== base && base === current) next = prefix
+    else if (prefix !== base) {
+      secondParent = prefix
+      next = await git(
+        [
+          'commit-tree',
+          await git(['write-tree'], undefined, index),
+          '-p',
+          current,
+          '-p',
+          prefix,
+        ],
+        'feat(workflow): integrate accepted work\n',
+      )
+    }
+    const check = async () => {
+      if (
+        targetHead(root, branch) !== current ||
+        checkedOut(root, branch) !== local
+      )
+        throw new TargetAdvanced()
+      if (local) {
+        // The prepared target ref transaction may itself lock symbolic HEAD.
+        checkGitState(await git(['rev-parse', '--absolute-git-dir']), true)
+        const config = await git(['config', '--null', '--name-only', '--list'])
+        if (
+          config
+            .split('\0')
+            .some((name) =>
+              /^filter\..*\.(smudge|process|clean)$|^core\.sparsecheckout$/i.test(
+                name,
+              ),
+            )
+        )
+          conflict(
+            'Custom checkout filters and sparse checkouts require manual integration.',
+          )
+        for (const path of paths) {
+          const before = await inspectTarget(git, root, current, path)
+          const attrs = await git([
+            'check-attr',
+            '-z',
+            'filter',
+            'ident',
+            'text',
+            'eol',
+            'working-tree-encoding',
+            '--',
+            path,
+          ])
+          if (
+            attrs
+              .split('\0')
+              .some(
+                (field, i) =>
+                  i % 3 === 2 && field !== 'unspecified' && field !== 'unset',
+              )
+          )
+            conflict(`Checkout transformations are unsupported for ${path}`)
+          if (before) {
+            // Restoring a draft can leave the old index stat cache stale.
+            // Refresh metadata only, then recheck the bytes and index entry.
+            await git(['add', '--refresh', '--', path])
+            await inspectTarget(git, root, current, path)
+          }
+        }
+      }
+      for (const [i, before] of snapshots.slice(0, -1).entries()) {
+        const after = snapshots[i + 1]
+        if (!after) conflict('Missing prepared work prefix.')
+        verify(i, before, after)
+      }
+    }
+    if (local) checkGitState(await git(['rev-parse', '--absolute-git-dir']))
+    await publish(
+      root,
+      git,
+      branch,
+      local,
+      current,
+      next,
+      check,
+      prepare,
+      undefined,
+      secondParent,
+    )
+    return next
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+}
+
 // Startup reconciliation is intentionally synchronous. Never check out files,
 // refresh the index or repair a partial checkout while determining the outcome.
 export function recoverPublication(
@@ -848,6 +1345,7 @@ export function recoverPublication(
   base: string,
   next: string,
   secondParent?: string,
+  linear?: string[],
 ): 'published' | 'aborted' | 'conflict' {
   try {
     if (
@@ -879,10 +1377,18 @@ export function recoverPublication(
         return 'conflict'
     }
     const parents = secondParent ? `${base} ${secondParent}` : base
-    if (
-      git('rev-list', '--parents', '--no-walk', next) !== `${next} ${parents}`
-    )
-      return 'conflict'
+    const expected = linear
+      ? !secondParent &&
+        linear.at(-1) === next &&
+        git('rev-list', '--first-parent', '--reverse', next, `^${base}`) ===
+          linear.join('\n') &&
+        linear.every(
+          (oid, i) =>
+            git('rev-list', '--parents', '--no-walk', oid) ===
+            `${oid} ${linear[i - 1] ?? base}`,
+        )
+      : git('rev-list', '--parents', '--no-walk', next) === `${next} ${parents}`
+    if (!expected) return 'conflict'
     const paths = git(
       'diff-tree',
       '--no-renames',
@@ -895,7 +1401,7 @@ export function recoverPublication(
     )
       .split('\0')
       .filter(Boolean)
-    if (!paths.length && !secondParent) return 'conflict'
+    if (!paths.length && !secondParent && !linear) return 'conflict'
     const changes = paths.map((path) => {
       validate(path, null)
       const at = (oid: string) =>

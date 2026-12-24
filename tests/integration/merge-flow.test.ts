@@ -1,7 +1,16 @@
+import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import type { Question } from '../../src/api/tickets'
+import { recoverIntegration } from '../../src/server/artifacts/service'
+import { ProjectState } from '../../src/server/persistence/project-state'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -580,6 +589,465 @@ sources:
     } finally {
       release.dv.resolve()
       release.lint.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux.each([
+  'publish',
+  'failed second step',
+  'no-op goal',
+  'stale input',
+  'tracked continuation draft',
+  'untracked continuation draft',
+  'divergent continuation index',
+  'rejected local approval',
+  'managed HEAD lock',
+  'managed bisect',
+  'recover local acceptance',
+  'recover publication',
+] as const)(
+  'same-work cross-stage acceptance keeps scoped commits unpublished until the goal (%s)',
+  async (mode) => {
+    const fails = mode === 'failed second step'
+    const noop = mode === 'no-op goal'
+    const interrupted = mode === 'recover local acceptance'
+    const interruptedMerge = mode === 'recover publication'
+    const draftMode =
+      mode.endsWith('continuation draft') ||
+      mode === 'divergent continuation index'
+    const marker =
+      mode === 'managed HEAD lock'
+        ? 'HEAD.lock'
+        : mode === 'managed bisect'
+          ? 'BISECT_START'
+          : undefined
+    const rejectApproval = mode === 'rejected local approval' || !!marker
+    const producer = 'chip.chip'
+    const consumer = 'verify.verify'
+    const firstBytes = 'validated producer bytes\n'
+    const secondBytes = `derived: ${firstBytes}`
+    const partial = 'partial second-stage output\n'
+    const oldBeta = 'committed target version\n'
+    const draft = 'unapproved user draft\n'
+    const secondScript = fails
+      ? `printf "%s" "${partial}" > "$1"; exit 17`
+      : noop
+        ? 'test -f "$1"'
+        : 'printf "derived: " > "$1"; cat alpha.txt >> "$1"'
+    const t = await setup(
+      `/bin/sh -c 'printf "%s" "${firstBytes}" > "$1"' sh {out}`,
+      `    cwd: .
+  consume:
+    cmd: ${JSON.stringify(`/bin/sh -c '${secondScript}' sh {out}`)}
+    cwd: .
+`,
+      step('alpha'),
+      step('beta')
+        .replace('outputs:', 'inputs: [alpha]\noutputs:')
+        .replace('tool: lint', 'tool: consume\n      read: [alpha]'),
+    )
+    try {
+      const { c, observer, git, root, state } = t
+      const text = (...args: string[]) => git(...args).toString()
+      const oid = (...args: string[]) => text(...args).trim()
+      const targetBeta = join(root, 'beta.txt')
+      const baselineInput = join(root, 'reference.txt')
+      if (mode !== 'untracked continuation draft')
+        writeFileSync(targetBeta, oldBeta)
+      writeFileSync(baselineInput, 'original input\n')
+      const flowKey = { ...flow, kind: 'flow' } as const
+      if (rejectApproval) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'independent' },
+          content: step('gamma'),
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'independent' },
+          content:
+            '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Independent control\nsteps: [independent]\n---\n',
+        })
+      }
+      const flowDoc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: flowDoc.revision,
+        content: flowDoc.content.replace(
+          '\n---\n',
+          `${rejectApproval ? '\n  - independent' : ''}\nsources:\n  reference: {paths: [reference.txt]}\n---\n`,
+        ),
+      })
+      const consumerKey = { ...flow, kind: 'step', id: 'verify' } as const
+      const consumerDoc = await c.workflow.getDefinition(consumerKey)
+      await c.workflow.saveDefinition({
+        key: consumerKey,
+        revision: consumerDoc.revision,
+        content: consumerDoc.content.replaceAll(
+          '[alpha]',
+          '[alpha, reference]',
+        ),
+      })
+      git('add', 'reference.txt')
+      if (existsSync(targetBeta)) git('add', 'beta.txt')
+      git('commit', '-qm', 'test(workflow): seed target output')
+      const base = oid('rev-parse', 'main')
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      const runFor = (stepId: string) =>
+        current().runs.find((run) => run.stepId === stepId)
+      await until(() => runFor(producer)?.status === 'waiting')
+      const first = runFor(producer)
+      if (!first) throw Error('Missing producer review.')
+      const reviewed = join(first.worktree, 'alpha.txt')
+      expect(runFor(consumer)).toBeUndefined()
+      const workNote = join(first.worktree, 'work-note.txt')
+      writeFileSync(workNote, 'staged work draft\n')
+      git('-C', first.worktree, 'add', 'work-note.txt')
+      writeFileSync(workNote, 'unstaged work draft\n')
+      const firstRef = (
+        await observer.review.getResult({ stepRunId: first.id })
+      ).ref
+      const localBeta = join(first.worktree, 'beta.txt')
+      if (draftMode) {
+        if (mode === 'divergent continuation index') {
+          writeFileSync(localBeta, 'staged continuation draft\n')
+          git('-C', first.worktree, 'add', 'beta.txt')
+        }
+        writeFileSync(localBeta, draft)
+      }
+      if (rejectApproval) {
+        const admin = oid(
+          '-C',
+          first.worktree,
+          'rev-parse',
+          '--absolute-git-dir',
+        )
+        const sentinel = marker && join(admin, marker)
+        const markerBytes = `external ${marker ?? ''}\n`
+        if (sentinel) writeFileSync(sentinel, markerBytes, { flag: 'wx' })
+        else {
+          writeFileSync(reviewed, 'staged producer draft\n')
+          git('-C', first.worktree, 'add', 'alpha.txt')
+          writeFileSync(reviewed, firstBytes)
+        }
+        const index = join(admin, 'index')
+        const head = join(admin, 'HEAD')
+        const priorIndex = readFileSync(index)
+        const priorHead = readFileSync(head)
+        const failure = await c.review.approve(firstRef).then(
+          () => null,
+          (error: unknown) => error,
+        )
+        expect(state.integration.pending()).toBeNull()
+        expect(failure).toMatchObject({
+          code: 'CONFLICT',
+          ...(marker ? { message: expect.stringContaining(marker) } : {}),
+        })
+        expect((await observer.review.getResult(firstRef)).approval).toBeNull()
+        expect(runFor(consumer)).toBeUndefined()
+        expect(oid('-C', first.worktree, 'rev-parse', 'HEAD')).toBe(base)
+        expect(readFileSync(index)).toEqual(priorIndex)
+        expect(readFileSync(head)).toEqual(priorHead)
+        if (!sentinel)
+          expect(text('-C', first.worktree, 'show', ':alpha.txt')).toBe(
+            'staged producer draft\n',
+          )
+        expect(await Bun.file(reviewed).text()).toBe(firstBytes)
+        expect(await Bun.file(workNote).text()).toBe('unstaged work draft\n')
+        await until(
+          () => runFor('independent.independent')?.status === 'waiting',
+        )
+        const independent = runFor('independent.independent')
+        if (!independent) throw Error('Missing independent control.')
+        await c.review.approve(state.results.get(independent.id).result.ref)
+        expect(text('show', 'main:gamma.txt')).toBe(firstBytes)
+        if (sentinel) {
+          expect(readFileSync(sentinel, 'utf8')).toBe(markerBytes)
+          expect(readFileSync(index)).toEqual(priorIndex)
+          expect(readFileSync(head)).toEqual(priorHead)
+          unlinkSync(sentinel)
+        } else
+          git('-C', first.worktree, 'restore', '--staged', '--', 'alpha.txt')
+        const opened = ProjectState.open(root)
+        try {
+          expect(recoverIntegration(root, opened)).toBe(true)
+          expect(opened.integration.pending()).toBeNull()
+          expect(opened.results.get(first.id).result.approval).toBeNull()
+        } finally {
+          opened.close()
+        }
+        expect(runFor(consumer)).toBeUndefined()
+        expect((await c.review.approve(firstRef)).result).toEqual(firstRef)
+        await until(() => runFor(consumer)?.status === 'waiting')
+        const goal = runFor(consumer)
+        if (!goal) throw Error('Missing goal after explicit retry.')
+        await c.review.approve(state.results.get(goal.id).result.ref)
+        await until(
+          () => state.results.get(goal.id).mergeState === 'merged',
+        ).catch(() => {
+          throw Error(
+            current().state.steps[consumer]?.reason ?? 'Goal not published.',
+          )
+        })
+        expect(text('show', 'main:alpha.txt')).toBe(firstBytes)
+        expect(text('show', 'main:beta.txt')).toBe(secondBytes)
+        expect(text('show', 'main:gamma.txt')).toBe(firstBytes)
+        expect(await Bun.file(workNote).text()).toBe('unstaged work draft\n')
+        return
+      }
+      // Crash-window fault injection: let Git and the intent advance, but
+      // prevent the final SQLite transaction from retiring the journal.
+      async function interrupt(
+        phase: 'accept' | 'publish',
+        ref: typeof firstRef,
+      ) {
+        const db = new Database(
+          join(root, '.q3studio', 'state', 'project.sqlite'),
+        )
+        try {
+          db.run(`CREATE TRIGGER hold_work_intent BEFORE DELETE ON integration_intent
+            WHEN json_extract(OLD.record, '$.work.phase') = '${phase}'
+            BEGIN SELECT RAISE(FAIL,'interrupted work checkpoint'); END`)
+          await expect(c.review.approve(ref)).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          })
+          expect(state.integration.pending()?.work?.phase).toBe(phase)
+        } finally {
+          db.run('DROP TRIGGER IF EXISTS hold_work_intent')
+          db.close()
+        }
+        const opened = ProjectState.open(root)
+        try {
+          if (phase === 'accept') {
+            writeFileSync(reviewed, 'changed during interruption\n')
+            expect(recoverIntegration(root, opened)).toBe(false)
+            expect(opened.integration.pending()?.work?.phase).toBe(phase)
+            expect(oid('rev-parse', 'main')).toBe(base)
+            expect(await Bun.file(reviewed).text()).toBe(
+              'changed during interruption\n',
+            )
+            writeFileSync(reviewed, firstBytes)
+          }
+          expect(recoverIntegration(root, opened)).toBe(true)
+          expect(opened.integration.pending()).toBeNull()
+          expect(recoverIntegration(root, opened)).toBe(true)
+          const approval = opened.results.get(ref.stepRunId).result.approval
+          if (!approval) throw Error('Approval was not recovered.')
+          return approval
+        } finally {
+          opened.close()
+        }
+      }
+      const firstApproval = interrupted
+        ? await interrupt('accept', firstRef)
+        : await c.review.approve(firstRef)
+      if (interrupted) {
+        expect(oid('rev-parse', 'main')).toBe(base)
+        await c.execution.pause(executionId)
+        await c.execution.resume(executionId)
+      }
+      expect(firstApproval).toMatchObject({ actor: 'user', result: firstRef })
+
+      // Local acceptance should release the dependent without advancing main.
+      expect(oid('rev-parse', 'main')).toBe(base)
+      expect(existsSync(join(root, 'alpha.txt'))).toBe(false)
+      if (draftMode) {
+        await until(() => {
+          const status = runFor(consumer)?.status
+          return status === 'blocked' || status === 'waiting'
+        })
+        const blocked = runFor(consumer)
+        if (!blocked) throw Error('Missing blocked continuation.')
+        expect(blocked.status).toBe('blocked')
+        expect(blocked.workId).toBe(first.workId)
+        expect(state.tools.invocations(blocked.id)).toEqual([])
+        expect(current().state.steps[consumer]?.reason).toContain('beta.txt')
+        expect(await Bun.file(localBeta).text()).toBe(draft)
+        if (mode === 'divergent continuation index') {
+          expect(text('-C', first.worktree, 'show', ':beta.txt')).toBe(
+            'staged continuation draft\n',
+          )
+          git('-C', first.worktree, 'restore', '--staged', '--', 'beta.txt')
+        }
+        if (mode === 'untracked continuation draft') unlinkSync(localBeta)
+        else writeFileSync(localBeta, oldBeta)
+        expect(state.tools.invocations(blocked.id)).toEqual([])
+        await c.execution.pause(executionId)
+        await c.execution.resume(executionId)
+        await until(() => runFor(consumer)?.status === 'waiting')
+        expect(runFor(consumer)?.id).toBe(blocked.id)
+        expect(await Bun.file(localBeta).text()).toBe(secondBytes)
+        await c.review.approve(state.results.get(blocked.id).result.ref)
+        expect(text('show', 'main:beta.txt')).toBe(secondBytes)
+        expect(await Bun.file(workNote).text()).toBe('unstaged work draft\n')
+        expect(text('-C', first.worktree, 'show', ':work-note.txt')).toBe(
+          'staged work draft\n',
+        )
+        return
+      }
+      expect(await Bun.file(targetBeta).text()).toBe(oldBeta)
+      await until(
+        () => runFor(consumer)?.status === (fails ? 'failed' : 'waiting'),
+      )
+      const second = runFor(consumer)
+      if (!second) throw Error('Missing cross-stage continuation.')
+      expect(second.id).not.toBe(first.id)
+      expect(second).toMatchObject({
+        executionId,
+        workId: first.workId,
+        worktree: first.worktree,
+      })
+      expect(oid('-C', second.worktree, 'rev-parse', 'HEAD')).toBe(
+        second.revision,
+      )
+      const firstCommit = second.revision
+      const retained = (runId: string) =>
+        oid('for-each-ref', '--format=%(objectname)', 'refs/q3studio/')
+          .split('\n')
+          .filter(Boolean)
+          .find((commit) =>
+            text('show', '-s', '--format=%B', commit).includes(
+              `Step-Run: ${runId}`,
+            ),
+          )
+      const scoped = (
+        commit: string,
+        parent: string,
+        path: string,
+        id: string,
+      ) => {
+        expect(oid('rev-list', '--parents', '--no-walk', commit)).toBe(
+          `${commit} ${parent}`,
+        )
+        expect(oid('diff', '--name-only', parent, commit)).toBe(path)
+        expect(text('show', '-s', '--format=%B', commit)).toContain(
+          `Execution: ${executionId}\nWork: ${first.workId}\nStep-Run: ${id}`,
+        )
+      }
+      expect(retained(first.id)).toBe(firstCommit)
+      scoped(firstCommit, base, 'alpha.txt', first.id)
+      expect(text('show', `${firstCommit}:alpha.txt`)).toBe(firstBytes)
+      expect(await Bun.file(join(second.worktree, 'alpha.txt')).text()).toBe(
+        firstBytes,
+      )
+      expect(text('-C', second.worktree, 'show', ':work-note.txt')).toBe(
+        'staged work draft\n',
+      )
+      expect(await Bun.file(workNote).text()).toBe('unstaged work draft\n')
+      const secondPath = join(second.worktree, 'beta.txt')
+      if (fails) {
+        expect(await Bun.file(secondPath).text()).toBe(partial)
+        expect(retained(second.id)).toBeUndefined()
+        expect(oid('rev-parse', 'main')).toBe(base)
+        expect(existsSync(join(root, 'alpha.txt'))).toBe(false)
+        expect(await Bun.file(targetBeta).text()).toBe(oldBeta)
+        expect(
+          (await c.execution.preview({ flow })).steps.map(
+            ({ action }) => action,
+          ),
+        ).toEqual(['run', 'run'])
+        return
+      }
+
+      expect(await Bun.file(secondPath).text()).toBe(
+        noop ? oldBeta : secondBytes,
+      )
+      const secondRef = (
+        await observer.review.getResult({ stepRunId: second.id })
+      ).ref
+      if (noop) {
+        const approved = await c.review.approve(secondRef)
+        expect(approved.result).toEqual(secondRef)
+        expect(oid('rev-list', 'main', `^${base}`)).toBe(firstCommit)
+        expect(state.results.get(second.id).mergeState).toBe('merged')
+        expect(retained(second.id)).toBeUndefined()
+        expect(await Bun.file(targetBeta).text()).toBe(oldBeta)
+        return
+      }
+      if (mode === 'stale input') {
+        writeFileSync(baselineInput, 'different input\n')
+        git('add', 'reference.txt')
+        git('commit', '-qm', 'fix(workflow): change captured input')
+        const advanced = oid('rev-parse', 'main')
+        const approved = await c.review.approve(secondRef)
+        expect(current().state.steps[consumer]?.reason).toBe(
+          'Target input changed: reference',
+        )
+        expect(state.results.get(first.id).mergeState).toBe('pending')
+        expect(state.results.get(second.id)).toMatchObject({
+          mergeState: 'pending',
+          result: { approval: approved },
+        })
+        expect(retained(second.id)).toBeDefined()
+        expect(oid('rev-parse', 'main')).toBe(advanced)
+        expect(await Bun.file(targetBeta).text()).toBe(oldBeta)
+        return
+      }
+      if (interruptedMerge) {
+        const approved = await interrupt('publish', secondRef)
+        expect(state.results.get(first.id)).toMatchObject({
+          mergeState: 'merged',
+          result: { approval: firstApproval },
+        })
+        expect(state.results.get(second.id)).toMatchObject({
+          mergeState: 'merged',
+          result: { approval: approved },
+        })
+        expect(text('show', 'main:alpha.txt')).toBe(firstBytes)
+        expect(text('show', 'main:beta.txt')).toBe(secondBytes)
+        return
+      }
+      writeFileSync(targetBeta, draft)
+      const note = join(root, 'notes.txt')
+      writeFileSync(note, 'unrelated local note\n')
+      const secondApproval = await c.review.approve(secondRef)
+      expect(secondApproval).toMatchObject({ actor: 'user', result: secondRef })
+      const secondCommit = retained(second.id)
+      if (!secondCommit) throw Error('Missing retained second STEP commit.')
+      scoped(secondCommit, firstCommit, 'beta.txt', second.id)
+      expect(text('show', `${secondCommit}:alpha.txt`)).toBe(firstBytes)
+      expect(text('show', `${secondCommit}:beta.txt`)).toBe(secondBytes)
+      expect(oid('rev-parse', 'main')).toBe(base)
+      expect(await Bun.file(targetBeta).text()).toBe(draft)
+      expect(existsSync(join(root, 'alpha.txt'))).toBe(false)
+      expect((await observer.review.getResult(firstRef)).approval).toEqual(
+        firstApproval,
+      )
+      expect((await observer.review.getResult(secondRef)).approval).toEqual(
+        secondApproval,
+      )
+
+      writeFileSync(targetBeta, oldBeta)
+      await until(
+        () =>
+          state.results.get(second.id).mergeState === 'merged' &&
+          state.results.get(first.id).mergeState === 'merged',
+      ).catch(() => {
+        throw Error(
+          `Work publication did not settle: ${current().state.steps[consumer]?.reason}`,
+        )
+      })
+      const accepted = oid('rev-list', 'main', `^${base}`)
+        .split('\n')
+        .filter((commit) =>
+          text('show', '-s', '--format=%B', commit).includes('Step-Run:'),
+        )
+      expect(accepted).toEqual([secondCommit, firstCommit])
+      expect(text('show', 'main:alpha.txt')).toBe(firstBytes)
+      expect(text('show', 'main:beta.txt')).toBe(secondBytes)
+      expect(await Bun.file(note).text()).toBe('unrelated local note\n')
+      expect((await observer.review.getResult(firstRef)).approval).toEqual(
+        firstApproval,
+      )
+      expect((await observer.review.getResult(secondRef)).approval).toEqual(
+        secondApproval,
+      )
+    } finally {
       await t.close()
     }
   },

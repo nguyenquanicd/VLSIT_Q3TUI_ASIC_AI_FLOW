@@ -261,27 +261,55 @@ ${partial ? "await ctx.artifacts.write('report', 'report.md', 'Validated\\n')" :
         expect(head()).toBe(base)
         rmSync(extra)
 
-        await c.review.approve(result.ref)
-        if (partial) {
-          expect(
-            git(
-              'diff-tree',
-              '--no-commit-id',
-              '--name-only',
-              '-r',
-              'HEAD',
-            ).toString(),
-          ).toBe('report.md\n')
-          expect(readFileSync(join(root, 'report.md'), 'utf8')).toBe(
-            'Validated\n',
-          )
-        } else expect(head()).toBe(base)
+        const approval = await c.review.approve(result.ref)
+        expect(head()).toBe(base)
+        expect(await Bun.file(join(root, 'report.md')).exists()).toBe(false)
         expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(selected)
         await until(() => reader()?.status === 'waiting')
         const readerId = reader()?.currentRunId
         if (!readerId) throw Error('Missing downstream run.')
+        const consumed = state.executions.run(readerId)
+        expect(consumed.id).not.toBe(producer.id)
+        expect(consumed.workId).toBe(producer.workId)
+        expect(consumed.worktree).toBe(producer.worktree)
+        const local = consumed.revision
+        expect(
+          git('-C', consumed.worktree, 'rev-parse', 'HEAD').toString().trim(),
+        ).toBe(local)
+        expect(state.results.get(producer.id)).toMatchObject({
+          mergeState: 'pending',
+          result: { approval },
+        })
+        if (partial) {
+          expect(git('diff', '--name-only', base, local).toString()).toBe(
+            'report.md\n',
+          )
+          expect(git('rev-parse', `${local}^`).toString().trim()).toBe(base)
+          expect(git('show', '-s', '--format=%B', local).toString()).toContain(
+            `Step-Run: ${producer.id}`,
+          )
+          expect(
+            readFileSync(join(consumed.worktree, 'report.md'), 'utf8'),
+          ).toBe('Validated\n')
+        } else expect(local).toBe(base)
+        expect(readFileSync(join(consumed.worktree, 'chip.sv'), 'utf8')).toBe(
+          selected,
+        )
         const validated = await c.review.getResult({ stepRunId: readerId })
+        expect(validated).toMatchObject({ gate: 'manual', approval: null })
         await c.review.approve(validated.ref)
+        expect(current().state.execution.status).toBe('completed')
+        expect(head()).toBe(local)
+        expect(git('rev-list', `${base}..HEAD`).toString()).toBe(
+          partial ? `${local}\n` : '',
+        )
+        expect(readFileSync(join(root, 'chip.sv'), 'utf8')).toBe(selected)
+        if (partial)
+          expect(readFileSync(join(root, 'report.md'), 'utf8')).toBe(
+            'Validated\n',
+          )
+        else
+          expect(await Bun.file(join(root, 'report.md')).exists()).toBe(false)
         const actions = async () =>
           (await c.execution.preview({ flow })).steps.map(
             ({ action }) => action,

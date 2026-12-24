@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { matchesArtifact } from '../../api/artifact-claims'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type {
@@ -10,7 +12,13 @@ import type { Ticket } from '../../api/tickets'
 import type { StepInstanceId } from '../../api/workflow'
 import { fingerprint } from '../artifacts/evidence'
 import { validateTicketCheckout } from '../artifacts/manual'
-import { artifact, finishResult, recordInputs } from '../artifacts/results'
+import {
+  artifact,
+  finishResult,
+  fresh,
+  protectedSuppliedOutputs,
+  recordInputs,
+} from '../artifacts/results'
 import {
   type ExecutionRecord,
   handbackEvidence,
@@ -19,7 +27,12 @@ import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import { repairQuestion, type Thread } from '../persistence/ticket-store'
 import { escalate, save, verifyRepair } from '../tickets/questions'
-import { proposalSource, route } from '../tickets/repair'
+import {
+  precedingWorkRepairBlock,
+  proposalSource,
+  route,
+} from '../tickets/repair'
+import { verifyWorkWriteScope } from '../workspace/acceptance'
 import { gitTarget } from '../workspace/git-target'
 
 type Affected = RepairPreview['affectedRuns']
@@ -43,6 +56,125 @@ function conflict(): never {
     'CONFLICT',
     'The repair assignment changed. Preview the repair again.',
   )
+}
+
+export function verifyWorkDispatch(
+  state: ProjectState,
+  record: ExecutionRecord,
+  run: StepRun,
+) {
+  if (state.tools.invocations(run.id).length) return
+  const chain = record.workChains?.[run.workId]
+  if (!chain || chain.published) return
+  const assignment = record.repairs?.[run.id]
+  let prior: StoredResult | undefined
+  if (assignment?.feedbackPrefix) {
+    prior = state.results.get(
+      assignment.original.stepRunId,
+      assignment.original.revision,
+    )
+    if (!fresh(run.worktree, record.flow, prior))
+      throw new ApiError(
+        'CONFLICT',
+        'Accepted feedback source changed. Restore its reviewed files before retrying.',
+      )
+  } else {
+    const previous = chain.entries.at(-1)
+    const feedback =
+      previous && record.repairs?.[previous.ref.stepRunId]?.feedbackPrefix
+    if (feedback?.successor === run.stepId) {
+      const old = record.runs.find(
+        (r) =>
+          r.workId === run.workId &&
+          r.stepId === run.stepId &&
+          r.freshness === 'stale',
+      )
+      if (old) {
+        try {
+          prior = state.results.get(old.id)
+        } catch (error) {
+          if (!(error instanceof ApiError && error.code === 'NOT_FOUND'))
+            throw error
+        }
+      }
+    } else {
+      // Handback assignments and their rechecks intentionally use their own
+      // scoped evidence; a newly launched ordinary continuation owns no draft.
+      if (
+        assignment ||
+        Object.values(record.repairs ?? {}).some(
+          (repair) => repair.verifier === run.id,
+        ) ||
+        chain.steps[chain.entries.length] !== run.stepId
+      )
+        return
+    }
+  }
+  if (run.revision !== chain.head) conflict()
+  const step = record.flow.stages
+    .flatMap((s) => s.steps)
+    .find((s) => s.id === run.stepId)
+  if (!step) conflict()
+  const supplied = protectedSuppliedOutputs(record, run.id, step)
+  const selectors = [...step.outputs, ...step.modifies]
+    .filter((id) => !supplied.includes(id))
+    .map((id) => matchesArtifact(artifact(record.flow, id)))
+  if (!selectors.length) return
+  const files = new Map<string, string | null>()
+  for (const item of prior?.evidence ?? [])
+    for (const [path, digest] of Object.entries(item.hashes))
+      files.set(path, digest)
+  for (const path of prior?.deleted ?? []) files.set(path, null)
+  verifyWorkWriteScope(
+    run.worktree,
+    (path) => selectors.some((match) => match(path)),
+    files,
+  )
+}
+
+function prefixFeedback(
+  record: ExecutionRecord,
+  ticket: Ticket,
+  original: StoredResult,
+  source: StepRun,
+  stepId: StepInstanceId,
+  executionId?: string,
+) {
+  const chain = record.workChains?.[source.workId]
+  if (!chain || chain.published) return
+  const tail = chain.entries.at(-1)
+  const successor = chain.steps[chain.entries.length]
+  const decision = ticket.feedback?.decision
+  if (
+    original.commit ||
+    original.mergeState !== 'pending' ||
+    executionId !== source.executionId ||
+    record.state.execution.id !== source.executionId ||
+    stepId !== source.stepId ||
+    source.id !== ticket.context.stepRunId ||
+    ticket.context.workId !== source.workId ||
+    ticket.context.revision !== source.revision ||
+    !ticket.feedback ||
+    ticket.requester.type !== 'user' ||
+    decision?.outcome !== 'repair' ||
+    decision.ticketId !== ticket.id ||
+    !successor ||
+    tail?.ref.stepRunId !== source.id ||
+    !isDeepStrictEqual(tail.ref, original.result.ref) ||
+    !isDeepStrictEqual(tail.approval, original.result.approval) ||
+    original.result.blockingTickets.some((id) => id !== ticket.id) ||
+    record.repairs?.[source.id] ||
+    record.state.steps[stepId]?.currentRunId !== source.id ||
+    Object.values(record.repairs ?? {}).some(
+      (repair) =>
+        repair.feedbackPrefix && repair.original.stepRunId === source.id,
+    )
+  )
+    throw new ApiError(
+      'BLOCKED',
+      'Only the current accepted step of active unpublished work can be repaired here. Inspect the accepted prefix and rerun affected steps before publishing.',
+    )
+  return { chain, successor, decision }
 }
 
 export async function reserveRepair(
@@ -103,12 +235,21 @@ export async function reserveRepair(
       thread.ticket.status === 'done'
     )
       conflict()
-    return { record, thread }
+    const prefix = prefixFeedback(
+      executionId ? record : prior,
+      thread.ticket,
+      current,
+      source,
+      stepId,
+      executionId,
+    )
+    if (prefix && state.integration.pending()) conflict()
+    return { record, thread, prefix }
   }
   validate()
   if (choice === 'stop' && ids.length) await stop(ids)
   return state.tickets.atomic(() => {
-    const { record, thread } = validate()
+    const { record, thread, prefix } = validate()
     const step = record.state.steps[stepId]
     if (!step) conflict()
     const workId = original.commit ? crypto.randomUUID() : source.workId
@@ -117,7 +258,9 @@ export async function reserveRepair(
       stepId,
       workId,
       executionId: record.state.execution.id,
-      revision: original.commit ? target.commit : source.revision,
+      revision:
+        prefix?.chain.head ??
+        (original.commit ? target.commit : source.revision),
       worktree: join(root, '.q3studio', 'state', 'worktrees', workId),
       status: 'pending',
       freshness: 'missing',
@@ -146,7 +289,7 @@ export async function reserveRepair(
     const row = record.preview.steps.find((s) => s.stepId === stepId)
     if (!row) conflict()
     row.action = 'run'
-    record.target.commit = target.commit
+    if (!prefix) record.target.commit = target.commit
     record.repairs ??= {}
     const previous = record.repairs[source.id]
     const stopped = new Set(previous?.stopped)
@@ -164,6 +307,15 @@ export async function reserveRepair(
     record.repairs[run.id] = {
       ticketId: ticket.id,
       original: ref,
+      ...(prefix
+        ? {
+            acceptedProducer: ref,
+            feedbackPrefix: {
+              successor: prefix.successor,
+              decision: prefix.decision,
+            },
+          }
+        : {}),
       applications: thread.applications?.filter((a) => {
         const q = thread.questions.find((q) => q.id === a.questionId)
         return (
@@ -208,7 +360,7 @@ export async function reserveRepair(
     thread.ticket.queuedAt = run.startedAt
     if (thread.ticket.feedback) thread.ticket.feedback.repairRunId = run.id
     state.tickets.put(thread)
-    state.results.startRepair(ref)
+    if (!prefix) state.results.startRepair(ref)
     if (next) {
       if (state.executions.start(record).outcome !== 'started') conflict()
     } else state.executions.save(record)
@@ -246,6 +398,34 @@ export function proposalAdmission(
   if (!proposal || !step) return
   const current = record.runs.find((run) => run.id === step.currentRunId)
   const previous = current && record.repairs?.[current.id]
+  const chain = record.workChains?.[source.workId]
+  if (chain && !chain.published) {
+    const tail = chain.entries.at(-1)
+    const blocked = precedingWorkRepairBlock(record, source, proposal.recipient)
+    if (blocked) return { blocked }
+    if (
+      !tail ||
+      chain.steps[chain.entries.length] !== source.stepId ||
+      source.revision !== chain.head ||
+      !current ||
+      current.workId !== source.workId ||
+      (tail.ref.stepRunId !== current.id &&
+        (previous?.ticketId !== ticket.id ||
+          previous.acceptedProducer?.stepRunId !== tail.ref.stepRunId ||
+          previous.acceptedProducer?.revision !== tail.ref.revision ||
+          (previous.verifier ?? previous.original.stepRunId) !== source.id))
+    )
+      return
+    const producer = state.results.pendingAcceptance(tail.ref, tail.approval)
+    if (
+      producer.workId !== source.workId ||
+      producer.result.stepId !== proposal.recipient ||
+      !producer.result.outputs.some(
+        (output) => output.artifactId === proposal.artifactId,
+      )
+    )
+      return
+  }
   const retry =
     current &&
     previous?.ticketId === ticket.id &&
@@ -328,6 +508,7 @@ function startProposal(
   const admission = proposalAdmission(state, record, thread, source)
   if (!admission)
     throw new ApiError('BLOCKED', 'The repair step still has unfinished work.')
+  if (admission.blocked) throw new ApiError('BLOCKED', admission.blocked)
   const now = new Date().toISOString()
   const run: StepRun = {
     ...source,
@@ -342,10 +523,15 @@ function startProposal(
     state.results.startRepair(state.results.get(admission.retry).result.ref)
   }
   proposal.runId = run.id
+  const chain = record.workChains?.[source.workId]
+  const acceptedProducer = !chain?.published
+    ? chain?.entries.at(-1)?.ref
+    : undefined
   record.repairs ??= {}
   record.repairs[run.id] = {
     ticketId,
     original: ref,
+    ...(acceptedProducer ? { acceptedProducer } : {}),
     proposal: { ...proposal },
     liveReporter: live,
     stopped: [],
@@ -484,6 +670,18 @@ export function verifyTicketEdit(
   const run = record.runs.find((r) => r.id === repair.stepRunId)
   const step = record.state.steps[target.id]
   if (!run || !step) conflict()
+  const assignment = record.repairs?.[run.id]
+  const selected = thread.questions.find(
+    (q) =>
+      q.context.stepRunId === source.id &&
+      q.answer?.intervention?.kind === 'verify',
+  )
+  if (!assignment || !selected?.answer) conflict()
+  assignment.intervention = {
+    questionId: selected.id,
+    answerId: selected.answer.id,
+    ...(commit ? { commit } : {}),
+  }
   run.revision = head
   state.executions.save(record)
   const inputs = recordInputs(state.root, state, run, record, target)
@@ -706,14 +904,13 @@ export function finishRepair(
 // Either the consumer or the upstream approval may finish first.
 export function reconcileConsumers(root: string, record: ExecutionRecord) {
   for (const [id, entry] of Object.entries(record.repairs ?? {})) {
-    if (
-      !entry.kept.length ||
-      record.runs.find((r) => r.id === id)?.status !== 'completed'
-    )
-      continue
+    const repair = record.runs.find((r) => r.id === id)
+    if (!entry.kept.length || repair?.status !== 'completed') continue
     entry.kept = entry.kept.filter((runId) => {
       const run = record.runs.find((r) => r.id === runId)
       if (!run) return false
+      // In-work consumers were reconciled against the accepted local snapshot.
+      if (entry.feedbackPrefix && run.workId === repair.workId) return true
       const current = record.state.steps[run.stepId]
       if (current?.currentRunId !== runId) return false
       if (run.status !== 'waiting') return true

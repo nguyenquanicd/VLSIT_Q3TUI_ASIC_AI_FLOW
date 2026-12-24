@@ -428,6 +428,17 @@ export class ResultStore {
     return this.recordApproval(ref, party)
   }
 
+  pendingAcceptance(ref: ResultRef, approval: Approval): StoredResult {
+    const data = this.currentRevision(ref)
+    if (
+      data.mergeState !== 'pending' ||
+      !eligible(data) ||
+      JSON.stringify(data.result.approval) !== JSON.stringify(approval)
+    )
+      throw new ApiError('CONFLICT', 'Local approval evidence changed.')
+    return data
+  }
+
   withdrawApproval(ref: ResultRef): void {
     this.db
       .transaction(() => {

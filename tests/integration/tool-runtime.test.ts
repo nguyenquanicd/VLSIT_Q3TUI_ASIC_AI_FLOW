@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
@@ -21,6 +22,76 @@ import { acceptChanges } from '../../src/server/workspace/acceptance'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
+
+// These cases need a true join: its independent prerequisite preserves the
+// target as the convergence point instead of continuing a linear work item.
+async function defineConvergence(t: Awaited<ReturnType<typeof setup>>) {
+  const header =
+    '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Independent convergence prerequisite\n'
+  await t.c.workflow.createDefinition({
+    key: { ...flow, kind: 'step', id: 'checkpoint' },
+    content: `${header}gate: manual
+tasks:
+  - ready: {type: tool, tool: checkpoint}
+---
+`,
+  })
+  await t.c.workflow.createDefinition({
+    key: { ...flow, kind: 'stage', id: 'checkpoint' },
+    content: `${header}steps: [checkpoint]\n---\n`,
+  })
+  const chipKey = { ...flow, kind: 'stage' } as const
+  const chip = await t.c.workflow.getDefinition(chipKey)
+  if (chip.content.includes('\n  - verify')) {
+    await t.c.workflow.saveDefinition({
+      key: chipKey,
+      revision: chip.revision,
+      content: chip.content.replace('\n  - verify', ''),
+    })
+    await t.c.workflow.createDefinition({
+      key: { ...flow, kind: 'stage', id: 'verify' },
+      content: `${header}steps: [verify]\n---\n`,
+    })
+  }
+  const key = { ...flow, kind: 'flow' } as const
+  const doc = await t.c.workflow.getDefinition(key)
+  await t.c.workflow.saveDefinition({
+    key,
+    revision: doc.revision,
+    content: `${header}stages:
+  - chip
+  - checkpoint
+  - verify:
+      overrides:
+        verify:
+          run_after: [checkpoint.checkpoint]
+---
+`,
+  })
+}
+
+const convergenceTool =
+  '    cwd: .\n  checkpoint:\n    cmd: /bin/true\n    cwd: .\n'
+
+async function trustConvergence(t: Awaited<ReturnType<typeof setup>>) {
+  for (const check of await t.c.tools.check())
+    if (check.status === 'untrusted')
+      await t.c.workspace.trustExternalSource(check.source, check.revision)
+}
+
+async function approveConvergence(
+  t: Awaited<ReturnType<typeof setup>>,
+  executionId: string,
+) {
+  const checkpoint = () =>
+    t.state.executions
+      .get(executionId)
+      .runs.find((run) => run.stepId === 'checkpoint.checkpoint')
+  await until(() => checkpoint()?.status === 'waiting')
+  const run = checkpoint()
+  if (!run) throw Error('Missing independent convergence prerequisite.')
+  await t.c.review.approve(t.state.results.get(run.id).result.ref)
+}
 linux(
   'a saved partial substitution blocks a required literal command before launch',
   async () => {
@@ -279,18 +350,25 @@ tasks:
           id: call.id,
         })
         expect((await c.review.approve(ref)).actor).toBe('user')
+        await until(() => reader()?.status === 'waiting')
+        const successorId = reader()?.currentRunId
+        if (!successorId) throw Error('Missing local successor.')
+        const successor = state.executions.run(successorId)
+        expect(successor.workId).toBe(producer.workId)
         expect(
           git(
             'diff-tree',
             '--no-commit-id',
             '--name-only',
             '-r',
-            'HEAD',
+            successor.revision,
           ).toString(),
         ).toBe('report.md\n')
-        expect(readFileSync(companion, 'utf8')).toBe(report)
+        expect(existsSync(companion)).toBe(false)
+        expect(
+          readFileSync(join(successor.worktree, 'report.md'), 'utf8'),
+        ).toBe(report)
         expect(readFileSync(input, 'utf8')).toBe(original)
-        await until(() => reader()?.status === 'waiting')
         const read = state.tools.calls().find(({ tool }) => tool === 'read')
         if (!read) throw Error('Missing downstream read.')
         expect((await c.tools.readLog(read.id)).text).toBe(original + report)
@@ -447,14 +525,26 @@ tasks:
           ).toBeNull()
         } else {
           expect((await c.review.approve(result.ref)).actor).toBe('user')
-          expect(
-            t
-              .git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')
-              .toString(),
-          ).toBe('report.md\n')
           await until(
             () => current().state.steps['verify.verify']?.status === 'waiting',
           )
+          const successor = current().runs.find(
+            ({ stepId }) => stepId === 'verify.verify',
+          )
+          if (!successor) throw Error('Missing local successor.')
+          expect(successor.workId).toBe(producer.workId)
+          expect(
+            t
+              .git(
+                'diff-tree',
+                '--no-commit-id',
+                '--name-only',
+                '-r',
+                successor.revision,
+              )
+              .toString(),
+          ).toBe('report.md\n')
+          expect(existsSync(join(t.root, 'report.md'))).toBe(false)
           const read = state.tools.calls().find((call) => call.tool === 'read')
           if (!read) throw Error('Missing ordered consumer call.')
           expect(read.exitCode).toBe(0)
@@ -638,7 +728,12 @@ tasks:
           expect(current().capacity).toBeGreaterThan(1)
           expect(current().state.execution.status).toBe('waiting')
           expect((await c.review.approve(result.ref)).actor).toBe('user')
-          const accepted = git('rev-parse', 'HEAD').toString().trim()
+          await until(() => runFor(reader)?.status === 'waiting')
+          const consumed = runFor(reader)
+          if (!consumed) throw Error('Missing approved-source reader run.')
+          const accepted = consumed.revision
+          expect(consumed.workId).toBe(ownerRun.workId)
+          expect(existsSync(join(root, 'report.md'))).toBe(false)
           expect(
             git(
               'diff-tree',
@@ -648,10 +743,6 @@ tasks:
               accepted,
             ).toString(),
           ).toBe('report.md\n')
-          await until(() => runFor(reader)?.status === 'waiting')
-          const consumed = runFor(reader)
-          if (!consumed) throw Error('Missing approved-source reader run.')
-          expect(consumed.revision).toBe(accepted)
           expect(readFileSync(join(consumed.worktree, 'chip.sv'), 'utf8')).toBe(
             supplied,
           )
@@ -1088,7 +1179,13 @@ ${mode === 'mixed' ? '  external: {paths: [external.txt], writable: true}\n' : '
           )
         }
         expect((await c.review.approve(ref)).actor).toBe('user')
-        expect(state.results.get(proof.id).commit).toBe(before.head.trim())
+        const local = current(id).workChains?.[proof.workId]
+        if (local) {
+          expect(local.head).toBe(before.head.trim())
+          expect(state.results.get(proof.id).mergeState).toBe('pending')
+        } else {
+          expect(state.results.get(proof.id).commit).toBe(before.head.trim())
+        }
         expect(snapshot()).toEqual(before)
         if (mode === 'tool') {
           const update = await at(id, modifier, 'waiting')
@@ -1107,6 +1204,7 @@ ${mode === 'mixed' ? '  external: {paths: [external.txt], writable: true}\n' : '
         const result = await c.review.getResult({ stepRunId: consumed.id })
         await c.review.approve(result.ref)
         expect(current(id).state.execution.status).toBe('completed')
+        expect(state.results.get(proof.id).commit).toBe(before.head.trim())
         expect(state.tools.calls().some(({ tool }) => tool === 'lint')).toBe(
           false,
         )
@@ -2317,10 +2415,15 @@ tasks:
       expect((await c.review.approve(result.ref)).actor).toBe('user')
 
       const reader = await runAt(nextId, inspect, 'waiting')
-      expect(head()).not.toBe(fixed)
-      expect(reader.revision).toBe(head())
-      expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(recovered)
-      expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
+      expect(head()).toBe(fixed)
+      expect(reader.revision).not.toBe(fixed)
+      expect(reader.workId).toBe(next.workId)
+      expect(readFileSync(join(reader.worktree, 'netlist.sv'), 'utf8')).toBe(
+        recovered,
+      )
+      expect(readFileSync(join(reader.worktree, 'report.txt'), 'utf8')).toBe(
+        report,
+      )
       const read = (await callsFor(nextId)).find(
         ({ stepId }) => stepId === inspect,
       )
@@ -2334,6 +2437,8 @@ tasks:
       expect((await c.execution.getState(nextId)).execution.status).toBe(
         'completed',
       )
+      expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(recovered)
+      expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
 
       expect(await c.execution.getStepRun(failed.id)).toMatchObject({
         status: 'failed',
@@ -2564,10 +2669,15 @@ tasks:
           (call) => call.executionId === id && call.stepId === inspect,
         )
         if (!readRun || !read) throw Error('Missing netlist reader.')
-        expect(head()).not.toBe(base)
-        expect(readRun.revision).toBe(head())
-        expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(revised)
-        expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
+        expect(head()).toBe(base)
+        expect(readRun.revision).not.toBe(base)
+        expect(readRun.workId).toBe(run.workId)
+        expect(readFileSync(join(readRun.worktree, 'netlist.sv'), 'utf8')).toBe(
+          revised,
+        )
+        expect(readFileSync(join(readRun.worktree, 'report.txt'), 'utf8')).toBe(
+          report,
+        )
         expect((await c.tools.readLog(read.id)).text).toBe(revised)
         expect((await c.tools.getCall(read.id)).inputRevisions).toEqual({
           netlist: output.revision,
@@ -2577,6 +2687,8 @@ tasks:
         expect((await c.execution.getState(id)).execution.status).toBe(
           'completed',
         )
+        expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(revised)
+        expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
         expect((await c.tools.readLog(first.id)).text).toBe(firstLog)
       } finally {
         await t.close()
@@ -2591,19 +2703,23 @@ linux(
   async () => {
     const t = await setup(
       "/bin/sh -c 'if test -f report.md; then cat report.md; else echo checked > report.md; fi'",
-      '    cwd: .\n',
+      convergenceTool,
       reviewedStep.replace('    view: {kind: sections, review: true}', ''),
       true,
     )
     try {
       const { state, c } = t
-      await t.trust()
+      await defineConvergence(t)
+      await trustConvergence(t)
       const id = await t.start()
       const current = () => state.executions.get(id)
+      await approveConvergence(t, id)
       await until(() => current().state.execution.status !== 'running')
-      const first = current().runs[0]
+      const first = current().runs.find((run) => run.stepId === 'chip.chip')
       if (!first) throw Error('Missing producer')
-      expect(current().runs).toHaveLength(1)
+      expect(current().runs.some((run) => run.stepId === 'verify.verify')).toBe(
+        false,
+      )
       const result = await c.review.getResult({ stepRunId: first.id })
       expect(result.review.total).toBe(0)
       expect(result.approval).toBeNull()
@@ -2629,7 +2745,7 @@ linux(
       expect(t.git('rev-parse', 'HEAD').toString().trim()).toBe(restored)
       expect(
         (await c.execution.preview({ flow })).steps.map((s) => s.action),
-      ).toEqual(['reuse', 'reuse'])
+      ).toEqual(['reuse', 'reuse', 'reuse'])
       const repeat = await t.start()
       expect(state.executions.get(repeat).state.execution.status).toBe(
         'completed',
@@ -2640,7 +2756,7 @@ linux(
       writeFileSync(join(t.root, 'report.md'), 'changed')
       expect(
         (await c.execution.preview({ flow })).steps.map((s) => s.action),
-      ).toEqual(['run', 'run'])
+      ).toEqual(['run', 'reuse', 'run'])
       expect(
         (await c.execution.getState(repeat)).steps[second.stepId]?.freshness,
       ).toBe('stale')
@@ -2664,7 +2780,7 @@ linux(
       expect(await c.execution.getDefinitionUpdate(flow)).toBeNull()
       expect(
         (await c.execution.preview({ flow })).steps.map((s) => s.action),
-      ).toEqual(['reuse', 'reuse'])
+      ).toEqual(['reuse', 'reuse', 'reuse'])
       const documentedRepeat = await t.start()
       const documentedState = state.executions.get(documentedRepeat).state
       expect(documentedState.execution.status).toBe('completed')
@@ -2680,7 +2796,7 @@ linux(
       ).toEqual([second.stepId])
       expect(
         (await c.execution.preview({ flow })).steps.map((s) => s.action),
-      ).toEqual(['reuse', 'run'])
+      ).toEqual(['reuse', 'reuse', 'run'])
     } finally {
       await t.close()
     }
@@ -2739,9 +2855,12 @@ pass: [{kind: exists, artifact: inspection}]
           await c.workspace.trustExternalSource(check.source, check.revision)
       const baseline = await t.start()
       const producer = await approve(baseline, generate)
-      const published = head()
+      const producerHead =
+        state.executions.get(baseline).workChains?.[producer.workId]?.head
+      if (!producerHead) throw Error('Missing approved producer work commit.')
       const positive = await approve(baseline, inspect)
-      expect(positive.revision).toBe(published)
+      expect(positive.revision).toBe(producerHead)
+      expect(positive.workId).toBe(producer.workId)
       expect((await c.execution.getState(baseline)).execution.status).toBe(
         'completed',
       )
@@ -4774,7 +4893,7 @@ Verify reset polarity.
       const id = await t.start()
       const current = () => state.executions.get(id)
       await until(() => current().state.execution.status !== 'running')
-      const first = current().runs[0]
+      const first = current().runs.find((run) => run.stepId === recipient)
       if (!first) throw Error('Missing producer')
       expect(calls).toHaveLength(0)
       setDefault('later')
@@ -4784,6 +4903,8 @@ Verify reset polarity.
       const ticket = issue()
       if (!ticket?.proposal) throw Error('Missing repair proposal')
       const reporter = state.executions.run(ticket.context.stepRunId)
+      expect(reporter.workId).toBe(first.workId)
+      expect(reporter.worktree).toBe(first.worktree)
       await until(() => state.executions.run(reporter.id).status === 'waiting')
       const preview = await c.review.previewRepair(ticket.id)
       const { stepRunId } = await c.review.confirmRepair({
@@ -4929,7 +5050,7 @@ for (const extension of [false, true])
     async () => {
       const t = await setup(
         "/bin/sh -c 'if test ! -f report.md; then echo initial > report.md; elif test ! -f checked; then touch checked; elif grep -q initial report.md; then echo repaired > report.md; else grep repaired report.md; fi'",
-        '    cwd: .\n',
+        convergenceTool,
         reviewedStep.replace('    view: {kind: sections, review: true}', ''),
         true,
         extension
@@ -4938,6 +5059,7 @@ for (const extension of [false, true])
       )
       try {
         const { c, state } = t
+        await defineConvergence(t)
         if (extension) {
           writeFileSync(
             join(t.root, '.q3studio', 'steps', 'verify', 'addons.ts'),
@@ -4955,17 +5077,19 @@ export default {checks:{async verify(ctx){
             if (!item) break
             await c.workspace.trustExternalSource(item.source, item.revision)
           }
-        } else await t.trust()
+        } else await trustConvergence(t)
         const id = await t.start()
         const current = () => state.executions.get(id)
+        await approveConvergence(t, id)
         await until(() => current().state.execution.status !== 'running')
-        const first = current().runs[0]
+        const first = current().runs.find((run) => run.stepId === 'chip.chip')
         if (!first) throw Error('Missing producer')
         await c.review.approve(state.results.get(first.id).result.ref)
         await until(() => current().state.execution.status !== 'running')
         const second = current().runs[0]
         if (second?.status !== 'waiting')
           throw Error(JSON.stringify(current().state))
+        expect(second.workId).not.toBe(first.workId)
         const ticketId = crypto.randomUUID()
         const context = {
           stepRunId: second.id,
@@ -5050,7 +5174,7 @@ for (const choice of ['stop', 'keep_running'] as const)
     async () => {
       const t = await setup(
         `/bin/sh -c 'if test "$1" = read; then touch ready; while test ! -f release; do sleep 0.1; done; cat report.md; else echo content >> report.md; fi' shell {role}`,
-        '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+        `${convergenceTool}execution:\n  max_parallel_worktrees: 2\n`,
         reviewedStep
           .replace('    view: {kind: sections, review: true}', '')
           .replace('      write:', '      with: {role: write}\n      write:'),
@@ -5059,11 +5183,13 @@ for (const choice of ['stop', 'keep_running'] as const)
       )
       try {
         const { c, state } = t
-        await t.trust()
+        await defineConvergence(t)
+        await trustConvergence(t)
         const id = await t.start()
         const current = () => state.executions.get(id)
+        await approveConvergence(t, id)
         await until(() => current().state.execution.status !== 'running')
-        const run = current().runs[0]
+        const run = current().runs.find((row) => row.stepId === 'chip.chip')
         if (!run) throw Error('Missing producer')
         const result = state.results.get(run.id).result
         await c.review.approve(result.ref)
@@ -5171,6 +5297,242 @@ for (const choice of ['stop', 'keep_running'] as const)
     45000,
   )
 
+linux.each(['stop', 'keep_running', 'unchanged repair'] as const)(
+  'feedback repairs an accepted local prefix before rerunning its goal (%s)',
+  async (mode) => {
+    const unchanged = mode === 'unchanged repair'
+    const choice = mode === 'stop' ? 'stop' : 'keep_running'
+    const t = await setup(
+      `/bin/sh -c 'case "$1" in read) touch ready; while test ! -f release; do sleep 0.05; done; cat report.md > proof.txt ;; *) test -f no-change || echo content >> report.md ;; esac' sh {role}`,
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      reviewedStep
+        .replace('    view: {kind: sections, review: true}', '')
+        .replace('      write:', '      with: {role: write}\n      write:'),
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Verify the report
+gate: manual
+inputs: [report]
+outputs:
+  proof: {paths: [proof.txt]}
+tasks:
+  - read: {type: tool, tool: lint, with: {role: read}, read: [report], write: [proof]}
+---
+`,
+    )
+    try {
+      const { root, git, c, state } = t
+      await t.trust()
+      const id = await t.start()
+      const current = () => state.executions.get(id)
+      const run = (stepId: string) =>
+        current().runs.find((r) => r.stepId === stepId)
+      await until(() => run('chip.chip')?.status === 'waiting')
+      const first = run('chip.chip')
+      if (!first) throw Error('Missing producer.')
+      const original = state.results.get(first.id).result.ref
+      const approval = await c.review.approve(original)
+      const base = git('rev-parse', 'main').toString().trim()
+      const path = join(first.worktree, 'ready')
+      await until(() => existsSync(path))
+      const reader = run('verify.verify')
+      if (!reader) throw Error('Missing running goal.')
+      expect(reader.workId).toBe(first.workId)
+      expect(reader.worktree).toBe(first.worktree)
+      if (unchanged) writeFileSync(join(first.worktree, 'no-change'), '')
+      writeFileSync(join(first.worktree, 'draft.txt'), 'keep this draft')
+      git('-C', first.worktree, 'add', 'draft.txt')
+      writeFileSync(
+        join(first.worktree, 'draft.txt'),
+        'different unpublished bytes',
+      )
+      const context = {
+        stepRunId: first.id,
+        workId: first.workId,
+        revision: first.revision,
+      }
+      const ticket = await c.tickets.createFeedback({
+        context,
+        target: { kind: 'step' },
+        intent: 'request_changes',
+        content: 'Extend the report.',
+      })
+      await c.tickets.decideFeedback({
+        ticketId: ticket.id,
+        context,
+        outcome: 'repair',
+        reason: 'Extend the report.',
+      })
+      const preview = await c.review.previewRepair(ticket.id)
+      expect(preview.affectedRuns.map((r) => r.stepRunId)).toEqual([reader.id])
+      const repair = await c.review.confirmRepair({
+        previewId: preview.id,
+        affectedRuns: choice,
+      })
+      const reserved = state.executions.run(repair.stepRunId)
+      expect(reserved.workId).toBe(first.workId)
+      expect(reserved.revision).toBe(reader.revision)
+      if (choice === 'keep_running') {
+        expect(reserved.status).toBe('pending')
+        expect(state.executions.run(reader.id).status).toBe('running')
+        expect(readFileSync(join(first.worktree, 'report.md'), 'utf8')).toBe(
+          'content\n',
+        )
+        if (!unchanged) {
+          // A staged draft on the repair's own output must not be consumed
+          // even when working bytes still match the reviewed result.
+          const output = join(first.worktree, 'report.md')
+          writeFileSync(output, 'staged repair draft\n')
+          git('-C', first.worktree, 'add', 'report.md')
+          writeFileSync(output, 'content\n')
+          writeFileSync(join(first.worktree, 'release'), '')
+          await until(
+            () => state.executions.run(reserved.id).status === 'blocked',
+          )
+          expect(current().state.steps[reserved.stepId]?.reason).toContain(
+            'Preserve local changes to report.md',
+          )
+          expect(
+            git('-C', first.worktree, 'show', ':report.md').toString(),
+          ).toBe('staged repair draft\n')
+          expect(readFileSync(output, 'utf8')).toBe('content\n')
+          expect(state.tools.invocations(reserved.id)).toEqual([])
+          git('-C', first.worktree, 'restore', '--staged', '--', 'report.md')
+          await c.execution.pause(id)
+          await c.execution.resume(id)
+        } else writeFileSync(join(first.worktree, 'release'), '')
+      } else expect(state.executions.run(reader.id).status).toBe('paused')
+      await until(() => state.executions.run(reserved.id).status === 'waiting')
+      const revised = state.results.get(reserved.id).result
+      expect(revised.originalResult).toEqual(original)
+      expect(state.results.get(first.id).result.approval).toEqual(approval)
+      expect(git('rev-parse', 'main').toString().trim()).toBe(base)
+      const oldResult =
+        choice === 'keep_running'
+          ? state.results.get(reader.id).result
+          : undefined
+      if (oldResult)
+        await expect(c.review.approve(oldResult.ref)).rejects.toMatchObject({
+          code: unchanged ? 'BLOCKED' : 'CONFLICT',
+        })
+      const resolved = await c.tickets.getTicket(ticket.id)
+      const q = await c.tickets.getQuestion(
+        resolved.openQuestions[0] ?? 'missing',
+      )
+      await c.tickets.submitAnswer({
+        questions: [
+          {
+            questionId: q.id,
+            workId: q.context.workId,
+            revision: q.context.revision,
+          },
+        ],
+        content: 'Accept',
+      })
+      writeFileSync(join(first.worktree, 'release'), '')
+      if (unchanged) {
+        await c.review.approve(revised.ref)
+        expect(current().state.steps[reader.stepId]?.currentRunId).toBe(
+          reader.id,
+        )
+        expect(state.results.get(reader.id).result.approval).toBeNull()
+        expect(state.executions.run(reader.id).status).toBe('waiting')
+        expect(current().workChains?.[first.workId]?.head).toBe(reader.revision)
+      } else if (choice === 'stop') {
+        // Interrupt the SQLite half of repair acceptance; the local Git
+        // checkpoint must survive without releasing the goal or target.
+        const database = new Database(
+          join(root, '.q3studio', 'state', 'project.sqlite'),
+        )
+        try {
+          database.run(`CREATE TRIGGER hold_feedback_acceptance BEFORE DELETE ON integration_intent
+            WHEN json_extract(OLD.record, '$.work.phase') = 'accept'
+            BEGIN SELECT RAISE(FAIL, 'interrupt feedback acceptance'); END`)
+          await expect(c.review.approve(revised.ref)).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          })
+          expect(state.integration.pending()?.ref).toEqual(revised.ref)
+          expect(git('rev-parse', 'main').toString().trim()).toBe(base)
+        } finally {
+          database.run('DROP TRIGGER IF EXISTS hold_feedback_acceptance')
+          database.close()
+        }
+        const reopened = ProjectState.open(root)
+        try {
+          expect(recoverIntegration(root, reopened)).toBe(true)
+          expect(reopened.integration.pending()).toBeNull()
+        } finally {
+          reopened.close()
+        }
+        // Recovered acceptance leaves the replacement eligible on resume.
+        await c.execution.pause(id)
+        await c.execution.resume(id)
+      } else {
+        writeFileSync(
+          join(first.worktree, 'proof.txt'),
+          'keep edited goal output',
+        )
+        await c.review.approve(revised.ref)
+        await until(() => run('verify.verify')?.status === 'blocked')
+        expect(current().state.steps['verify.verify']?.reason).toContain(
+          'Preserve local changes to proof.txt',
+        )
+        expect(readFileSync(join(first.worktree, 'proof.txt'), 'utf8')).toBe(
+          'keep edited goal output',
+        )
+        expect(git('rev-parse', 'main').toString().trim()).toBe(base)
+        writeFileSync(join(first.worktree, 'proof.txt'), 'content\n')
+        await c.execution.pause(id)
+        await c.execution.resume(id)
+      }
+      expect(git('rev-parse', 'main').toString().trim()).toBe(base)
+      await until(
+        () =>
+          (run('verify.verify')?.id === reader.id) === unchanged &&
+          run('verify.verify')?.status === 'waiting',
+      )
+      const fresh = run('verify.verify')
+      if (!fresh) throw Error('Missing fresh goal.')
+      expect(fresh.workId).toBe(first.workId)
+      if (!unchanged) {
+        expect(fresh.revision).not.toBe(reader.revision)
+        expect(state.executions.run(reader.id).freshness).toBe('stale')
+      }
+      if (oldResult && !unchanged)
+        await expect(c.review.approve(oldResult.ref)).rejects.toMatchObject({
+          code: 'CONFLICT',
+        })
+      await c.review.approve(state.results.get(fresh.id).result.ref)
+      if (current().state.execution.status !== 'completed')
+        throw Error(
+          current().state.steps[fresh.stepId]?.reason ?? 'Not published',
+        )
+      expect(current().state.execution.status).toBe('completed')
+      expect(
+        current().workChains?.[first.workId]?.entries.map(
+          ({ ref }) => ref.stepRunId,
+        ),
+      ).toEqual([first.id, reserved.id, fresh.id])
+      expect(
+        git('rev-list', '--count', `${base}..main`).toString().trim(),
+      ).toBe(unchanged ? '2' : '3')
+      expect(git('show', 'main:proof.txt').toString()).toBe(
+        unchanged ? 'content\n' : 'content\ncontent\n',
+      )
+      expect(readFileSync(join(first.worktree, 'draft.txt'), 'utf8')).toBe(
+        'different unpublished bytes',
+      )
+      expect(git('-C', first.worktree, 'show', ':draft.txt').toString()).toBe(
+        'keep this draft',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'a step evaluates lint findings and publishes a waiver file for a downstream tool',
   async () => {
@@ -5255,9 +5617,11 @@ export default {async runner(ctx) {
       const consumer = current().runs.find((r) => r.stepId === 'verify.verify')
       if (consumer?.status !== 'waiting')
         throw Error(JSON.stringify(current().state.steps))
-      expect(consumer.revision).toBe(
+      expect(consumer.revision).not.toBe(
         t.git('rev-parse', 'HEAD').toString().trim(),
       )
+      expect(consumer.workId).toBe(run.workId)
+      expect(existsSync(path)).toBe(false)
       const callId = t.state.tools.invocations(consumer.id)[0]?.toolCallIds[0]
       if (!callId) throw Error('Missing downstream tool call')
       expect(await t.c.tools.getCall(callId)).toMatchObject({

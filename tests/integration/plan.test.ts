@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
 import type { ExecuteRequest } from '../../src/api/execution'
-import { planExecution, readySteps } from '../../src/server/engine/plan'
+import {
+  linearWork,
+  planExecution,
+  readySteps,
+} from '../../src/server/engine/plan'
 
 const flow: Parameters<typeof planExecution>[0] = {
   key: { source: { kind: 'project' }, id: 'chip' },
@@ -32,6 +36,49 @@ const flow: Parameters<typeof planExecution>[0] = {
 function plan(input: Omit<ExecuteRequest, 'flow'> = {}, usable: string[] = []) {
   return planExecution(flow, { ...input, flow: flow.key }, new Set(usable))
 }
+test('linear work spans all unique artifact successors and stops before a fork or join', () => {
+  const graph = structuredClone(flow)
+  graph.dependencies = [
+    { from: 'prep.rtl', to: 'check.dv', reason: 'artifact', artifactId: 'rtl' },
+    {
+      from: 'check.dv',
+      to: 'check.cover',
+      reason: 'artifact',
+      artifactId: 'report',
+    },
+    {
+      from: 'check.cover',
+      to: 'check.done',
+      reason: 'artifact',
+      artifactId: 'coverage',
+    },
+    { from: 'check.lint', to: 'check.done', reason: 'run_after' },
+  ]
+  const preview = planExecution(graph, { flow: graph.key })
+  expect(linearWork(graph, preview, 'prep.rtl')).toEqual([
+    'prep.rtl',
+    'check.dv',
+    'check.cover',
+  ])
+  graph.dependencies.push({
+    from: 'check.dv',
+    to: 'check.lint',
+    reason: 'artifact',
+    artifactId: 'report',
+  })
+  expect(linearWork(graph, preview, 'prep.rtl')).toEqual([
+    'prep.rtl',
+    'check.dv',
+  ])
+  const scoped = planExecution(graph, {
+    flow: graph.key,
+    scope: { type: 'to', to: 'check.dv' },
+  })
+  expect(linearWork(graph, scoped, 'prep.rtl')).toEqual([
+    'prep.rtl',
+    'check.dv',
+  ])
+})
 test('full plan preserves resolved gates and limits parallel work', () => {
   const definitions = structuredClone(flow)
   const p = plan()

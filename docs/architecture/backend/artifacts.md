@@ -22,9 +22,11 @@ leaves the gate open for the user.
 
 The gate verifies target inputs and worktree evidence, prepares a scoped
 tree from the current target using a temporary Git index, and checks the
-expected target revision under a ref transaction. A successful publication
-records the commit and releases successors. Unchanged files require no new
-commit. Each attempt records its original output paths before launch.
+expected target revision under a ref transaction. Successful publication
+records the commit and releases successors that require published evidence.
+An approved local result can release a qualifying same-work successor before
+publication. Unchanged files require no new commit. Each attempt records
+its original output paths before launch.
 An explicit deletion requires a missing worktree path, a tracked base file
 and unchanged target content. An extra target file never authorizes deletion.
 Every active output still needs at least one file.
@@ -51,11 +53,13 @@ on Linux or WSL 2 to exercise resolution, execution, manual edits and approval.
 ### Gate and merge decisions
 
 The result store records a gate decision for an exact revision and its evidence.
-A pending result retains its actor, authorization and approval time. Its step
-remains waiting. Only a merged result has a published commit and can release
-successors or supply a reusable revision. Replacing a pending result or
-invalidating its evidence withdraws the approval. A branch advance alone
-requires a new comparison but does not invalidate unchanged gate evidence.
+A pending result retains its actor, authorization and approval time.
+Successors that require integration still wait. An applicable approved
+local revision can supply an eligible continuation in the same Work;
+that does not make the revision published or globally reusable. Replacing
+a pending result or invalidating its evidence withdraws the approval.
+A branch advance requires a new comparison but does not by itself
+invalidate unchanged gate evidence.
 
 When another active worktree writes the same artifact or changes an input,
 retain the prepared commit under `refs/q3studio/comparisons/<commit>` and
@@ -82,7 +86,9 @@ requires a new gate decision.
 Under the Git ref lock, journal the approval reference, execution, branch
 and old and proposed commits before updating the checkout. Commit the
 approval, scheduler checkpoint and journal removal together in SQLite before
-dispatching successors. On opening the project, verify the recorded branch
+dispatching successors that depend on publication. Local continuation
+instead uses the recorded approved revision in its own checkout. On opening
+the project, verify the recorded branch
 and commit ancestry. Retire a wholly unapplied change, finish a fully
 prepared checkout using a conditional ref update, or record an already
 published commit. Preserve mixed files and staging on ambiguous outcomes
@@ -94,6 +100,28 @@ branches, check inputs in an isolated snapshot and update only the original
 branch ref under Git's lock. Preserve the current checkout and index.
 Block publication if the target is checked out in another worktree or its
 registration cannot be verified.
+
+### Same-work publication
+
+For [ordinary cross-stage continuation](execution.md#same-work-continuation),
+commit only each accepted STEP delta to the existing Work checkout. With
+no Git changes, record the result without an empty commit. Preserve
+unrelated drafts, staging, failed tail files and the accepted local
+prefix. A local prefix can supply the next step in that Work but does not
+publish, become globally reusable or complete the Work.
+
+When the Work goal and applicable checks and gates are satisfied, prepare
+integration against the captured target. Validate the results against
+the prepared inputs and retain approvals while their evidence still
+applies. Keep stale evidence pending rather than publishing it. Journal
+the target update and publish the accepted commits for the Work goal
+together, using the existing recovery and merge decision constraints.
+Existing result approvals apply; publication alone adds no approval.
+For a verified same-work handback to the adjacent producer, record the
+accepted repair delta before the reporter's accepted delta in the ticket's
+checkout. The reporter must recheck the repair there; neither local commit
+publishes on its own. See the [S06 review](../../verification/reviews/S06.md)
+for demonstrated coverage and remaining validation.
 
 ### Worktree retirement
 

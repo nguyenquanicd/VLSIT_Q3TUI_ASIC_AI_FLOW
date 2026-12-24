@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite'
 import type { DetailRef } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { ResultRef } from '../../api/review'
+import type { WorkChain } from './execution-store'
 
 export type ApprovalParty =
   | { actor: 'user'; authorization: null }
@@ -17,6 +18,7 @@ export interface Intent {
   secondParent?: string
   /** Older intents predate Assistant approvals and were always user actions. */
   party?: ApprovalParty
+  work?: { id: string; chain: WorkChain; phase: 'accept' | 'publish' }
 }
 
 export class IntegrationStore {

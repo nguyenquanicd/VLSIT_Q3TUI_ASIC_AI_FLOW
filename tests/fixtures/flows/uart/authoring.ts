@@ -10,12 +10,18 @@ const userSource = { kind: 'user' } as const
 export const uartFlow = { id: 'uart', source: projectSource } as const
 
 export async function openUartAuthoringProject(
-  run: boolean | 'affected' | 'unstarted' | 'lint-context' = false,
+  run:
+    | boolean
+    | 'affected'
+    | 'published-repair'
+    | 'unstarted'
+    | 'lint-context' = false,
   send: ModelSend = async () => ({ text: 'Fixture reply.', tokens: {} }),
 ) {
   const project = await openTestProject({ send })
   const { client, root, home } = project
   const lintContext = run === 'lint-context'
+  const publishedRepair = run === 'published-repair'
   const unstarted = run === 'unstarted' || lintContext
   try {
     for (const [kind, id, name, body, source] of [
@@ -49,7 +55,7 @@ pass:
         'step',
         'lint',
         'Lint',
-        `inputs: [generate]\noutputs: {lint: {paths: [lint.txt]}}${
+        `inputs: ${publishedRepair ? '[spec, generate]' : '[generate]'}\noutputs: {lint: {paths: [lint.txt]}}${
           unstarted
             ? `
 gate: manual
@@ -182,7 +188,7 @@ tasks:
             op: 'set',
             path: ['tools', 'generate', 'cmd'],
             value:
-              run === 'affected'
+              run === 'affected' || publishedRepair
                 ? '/bin/sleep 60'
                 : `/bin/sh -c 'printf "endmodule\\n" > uart.sv'`,
           },

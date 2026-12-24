@@ -111,7 +111,7 @@ async function verifyRegistration(
 
 // Resolve conditional includes in the new worktree before materializing files.
 // Override local clean/smudge and long-running filter commands for this Git call only.
-function filterOverrides(config: string) {
+export function filterOverrides(config: string) {
   const overrides: string[] = []
   for (const key of new Set(config.split('\0'))) {
     if (/^filter\..*\.(clean|smudge|process|required)$/is.test(key)) {
@@ -259,8 +259,8 @@ const inProgress = [
   'HEAD.lock',
 ]
 
-// Publication builds a commit against the target without changing the detached
-// checkout. Only published outputs and identified tool files may be dirty.
+// A work can retain its original detached HEAD or advance locally on acceptance.
+// Only published outputs and identified tool files may be dirty.
 export async function removeMergedWorktree(
   root: string,
   work: StepRun,
@@ -269,8 +269,10 @@ export async function removeMergedWorktree(
   outputs: ReadonlyMap<string, string | null>,
   beforeRemove: () => void,
   generated?: Record<string, string>,
+  acceptedHead?: string,
 ) {
   validateWorktree(root, work.workId, work.revision)
+  const checkoutHead = acceptedHead ?? work.revision
   const project = await realpath(root)
   const checkout = join(project, '.q3studio', 'state', 'worktrees', work.workId)
   if (work.worktree !== checkout || pending.has(checkout) || !commits.length)
@@ -284,9 +286,25 @@ export async function removeMergedWorktree(
   const common = await commonDirectory(project)
   const target = `refs/heads/${branch}`
   await git(project, 'check-ref-format', target)
+  if (acceptedHead) {
+    validateWorktree(project, work.workId, checkoutHead)
+    if (!commits.includes(checkoutHead))
+      conflict('Managed worktree HEAD is not a published work commit.')
+    await git(
+      project,
+      'merge-base',
+      '--is-ancestor',
+      work.revision,
+      checkoutHead,
+    )
+    await git(project, 'merge-base', '--is-ancestor', checkoutHead, target)
+  }
   for (const commit of new Set(commits)) {
     validateWorktree(project, work.workId, commit)
-    await git(project, 'merge-base', '--is-ancestor', work.revision, commit)
+    if (acceptedHead)
+      await git(project, 'merge-base', '--is-ancestor', commit, checkoutHead)
+    else
+      await git(project, 'merge-base', '--is-ancestor', work.revision, commit)
     await git(project, 'merge-base', '--is-ancestor', commit, target)
   }
   const parent = dirname(checkout)
@@ -331,7 +349,7 @@ export async function removeMergedWorktree(
     return
   }
   await directory(checkout)
-  const admin = await verifyRegistration(checkout, common, work.revision)
+  const admin = await verifyRegistration(checkout, common, checkoutHead)
   const overrides = filterOverrides(
     await git(checkout, 'config', '--null', '--name-only', '--list'),
   )
@@ -357,7 +375,7 @@ export async function removeMergedWorktree(
       join(checkout, '.git'),
       resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd()),
     ) ||
-    readFileSync(join(admin, 'HEAD'), 'utf8').trim() !== work.revision ||
+    readFileSync(join(admin, 'HEAD'), 'utf8').trim() !== checkoutHead ||
     [...inProgress, 'locked'].some((name) => existsSync(join(admin, name)))
   )
     conflict('Managed worktree registration or Git state changed.')
@@ -367,7 +385,7 @@ export async function removeMergedWorktree(
       .some((line) => line && !/^H (?:100644|100755|120000) /.test(line))
   )
     conflict('Worktree index may hide local edits.')
-  local('diff-index', '--cached', '--quiet', work.revision, '--')
+  local('diff-index', '--cached', '--quiet', checkoutHead, '--')
   beforeRemove()
   const changes = local(
     '-c',

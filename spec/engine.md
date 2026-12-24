@@ -76,12 +76,12 @@ start the new worktree from the parent's commit at the fork point. Record that r
 including an unpublished parent commit. A fork takes the committed tree. Uncommitted manual
 edits are handled through [manual edits](#manual-edits).
 
-A step that continues an existing work item uses the same worktree. A
-[repair assigned through a ticket](tickets.md#repair-and-verification) runs in the
-ticket's worktree, and the reporting step verifies the repair there.
-Independent work that forks into parallel execution uses separate worktrees. Allow at most one
-writer in a worktree at a time. Stage order and all resolved dependencies still apply across
-worktrees. A waiting or failed step blocks dependent work. Independent ready work can continue
+Serial continuation keeps the Work ID and checkout across stages. In a
+[ticket handback](tickets.md#repair-and-verification), repair and reporter recheck use the
+ticket's Work ID and worktree. A stage transition alone does not start new work, and a
+dependency alone does not imply shared work. Independent forks use distinct Work IDs and
+worktrees. Allow at most one writer per worktree. Stage order and dependencies apply across
+worktrees. Waiting or failed steps block dependent work; independent ready work can continue
 within the [configured worktree limit](configuration.md#execution-settings).
 
 Artifact revisions required in another worktree are transferred through Git commits by default.
@@ -121,10 +121,10 @@ checkpoints. Restore the queue under the existing [Pause and Resume rules](#paus
 
 ## Commits and merge
 
-When a step completes with accepted project changes, commit its change set within its declared
-write scope. For manual edits, commit the exact selected diff. Keep partial files from failed
-step runs in their worktree for inspection or retry. A step with no Git changes records its
-result against its input snapshot without creating an empty commit. Use English
+Commit each accepted step's delta locally in its worktree, within its declared write scope.
+For manual edits, commit the exact selected diff. Retain failed steps' partial files for
+inspection or retry. With no Git changes, record the result against its input snapshot
+without creating an empty commit. Use English
 Conventional Commit messages in the form `type(scope): description`, for example
 `fix(rtl): correct reset sequencing`. Link each commit to the execution, work, step run or
 manual edit, and related finding or feedback in project state.
@@ -133,11 +133,11 @@ Worktrees can use detached checkouts and commit without a named branch for each 
 Preserve a Git reference to unmerged commits while they remain needed for handback, review,
 merge, or recovery, including when their worktree moves to another revision or is removed.
 
-Merge work when it has reached its goal and satisfied the applicable checks and
-[`manual`, `auto`, or `unattended` gates](step.md#gate). In a handback loop, this includes the
-sending step's recheck in the repair worktree. The existing result approvals satisfy the
-approval requirement for merge. If a child includes an unmerged parent commit, merge the parent
-first or include it in the same merge when the parent's work is also ready.
+Merge work when it reaches its goal and meets all applicable checks and
+[`manual`, `auto`, or `unattended` gates](step.md#gate); a stage transition alone does not
+force publication. A verified handback includes the reporter's recheck in the repair worktree.
+Required result approvals still apply; merge alone requires no extra approval. If a child includes
+an unmerged parent commit, merge the parent first or together when the parent's work is also ready.
 
 The version controller manages worktree registration, references, and integration. Prepare the
 integration from the current target commit in a managed worktree. Before advancing the target

@@ -48,6 +48,24 @@ remain separate. The server holds work that needs an unavailable parser,
 extension, model, artifact validation or review. Verify with bun test tests/integration
 on Linux or WSL 2.
 
+### Same-work continuation
+
+G10a starts with ordinary cross-stage execution; ticket handback is
+follow-through. A unique linear artifact
+continuation in the resolved plan has one producer, one successor and no
+independent prerequisite. When it continues the same Work goal, keep the
+Work ID and checkout at the producer's approved local revision, even across
+stages. A dependency alone does not establish shared Work. Independent
+forks, joins and separate goals remain distinct and follow the existing
+fork and convergence rules.
+
+An accepted local prefix can feed that continuation without marking the
+Work complete, publishing to the target or making the result globally
+reusable. A failed tail leaves the prefix and failed files available.
+Publication follows the [artifact and merge rules](artifacts.md#same-work-publication),
+not the stage boundary. The [S06 review](../../verification/reviews/S06.md)
+records demonstrated coverage separately.
+
 ## Model execution and accounting
 
 The builtin runner uses the recorded step selection or the captured default.
@@ -134,6 +152,12 @@ artifact or failed check cannot satisfy the ticket. A successful change returns
 the revised input to the waiting invocation or schedules a new verification run
 for an existing result. Only verification by the reporter completes the ticket.
 Output approval remains a separate gate.
+
+For same-work handback to the adjacent producer, keep both repair and
+verification in the ticket's Work checkout. After successful reporter
+verification and applicable approvals, record the accepted producer
+repair before the accepted reporter delta. Publish only after the Work
+goal and its gates are satisfied.
 
 If the reporter's checks fail, retain the original ticket and append the failed
 verification to its history. Reopen the investigation against the latest reporter

@@ -9,10 +9,14 @@ import type {
   ExecutionSummary,
   StepRun,
 } from '../../api/execution'
-import type { ResultRef } from '../../api/review'
+import type { Approval, ResultRef } from '../../api/review'
 import type { FieldPath, SettingField } from '../../api/settings'
-import type { Ticket } from '../../api/tickets'
-import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
+import type { FeedbackDecision, Ticket } from '../../api/tickets'
+import type {
+  DefinitionDocument,
+  ResolvedFlow,
+  StepInstanceId,
+} from '../../api/workflow'
 import type { Source } from '../runtime/tools/source'
 import type { ProjectState } from './project-state'
 import { type AnswerApplication, repairTicket } from './ticket-store'
@@ -32,7 +36,23 @@ export interface ExtensionCheckpoint {
   saved?: { position: number }
 }
 
+export type WorkEntry = {
+  ref: ResultRef
+  head: string
+  approval: Approval
+  /** A live reporter retains its original invocation HEAD after handback. */
+  parent?: string
+}
+export type WorkChain = {
+  base: string
+  head: string
+  steps: StepInstanceId[]
+  entries: WorkEntry[]
+  published?: true
+}
+
 export type ExecutionRecord = {
+  workChains?: Record<string, WorkChain>
   forks?: Record<
     string,
     {
@@ -86,6 +106,10 @@ export type ExecutionRecord = {
       liveReporter?: boolean
       applications?: AnswerApplication[]
       original: ResultRef
+      /** Accepted STEP this same-work handback may supersede, not rewrite. */
+      acceptedProducer?: ResultRef
+      feedbackPrefix?: { successor: StepInstanceId; decision: FeedbackDecision }
+      intervention?: { questionId: string; answerId: string; commit?: string }
       stopped: string[]
       kept: string[]
       verifier?: string
@@ -134,9 +158,10 @@ export function handbackEvidence(
       (row) =>
         row.executionId !== run.executionId ||
         row.workId !== run.workId ||
-        row.worktree !== run.worktree ||
-        row.revision !== run.revision,
+        row.worktree !== run.worktree,
     ) ||
+    verifier.revision !== run.revision ||
+    (!entry.intervention?.commit && reporter.revision !== run.revision) ||
     record.state.steps[reporter.stepId]?.currentRunId !== verifier.id
   )
     return
@@ -146,6 +171,41 @@ export function handbackEvidence(
     const ticket = repairTicket(thread)
     const resolution = thread.resolutions.at(-1)
     const verification = resolution?.verification
+    const origin = record.runs.find((r) => r.id === ticket.context.stepRunId)
+    const intervention = entry.intervention
+    if (intervention) {
+      const question = thread.questions.find(
+        (question) => question.id === intervention.questionId,
+      )
+      const answer = question?.answer
+      const previous = thread.resolutions.at(-2)?.verification
+      if (
+        !origin ||
+        origin.stepId !== reporter.stepId ||
+        origin.workId !== run.workId ||
+        origin.worktree !== run.worktree ||
+        question?.status !== 'answered' ||
+        question.context.stepRunId !== reporter.id ||
+        question.context.workId !== run.workId ||
+        answer?.id !== intervention.answerId ||
+        answer.author.type !== 'user' ||
+        answer.authorization ||
+        answer.intervention?.kind !== 'verify' ||
+        answer.intervention.commit?.toLowerCase() !== intervention.commit ||
+        (intervention.commit !== undefined &&
+          intervention.commit !== run.revision) ||
+        !answer.targets.some(
+          (target) =>
+            target.questionId === question.id &&
+            target.workId === run.workId &&
+            target.revision === question.context.revision,
+        ) ||
+        previous?.outcome !== 'failed' ||
+        previous.context.stepRunId !== reporter.id ||
+        previous.context.revision !== entry.original.revision
+      )
+        return
+    }
     const data = state.results.get(run.id)
     const output = data.result.outputs.find(
       (item) => item.artifactId === proposal.artifactId,
@@ -158,9 +218,10 @@ export function handbackEvidence(
       ticket.requester.stepId !== reporter.stepId ||
       ticket.recipient.type !== 'step' ||
       ticket.recipient.stepId !== run.stepId ||
-      ticket.context.stepRunId !== reporter.id ||
+      ticket.context.stepRunId !== (intervention ? origin?.id : reporter.id) ||
       ticket.context.workId !== run.workId ||
-      ticket.context.revision !== reporter.revision ||
+      ticket.context.revision !==
+        (intervention ? origin?.revision : reporter.revision) ||
       recorded?.runId !== run.id ||
       recorded.recipient !== run.stepId ||
       recorded.artifactId !== proposal.artifactId ||

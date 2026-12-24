@@ -166,6 +166,33 @@ export function isForkReader(flow: Graph, producer: string, reader: string) {
   )
 }
 
+export function linearWork(
+  flow: Graph,
+  preview: ExecutionPreview,
+  first: StepInstanceId,
+): StepInstanceId[] {
+  const planned = new Map(preview.steps.map((row) => [row.stepId, row.action]))
+  const steps = [first]
+  for (const producer of steps) {
+    const children = new Set(
+      flow.dependencies
+        .filter(({ from, to }) => from === producer && planned.has(to))
+        .map(({ to }) => to),
+    )
+    const [child] = children
+    if (
+      children.size !== 1 ||
+      !child ||
+      planned.get(child) !== 'run' ||
+      steps.includes(child) ||
+      !isForkReader(flow, producer, child)
+    )
+      break
+    steps.push(child)
+  }
+  return steps
+}
+
 // This is a local fork, not a grant to bypass other dependencies.
 export function forkReaders(
   flow: Graph,

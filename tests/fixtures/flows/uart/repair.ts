@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process'
 import { until } from '../../../integration/runtime-fixture'
 import { openUartAuthoringProject } from './authoring'
 
 export async function openUartRepairProject() {
-  const project = await openUartAuthoringProject('affected')
+  const project = await openUartAuthoringProject('published-repair')
   const { client, state } = project
   try {
     const current = (await client.getSnapshot()).execution
@@ -14,6 +15,26 @@ export async function openUartRepairProject() {
     await until(() =>
       state.tools.live().some((call) => call.stepId === 'rtl.generate'),
     )
+    const generationId = (await client.getSnapshot()).execution?.steps[
+      'rtl.generate'
+    ]?.currentRunId
+    if (
+      !generationId ||
+      (await client.execution.getStepRun(generationId)).workId ===
+        original.workId
+    )
+      throw Error('Expected Generation to run in independent work')
+    const published = execFileSync('git', ['show', 'HEAD:spec.md'], {
+      cwd: project.root,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        HOME: project.home,
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    })
+    if (published !== '# Specification\n')
+      throw Error('Expected the original Specification on the target')
     const context = {
       stepRunId: originalId,
       workId: original.workId,

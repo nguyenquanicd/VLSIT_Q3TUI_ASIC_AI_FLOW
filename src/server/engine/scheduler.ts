@@ -42,6 +42,7 @@ import {
   reconcileConsumers,
   reserveProposal,
   reserveRepair,
+  verifyWorkDispatch,
 } from './repair-run'
 import { repairOwners, selectTickets } from './step-queue'
 import { changedTools, resourcesFresh } from './tool-resources'
@@ -174,14 +175,19 @@ export function competingWork(
 function recheckReusedReaders(
   state: ProjectState,
   record: ExecutionRecord,
-  ref: ResultRef,
+  refs: ResultRef[],
 ) {
   // The accepted result describes the published bytes even when the primary
   // checkout is on another branch.
   const published = new Map(
-    state.results
-      .get(ref.stepRunId, ref.revision)
-      .result.outputs.map(({ artifactId, revision }) => [artifactId, revision]),
+    refs.flatMap((ref) =>
+      state.results
+        .get(ref.stepRunId, ref.revision)
+        .result.outputs.map(({ artifactId, revision }) => [
+          artifactId,
+          revision,
+        ]),
+    ),
   )
   if (!published.size) return
   const planned = new Set(record.preview.steps.map(({ stepId }) => stepId))
@@ -266,7 +272,22 @@ export function checkpointApproval(
     delete step.reason
   }
   log(record, 'Step approved.', run)
-  recheckReusedReaders(project, record, ref)
+  const work = record.workChains?.[run.workId]
+  if (work?.published) {
+    for (const entry of work.entries) {
+      if (entry.ref.stepRunId !== runId) {
+        const accepted = record.runs.find(
+          ({ id }) => id === entry.ref.stepRunId,
+        )
+        if (accepted) log(record, 'Work published.', accepted)
+      }
+    }
+    recheckReusedReaders(
+      project,
+      record,
+      work.entries.map((entry) => entry.ref),
+    )
+  } else recheckReusedReaders(project, record, [ref])
   // Stopped calls retain their evidence. Replacements start at the accepted revision.
   for (const id of record.repairs?.[run.id]?.stopped ?? []) {
     const old = record.runs.find((r) => r.id === id)
@@ -751,6 +772,38 @@ export function scheduler(
     const assigned = Object.values(record.repairs ?? {}).flatMap((r) =>
       r.verifier ? [r.verifier] : [],
     )
+    const feedback = record.runs.filter(
+      (r) =>
+        record.repairs?.[r.id]?.feedbackPrefix &&
+        !record.workChains?.[r.workId]?.entries.some(
+          ({ ref }) => ref.stepRunId === r.id,
+        ) &&
+        state.steps[r.stepId]?.currentRunId === r.id,
+    )
+    const canRun = (id: StepRun['stepId']) => {
+      const run = record.runs.find(
+        (r) => r.id === state.steps[id]?.currentRunId,
+      )
+      return feedback.every((repair) => {
+        if (id === repair.stepId)
+          return (
+            !heldWork.has(repair.workId) &&
+            !record.ticketPasses?.some(
+              (pass) => pass.workId === repair.workId,
+            ) &&
+            !record.runs.some(
+              (r) =>
+                r.workId === repair.workId &&
+                r.id !== repair.id &&
+                r.status === 'running',
+            )
+          )
+        return (
+          run?.workId !== repair.workId &&
+          record.repairs?.[repair.id]?.feedbackPrefix?.successor !== id
+        )
+      })
+    }
     const priority = record.runs
       .filter(
         (r) =>
@@ -803,18 +856,24 @@ export function scheduler(
           record.flow,
           preview,
           statuses,
-          available,
+          preview.steps.length,
           new Set(Object.keys(record.reusedPrerequisites ?? {})),
         ),
       ]),
-    ].slice(0, Math.max(0, available))
+    ]
+      .filter(canRun)
+      .slice(0, Math.max(0, available))
     const reserved: StepRun[] = []
     for (const id of ready) {
       const step = state.steps[id]
       if (!step) throw new ApiError('INTERNAL_ERROR', 'Missing planned step.')
       let run = record.runs.find((r) => r.id === step.currentRunId)
       if (!run) {
-        const workId = crypto.randomUUID()
+        const continuation = Object.entries(record.workChains ?? {}).find(
+          ([, work]) =>
+            !work.published && work.steps[work.entries.length] === id,
+        )
+        const workId = continuation?.[0] ?? crypto.randomUUID()
         const fork = Object.values(record.forks ?? {}).find(
           (fork) => !fork.merged && fork.children[id] === null,
         )
@@ -823,7 +882,8 @@ export function scheduler(
           executionId: execution.id,
           stepId: id,
           workId,
-          revision: fork?.revision ?? record.target.commit,
+          revision:
+            continuation?.[1].head ?? fork?.revision ?? record.target.commit,
           worktree: join(root, '.q3studio', 'state', 'worktrees', workId),
           status: 'running',
           freshness: 'missing',
@@ -928,6 +988,7 @@ export function scheduler(
             notify()
           }
         }
+        if (project) verifyWorkDispatch(project, record, run)
         result = await dispatch(run, record, signal)
       } catch (error) {
         if (error instanceof ApiError && error.code === 'PERMISSION_DENIED') {
