@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Question } from '../../src/api/tickets'
-import { setup, until } from './runtime-fixture'
+import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const step = (artifact: string) => `---
@@ -373,4 +373,215 @@ linux(
     }
   },
   30000,
+)
+
+linux(
+  'an approved disjoint netlist stays pending when the captured target has newer RTL',
+  async () => {
+    const oldRTL = 'module old_rtl; endmodule\n'
+    const newRTL = 'module new_rtl; endmodule\n'
+    const netlist = `// synthesized from\n${oldRTL}`
+    const owner = 'chip.chip'
+    const checks = ['dv', 'lint'] as const
+    const entered = new Map<string, string>()
+    const release = {
+      dv: Promise.withResolvers<void>(),
+      lint: Promise.withResolvers<void>(),
+    }
+    const t = await setup(
+      `/bin/sh -c 'printf "// synthesized from\\n" > "$2"; cat "$1" >> "$2"' sh {rtl} {out}`,
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 3\n',
+      step('netlist').replaceAll('netlist.txt', 'netlist.sv'),
+      false,
+      '',
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        const check = checks.find((id) => request.step === `${id}.${id}`)
+        if (!check || entered.has(check)) throw Error('Unexpected check turn.')
+        entered.set(check, prompt)
+        await release[check].promise
+        return {
+          text: JSON.stringify({
+            errors: check === 'dv' ? ['Test failure'] : [],
+          }),
+          tokens: { input: 1, output: 1 },
+        }
+      },
+    )
+    try {
+      const { c, git, observer, root, state } = t
+      const gitText = (...args: string[]) =>
+        git(...args)
+          .toString()
+          .trim()
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      writeFileSync(join(root, 'rtl.sv'), oldRTL)
+      git('add', 'rtl.sv')
+      git('commit', '-qm', 'test(rtl): seed synthesis input')
+      const base = gitText('rev-parse', 'HEAD')
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Netlist input freshness fixture\n'
+      for (const id of checks) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id },
+          content: `${header}gate: manual
+model: team/vendor/model
+inputs: [netlist]
+outputs: {${id}_report: {paths: [${id}.json]}}
+tasks:
+  - inspect:
+      type: llm
+      output_format: text
+      read: [netlist]
+      write: [{${id}_report: {from: response}}]
+pass:
+  - {kind: json, artifact: ${id}_report, select: $.errors, measure: length, operator: eq, value: 0}
+---
+<!-- inspect -->
+Check the synthesized netlist.
+<!-- /inspect -->
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id },
+          content: `${header}steps: [${id}]
+---
+<!-- SYSTEM PROMPT -->
+Check the assigned netlist only.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const flowDoc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: flowDoc.revision,
+        content: `${header}stages: [chip, dv, lint]
+sources:
+  rtl: {paths: [rtl.sv]}
+---
+`,
+      })
+      const stepKey = { ...flow, kind: 'step' } as const
+      const stepDoc = await c.workflow.getDefinition(stepKey)
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision: stepDoc.revision,
+        content: stepDoc.content
+          .replace('outputs:', 'inputs: [rtl]\noutputs:')
+          .replace(
+            'with: {out:',
+            'read: [rtl]\n      with: {rtl: {artifact: rtl}, out:',
+          ),
+      })
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.steps[owner]?.status === 'waiting')
+      const run = current().runs.find(({ stepId }) => stepId === owner)
+      if (!run) throw Error('Missing netlist producer.')
+      const stored = () => state.results.get(run.id)
+      const original = await observer.review.getResult({ stepRunId: run.id })
+      const rtlFingerprint = stored().inputs.rtl
+      expect(rtlFingerprint).toBeTruthy()
+      expect(await Bun.file(join(run.worktree, 'rtl.sv')).text()).toBe(oldRTL)
+      expect(await Bun.file(join(run.worktree, 'netlist.sv')).text()).toBe(
+        netlist,
+      )
+      const approval = await c.review.approve(original.ref)
+      await until(() => entered.size === 2)
+      const fork = current().forks?.[run.id]
+      if (!fork) throw Error('Missing approved unpublished netlist.')
+      const { revision: candidate } = fork
+      const retained = `refs/q3studio/comparisons/${candidate}`
+      expect(fork).toMatchObject({
+        base,
+        result: original.ref,
+        workId: run.workId,
+      })
+      expect(gitText('rev-parse', `${candidate}^`)).toBe(base)
+      expect(gitText('rev-parse', retained)).toBe(candidate)
+      expect(gitText('show', '-s', '--format=%B', candidate)).toContain(
+        `Execution: ${executionId}\nWork: ${run.workId}\nStep-Run: ${run.id}`,
+      )
+      expect(gitText('diff', '--name-only', base, candidate)).toBe('netlist.sv')
+      expect(git('show', `${candidate}:netlist.sv`).toString()).toBe(netlist)
+      expect(git('show', `${candidate}:rtl.sv`).toString()).toBe(oldRTL)
+      expect(stored().mergeState).toBe('pending')
+      expect(gitText('rev-parse', 'main')).toBe(base)
+      for (const prompt of entered.values())
+        expect(JSON.parse(prompt)).toMatchObject({
+          workspace: { head_revision: candidate },
+          assignment: {
+            inputs: [
+              {
+                artifact_id: 'netlist',
+                files: [{ path: 'netlist.sv', content: netlist }],
+              },
+            ],
+          },
+        })
+
+      writeFileSync(join(root, 'rtl.sv'), newRTL)
+      git('add', 'rtl.sv')
+      git('commit', '-qm', 'fix(rtl): update synthesis input')
+      const advanced = gitText('rev-parse', 'main')
+      expect(gitText('diff', '--name-only', base, advanced)).toBe('rtl.sv')
+      git('switch', '-qc', 'scratch', base)
+      const draft = join(root, 'netlist.sv')
+      writeFileSync(draft, 'staged user netlist\n')
+      git('add', 'netlist.sv')
+      writeFileSync(draft, 'unstaged user netlist\n')
+
+      release.dv.resolve()
+      await until(
+        () =>
+          current().state.steps[owner]?.reason === 'Target input changed: rtl',
+      )
+      await expect(c.review.approve(original.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+        message: 'Target input changed: rtl',
+      })
+      release.lint.resolve()
+      await until(
+        () => current().state.steps['lint.lint']?.status === 'waiting',
+      )
+      expect(current().target.branch).toBe('main')
+      expect(gitText('rev-parse', 'main')).toBe(advanced)
+      expect(git('show', 'main:rtl.sv').toString()).toBe(newRTL)
+      expect(gitText('ls-tree', 'main', '--', 'netlist.sv')).toBe('')
+      expect(gitText('rev-parse', 'HEAD')).toBe(base)
+      expect(gitText('branch', '--show-current')).toBe('scratch')
+      expect(git('show', ':netlist.sv').toString()).toBe(
+        'staged user netlist\n',
+      )
+      expect(await Bun.file(draft).text()).toBe('unstaged user netlist\n')
+      expect(stored()).toMatchObject({
+        mergeState: 'pending',
+        inputs: { rtl: rtlFingerprint },
+        result: { approval },
+      })
+      expect(stored().commit).toBeUndefined()
+      expect(current().forks?.[run.id]?.revision).toBe(candidate)
+      expect(git('show', `${retained}:netlist.sv`).toString()).toBe(netlist)
+      const failed = current().runs.find(({ stepId }) => stepId === 'dv.dv')
+      if (!failed) throw Error('Missing failed DV reader.')
+      expect(failed.status).toBe('failed')
+      expect(await Bun.file(join(failed.worktree, 'dv.json')).text()).toBe(
+        '{"errors":["Test failure"]}',
+      )
+      expect(gitText('ls-tree', 'main', '--', 'dv.json')).toBe('')
+    } finally {
+      release.dv.resolve()
+      release.lint.resolve()
+      await t.close()
+    }
+  },
+  45000,
 )
