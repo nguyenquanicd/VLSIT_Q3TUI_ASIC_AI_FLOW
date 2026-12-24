@@ -76,4 +76,20 @@ first=''
 test -f "$lock"
 flock --timeout 35 "$lock" true
 test ! -e .q3studio
-echo 'Standalone CLI, chip definition preservation, project discovery and read-only TUI passed.'
+
+# Discovery above used the parent; explicit init must use this directory.
+printf '# keep rtl ignore\n' >.gitignore
+isolated timeout --kill-after=2 5 "$exe" init . >init
+grep -qxF "Initialized Q3 Studio in $PWD" init
+test -d .q3studio
+grep -qxF '# keep rtl ignore' .gitignore
+grep -qxF '.q3studio/state/' .gitignore
+grep -qxF '.q3studio/sites/' .gitignore
+cmp ../expected ../.gitignore
+for kind in flows stages steps; do
+  diff -r "$fixture/$kind" "../.q3studio/$kind"
+done
+nested_lock="${lock%/*}/$(printf %s "$PWD" | sha256sum | cut -c1-32).lock"
+test ! -e "$nested_lock"
+flock --timeout 35 "$lock" true
+echo 'Standalone CLI, chip definition preservation, enclosing discovery, read-only TUI and nested rtl initialization passed.'
