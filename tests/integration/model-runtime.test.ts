@@ -1873,11 +1873,17 @@ for (const mode of [
     45000,
   )
 
-linux.each(['both verified', 'DV first', 'Lint first'] as const)(
+linux.each([
+  'both verified',
+  'DV first',
+  'Lint first',
+  'Lint continuation',
+] as const)(
   'Lint can start its own RTL repair while DV verifies the earlier handback (%s)',
   async (firstReview) => {
     const lintFirst = firstReview === 'Lint first'
-    const comparesPending = firstReview !== 'both verified'
+    const continuation = firstReview === 'Lint continuation'
+    const comparesPending = lintFirst || firstReview === 'DV first'
     const rtl = 'chip.chip'
     const lanes = ['dv', 'lint'] as const
     const initial = reply.text
@@ -1910,11 +1916,23 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
       }
     >()
     const bytesFor = (lane: string) => `Repair for ${lane}.\n`
+    const clarify = 'Which Lint finding should RTL investigate?'
+    const direction = 'Investigate the selected Lint report.'
+    const approveCheck = 'Should RTL use the completed read-only check?'
+    const proceed = 'Use the check already completed in this checkout.'
     let targetHead: () => string
     const t = await setup(
       '/bin/true',
-      '    cwd: .\nexecution:\n  max_parallel_worktrees: 3\n',
-      step,
+      `    cwd: .
+${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}execution:
+  max_parallel_worktrees: 3
+`,
+      continuation
+        ? step.replace(
+            '\npass:',
+            '\n  - inspect: {type: tool, tool: inspect, read: [report]}\npass:',
+          )
+        : step,
       false,
       '',
       async ({ prompt }) => {
@@ -1932,7 +1950,16 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
             const turn = (rtlCalls.get(lane) ?? 0) + 1
             rtlCalls.set(lane, turn)
             turns.push(`${lane}:${turn}`)
-            if (turn === 1)
+            const resumeLint = continuation && lane === 'lint'
+            if (resumeLint && turn === 1)
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  content: clarify,
+                  question: { to: 'User', blocking: true },
+                }),
+              }
+            if (turn === (resumeLint ? 2 : 1))
               return {
                 ...reply,
                 text: JSON.stringify({
@@ -1943,7 +1970,7 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
                   change: `Repair the report for ${lane}.`,
                 }),
               }
-            if (turn === 2) {
+            if (turn === (resumeLint ? 3 : 2)) {
               if (lane === 'dv') await reportDV.promise
               return {
                 ...reply,
@@ -1956,7 +1983,27 @@ linux.each(['both verified', 'DV first', 'Lint first'] as const)(
                   }),
               }
             }
-            if (turn === 3) return { ...reply, text: `Fixed for ${lane}.` }
+            if (resumeLint && turn === 4)
+              return {
+                ...reply,
+                text: JSON.stringify({
+                  tool: 'run_task',
+                  invocation: 'inspect',
+                }),
+              }
+            if (resumeLint && turn === 5)
+              return {
+                ...reply,
+                text: `Q3_TOOL ${JSON.stringify({
+                  tool: 'ask',
+                  recipient: 'User',
+                  content: approveCheck,
+                })}`,
+              }
+            if (resumeLint && turn === 6)
+              return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
+            if (turn === (resumeLint ? 7 : 3))
+              return { ...reply, text: `Fixed for ${lane}.` }
             throw Error('Unexpected RTL repair turn.')
           } finally {
             rtlActive--
@@ -2045,6 +2092,10 @@ Check the report in this checkout.
         revision: doc.revision,
         content: `${header}stages: [chip, dv, lint]\n---\n`,
       })
+      if (continuation)
+        for (const check of await c.tools.check())
+          if (check.status === 'untrusted')
+            await c.workspace.trustExternalSource(check.source, check.revision)
       const executionId = await t.start()
       const current = () => state.executions.get(executionId)
       const target = `refs/heads/${current().target.branch}`
@@ -2105,7 +2156,202 @@ Check the report in this checkout.
       expect(git('show', `${target}:report.md`).toString()).toBe(initial)
 
       // The first RTL turn is over, but its reporter is still held in verification.
+      async function answer(content: string, text: string) {
+        const question = () =>
+          state.tickets
+            .all()
+            .flatMap((item) => item.questions)
+            .find((q) => q.content === content && q.status === 'open')
+        await until(() => !!question())
+        const q = question()
+        if (!q) throw Error('Missing Lint continuation question.')
+        const result = await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: q.id,
+              workId: q.context.workId,
+              revision: q.context.revision,
+            },
+          ],
+          content: text,
+        })
+        return { q, result }
+      }
+      const clarification = continuation
+        ? await answer(clarify, direction)
+        : undefined
       const second = await confirm('lint')
+      if (clarification) {
+        const lint = reporters[1]
+        const lintThread = thread('lint')
+        if (!lint || !lintThread) throw Error('Missing Lint report.')
+        const { ticket, questions, messages } = lintThread
+        const issue = questions.find((q) =>
+          q.evidence.some((ref) => ref.kind === 'step_ticket'),
+        )
+        if (!issue) throw Error('Missing original Lint issue.')
+        const originalMessage = messages.find((m) => m.id === issue.messageId)
+        expect(originalMessage?.questionId).toBe(issue.id)
+        expect(clarification.q.messageId).not.toBe(issue.messageId)
+        const clarificationMessage = messages.find(
+          (m) => m.id === clarification.q.messageId,
+        )
+        expect(clarificationMessage).toMatchObject({
+          questionId: clarification.q.id,
+          replyTo: issue.messageId,
+        })
+        const prompts = () =>
+          rtlPrompts
+            .map((prompt) => JSON.parse(prompt))
+            .filter((prompt) => prompt.work_id === lint.workId)
+        const [original, resumed] = prompts()
+        expect(resumed).toMatchObject({
+          step_session_id: original.step_session_id,
+          assignment: { ticket_id: ticket.id, step_run_id: lint.id },
+          discussion: { replyTo: issue.messageId },
+          workspace: {
+            head_revision: revision,
+            input_fingerprint: original.workspace.input_fingerprint,
+          },
+          continuation: {
+            checkpoint: {
+              ticket_id: ticket.id,
+              message_id: issue.messageId,
+              question_id: clarification.q.id,
+            },
+            completed_tool_calls: [],
+            new_answers: [
+              {
+                question_id: clarification.q.id,
+                answer_id: clarification.result.id,
+                content: direction,
+              },
+            ],
+          },
+        })
+        const report = ticket.evidence[0]
+        expect(report?.kind).toBe('step_ticket')
+        expect(original.evidence).toContainEqual({
+          kind: 'step_ticket',
+          ref: report?.id,
+          worktree_id: lint.workId,
+          revision: report?.revision,
+        })
+        const decision = await answer(approveCheck, proceed)
+        await until(() => checked.has('lint'))
+        const callInvocations = () =>
+          state.tools
+            .invocations(second.stepRunId)
+            .filter((invocation) => invocation.taskId === 'inspect')
+        const [inspect] = callInvocations()
+        const callId = inspect?.toolCallIds[0]
+        if (!inspect || !callId)
+          throw Error('Missing completed Lint tool call.')
+        expect(callInvocations()).toHaveLength(1)
+        expect(inspect.toolCallIds).toEqual([callId])
+        const call = await observer.tools.getCall(callId)
+        expect(call).toMatchObject({
+          stepId: rtl,
+          worktree: lint.worktree,
+          taskInvocationId: inspect.id,
+          status: 'completed',
+          exitCode: 0,
+        })
+        expect((await observer.tools.readLog(callId)).text).toBe(
+          bytesFor('lint'),
+        )
+        const finished = prompts().at(-2)
+        const asked = prompts().at(-3)
+        const next = prompts().at(-1)
+        expect(finished).toMatchObject({
+          step_session_id: original.step_session_id,
+          work_id: lint.workId,
+          assignment: {
+            ticket_id: ticket.id,
+            step_run_id: second.stepRunId,
+            invocation_id: asked.assignment.invocation_id,
+            revision: ticket.proposal?.revision,
+            inputs: [
+              { artifact_id: 'report', files: [{ content: bytesFor('lint') }] },
+            ],
+          },
+          workspace: { head_revision: report?.revision },
+          continuation: {
+            checkpoint: {
+              ticket_id: ticket.id,
+              question_ticket_id: decision.q.ticketId,
+              step_run_id: second.stepRunId,
+              worktree_id: lint.workId,
+              head_revision: revision,
+              invocation_id: asked.assignment.invocation_id,
+              question_id: decision.q.id,
+              message_id: decision.q.messageId,
+            },
+            new_answers: [
+              {
+                question_id: decision.q.id,
+                answer_id: decision.result.id,
+                author: { type: 'user' },
+                content: proceed,
+              },
+            ],
+            completed_tool_calls: [
+              {
+                kind: 'tool',
+                tool_call_id: callId,
+                invocation_id: inspect.id,
+                step_run_id: second.stepRunId,
+                worktree_id: lint.workId,
+                revision,
+                input_fingerprints: call.inputRevisions,
+                exit_code: 0,
+              },
+            ],
+          },
+          history: [
+            {
+              feedback: {
+                result: {
+                  questionId: decision.q.id,
+                  answer: proceed,
+                },
+              },
+            },
+          ],
+          evidence: expect.arrayContaining([
+            expect.objectContaining({
+              kind: 'tool',
+              tool_call_id: callId,
+              invocation_id: inspect.id,
+              step_run_id: second.stepRunId,
+              worktree_id: lint.workId,
+              revision,
+              input_fingerprints: call.inputRevisions,
+              exit_code: 0,
+            }),
+          ]),
+        })
+        expect(decision.q.ticketId).toBe(ticket.id)
+        expect(decision.q.id).not.toBe(clarification.q.id)
+        expect(next.continuation).toEqual(finished.continuation)
+        expect(next.history).toEqual([
+          ...finished.history,
+          {
+            text: 'Q3_TOOL {"tool":"list"}',
+            feedback: { result: ['report.md'] },
+          },
+        ])
+        expect(call.inputRevisions?.report).toBe(checked.get('lint')?.input)
+        expect(call.inputRevisions?.report).not.toBe(ticket.proposal?.revision)
+        expect(decision.q.context).toMatchObject({
+          stepRunId: second.stepRunId,
+          workId: lint.workId,
+          revision,
+        })
+        expect(finished.workspace.input_fingerprint).not.toBe(
+          original.workspace.input_fingerprint,
+        )
+      }
       await until(() => checked.has('lint'))
       expect(turns).toEqual([
         'dv:1',
@@ -2114,6 +2360,7 @@ Check the report in this checkout.
         'lint:1',
         'lint:2',
         'lint:3',
+        ...(continuation ? ['lint:4', 'lint:5', 'lint:6', 'lint:7'] : []),
       ])
       expect(first.stepRunId).not.toBe(second.stepRunId)
       expect(rtlPeak).toBe(1)
@@ -2133,7 +2380,7 @@ Check the report in this checkout.
       const lintPrompts = rtlPrompts.filter(
         (prompt) => JSON.parse(prompt).work_id === lintWork,
       )
-      expect(lintPrompts).toHaveLength(3)
+      expect(lintPrompts).toHaveLength(continuation ? 7 : 3)
       for (const prompt of lintPrompts) {
         expect(prompt).not.toContain('dv input mismatch')
         expect(prompt).not.toContain('Repair for dv.')
@@ -2183,7 +2430,9 @@ Check the report in this checkout.
         const scopedTurns = rtlPrompts
           .map((prompt) => JSON.parse(prompt))
           .filter((prompt) => prompt.assignment.step_run_id === repair.id)
-        expect(scopedTurns).toHaveLength(2)
+        expect(scopedTurns).toHaveLength(
+          continuation && lane === 'lint' ? 5 : 2,
+        )
         const [before, after] = scopedTurns
         expect(before.assignment.inputs).toMatchObject([
           { artifact_id: 'report', files: [{ content: initial }] },

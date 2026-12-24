@@ -759,6 +759,146 @@ test('outbound replay drops stale reads, searches and all derived turns', async 
   expect(narrowed).not.toContain('Derived finding')
 })
 
+const repairBindings = [
+  'bound',
+  'nonblocking',
+  'wrong answer target',
+  'stale question evidence',
+  'foreign asker',
+  'wrong proposal run',
+  'wrong proposal recipient',
+] as const
+
+test.each(repairBindings)('repair replay (%s)', async (binding) => {
+  const { state, record, run, invocation } = ctx
+  const { thread } = ticketPass()
+  const base = JSON.parse(await buildPrompt(ctx))
+  const ticket = thread.ticket
+  const question: Question = {
+    id: 'clarification',
+    ticketId: ticket.id,
+    messageId: 'clarification-message',
+    context: ticket.context,
+    asker: {
+      type: 'step',
+      stepId: binding === 'foreign asker' ? 'checks.producer' : run.stepId,
+    },
+    recipient: { type: 'user' },
+    content: 'Continue?',
+    blocking: binding !== 'nonblocking',
+    evidence: [
+      {
+        kind: 'model_question',
+        id: invocation.id,
+        revision:
+          binding === 'stale question evidence' ? 'stale' : run.revision,
+      },
+    ],
+    status: 'answered',
+    answer: {
+      id: 'clarification-answer',
+      author: { type: 'user' },
+      authorization: null,
+      kind: 'information',
+      content: 'Use the authorized check.',
+      createdAt: time,
+      targets: [
+        {
+          questionId: 'clarification',
+          workId:
+            binding === 'wrong answer target' ? 'foreign-work' : run.workId,
+          revision: run.revision,
+          application: 'not_required',
+        },
+      ],
+    },
+  }
+  thread.questions.push(question)
+  state.tickets.put(thread)
+  record.repairs = {
+    [run.id]: {
+      ticketId: ticket.id,
+      original: { stepRunId: 'source', revision: run.revision },
+      proposal: {
+        runId: binding === 'wrong proposal run' ? 'foreign-run' : run.id,
+        recipient:
+          binding === 'wrong proposal recipient'
+            ? 'checks.producer'
+            : run.stepId,
+        artifactId: 'reports',
+        revision: 'original',
+        mode: 'manual',
+        reason: 'Review',
+        change: 'Correct',
+      },
+      stopped: [],
+      kept: [],
+    },
+  }
+  // The projection receives scoped evidence, then checks work ownership
+  // before labeling any call part of this repair's continuation.
+  base.evidence = [
+    {
+      kind: 'tool',
+      tool_call_id: 'foreign-tool',
+      flow_execution_id: run.executionId,
+      step_run_id: 'foreign-run',
+      worktree_id: 'foreign-work',
+      revision: run.revision,
+    },
+  ]
+  const outbound = JSON.stringify(base)
+  state.models.put({
+    invocationId: invocation.id,
+    stepRunId: run.id,
+    requestId: 'repair-question',
+    connectionId: 'offline',
+    modelId: 'fixture',
+    retries: 0,
+    prompt: outbound,
+    text: 'Q3_TOOL {"tool":"ask","recipient":"User","content":"Continue?"}',
+  })
+  state.models.followUp(invocation.id, { result: {} }, question.id)
+  const replay = (prompt = outbound) => JSON.parse(turnPrompt(ctx, prompt))
+  const prompt = replay()
+  const expectOmitted = (prompt: ReturnType<typeof replay>) => {
+    expect(prompt).not.toHaveProperty('continuation')
+    expect(JSON.stringify(prompt)).not.toContain('Use the authorized check.')
+    expect(JSON.stringify(prompt)).not.toContain('"author":{"type":"user"}')
+    expect(prompt.history[0].feedback.result).not.toHaveProperty('answer')
+    expect(prompt.history[0].feedback.result).not.toHaveProperty('author')
+  }
+  if (binding !== 'bound' && binding !== 'nonblocking') {
+    expectOmitted(prompt)
+    return
+  }
+  expect(prompt.history[0].feedback.result).toMatchObject({
+    questionId: question.id,
+    answer: 'Use the authorized check.',
+    author: { type: 'user' },
+  })
+  if (binding === 'nonblocking') {
+    expect(prompt).not.toHaveProperty('continuation')
+    return
+  }
+  expect(prompt.continuation).toMatchObject({
+    checkpoint: { ticket_id: ticket.id, question_ticket_id: ticket.id },
+    completed_tool_calls: [],
+    new_answers: [
+      {
+        question_id: question.id,
+        answer_id: 'clarification-answer',
+        content: 'Use the authorized check.',
+      },
+    ],
+  })
+  expectOmitted(replay(JSON.stringify({ ...base, evidence: [] })))
+  const repaired = record.repairs?.[run.id]
+  if (!repaired) throw Error('Missing repair assignment.')
+  repaired.ticketId = 'foreign-ticket'
+  expectOmitted(replay())
+})
+
 test('outbound replay preserves only exact routing rejections for the matching action', async () => {
   const { state, run, invocation } = ctx
   const base = await buildPrompt(ctx)

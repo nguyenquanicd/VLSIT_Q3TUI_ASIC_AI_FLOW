@@ -9,7 +9,7 @@ close the remaining acceptance gaps against the specification.
 
 Isolated Linux builds and terminal observations, real local IPC and Git,
 offline provider replies, conformance mapping and remaining verification.
-The G5a product baseline, S06-DOCS, G6a and G6b are delivered. Release acceptance
+The G5a product baseline, S06-DOCS and the scoped G6 work are delivered. Release acceptance
 remains open.
 
 ## Requirements
@@ -74,10 +74,11 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G5 | - | DEV_BE | Site-specific add-ons | Resolve matching names by site and trust each revision independently. | Delivered |
 | S06-G5a | S06-G5 | DEV_BE | Add-on evidence | Link the scoped site resolution and trust result in the inventory. | Delivered |
 | S06-DOCS | - | DEV_UI, DEV_BE, LEAD | Portable sprint records and checker | Maintain linked state, roadmap, plans and reviews; verify the sprint checker and obtain independent review. | Delivered |
-| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | In progress |
+| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | Delivered for lines 380–384 |
 | S06-G6a | - | DEV_BE | Unpublished RTL fork | Under normal gates and limits, eligible siblings fork in distinct worktrees from retained RTL commit `R` before publication. Publish the parent before child approval, and check failure, disjoint target advance and durable restart controls. | Delivered |
 | S06-G6b | S06-G6a | DEV_BE | Authorized handbacks in separate worktrees | Route DV and Lint handbacks to the same RTL step in their respective worktrees. Verify distinct RTL run identities, each lane's repaired bytes and input fingerprint, and run-specific approval isolation. | Delivered |
-| S06-G6c | S06-G6b | DEV_BE | Shared logical RTL STEP session | Verify durable identity by project, full flow key and resolved STEP, independent of provider attempts. Serialize turns and scope history to the active work context with authorized provenance across turns and worktrees. Exclude derived content whose provenance cannot be established under a narrower scope. | In implementation; verification and QC pending |
+| S06-G6c | S06-G6b | DEV_BE | Shared logical RTL STEP session | Verify durable identity by project, full flow key and resolved STEP, independent of provider attempts. Serialize turns and scope history to the active work context with authorized provenance across turns and worktrees. Exclude derived content whose provenance cannot be established under a narrower scope. | Delivered |
+| S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 385–388](../../spec/engine.md#L385): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | In implementation; verification and QC pending |
 
 ## Exit criteria
 
@@ -106,15 +107,14 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G6a established the scoped fork boundary, and G6b verified per-worktree
-handbacks and run-specific decisions. G6c implementation is underway against
-[LLM session context](../../spec/engine.md#llm-session-context), lines 245–257.
-The shared session and broader queue behavior have not been accepted.
+G6a–c establish the scoped fork, handback and shared-session journey for
+Engine lines 380–384. G7 implementation is underway; the assignment and continuation clause
+and broader queue behavior remain Partial.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 37 Covered,
-42 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 38 Covered,
+41 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
@@ -129,7 +129,7 @@ files. S06-DOCS at `348aa4b` passed independent review, docs and automation
 checks, and Linux staged regression: 922/922 tests across 82 files. The
 independently accepted G6a slice at `dc5c513` passed Linux staged regression:
 928/928 tests across 82 files, and G6b at `812dabb` passed 933/933 across
-82 files. Separate source/headless results from native
+82 files. G6c at `e40c468` passed 937/937 across 82 files. Separate source/headless results from native
 terminal observations, and both from live provider evidence. See the
 [server tests](../../tests/integration/server.test.ts) and
 [Shell tests](../../tests/runtime/shell.test.tsx).
