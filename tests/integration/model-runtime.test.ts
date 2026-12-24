@@ -1131,6 +1131,12 @@ for (const outbound of [false, true])
       const prompts: string[] = []
       const reports: string[] = []
       const investigations: string[] = []
+      const directAsk = `Q3_TOOL ${JSON.stringify({
+        tool: 'ask',
+        recipient: receiver,
+        content: 'Can the dependent reader confirm the report?',
+        blocking: true,
+      })}`
       const validatorStep = step.replace(
         '      write:\n        - report: {from: response}',
         '      read: [report]',
@@ -1157,8 +1163,11 @@ for (const outbound of [false, true])
             throw Error('Unexpected discussion for supplied evidence.')
           if (request.step !== reporter) return reply
           reports.push(prompt)
-          if (reports.length > 3) throw Error('Unexpected reporter request.')
-          if (reports.length === 3) return reply
+          if (outbound && reports.length === 1)
+            return { ...reply, text: directAsk }
+          const turn = reports.length - (outbound ? 1 : 0)
+          if (turn > 3) throw Error('Unexpected reporter request.')
+          if (turn === 3) return reply
           return {
             ...reply,
             text:
@@ -1168,9 +1177,8 @@ for (const outbound of [false, true])
                 recipient: receiver,
                 title: 'Inspect selected report',
                 content: 'Confirm the selected report.',
-                blocking: !outbound || reports.length === 1,
-                artifacts:
-                  !outbound && reports.length === 1 ? ['private'] : ['report'],
+                blocking: !outbound || turn === 1,
+                artifacts: !outbound && turn === 1 ? ['private'] : ['report'],
               }),
           }
         },
@@ -1283,16 +1291,33 @@ for (const outbound of [false, true])
         expect(investigation).not.toContain('excluded.md')
         expect(investigation).not.toContain(excluded)
         expect(investigation).not.toContain('Unshared report content')
-        expect(reports).toHaveLength(3)
-        expect(JSON.parse(reports[1] ?? '{}').history[0].feedback.error).toBe(
-          outbound
-            ? 'Question would create a wait cycle.'
-            : 'Evidence must be a recorded input shared with the receiving step.',
-        )
+        expect(reports).toHaveLength(outbound ? 4 : 3)
         if (outbound) {
+          const recovered = JSON.parse(reports[2] ?? '{}')
+          expect(recovered).toMatchObject({
+            step: reporter,
+            work_id: reportingRun.workId,
+            assignment: {
+              step_run_id: reportingRun.id,
+              invocation_id: invocation.id,
+            },
+            history: [
+              {
+                text: directAsk,
+                feedback: { error: 'Question would create a wait cycle.' },
+              },
+              {
+                text: expect.stringContaining('"tool":"create_ticket"'),
+                feedback: { error: 'Question would create a wait cycle.' },
+              },
+            ],
+          })
           expect(current().state.steps[reader]?.currentRunId).toBeNull()
           expect(current().runs).toHaveLength(1)
         } else {
+          expect(JSON.parse(reports[1] ?? '{}').history[0].feedback.error).toBe(
+            'Evidence must be a recorded input shared with the receiving step.',
+          )
           expect(reportingRun.workId).toBe(validatorRun.workId)
           expect(reportingRun.worktree).toBe(validatorRun.worktree)
           expect(reportingRun.id).not.toBe(validatorRun.id)
@@ -1304,7 +1329,7 @@ for (const outbound of [false, true])
           })
           expect(current().runs).toHaveLength(2)
         }
-        expect(prompts).toHaveLength(outbound ? 4 : 5)
+        expect(prompts).toHaveLength(5)
         expect(readFileSync(join(root, 'selected/report.md'), 'utf8')).toBe(
           selected,
         )

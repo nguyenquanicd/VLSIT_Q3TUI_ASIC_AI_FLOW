@@ -47,6 +47,7 @@ import {
   uartDetach,
 } from '../fixtures/flows/uart/detach'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
+import { openUartRepairProject } from '../fixtures/flows/uart/repair'
 import { modelStream } from '../fixtures/model-stream'
 import { openTestProject } from '../fixtures/project'
 import {
@@ -8164,6 +8165,165 @@ test('Group Chat reviews an atomic answer conflict before confirming the open su
     await client.close()
   }
 })
+
+test('Group Chat reviews a settled cross-worktree selection before recording the intended answer', async () => {
+  await using project = await openUartRepairProject()
+  const { client, state, original, replacement } = project
+  expect(original.workId).not.toBe(replacement.workId)
+  expect(original.revision).not.toBe(replacement.revision)
+  const context = (run: StepRun) => ({
+    stepRunId: run.id,
+    workId: run.workId,
+    revision: run.revision,
+  })
+  async function seed(run: StepRun, title: string, content: string) {
+    const ticket = await client.tickets.createFeedback({
+      context: context(run),
+      target: { kind: 'step' },
+      intent: 'discuss',
+      content: title,
+    })
+    // Fixture setup seeds the agent's question; user decisions use real IPC.
+    return askQuestion(state, ticket.id, {
+      asker: ticket.recipient,
+      recipient: ticket.requester,
+      content,
+      blocking: false,
+    })
+  }
+  const intended = await seed(
+    replacement,
+    'Parity on the repair checkout',
+    'Enable even parity in the repair?',
+  )
+  const settled = await seed(
+    original,
+    'Parity on the original checkout',
+    'Enable even parity in the original?',
+  )
+  const target = (q: typeof intended) => ({
+    questionId: q.id,
+    workId: q.context.workId,
+    revision: q.context.revision,
+  })
+  const draft = 'Use even parity.'
+  const prior = 'Keep parity disabled here.'
+  const late = 'Historical parity note.'
+  const submitAnswer = mock(client.tickets.submitAnswer)
+  const sendMessage = mock(client.tickets.sendMessage)
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      tickets: { ...client.tickets, submitAnswer, sendMessage },
+    }),
+    155,
+    45,
+  )
+  try {
+    await s.click('Ask Assistant')
+    await s.waitFor(
+      () => s.ui.renderer.currentFocusedEditor?.id === 'assistant-prompt',
+    )
+    await s.key('p', true)
+    await s.waitFor('Search commands')
+    for (const key of 'group chat') await s.key(key)
+    await s.waitFor('Group Chat')
+    await s.key('RETURN')
+    await s.waitFor('All messages')
+    async function replyTo(content: string) {
+      await s.waitFor(content)
+      const row = s
+        .screen()
+        .split('\n')
+        .findIndex((line) => line.includes(content))
+      await s.click('Reply', 1, row - 1)
+    }
+    await s.click('  Parity on the repair checkout', 3)
+    await replyTo(intended.content)
+    await s.waitFor(`Revision ${replacement.revision}`)
+    expect(s.screen()).toContain(`Worktree ${replacement.workId}`)
+    await s.click('Add question')
+    await s.click(settled.content)
+    await s.waitFor('Answering 2 questions')
+    expect(s.screen()).toContain(`Worktree ${original.workId}`)
+    expect(s.screen()).toContain(`Revision ${original.revision}`)
+    await s.click('Your answer')
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(draft)
+    })
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(draft)
+    // One manager: this is a separate public IPC decision outside the UI wrapper.
+    await act(async () => {
+      await client.tickets.submitAnswer({
+        questions: [target(settled)],
+        content: prior,
+      })
+    })
+    const closed = await client.tickets.getQuestion(settled.id)
+    expect(closed).toMatchObject({
+      status: 'answered',
+      answer: {
+        content: prior,
+        targets: [expect.objectContaining(target(settled))],
+      },
+    })
+    const open = await client.tickets.getQuestion(intended.id)
+    expect(open.status).toBe('open')
+    await s.key('RETURN')
+    await s.waitFor('Confirm answer')
+    expect(s.screen()).toContain(
+      `Excluded: ${settled.content} · Already answered`,
+    )
+    expect(s.screen()).toContain('Answering 1 question')
+    expect(s.screen()).toContain(`Worktree ${replacement.workId}`)
+    expect(s.screen()).toContain(`Revision ${replacement.revision}`)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(draft)
+    expect(submitAnswer).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(await client.tickets.getQuestion(intended.id)).toEqual(open)
+    expect(await client.tickets.getQuestion(settled.id)).toEqual(closed)
+
+    await s.click('Confirm answer')
+    await s.waitFor('Answering 1 question', false)
+    expect(submitAnswer.mock.calls).toEqual([
+      [{ content: draft, questions: [target(intended)] }],
+    ])
+    const saved = await client.tickets.getQuestion(intended.id)
+    expect(saved).toMatchObject({
+      status: 'answered',
+      answer: {
+        content: draft,
+        targets: [expect.objectContaining(target(intended))],
+      },
+    })
+    await s.click('  Parity on the original checkout', 3)
+    await s.waitFor(prior)
+    await replyTo(settled.content)
+    await s.waitFor(`Reply to rtl.spec · ${settled.content}`)
+    await act(async () => {
+      s.ui.renderer.currentFocusedEditor?.insertText(late)
+    })
+    await s.key('RETURN')
+    await s.waitFor('Reply to rtl.spec', false)
+    await s.waitFor(late)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    const history = await client.tickets.listMessages({
+      ticketId: settled.ticketId,
+    })
+    expect(history.items).toContainEqual(
+      expect.objectContaining({
+        ticketId: settled.ticketId,
+        replyTo: settled.messageId,
+        content: late,
+      }),
+    )
+    expect(submitAnswer).toHaveBeenCalledTimes(1)
+    expect(await client.tickets.getQuestion(settled.id)).toEqual(closed)
+    expect(await client.tickets.getQuestion(intended.id)).toEqual(saved)
+  } finally {
+    s.close()
+  }
+}, 20000)
 
 test('Group Chat fences held replies and ticket pages across flow source changes', async () => {
   await using project = await openTicketProject('UART parity', true)

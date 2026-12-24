@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import type { SubmitAnswerRequest } from '../../src/api/tickets'
 import type { StepInstanceId } from '../../src/api/workflow'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -5124,6 +5125,389 @@ for (const merged of [false, true])
     },
     45000,
   )
+
+linux(
+  'one shared answer is applied independently in two real worktrees',
+  async () => {
+    const header =
+      '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Shared reset decision\n'
+    const definition = (artifact: string, dependency = '') => `${header}
+gate: manual
+model: team/vendor/model
+${dependency}
+outputs:
+  ${artifact}: {paths: [${artifact}.txt]}
+tasks:
+  - write:
+      type: tool
+      tool: lint
+      with: {name: ${artifact}}
+      write: [${artifact}]
+pass:
+  - {kind: exists, artifact: ${artifact}}
+---
+`
+    const questionText = 'Should the reset polarity be active low?'
+    const content = 'Set reset polarity to active low.'
+    const obsoleteContent = 'Leave the old scope unchanged.'
+    const revisedBytes = 'Reset is active low.\n'
+    const classified: string[] = []
+    const t = await setup(
+      `/bin/sh -c 'if test -f "$1.txt"; then echo "Reset is active low." > "$1.txt"; else echo "Reset unspecified." > "$1.txt"; fi' shell {name}`,
+      '    cwd: .\n  check:\n    cmd: /bin/true\n    cwd: .\nexecution:\n  max_parallel_worktrees: 3\n',
+      definition('seed'),
+      definition('dv', 'inputs: [seed]'),
+      '',
+      async ({ prompt }) => {
+        const { discussion } = JSON.parse(prompt)
+        const application = discussion.application
+        if (application) {
+          if (application.content === obsoleteContent)
+            return {
+              text: JSON.stringify({
+                content: obsoleteContent,
+                application: { kind: 'information' },
+              }),
+              tokens: {},
+            }
+          classified.push(prompt)
+          const artifact = application.outputs[0]
+          return {
+            text: JSON.stringify({
+              content,
+              application: {
+                kind: 'change',
+                artifactId: artifact.artifactId,
+                path: artifact.paths[0],
+                expectedText: revisedBytes.trim(),
+              },
+            }),
+            tokens: {},
+          }
+        }
+        return {
+          text: JSON.stringify({
+            content: questionText,
+            question: { to: 'User', blocking: false },
+          }),
+          tokens: {},
+        }
+      },
+    )
+    try {
+      const { c, observer, git, root, state } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}\n',
+      )
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'lint' },
+        content: definition('lint'),
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'lint' },
+        content: `${header}steps: [lint]\n---\n`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'step', id: 'check' },
+        content: `${header}
+gate: manual
+inputs: [seed]
+tasks:
+  - check: {type: tool, tool: check, read: [seed]}
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...flow, kind: 'stage', id: 'check' },
+        content: `${header}steps: [check]\n---\n`,
+      })
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: doc.content.replace('\n---\n', '\n  - lint\n  - check\n---\n'),
+      })
+      for (const check of await c.tools.check())
+        if (check.status === 'untrusted')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+      const head = () => git('rev-parse', 'main').toString().trim()
+      const initial = head()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      const waiting = async (stepId: StepInstanceId) => {
+        const find = () =>
+          current().runs.find(
+            (run) => run.stepId === stepId && run.status === 'waiting',
+          )
+        await until(() => !!find())
+        const run = find()
+        if (!run) throw Error('Missing waiting step.')
+        return run
+      }
+      const seed = await waiting('chip.chip')
+      const lint = await waiting('lint.lint')
+      await c.review.approve(
+        (await observer.review.getResult({ stepRunId: seed.id })).ref,
+      )
+      const dv = await waiting('verify.verify')
+      await until(() => state.executions.run(seed.id).status === 'completed')
+      const base = head()
+      expect(dv.workId).not.toBe(seed.workId)
+      expect(dv.workId).not.toBe(lint.workId)
+      expect(dv.worktree).not.toBe(lint.worktree)
+      expect(lint.revision).toBe(initial)
+      expect(dv.revision).not.toBe(lint.revision)
+      expect(git('rev-parse', `${dv.revision}^`).toString().trim()).toBe(
+        initial,
+      )
+      expect(base).toBe(dv.revision)
+      expect(git('show', `${dv.revision}:seed.txt`).toString()).toBe(
+        'Reset unspecified.\n',
+      )
+      async function question(run: typeof lint, subject: string) {
+        const context = {
+          stepRunId: run.id,
+          workId: run.workId,
+          revision: run.revision,
+        }
+        const ticket = await c.tickets.createFeedback({
+          context,
+          target: { kind: 'step' },
+          intent: 'discuss',
+          content: subject,
+        })
+        await c.tickets.sendMessage({
+          ticketId: ticket.id,
+          content: 'Ask me for the design decision.',
+          mentions: [{ participant: { type: 'step', stepId: run.stepId } }],
+        })
+        await until(() => state.tickets.get(ticket.id).ticket.needsUserReply)
+        const [id] = (await observer.tickets.getTicket(ticket.id)).openQuestions
+        if (!id) throw Error('Missing public question.')
+        const q = await observer.tickets.getQuestion(id)
+        expect(q).toMatchObject({
+          context,
+          content: questionText,
+          status: 'open',
+          asker: { type: 'step', stepId: run.stepId },
+          recipient: { type: 'user' },
+        })
+        return {
+          ticketId: ticket.id,
+          context,
+          q,
+          target: {
+            questionId: id,
+            workId: run.workId,
+            revision: run.revision,
+          },
+          read: () => observer.tickets.getQuestion(id),
+          messages: () =>
+            observer.tickets.listMessages({ ticketId: ticket.id }),
+        }
+      }
+      const a = await question(lint, 'Apply shared reset to Lint.')
+      const b = await question(dv, 'Apply shared reset to DV.')
+      const closed = await question(dv, 'Old draft scope.')
+      const unrelated = await question(
+        lint,
+        'Separate discussion outside the selected scope.',
+      )
+      const draft: SubmitAnswerRequest = {
+        questions: [a.target, b.target, closed.target],
+        content,
+      }
+      const beforeRuns = await observer.execution.listStepRuns({ executionId })
+      await c.tickets.submitAnswer({
+        questions: [closed.target],
+        content: obsoleteContent,
+      })
+      await until(
+        () =>
+          state.tickets.get(closed.ticketId).questions[0]?.answer?.targets[0]
+            ?.application === 'not_required',
+      )
+      const closedQuestion = await closed.read()
+      expect(closedQuestion.status).toBe('answered')
+      await expect(c.tickets.submitAnswer(draft)).rejects.toMatchObject({
+        code: 'CONFLICT',
+        message: 'Question or work context changed. Refresh the selection.',
+      })
+      for (const bad of [
+        { ...b.target, workId: lint.workId },
+        { ...b.target, revision: lint.revision },
+      ])
+        await expect(
+          c.tickets.submitAnswer({ questions: [a.target, bad], content }),
+        ).rejects.toMatchObject({
+          code: 'CONFLICT',
+        })
+      const refreshed = await Promise.all([
+        a.read(),
+        b.read(),
+        closed.read(),
+        unrelated.read(),
+      ])
+      expect(refreshed).toEqual([a.q, b.q, closedQuestion, unrelated.q])
+      expect(classified).toEqual([])
+      const selected: SubmitAnswerRequest = {
+        questions: [a.target, b.target],
+        content,
+      }
+      await expect(
+        observer.tickets.submitAnswer(selected),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      const answer = await c.tickets.submitAnswer(selected)
+      expect(answer).toMatchObject({
+        author: { type: 'user' },
+        authorization: null,
+        content,
+        targets: [
+          { ...a.target, application: 'pending' },
+          { ...b.target, application: 'pending' },
+        ],
+      })
+      const reply = await c.tickets.sendMessage({
+        ticketId: a.ticketId,
+        replyTo: a.q.messageId,
+        content: 'Historical note, not a replacement answer.',
+      })
+      expect(reply).toMatchObject({
+        ticketId: a.ticketId,
+        replyTo: a.q.messageId,
+      })
+      const expectApplications = async (first: string, second: string) => {
+        for (const link of [a, b]) {
+          const answered = await link.read()
+          expect(answered).toMatchObject({
+            context: link.context,
+            status: 'answered',
+            answer: {
+              id: answer.id,
+              content,
+              targets: [
+                { ...a.target, application: first },
+                { ...b.target, application: second },
+              ],
+            },
+          })
+          if (!answered.answer) throw Error('Missing persisted shared answer.')
+          const original = (await link.messages()).items.find(
+            ({ id }) => id === link.q.messageId,
+          )
+          expect(original?.answers).toEqual([answered.answer])
+        }
+      }
+      await until(() =>
+        [a, b].every(
+          ({ ticketId }) =>
+            state.tickets.get(ticketId).applications?.length === 1,
+        ),
+      )
+      expect((await a.messages()).items).toContainEqual(reply)
+      expect(await unrelated.read()).toEqual(unrelated.q)
+      expect(await closed.read()).toEqual(closedQuestion)
+      expect(await observer.execution.listStepRuns({ executionId })).toEqual(
+        beforeRuns,
+      )
+      expect(classified).toHaveLength(2)
+      expect(
+        classified.map((prompt) => JSON.parse(prompt).discussion.application),
+      ).toEqual(
+        expect.arrayContaining(
+          [a, b].map(({ q }) =>
+            expect.objectContaining({
+              answerId: answer.id,
+              questionId: q.id,
+              content,
+            }),
+          ),
+        ),
+      )
+      await expectApplications('pending', 'pending')
+      const revised = []
+      for (const [i, link] of [a, b].entries()) {
+        await c.tickets.decideFeedback({
+          ticketId: link.ticketId,
+          context: link.context,
+          outcome: 'repair',
+          reason: content,
+        })
+        const preview = await c.review.previewRepair(link.ticketId)
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        expect(repair.executionId).toBe(executionId)
+        await until(
+          () => state.tickets.get(link.ticketId).ticket.repairRounds === 1,
+        )
+        const run = await observer.execution.getStepRun(repair.stepRunId)
+        expect(run.workId).toBe(link.context.workId)
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        const [output] = result.outputs
+        if (!output) throw Error('Missing applied artifact.')
+        expect(
+          (
+            await observer.artifacts.getFileContent({
+              ...output,
+              path: `${output.artifactId}.txt`,
+            })
+          ).content,
+        ).toBe(revisedBytes)
+        expect(await observer.review.getChecks(result.ref)).toMatchObject([
+          { status: 'passed' },
+        ])
+        expect(
+          (await observer.tickets.getResolution(link.ticketId))?.verification,
+        ).toMatchObject({
+          outcome: 'passed',
+          context: {
+            stepRunId: run.id,
+            workId: run.workId,
+            revision: result.ref.revision,
+          },
+        })
+        expect(result.approval).toBeNull()
+        expect(head()).toBe(base)
+        await expectApplications('applied', i === 0 ? 'pending' : 'applied')
+        const [id] = (await observer.tickets.getTicket(link.ticketId))
+          .openQuestions
+        if (!id) throw Error('Missing repair acceptance.')
+        const { context } = await observer.tickets.getQuestion(id)
+        await c.tickets.submitAnswer({
+          questions: [
+            {
+              questionId: id,
+              workId: context.workId,
+              revision: context.revision,
+            },
+          ],
+          content: 'Accept',
+        })
+        expect(
+          (await observer.review.getResult(result.ref)).approval,
+        ).toBeNull()
+        revised.push(result.ref)
+      }
+      expect((await unrelated.read()).answer).toBeUndefined()
+      expect(head()).toBe(base)
+      for (const ref of revised)
+        expect(await c.review.approve(ref)).toMatchObject({
+          actor: 'user',
+          result: ref,
+        })
+      expect(git('show', 'main:lint.txt').toString()).toBe(revisedBytes)
+      expect(git('show', 'main:dv.txt').toString()).toBe(revisedBytes)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
 
 linux(
   'blocking Discuss preserves the original table row through verified repair',

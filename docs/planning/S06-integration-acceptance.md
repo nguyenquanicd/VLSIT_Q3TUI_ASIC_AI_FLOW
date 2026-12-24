@@ -90,7 +90,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 425–427](../../spec/engine.md#L425): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Delivered; scoped coverage recorded |
 | S06-G13 | - | DEV_BE, DEV_UI | Group Chat interaction journeys | Verify [Interactions lines 106–110](../../spec/interactions.md#L106) and [116–120](../../spec/interactions.md#L116): mentions versus queued questions, original-ticket replies, assigned worktree and explicit override, and authorized Assistant answers. | Scoped delivery; lines 116–120 remain Partial |
 | S06-G14 | - | DEV_BE, DEV_UI | Item confirmation and gate approval | Verify [Interactions lines 111–115](../../spec/interactions.md#L111) and [121–123](../../spec/interactions.md#L121): filtered bulk approval across artifacts, accepting a blocking explanation without approving the gate, and retained confirmations and revised-item status under manual and auto gates. | Delivered; scoped coverage recorded |
-| S06-G15 | - | DEV_BE, DEV_UI | Ticket limits, feedback anchors and continuation | Audit and verify [Tickets lines 226–238](../../spec/tickets.md#L226): unattended turn limits and open questions, nonblocking selected-line feedback without repair, blocking table-row discussion through repair and verification, and an unplanned STEP question that resumes the active assignment. | Audit underway; verification and QC pending |
+| S06-G15 | - | DEV_BE, DEV_UI | Ticket limits, feedback anchors and continuation | Verify [Tickets lines 226–238](../../spec/tickets.md#L226): unattended turn limits and open questions, nonblocking selected-line feedback without repair, blocking table-row discussion through repair and verification, and an unplanned STEP question that resumes the active assignment. | Delivered; scoped coverage recorded |
+| S06-G16 | - | DEV_BE, DEV_UI | Question routing and shared answers | Audit and verify [Tickets lines 239–247](../../spec/tickets.md#L239): routing errors, choosing the intended question across revisions, one answer with independent application, and review of a stale selection with visible replies that do not alter closed decisions. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -126,12 +127,12 @@ G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
 of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G15 verification is pending.
+unresolved mention requiring worktree choice. G16 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 43 Covered,
-36 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 45 Covered,
+34 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
