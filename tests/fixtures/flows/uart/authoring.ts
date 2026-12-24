@@ -10,11 +10,13 @@ const userSource = { kind: 'user' } as const
 export const uartFlow = { id: 'uart', source: projectSource } as const
 
 export async function openUartAuthoringProject(
-  run: boolean | 'affected' | 'unstarted' = false,
+  run: boolean | 'affected' | 'unstarted' | 'lint-context' = false,
   send: ModelSend = async () => ({ text: 'Fixture reply.', tokens: {} }),
 ) {
   const project = await openTestProject({ send })
   const { client, root, home } = project
+  const lintContext = run === 'lint-context'
+  const unstarted = run === 'unstarted' || lintContext
   try {
     for (const [kind, id, name, body, source] of [
       [
@@ -48,7 +50,7 @@ pass:
         'lint',
         'Lint',
         `inputs: [generate]\noutputs: {lint: {paths: [lint.txt]}}${
-          run === 'unstarted'
+          unstarted
             ? `
 gate: manual
 tasks:
@@ -56,7 +58,20 @@ tasks:
             : ''
         }`,
       ],
-      ['step', 'sim', 'Simulation', 'inputs: [generate, lint]'],
+      [
+        'step',
+        'sim',
+        'Simulation',
+        `inputs: [generate, lint]${
+          lintContext
+            ? `
+gate: manual
+outputs: {trace: {paths: [simulation.txt]}}
+tasks:
+  - simulate: {type: tool, tool: simulate, read: [generate, lint], write: [trace]}`
+            : ''
+        }`,
+      ],
       ['step', 'formal', 'Formal Verification', 'inputs: [generate]'],
       ['step', 'synth', 'Synthesis', 'inputs: [generate]'],
       ['step', 'timing', 'Timing Analysis', ''],
@@ -174,7 +189,7 @@ tasks:
           { op: 'set', path: ['tools', 'generate', 'cwd'], value: '.' },
         ],
       })
-      if (run === 'unstarted')
+      if (unstarted)
         await client.settings.apply({
           layer: 'project',
           revision: (await client.settings.get('project')).revision,
@@ -187,6 +202,19 @@ tasks:
             { op: 'set', path: ['tools', 'lint', 'cwd'], value: '.' },
           ],
         })
+      if (lintContext)
+        await client.settings.apply({
+          layer: 'project',
+          revision: (await client.settings.get('project')).revision,
+          edits: [
+            {
+              op: 'set',
+              path: ['tools', 'simulate', 'cmd'],
+              value: `/bin/sh -c 'test -s lint.txt && echo Simulated > simulation.txt'`,
+            },
+            { op: 'set', path: ['tools', 'simulate', 'cwd'], value: '.' },
+          ],
+        })
       for (const check of await client.tools.check()) {
         if (check.status === 'untrusted')
           await client.workspace.trustExternalSource(
@@ -194,7 +222,7 @@ tasks:
             check.revision,
           )
       }
-      if (run === 'unstarted') return project
+      if (unstarted) return project
       const { id } = await client.execution.preview({ flow: uartFlow })
       await client.execution.execute({ previewId: id })
       for (let attempt = 0; attempt < 120; attempt++) {

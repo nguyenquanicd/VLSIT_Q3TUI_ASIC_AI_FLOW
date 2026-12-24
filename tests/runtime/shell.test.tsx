@@ -9224,3 +9224,214 @@ test.skipIf(process.platform !== 'linux')(
   },
   45000,
 )
+
+test.skipIf(process.platform !== 'linux')(
+  'Assistant keeps the real UART Lint binding through Simulation and starts a new Settings turn',
+  async () => {
+    const lintQuestion = 'What did this Lint result find?'
+    const settingsQuestion = 'Where does this tool configuration come from?'
+    const lintReply = 'Lint found no issues.'
+    const settingsReply = 'Configured by the project.'
+    const releaseLint = Promise.withResolvers<void>()
+    const prompts: unknown[] = []
+    await using project = await openUartAuthoringProject(
+      'lint-context',
+      async ({ prompt }) => {
+        prompts.push(JSON.parse(prompt))
+        if (prompts.length === 1) {
+          await releaseLint.promise
+          return { text: lintReply, tokens: {} }
+        }
+        if (prompts.length === 2) return { text: settingsReply, tokens: {} }
+        throw Error('Unexpected offline model dispatch')
+      },
+    )
+    const { client } = project
+    const afterUpdate = async <T,>(
+      label: string,
+      read: (signal: AbortSignal) => Promise<T | undefined>,
+    ): Promise<T> => {
+      const signal = AbortSignal.timeout(5000)
+      let changed = Promise.withResolvers<void>()
+      const wake = () => changed.resolve()
+      const unsubscribe = client.subscribe(wake)
+      signal.addEventListener('abort', wake, { once: true })
+      try {
+        while (!signal.aborted) {
+          changed = Promise.withResolvers<void>()
+          const result = await read(signal)
+          if (result !== undefined) return result
+          await changed.promise
+        }
+        throw Error(`Timed out waiting for ${label}`)
+      } finally {
+        unsubscribe()
+        signal.removeEventListener('abort', wake)
+      }
+    }
+    const flow = { id: 'uart', source: { kind: 'project' } } as const
+    const preview = await client.execution.preview({
+      flow,
+      scope: { type: 'to', to: 'dv.sim' },
+    })
+    expect(preview.blockers).toEqual([])
+    const accepted = await client.execution.execute({ previewId: preview.id })
+    if (accepted.outcome !== 'started') throw Error(JSON.stringify(accepted))
+    const { executionId } = accepted
+    const approval = (stepId: string) =>
+      afterUpdate(`${stepId} approval`, async (signal) =>
+        (await client.getSnapshot({ signal })).pendingApprovals.find(
+          (item) => item.stepId === stepId && item.canApprove,
+        ),
+      )
+    for (const stepId of ['rtl.spec', 'rtl.generate'])
+      await client.review.approve((await approval(stepId)).ref)
+    const { ref: lintRef } = await approval('dv.lint')
+    await client.review.approve(lintRef)
+    const { ref: simRef } = await approval('dv.sim')
+    const lint = await client.execution.getStepRun(lintRef.stepRunId)
+    const simulation = await client.execution.getStepRun(simRef.stepRunId)
+    expect(lint).toMatchObject({ executionId, stepId: 'dv.lint' })
+    expect(simulation).toMatchObject({ executionId, stepId: 'dv.sim' })
+    expect(simulation.id).not.toBe(lint.id)
+    expect(simulation.worktree).not.toBe(lint.worktree)
+    const result = await client.review.getResult({ stepRunId: lint.id })
+    expect(result.stepId).toBe('dv.lint')
+    expect(result.ref.revision).toBeTruthy()
+    const [output] = result.outputs
+    if (!output) throw Error('Missing the real Lint output')
+    expect(
+      await client.artifacts.getFileContent({ ...output, path: 'lint.txt' }),
+    ).toMatchObject({ encoding: 'utf8', content: 'Passed\n' })
+    const lintContext = {
+      workbench: 'execution',
+      executionId,
+      stepRunId: lint.id,
+      revision: result.ref.revision,
+    } as const
+    const settingsContext = {
+      workbench: 'settings',
+      layer: 'project',
+      setting: 'tools.spec',
+    } as const
+    const settings = await client.settings.get('project')
+    const command = settings.fields.find(
+      ({ path }) => path.join('.') === 'tools.spec.cmd',
+    )
+    expect(command?.effective?.source).toBe('project')
+    const session = await client.assistant.getSession()
+    const s = await renderShell(projectRoutes(client), 155, 44)
+    const submit = async (text: string) => {
+      await s.key('F7')
+      await s.waitFor(() => {
+        const editor = s.ui.renderer.currentFocusedEditor
+        return editor?.id === 'assistant-prompt' && editor.plainText === text
+      })
+      await s.key('RETURN')
+    }
+    const messages = async (signal?: AbortSignal) =>
+      (await client.assistant.listMessages(session.id, {}, { signal })).items
+    const completed = (turnId: string, text: string) =>
+      afterUpdate(`${text} completion`, async (signal) =>
+        (await messages(signal)).find(
+          (message) =>
+            message.role === 'assistant' &&
+            message.turnId === turnId &&
+            message.state.status === 'completed' &&
+            message.text === text,
+        ),
+      )
+    try {
+      await s.waitFor('Waiting 3/4', true, 5000)
+      await s.click('View')
+      await s.click('Flow execution')
+      await s.waitFor('Lint')
+      await s.click('Lint')
+      await s.waitFor('Verification / Lint')
+      await s.waitFor(lint.id.slice(0, 13))
+      await client.assistant.saveDraft(lintQuestion, session.id)
+      await submit(lintQuestion)
+      await s.waitFor(() => prompts.length === 1, true, 5000)
+      await s.click('Flow Tree')
+      await s.click('Simulation')
+      await s.waitFor('Verification / Simulation')
+      await s.waitFor(simulation.workId.slice(0, 13))
+      const pending = (await messages()).find(
+        (message) => message.role === 'user' && message.text === lintQuestion,
+      )
+      if (pending?.role !== 'user') throw Error('Missing Lint submission')
+      expect(pending.sessionId).toBe(session.id)
+      expect(pending.state.status).toBe('running')
+      expect(pending.context).toEqual(lintContext)
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toMatchObject({
+        user: lintQuestion,
+        binding: {
+          project: project.root,
+          binding: lintContext,
+          run: {
+            id: lint.id,
+            stepId: 'dv.lint',
+            worktree: lint.worktree,
+            revision: lint.revision,
+          },
+          result: { stepId: 'dv.lint', ref: result.ref },
+        },
+      })
+
+      releaseLint.resolve()
+      await completed(pending.turnId, lintReply)
+      await s.key('F7')
+      await s.waitFor(lintReply)
+      expect(s.screen()).toContain('Verification / Simulation')
+      await client.assistant.saveDraft(settingsQuestion, session.id)
+      await s.click('Edit')
+      await s.click('Settings')
+      await s.click(`${cod.chevron_down} User`)
+      await s.click('Project')
+      await s.click('Tools')
+      await s.click('spec')
+      await s.waitFor('Project / Tools / spec')
+      await submit(settingsQuestion)
+      await s.waitFor(settingsReply, true, 5000)
+      const entries = await messages()
+      const next = entries.find(
+        (message) =>
+          message.role === 'user' && message.text === settingsQuestion,
+      )
+      if (next?.role !== 'user') throw Error('Missing Settings submission')
+      await completed(next.turnId, settingsReply)
+      expect(next.turnId).not.toBe(pending.turnId)
+      expect(next.sessionId).toBe(session.id)
+      expect(next.context).toEqual(settingsContext)
+      expect(await client.assistant.getSession()).toEqual(session)
+      expect(await messages()).toHaveLength(4)
+      const original = (await messages()).find(
+        (message) => message.id === pending.id,
+      )
+      expect(original).toMatchObject({
+        turnId: pending.turnId,
+        context: lintContext,
+        state: { status: 'completed' },
+      })
+      expect(prompts).toHaveLength(2)
+      const priorReply = { role: 'assistant', text: lintReply }
+      expect(prompts[1]).toMatchObject({
+        user: settingsQuestion,
+        messages: expect.arrayContaining([priorReply]),
+        binding: {
+          project: project.root,
+          binding: settingsContext,
+          revision: settings.revision,
+          fields: expect.arrayContaining([
+            { path: ['tools', 'spec', 'cmd'], effective: command?.effective },
+          ]),
+        },
+      })
+    } finally {
+      releaseLint.resolve()
+      await s.close()
+    }
+  },
+  45000,
+)
