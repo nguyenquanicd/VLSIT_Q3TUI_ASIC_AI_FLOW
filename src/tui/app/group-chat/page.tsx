@@ -19,6 +19,7 @@ import {
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
 import { usePanels } from '@tui/features/shell/hooks/use-panels'
 import { pageFocus } from '@tui/features/shell/lib/focus-info'
+import { ExecutionBudgetAction } from '@tui/features/tickets/components/execution-budget-action'
 import { MessageComposer } from '@tui/features/tickets/components/message-composer'
 import { MessageList } from '@tui/features/tickets/components/message-list'
 import { NewTicketDialog } from '@tui/features/tickets/components/new-ticket-dialog'
@@ -53,7 +54,12 @@ export default function GroupChatPage() {
   const activity = ticket?.agentActivity
   const agent = activity && agentStatus(activity, theme)
   const composer = useMessageComposer(chat)
-  const writable = !!ticket && !chat.observer && ticket.status !== 'done'
+  const budgetAction =
+    ticket?.action === 'increase_budget' &&
+    ticket.blocking &&
+    ticket.status !== 'done'
+  const writable =
+    !!ticket && !chat.observer && ticket.status !== 'done' && !budgetAction
   const { setFocusInfo } = useFocusInfo()
   const completed = useRef(false)
   const resolution = useTicketResolution(chat, () => {
@@ -201,6 +207,13 @@ export default function GroupChatPage() {
               </box>
             )}
             <Separator />
+            {budgetAction && ticket && (
+              <ExecutionBudgetAction
+                key={ticket.id}
+                ticket={ticket}
+                chat={chat}
+              />
+            )}
             {chat.error && (
               <box flexDirection="row" gap={1}>
                 <text fg={theme.destructive}>{chat.error}</text>

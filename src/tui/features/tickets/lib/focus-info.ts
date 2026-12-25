@@ -37,6 +37,10 @@ export const ticketFocus = {
     path: ['Group Chat', 'Resolve ticket'],
     hints: [commonKeymap.focus, commonKeymap.select, commonKeymap.close],
   },
+  budget: {
+    path: ['Group Chat', 'Increase Budget'],
+    hints: [commonKeymap.focus, commonKeymap.select, commonKeymap.close],
+  },
   repair: {
     path: ['Group Chat', 'Preview repair'],
     hints: [commonKeymap.focus, commonKeymap.select, commonKeymap.close],

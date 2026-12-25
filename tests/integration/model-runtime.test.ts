@@ -2385,6 +2385,256 @@ linux(
   45000,
 )
 
+linux.each(['reported overshoot', 'subscription equality'] as const)(
+  'execution budget blocks the next model but not independent tools (%s)',
+  async (mode) => {
+    const subscription = mode === 'subscription equality'
+    const limit = subscription ? 0.018 : 2
+    const spent = subscription ? 0.018 : 2.03
+    const pendingTask = 'draft'
+    const attempts: string[] = []
+    const refs = subscription ? ['inspect'] : ['inspect', 'verify']
+    const tokens = { input: 10000, output: 2000 }
+    const rates = { currency: 'USD', input: 1, output: 4 }
+    const reported = (amount: number) => ({
+      kind: 'reported',
+      charge: { amount, currency: 'USD' },
+    })
+    const definition = step
+      .replace(
+        '  - draft:',
+        `  - inspect: {type: llm, output_format: text}\n${
+          subscription ? '' : '  - verify: {type: llm, output_format: text}\n'
+        }  - draft:`,
+      )
+      .replace(
+        '<!-- /inspect -->',
+        '<!-- /inspect -->\n<!-- verify -->\nConfirm the inspection.\n<!-- /verify -->',
+      )
+    const toolStep = `---
+schema_version: 1
+version: "1.0.0"
+description: Independent tool work
+gate: manual
+tasks:
+  - check: {type: tool, tool: lint}
+---
+`
+    const t = await setup(
+      '/bin/echo independent-tool',
+      `    cwd: .\nexecution:
+  max_parallel_worktrees: 1
+  llm_budget: {amount: ${limit}, currency: USD}
+`,
+      definition,
+      toolStep,
+      '',
+      async ({ prompt }) => {
+        const task = JSON.parse(prompt).assignment.task_id
+        attempts.push(task)
+        if (task === 'inspect')
+          return subscription
+            ? { text: 'Inspected.', tokens, rates, subscription: true }
+            : { ...reply, charge: reported(1.98).charge }
+        if (task === 'verify')
+          return { ...reply, charge: reported(0.05).charge }
+        if (task === pendingTask)
+          return { ...reply, charge: reported(0).charge }
+        throw Error('Unexpected model invocation.')
+      },
+    )
+    try {
+      const { c, observer } = t
+      await t.trust()
+      const executionId = await t.start()
+      await until(() => {
+        const { steps } = t.state.executions.get(executionId).state
+        return (
+          steps['chip.chip']?.status === 'waiting' &&
+          steps['verify.verify']?.status === 'waiting'
+        )
+      })
+      expect(attempts).toEqual(refs)
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      const model = runs.find(({ stepId }) => stepId === 'chip.chip')
+      const tool = runs.find(({ stepId }) => stepId === 'verify.verify')
+      if (!model || !tool) throw Error('Missing execution runs.')
+      const invocations = async (stepRunId: string) =>
+        (await observer.execution.listInvocations({ stepRunId })).items
+      const before = await invocations(model.id)
+      const pending = before.at(-1)
+      if (!pending?.heldRequest) throw Error('Missing held model request.')
+      const { requestId } = pending.heldRequest
+      expect(before).toMatchObject([
+        ...refs.map((taskId) => ({ taskId, status: 'completed' })),
+        {
+          taskId: pendingTask,
+          status: 'waiting',
+          heldRequest: {
+            requestId,
+            action: 'wait',
+            reason: 'Execution budget reached.',
+            connectionId: 'team',
+            model: 'team/vendor/model',
+          },
+        },
+      ])
+      const budgetScope = { owner: 'execution', executionId } as const
+      const budget = await observer.usage.getBudget(budgetScope)
+      if (budget?.owner !== 'execution' || !budget.held)
+        throw Error('Missing execution budget hold.')
+      expect(budget).toMatchObject({
+        limit: { amount: limit, currency: 'USD' },
+        spent,
+        incomplete: false,
+      })
+      const ticket = await observer.tickets.getTicket(budget.ticketId)
+      expect(ticket).toMatchObject({
+        executionId,
+        action: 'increase_budget',
+        blocking: true,
+        status: 'open',
+        recipient: { type: 'user' },
+        context: { stepRunId: model.id, workId: model.workId },
+      })
+      const listUsage = async () =>
+        (await observer.usage.listCalls({ scope: 'project', executionId }))
+          .items
+      const paid = await listUsage()
+      expect(paid).toHaveLength(refs.length)
+      for (const [index, invocation] of before.slice(0, -1).entries()) {
+        expect(
+          paid.find(
+            (call) =>
+              call.owner === 'step' && call.taskInvocationId === invocation.id,
+          ),
+        ).toMatchObject({
+          owner: 'step',
+          executionId,
+          stepRunId: model.id,
+          stepId: model.stepId,
+          connectionId: 'team',
+          modelId: 'vendor/model',
+          cost: subscription
+            ? {
+                kind: 'estimated',
+                basis: 'subscription_api',
+                source: 'Reference API prices',
+                rates,
+                amount: spent,
+              }
+            : reported(index === 0 ? 1.98 : 0.05),
+          ...(subscription ? { tokens } : {}),
+        })
+      }
+      const toolHistory = await invocations(tool.id)
+      expect(toolHistory).toMatchObject([
+        { taskId: 'check', type: 'tool', status: 'completed' },
+      ])
+      const callId = toolHistory[0]?.toolCallIds[0]
+      if (!callId) throw Error('Missing independent tool call.')
+      expect(await observer.tools.getCall(callId)).toMatchObject({
+        executionId,
+        stepId: tool.stepId,
+        taskInvocationId: toolHistory[0]?.id,
+        status: 'completed',
+        exitCode: 0,
+      })
+      expect((await observer.tools.readLog(callId)).text).toBe(
+        'independent-tool\n',
+      )
+      const { items: activities } = await observer.execution.listActivities({
+        executionId,
+      })
+      const holdActivity = activities.findIndex(
+        ({ stepRunId, message }) =>
+          stepRunId === model.id && message === pending.heldRequest?.reason,
+      )
+      const toolReservation = activities.findIndex(
+        ({ stepRunId, message }) =>
+          stepRunId === tool.id && message === 'Worktree reserved.',
+      )
+      expect(toolReservation).toBeGreaterThanOrEqual(0)
+      expect(holdActivity).toBeGreaterThan(toolReservation)
+      const toolResult = await observer.review.getResult({ stepRunId: tool.id })
+      await c.review.approve(toolResult.ref)
+      expect(await observer.usage.getBudget(budgetScope)).toEqual(budget)
+      expect(await invocations(model.id)).toEqual(before)
+      const increase = {
+        executionId,
+        ticketId: budget.ticketId,
+        revision: budget.revision,
+        newLimit: 3,
+      }
+      await expect(
+        observer.usage.increaseBudget(increase),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      expect(attempts).toEqual(refs)
+      expect(await c.usage.increaseBudget(increase)).toMatchObject({
+        executionId,
+        limit: { amount: 3, currency: 'USD' },
+        spent,
+        held: false,
+      })
+      await until(
+        () =>
+          t.state.tools.invocations(model.id).at(-1)?.status === 'completed' &&
+          t.state.executions.get(executionId).state.steps['chip.chip']
+            ?.status === 'waiting',
+      )
+      expect(attempts).toEqual([...refs, pendingTask])
+      const after = await invocations(model.id)
+      expect(after.slice(0, -1)).toEqual(before.slice(0, -1))
+      expect(after.at(-1)).toMatchObject({
+        id: pending.id,
+        stepRunId: model.id,
+        status: 'completed',
+      })
+      expect(after.at(-1)?.heldRequest).toBeUndefined()
+      expect(await observer.execution.getStepRun(model.id)).toMatchObject({
+        executionId,
+        workId: model.workId,
+        worktree: model.worktree,
+      })
+      const usage = await listUsage()
+      expect(
+        usage.filter(({ id }) => paid.some((call) => call.id === id)),
+      ).toEqual(paid)
+      expect(
+        usage.filter(({ id }) => paid.every((call) => call.id !== id)),
+      ).toMatchObject([
+        {
+          executionId,
+          owner: 'step',
+          stepRunId: model.id,
+          taskInvocationId: pending.id,
+          requestId,
+          cost: reported(0),
+        },
+      ])
+      expect(await invocations(tool.id)).toEqual(toolHistory)
+      expect(
+        (await observer.tools.listHistory()).items.map(({ id }) => id),
+      ).toEqual([callId])
+      expect(await observer.tickets.getTicket(ticket.id)).toMatchObject({
+        executionId,
+        status: 'done',
+        blocking: false,
+      })
+      const result = await observer.review.getResult({ stepRunId: model.id })
+      await c.review.approve(result.ref)
+      expect(
+        (await observer.execution.getState(executionId)).execution.status,
+      ).toBe('completed')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 for (const mode of ['blocking', 'paused', 'nonblocking'] as const)
   linux(
     `model ask continues the same invocation without a classification call (${mode})`,

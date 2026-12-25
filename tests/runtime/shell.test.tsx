@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { RGBA } from '@opentui/core'
@@ -3832,6 +3833,239 @@ pass:
     }
   },
   45000,
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'Group Chat authorizes an execution budget increase only from its current blocking ticket',
+  async () => {
+    let calls = 0
+    const project = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution:\n  llm_budget: {amount: 2, currency: USD}\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Budgeted review
+gate: manual
+model: team/vendor/model
+tasks:
+  - inspect: {type: llm, output_format: text}
+  - check: {type: llm, output_format: text}
+  - finish: {type: llm, output_format: text}
+---
+<!-- inspect -->
+Inspect.
+<!-- /inspect -->
+<!-- check -->
+Check.
+<!-- /check -->
+<!-- finish -->
+Finish.
+<!-- /finish -->
+`,
+      false,
+      '',
+      async () => {
+        calls++
+        return {
+          text: 'Reviewed.',
+          tokens: {},
+          ...(calls === 2 ? { charge: { amount: 3, currency: 'USD' } } : {}),
+        }
+      },
+    )
+    const { c, observer } = project
+    try {
+      const home = join(project.root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        `llm:
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+      )
+      const executionId = await project.start()
+      await until(
+        () =>
+          project.state.executions.get(executionId).state.execution.status ===
+          'waiting',
+      )
+      const scope = { owner: 'execution', executionId } as const
+      const initial = await c.usage.getBudget(scope)
+      if (initial?.owner !== 'execution' || !initial.held)
+        throw Error('Expected a held execution.')
+      const { ticketId } = initial
+      expect(initial).toMatchObject({ spent: 3, incomplete: true })
+      const chooseTicket = async (
+        shell: Awaited<ReturnType<typeof renderShell>>,
+      ) => {
+        await shell.click('View')
+        await shell.click('Group Chat')
+        await shell.click('Execution budget reached')
+        await shell.waitFor('Recorded spend: 3 USD')
+      }
+
+      const viewer = await renderShell(projectManifest(observer), 105, 28)
+      try {
+        await chooseTicket(viewer)
+        await viewer.waitFor('Read only')
+        expect(viewer.screen()).not.toMatch(/Increase Budget|Decide Later/)
+      } finally {
+        await viewer.close()
+      }
+
+      const releasing = Promise.withResolvers<void>()
+      const writes = mock<typeof c.usage.increaseBudget>(async (request) => {
+        if (request.newLimit === 4) await releasing.promise
+        return c.usage.increaseBudget(request)
+      })
+      const listeners = new Set<Parameters<ProjectClient['subscribe']>[0]>()
+      const s = await renderShell(
+        projectManifest({
+          ...c,
+          usage: { ...c.usage, increaseBudget: writes },
+          subscribe(listener) {
+            listeners.add(listener)
+            const remove = c.subscribe(listener)
+            return () => {
+              listeners.delete(listener)
+              remove()
+            }
+          },
+        }),
+        94,
+        25,
+      )
+      const control = (id: string) => s.ui.renderer.root.findDescendantById(id)
+      const clickControl = async (id: string) => {
+        await s.waitFor(() => (control(id)?.width ?? 0) > 0)
+        const node = control(id)
+        if (!node) throw Error(`Missing ${id}.`)
+        await act(async () =>
+          s.ui.mockMouse.click(node.screenX + 1, node.screenY),
+        )
+        await s.frame()
+      }
+      const open = async () => {
+        await clickControl('open-execution-budget')
+        await s.waitFor('New total limit (USD)')
+      }
+      const enter = async (value: string) => {
+        await clickControl('execution-budget-total')
+        expect(s.ui.renderer.currentFocusedEditor?.id).toBe(
+          'execution-budget-total',
+        )
+        for (const char of value) await s.key(char)
+      }
+      const connection = async (state: 'connected' | 'reconnecting') => {
+        await act(async () => {
+          for (const listener of listeners)
+            listener({ type: 'connection.changed', state })
+        })
+      }
+      const request = (revision: string, newLimit: number) => ({
+        executionId,
+        ticketId,
+        revision,
+        newLimit,
+      })
+      try {
+        await chooseTicket(s)
+        await s.waitFor('Current limit: 2 USD')
+        await s.waitFor('Recorded spend is incomplete.')
+        expect(control('ticket-composer')).toBeUndefined()
+        await open()
+        await act(async () => s.ui.resize(64, 22))
+        await s.frame()
+        expect(s.screen()).toContain('New total limit (USD)')
+        await s.waitFor((screen) =>
+          screen
+            .split('\n')
+            .some(
+              (row) =>
+                row.includes('Decide Later') && row.includes('Increase Budget'),
+            ),
+        )
+        await enter('2')
+        await s.waitFor('Enter a higher total budget.')
+        await clickControl('submit-execution-budget')
+        expect(writes).not.toHaveBeenCalled()
+        await clickControl('defer-execution-budget')
+        await s.waitFor('New total limit (USD)', false)
+        expect(await c.usage.getBudget(scope)).toEqual(initial)
+
+        await open()
+        await s.key('ESCAPE')
+        await s.waitFor('New total limit (USD)', false)
+        expect(s.ui.renderer.currentFocusedRenderable?.id).toBe(
+          'open-execution-budget',
+        )
+        await act(async () => s.ui.resize(94, 25))
+        await s.frame()
+        await open()
+        await enter('3')
+        await s.key('RETURN')
+        expect(writes).not.toHaveBeenCalled()
+        await connection('reconnecting')
+        await s.waitFor('New total limit (USD)', false)
+        expect(writes).not.toHaveBeenCalled()
+        await connection('connected')
+        await open()
+        await enter('3')
+
+        // A real update while the form is open must not silently replace its revision.
+        const concurrent = await c.usage.increaseBudget(
+          request(initial.revision, 2.5),
+        )
+        expect(concurrent.held).toBe(true)
+        await clickControl('submit-execution-budget')
+        await s.waitFor('Execution budget changed.')
+        expect(writes.mock.calls).toEqual([[request(initial.revision, 3)]])
+        expect(await c.usage.getBudget(scope)).toEqual(concurrent)
+        await clickControl('defer-execution-budget')
+        await s.waitFor('Current limit: 2.5 USD')
+
+        await open()
+        await enter('3')
+        await clickControl('submit-execution-budget')
+        await s.waitFor('New total limit (USD)', false)
+        await s.waitFor('Current limit: 3 USD')
+        const equal = await c.usage.getBudget(scope)
+        expect(equal).toMatchObject({ held: true, ticketId })
+        expect((await c.tickets.getTicket(ticketId)).status).toBe('open')
+        expect(calls).toBe(2)
+        if (!equal) throw Error('Expected a revised budget.')
+
+        await open()
+        await enter('4')
+        await clickControl('submit-execution-budget')
+        await clickControl('submit-execution-budget')
+        expect(writes).toHaveBeenCalledTimes(3)
+        releasing.resolve()
+        await s.waitFor(() => !!control('open-execution-budget'), false)
+        expect(writes.mock.calls).toEqual([
+          [request(initial.revision, 3)],
+          [request(concurrent.revision, 3)],
+          [request(equal.revision, 4)],
+        ])
+        expect(await c.usage.getBudget(scope)).toMatchObject({
+          held: false,
+          limit: { amount: 4, currency: 'USD' },
+        })
+        expect((await c.tickets.getTicket(ticketId)).status).toBe('done')
+      } finally {
+        releasing.resolve()
+        await s.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+  30000,
 )
 
 test.skipIf(process.platform !== 'linux')(
