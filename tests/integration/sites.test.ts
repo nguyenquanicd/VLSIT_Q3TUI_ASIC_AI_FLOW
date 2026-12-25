@@ -1,6 +1,12 @@
 import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { flow, setup, until } from './runtime-fixture'
 
@@ -316,6 +322,272 @@ Original instructions.
     },
     60000,
   )
+
+test.skipIf(process.platform !== 'linux')(
+  'workflow validation and dispatch use the same contract across origins',
+  async () => {
+    for (const kind of ['project', 'user', 'site'] as const) {
+      const t = await setup('/bin/true', '    cwd: .\n')
+      try {
+        const { c, observer, root, git } = t
+        const source =
+          kind === 'site'
+            ? ({ kind, siteId: 'project:external' } as const)
+            : ({ kind } as const)
+        const flowKey = { source, id: 'parity' } as const
+        const stageKey = { source, kind: 'stage', id: 'parity' } as const
+        const first = { source, kind: 'step', id: 'first-check' } as const
+        const last = { source, kind: 'step', id: 'last-check' } as const
+        const upstream = join(root, 'upstream')
+        const marker = join(root, 'launches.txt')
+        const cmd = `/bin/sh -c 'echo invoked >> "$1"; echo verified' fixture ${JSON.stringify(marker)}`
+        writeFileSync(
+          join(root, '.q3studio', 'config.yaml'),
+          `tools:\n  lint:\n    cmd: ${JSON.stringify(cmd)}\n    cwd: .\n`,
+        )
+        const scaffold = async (
+          kind: 'flow' | 'stage' | 'step',
+          body: string,
+        ) =>
+          (await c.workflow.getDefinitionTemplate(kind)).replace(
+            /^(stages|steps|tasks):[\s\S]*?\n---\n[\s\S]*$/m,
+            `${body}\n---\n`,
+          )
+        const stepBody = `gate: manual
+tasks:
+  - verify: {type: tool, tool: lint}
+pass:
+  - {kind: tool, call: verify, select: $.exit_code, operator: eq, value: 0}`
+        const stepText = await scaffold('step', stepBody)
+        const stageText = await scaffold(
+          'stage',
+          'steps: [first-check, last-check]',
+        )
+        const flowText = await scaffold('flow', 'stages: [parity]')
+        const docs = [
+          { key: first, content: stepText },
+          { key: last, content: stepText },
+          { key: stageKey, content: stageText },
+          { key: { ...flowKey, kind: 'flow' } as const, content: flowText },
+        ]
+        const site = { scope: 'project', id: 'external' } as const
+        const siteFile = (entry: (typeof docs)[number]['key']) =>
+          join(
+            upstream,
+            `${entry.kind}s`,
+            entry.id,
+            `${entry.kind.toUpperCase()}.md`,
+          )
+        let commit: string | undefined
+        if (kind === 'site') {
+          mkdirSync(upstream)
+          git('-C', upstream, 'init', '-qb', 'main')
+          for (const { key, content } of docs) {
+            mkdirSync(join(upstream, `${key.kind}s`, key.id), {
+              recursive: true,
+            })
+            writeFileSync(siteFile(key), content)
+          }
+          git('-C', upstream, 'add', '.')
+          git('-C', upstream, 'commit', '-qm', 'Seed workflow package')
+          commit = git('-C', upstream, 'rev-parse', 'HEAD').toString().trim()
+          await c.workflow.changeSite({
+            ...site,
+            action: 'install',
+            source: upstream,
+            version: commit,
+          })
+          expect(await observer.workflow.listSites()).toMatchObject([
+            { ...site, commit, status: 'installed' },
+          ])
+        } else {
+          for (const { key, content } of docs)
+            await c.workflow.createDefinition({
+              key: { ...key, source: { kind } },
+              content,
+            })
+        }
+        await c.workflow.selectFlow(flowKey)
+        const valid = await observer.workflow.previewFlow({ flow: flowKey })
+        expect(valid.diagnostics).toEqual([])
+        expect(valid.resolved).toMatchObject({
+          key: flowKey,
+          dependencies: [
+            {
+              from: 'parity.first-check',
+              to: 'parity.last-check',
+              reason: 'stage_order',
+            },
+          ],
+          artifacts: [],
+          stages: [
+            {
+              definition: stageKey,
+              steps: [first, last].map((definition) => ({
+                definition,
+                gate: 'manual',
+                tasks: [{ id: 'verify', type: 'tool', tool: 'lint' }],
+                taskFlow: {
+                  runner: 'builtin',
+                  invocations: [{ id: 'verify', taskId: 'verify', next: null }],
+                },
+                checks: [
+                  {
+                    kind: 'tool',
+                    call: 'verify',
+                    select: '$.exit_code',
+                    operator: 'eq',
+                    value: 0,
+                  },
+                ],
+              })),
+            },
+          ],
+        })
+        if (!valid.resolved) throw Error('Missing resolved workflow.')
+        expect(await observer.workflow.resolveFlow(flowKey)).toEqual(
+          valid.resolved,
+        )
+        await t.trust()
+        const { id } = await c.execution.preview({ flow: flowKey })
+        const { executionId } = await c.execution.execute({ previewId: id })
+        for (const stepId of [
+          'parity.first-check',
+          'parity.last-check',
+        ] as const) {
+          await until(
+            () =>
+              t.state.executions.get(executionId).state.steps[stepId]
+                ?.status === 'waiting',
+          )
+          const { items: runs } = await observer.execution.listStepRuns({
+            executionId,
+          })
+          const run = runs.find((item) => item.stepId === stepId)
+          if (!run) throw Error('Missing accepted workflow step.')
+          const result = await observer.review.getResult({ stepRunId: run.id })
+          expect(result.canApprove).toBe(true)
+          const [invocation] = (
+            await observer.execution.listInvocations({ stepRunId: run.id })
+          ).items
+          const callId = invocation?.toolCallIds[0]
+          if (!callId) throw Error('Missing successful tool invocation.')
+          expect(await observer.tools.getCall(callId)).toMatchObject({
+            executionId,
+            stepId: run.stepId,
+            status: 'completed',
+            exitCode: 0,
+          })
+          expect((await observer.tools.readLog(callId)).text).toBe('verified\n')
+          expect(await observer.review.getChecks(result.ref)).toMatchObject([
+            { status: 'passed', evidence: [{ kind: 'tool_call', id: callId }] },
+          ])
+          await c.review.approve(result.ref)
+        }
+        expect(
+          (await observer.execution.getState(executionId)).execution.status,
+        ).toBe('completed')
+        const saved = await observer.workflow.getDefinition(last)
+        expect(saved).toMatchObject({ key: last, readOnly: kind === 'site' })
+        const faulty = saved.content
+          .replace('version: "1.0.0"', 'version: "1.0.1"')
+          .replace('gate: manual\n', 'gate: manual\ninputs: [missing_input]\n')
+        const location = { path: saved.path, line: 6, column: 1 }
+        const message = 'Missing input missing_input for parity.last-check.'
+        const diagnostic = {
+          code: 'INVALID_DEFINITION',
+          severity: 'error' as const,
+          message,
+          location,
+          origin: {
+            key: last,
+            revision: createHash('sha256').update(faulty).digest('hex'),
+          },
+        }
+        const draft = await observer.workflow.previewFlow({
+          flow: flowKey,
+          drafts: [{ key: last, content: faulty }],
+        })
+        expect(draft).toEqual({ resolved: null, diagnostics: [diagnostic] })
+        expect(await observer.workflow.getDefinition(last)).toEqual(saved)
+        if (kind !== 'site') continue
+        if (!commit) throw Error('Missing pinned package revision.')
+        const prior = await c.execution.preview({ flow: flowKey, force: true })
+        const history = await observer.execution.listExecutions({
+          flow: flowKey,
+        })
+        const calls = await observer.tools.listHistory()
+        expect(readFileSync(marker, 'utf8')).toBe('invoked\ninvoked\n')
+        writeFileSync(siteFile(last), faulty)
+        git('-C', upstream, 'add', '.')
+        git(
+          '-C',
+          upstream,
+          'commit',
+          '-qm',
+          'Publish invalid workflow declaration',
+        )
+        const revision = git('-C', upstream, 'rev-parse', 'HEAD')
+          .toString()
+          .trim()
+        await c.workflow.changeSite({
+          ...site,
+          action: 'update',
+          version: revision,
+          commit,
+        })
+        expect(await observer.workflow.getDefinition(last)).toMatchObject({
+          key: last,
+          revision: diagnostic.origin.revision,
+          content: faulty,
+        })
+        expect(await observer.workflow.previewFlow({ flow: flowKey })).toEqual({
+          resolved: null,
+          diagnostics: [diagnostic],
+        })
+        await expect(
+          c.execution.execute({ previewId: prior.id }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        for (const resolve of [
+          () => observer.workflow.resolveFlow(flowKey),
+          () => c.execution.preview({ flow: flowKey, force: true }),
+        ])
+          await expect(resolve()).rejects.toMatchObject({
+            code: 'VALIDATION_ERROR',
+            message,
+            details: { location },
+          })
+        const problems = await observer.problems.list({ flow: flowKey })
+        const issue = problems.items.find(
+          ({ code }) => code === diagnostic.code,
+        )
+        if (!issue) throw Error('Missing public invalid-definition diagnostic.')
+        expect(await observer.problems.get(issue.id)).toMatchObject({
+          code: diagnostic.code,
+          message,
+          location,
+          origin: diagnostic.origin,
+          affected: last.id,
+          scope: { flow: flowKey },
+          target: {
+            kind: 'definition',
+            definition: last,
+          },
+          actions: ['open_definition'],
+        })
+        expect(
+          await observer.execution.listExecutions({ flow: flowKey }),
+        ).toEqual(history)
+        expect(await observer.tools.listHistory()).toEqual(calls)
+        expect(await observer.tools.listCalls()).toEqual([])
+        expect(readFileSync(marker, 'utf8')).toBe('invoked\ninvoked\n')
+      } finally {
+        await t.close()
+      }
+    }
+  },
+  45000,
+)
 
 test.skipIf(process.platform !== 'linux')(
   'site updates check retained callers against staged definitions before removing an alias',

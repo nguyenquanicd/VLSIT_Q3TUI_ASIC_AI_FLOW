@@ -5001,19 +5001,42 @@ test('Flow Manager refreshes the same site key and re-previews an open Project p
     expect(s.ui.renderer.currentFocusedEditor).toBe(parentEditor)
     expect(parentEditor.plainText).toBe(parentDraft)
 
-    await Bun.write(
-      stagePath,
-      definition('display_name: Timing Closure\nsteps: [missing_entry]'),
+    const brokenStage = definition(
+      'display_name: Timing Closure\nsteps: [missing_entry]',
     )
+    await Bun.write(stagePath, brokenStage)
     await updateSite()
     await s.waitFor('Missing step: missing_entry.')
     expect(s.screen()).not.toContain('closure.retimed')
     expect(s.ui.renderer.currentFocusedEditor).toBe(parentEditor)
     await s.click('Problems')
-    await s.waitFor('closure/STAGE.md:')
-    expect(s.screen()).toContain('Missing step: missing_entry.')
+    const location = 'Project / silicon / closure/STAGE.md:6'
+    await s.waitFor((frame) =>
+      frame
+        .split('\n')
+        .some(
+          (row) =>
+            row.includes(location) &&
+            row.includes('Missing step: missing_entry.'),
+        ),
+    )
     expect(parentEditor.plainText).toBe(parentDraft)
     expect(await client.workflow.getDefinition(parent.key)).toEqual(parent)
+    await s.click(location)
+    await s.waitFor(
+      () =>
+        s.ui.renderer.currentFocusedEditor?.plainText === brokenStage &&
+        s.ui.renderer.currentFocusedEditor.cursorOffset ===
+          brokenStage.indexOf('steps:'),
+    )
+    await s.key('x')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(brokenStage)
+    await s.click('Stages')
+    await s.click('Flows')
+    await s.click('Project Site Parent')
+    await s.waitFor('* site_parent/FLOW.md')
+    await s.click('display_name: Project Site Parent')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(parentDraft)
     const currentFlow = (await client.getSnapshot()).selectedFlow?.flow.key
     expect(currentFlow).toEqual(selectedFlow)
   } finally {
