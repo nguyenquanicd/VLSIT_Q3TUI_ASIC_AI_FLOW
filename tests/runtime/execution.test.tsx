@@ -1243,6 +1243,80 @@ linux('Overview opens a file without a declared view in Outputs', async () => {
     await s.close()
   }
 })
+linux(
+  'Step Inspect shows empty versus missing JSON check evidence',
+  async () => {
+    const project = await setup(
+      `/bin/sh -c 'printf "\\173\\"errors\\":[]\\175\\n" > empty.json; printf "\\173\\175\\n" > missing.json'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Inspect lint check evidence.
+display_name: JSON lint evidence
+gate: manual
+outputs:
+  empty_errors: {paths: [empty.json]}
+  missing_errors: {paths: [missing.json]}
+tasks:
+  - lint: {type: tool, tool: lint, write: [empty_errors, missing_errors]}
+pass:
+  - {kind: json, artifact: empty_errors, select: '$.errors', measure: length, operator: eq, value: 0}
+  - {kind: json, artifact: missing_errors, select: '$.errors', measure: length, operator: eq, value: 0}
+---
+`,
+    )
+    try {
+      const { c } = project
+      await project.trust()
+      const executionId = await project.start()
+      await until(
+        () =>
+          project.state.executions.get(executionId).state.execution.status ===
+          'failed',
+      )
+      const { items: runs } = await c.execution.listStepRuns({ executionId })
+      expect(runs).toHaveLength(1)
+      const [run] = runs
+      if (!run) throw Error('Missing JSON check run')
+      const result = await c.review.getResult({ stepRunId: run.id })
+      expect(run.stepId).toBe('chip.chip')
+      expect(result.ref.stepRunId).toBe(run.id)
+      expect(result.canApprove).toBe(false)
+      expect(await c.review.getChecks(result.ref)).toMatchObject([
+        {
+          check: { kind: 'json', artifact: 'empty_errors', select: '$.errors' },
+          status: 'passed',
+        },
+        {
+          check: {
+            kind: 'json',
+            artifact: 'missing_errors',
+            select: '$.errors',
+          },
+          status: 'failed',
+          reason: 'Missing evidence.',
+        },
+      ])
+      const reads = spyOn(c.review, 'getChecks')
+      const s = await renderExecution(c, 62, 155)
+      try {
+        await s.click(`${cod.error} JSON lint evidence`)
+        await s.waitFor('empty_errors · $.errors · length eq 0 · passed')
+        await s.waitFor(
+          'missing_errors · $.errors · length eq 0 · failed · Missing evidence.',
+        )
+        expect(s.screen()).toContain('Overview')
+        expect(reads.mock.calls.map(([ref]) => ref)).toContainEqual(result.ref)
+      } finally {
+        await s.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+)
+
 linux('Enter opens the focused Overview file in Outputs', async () => {
   const s = await renderGeneration(45, 80)
   try {

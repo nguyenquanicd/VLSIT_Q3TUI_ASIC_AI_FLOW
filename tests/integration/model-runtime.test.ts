@@ -332,6 +332,156 @@ Summarize the current report.
   45000,
 )
 
+for (const json of ['{"errors":[]}', '{}']) {
+  linux(
+    `named lint check and aliased analysis retain mapped arguments (${json})`,
+    async () => {
+      const prompts: string[] = []
+      const definition = `---
+schema_version: 1
+version: "1.0.0"
+description: Mapped lint
+gate: manual
+model: team/vendor/model
+inputs: [rtl]
+outputs:
+  lint_report: {paths: [lint report.json]}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      read: [rtl]
+      write: [lint_report]
+      with:
+        sources: {artifact: rtl}
+        report: {artifact: lint_report}
+        profile: quick
+        format: json
+  - inspect: {type: llm, output_format: text, read: [lint_report]}
+run:
+  - lint: {as: full_lint, with: {profile: thorough}}
+  - inspect: {as: inspect_result}
+pass:
+  - {kind: tool, call: full_lint, select: $.exit_code, operator: eq, value: 0}
+  - {kind: json, artifact: lint_report, select: $.errors, measure: length, operator: eq, value: 0}
+---
+<!-- inspect -->
+Inspect the lint report using the task prompt.
+<!-- /inspect -->
+`
+      const t = await start(
+        async ({ prompt }) => {
+          prompts.push(prompt)
+          return reply
+        },
+        step,
+        '',
+        false,
+        '',
+        false,
+        async ({ c, git, root, trust }) => {
+          const key = { ...flow, kind: 'flow' } as const
+          const doc = await c.workflow.getDefinition(key)
+          await c.workflow.saveDefinition({
+            key,
+            revision: doc.revision,
+            content: doc.content.replace(
+              '\n---\n',
+              '\nsources: {rtl: {paths: [a chip.v, b chip.v]}}\n---\n',
+            ),
+          })
+          const stepKey = { ...flow, kind: 'step' } as const
+          await c.workflow.saveDefinition({
+            key: stepKey,
+            revision: (await c.workflow.getDefinition(stepKey)).revision,
+            content: definition,
+          })
+          for (const path of ['a chip.v', 'b chip.v'])
+            writeFileSync(join(root, path), '// fixture RTL\n')
+          git('add', 'a chip.v', 'b chip.v')
+          git('commit', '-qm', 'fixture lint sources')
+          const content = json === '{}' ? '' : '\\"errors\\":[]'
+          const cmd = `/bin/sh -c 'printf "<%s>\\n" "$@"; printf "\\173%s\\175\\n" "${content}" > "$5"' fixture {profile} {format} {sources} {report}`
+          writeFileSync(
+            join(root, '.q3studio', 'config.yaml'),
+            `tools:\n  lint:\n    cmd: ${JSON.stringify(cmd)}\n`,
+          )
+          await trust()
+        },
+      )
+      try {
+        const passed = json !== '{}'
+        expect(await t.settled()).toMatchObject({
+          status: passed ? 'waiting' : 'failed',
+        })
+        const { observer, run } = t
+        const { items } = await observer.execution.listInvocations({
+          stepRunId: run.id,
+        })
+        expect(items).toMatchObject([
+          { taskId: 'lint', declarationId: 'full_lint', status: 'completed' },
+          {
+            taskId: 'inspect',
+            declarationId: 'inspect_result',
+            status: 'completed',
+          },
+        ])
+        const callId = items[0]?.toolCallIds[0]
+        if (!callId) throw Error('Missing named lint tool call.')
+        expect((await observer.tools.readLog(callId)).text).toBe(
+          [
+            'thorough',
+            'json',
+            join(run.worktree, 'a chip.v'),
+            join(run.worktree, 'b chip.v'),
+            join(run.worktree, 'lint report.json'),
+          ]
+            .map((arg) => `<${arg}>\n`)
+            .join(''),
+        )
+        expect(prompts).toHaveLength(1)
+        expect(JSON.parse(prompts[0] ?? '')).toMatchObject({
+          assignment: {
+            invocation_id: items[1]?.id,
+            task_id: 'inspect',
+            run_entry: 'inspect_result',
+            prompt: 'Inspect the lint report using the task prompt.',
+            inputs: [
+              {
+                artifact_id: 'lint_report',
+                files: [{ path: 'lint report.json', content: `${json}\n` }],
+              },
+            ],
+          },
+        })
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        expect(result.canApprove).toBe(passed)
+        expect(await observer.review.getChecks(result.ref)).toMatchObject([
+          {
+            check: { kind: 'tool', call: 'full_lint' },
+            status: 'passed',
+            evidence: [{ kind: 'tool_call', id: callId }],
+          },
+          {
+            check: {
+              kind: 'json',
+              artifact: 'lint_report',
+              measure: 'length',
+              select: '$.errors',
+            },
+            ...(passed
+              ? { status: 'passed' }
+              : { status: 'failed', reason: 'Missing evidence.' }),
+          },
+        ])
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+
 linux(
   'model dispatch records a streamed turn, preserves slash IDs and passes its response through the ordinary gate',
   async () => {

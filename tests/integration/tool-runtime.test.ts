@@ -1786,6 +1786,124 @@ tasks:
 )
 
 linux(
+  'flow preview reports an active unset artifact and tool mapping cannot widen task grants',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'touch launched; cat "$1"' fixture {sources}`,
+      '    cwd: .\n',
+    )
+    try {
+      const { c, observer, git, root, state } = t
+      const key = { ...flow, kind: 'step' } as const
+      const step = await observer.workflow.getDefinition(key)
+      const header =
+        '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Scoped mappings\n'
+      const text = `${header}params:
+  optional_source: {type: string}
+  enabled: {type: boolean, default: true}
+tasks:
+  - optional:
+      type: tool
+      tool: lint
+      read: ["{{optional_source}}"]
+  - finish: {type: tool, tool: lint}
+run:
+  - optional: {as: conditional, when: 'enabled == true'}
+  - finish
+---
+`
+      const preview = (content: string) =>
+        observer.workflow.previewFlow({ flow, drafts: [{ key, content }] })
+      const active = await preview(text)
+      expect(active.resolved).toBeNull()
+      expect(active.diagnostics).toMatchObject([
+        {
+          code: 'INVALID_DEFINITION',
+          severity: 'error',
+          message:
+            'Invalid step: chip. chip.chip tasks.optional.read: Expected artifact parameter {{optional_source}} in chip.chip.',
+          location: {
+            path: step.path,
+            line: text.split('\n').indexOf('tasks:') + 1,
+            column: 1,
+          },
+        },
+      ])
+      const excluded = await preview(
+        text.replace('default: true', 'default: false'),
+      )
+      expect(excluded.diagnostics).toEqual([])
+      expect(excluded.resolved?.stages[0]?.steps[0]?.taskFlow).toMatchObject({
+        invocations: [{ id: 'finish', taskId: 'finish', next: null }],
+      })
+      expect((await observer.execution.listExecutions({ flow })).items).toEqual(
+        [],
+      )
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          '\nsources: {rtl: {paths: [chip.v]}, extra: {paths: [extra.v]}}\n---\n',
+        ),
+      })
+      const blockedStep = `${header}gate: manual
+inputs: [rtl, extra]
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+      read: [rtl]
+      with: {sources: {artifact: rtl}}
+run:
+  - verify: {as: ungranted, with: {sources: {artifact: extra}}}
+---
+`
+      await c.workflow.saveDefinition({
+        key,
+        revision: step.revision,
+        content: blockedStep,
+      })
+      writeFileSync(join(root, 'chip.v'), '// allowed fixture\n')
+      writeFileSync(join(root, 'extra.v'), '// only STEP-granted fixture\n')
+      git('add', 'chip.v', 'extra.v')
+      git('commit', '-qm', 'mapping fixture')
+      await t.trust()
+      const executionId = await t.start()
+      await until(
+        () =>
+          state.executions.get(executionId).state.execution.status ===
+          'blocked',
+      )
+      const [run] = (await observer.execution.listStepRuns({ executionId }))
+        .items
+      if (!run) throw Error('Missing reserved work.')
+      expect(await observer.execution.getState(executionId)).toMatchObject({
+        steps: {
+          'chip.chip': {
+            currentRunId: run.id,
+            status: 'blocked',
+            reason:
+              'Tool lint argument sources cannot be resolved within the task grants.',
+          },
+        },
+      })
+      expect(existsSync(join(run.worktree, 'extra.v'))).toBe(true)
+      expect(existsSync(join(run.worktree, 'launched'))).toBe(false)
+      expect(
+        (await observer.execution.listInvocations({ stepRunId: run.id })).items,
+      ).toEqual([])
+      expect((await observer.tools.listHistory()).items).toEqual([])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'same-step tools isolate default call directories and map worktree reports',
   async () => {
     const t = await setup(
@@ -3576,6 +3694,145 @@ tasks:
         expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(revised)
         expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
         expect((await c.tools.readLog(first.id)).text).toBe(firstLog)
+      } finally {
+        await t.close()
+      }
+    },
+    45000,
+  )
+}
+
+for (const stale of [false, true]) {
+  linux(
+    `three lint calls use the latest named result without stale fallback (${stale ? 'changed RTL' : 'current RTL'})`,
+    async () => {
+      const t = await setup(
+        `/bin/sh -c 'cat "$1"; printf "lint attempt %s\\n" "$2"; exit "$2"' fixture {source} {attempt}`,
+        '    ok_returncodes: [0, 1, 2]\n',
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Repeated named lint
+runner: extension
+gate: manual
+outputs:
+  rtl: {paths: [chip.v]}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      read: [rtl]
+      with: {source: {artifact: rtl}}
+pass:
+  - {kind: tool, call: full_lint, select: $.exit_code, operator: eq, value: 2}
+---
+`,
+      )
+      const initial = 'module initial; endmodule\n'
+      const updated = 'module updated; endmodule\n'
+      try {
+        const { c, observer, root, state } = t
+        writeFileSync(
+          join(root, '.q3studio', 'steps', 'chip', 'addons.ts'),
+          `export default {async runner(ctx) {
+            await ctx.artifacts.write('rtl', 'chip.v', ${JSON.stringify(initial)})
+            await ctx.task('lint', {as: 'full_lint', with: {attempt: 0}})
+            await ctx.task('lint', {as: 'full_lint', with: {attempt: 1}})
+            await ctx.artifacts.write('rtl', 'chip.v', ${JSON.stringify(updated)})
+            await ctx.task('lint', {as: 'full_lint', with: {attempt: 2}})
+            ${stale ? `await ctx.artifacts.write('rtl', 'chip.v', ${JSON.stringify(initial)})` : ''}
+          }}`,
+        )
+        for (let i = 0; i < 2; i++) {
+          const trust = (await c.tools.check()).find(
+            (row) => row.status === 'untrusted',
+          )
+          if (!trust) throw Error('Missing fixture trust.')
+          await c.workspace.trustExternalSource(trust.source, trust.revision)
+        }
+        const executionId = await t.start()
+        await until(
+          () =>
+            state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        const [run] = (await observer.execution.listStepRuns({ executionId }))
+          .items
+        if (!run) throw Error('Missing lint run.')
+        expect(run.status).toBe(stale ? 'failed' : 'waiting')
+        const { items: invocations } = await observer.execution.listInvocations(
+          {
+            stepRunId: run.id,
+          },
+        )
+        expect(invocations).toHaveLength(3)
+        const calls = await Promise.all(
+          invocations.map(async (invocation) => {
+            const [id] = invocation.toolCallIds
+            if (!id) throw Error('Missing lint call.')
+            expect(invocation).toMatchObject({
+              taskId: 'lint',
+              declarationId: 'full_lint',
+              status: 'completed',
+              toolCallIds: [id],
+            })
+            const call = await observer.tools.getCall(id)
+            expect(call).toMatchObject({
+              executionId,
+              worktree: run.worktree,
+              taskInvocationId: invocation.id,
+              status: 'completed',
+            })
+            return call
+          }),
+        )
+        const [first, second, third] = calls
+        if (!first || !second || !third) throw Error('Missing lint history.')
+        expect(calls.map(({ exitCode }) => exitCode)).toEqual([0, 1, 2])
+        expect(new Set(calls.map(({ id }) => id)).size).toBe(3)
+        const history = (await observer.tools.listHistory()).items
+        expect(history.map(({ id }) => id).sort()).toEqual(
+          calls.map(({ id }) => id).sort(),
+        )
+        for (const [index, call] of calls.entries())
+          expect((await observer.tools.readLog(call.id)).text).toBe(
+            `${index === 2 ? updated : initial}lint attempt ${index}\n`,
+          )
+        expect(first.inputRevisions?.rtl).toBeDefined()
+        expect(second.inputRevisions?.rtl).toBe(first.inputRevisions?.rtl)
+        expect(third.inputRevisions?.rtl).not.toBe(first.inputRevisions?.rtl)
+        expect(readFileSync(join(run.worktree, 'chip.v'), 'utf8')).toBe(
+          stale ? initial : updated,
+        )
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        expect(result.outputs).toMatchObject([
+          {
+            artifactId: 'rtl',
+            revision: (stale ? first : third).inputRevisions?.rtl,
+          },
+        ])
+        const checks = await observer.review.getChecks(result.ref)
+        expect(result.canApprove).toBe(!stale)
+        expect(checks).toMatchObject([
+          {
+            check: { kind: 'tool', call: 'full_lint' },
+            ...(stale
+              ? { status: 'failed', reason: 'Missing evidence.', evidence: [] }
+              : {
+                  status: 'passed',
+                  evidence: [{ kind: 'tool_call', id: third.id }],
+                }),
+          },
+        ])
+        if (!stale) {
+          writeFileSync(join(run.worktree, 'chip.v'), initial)
+          await expect(c.review.approve(result.ref)).rejects.toMatchObject({
+            code: 'CONFLICT',
+            message: 'Review evidence changed. Run the step again.',
+          })
+          expect(await observer.review.getChecks(result.ref)).toEqual(checks)
+          expect((await observer.tools.listHistory()).items).toEqual(history)
+        }
       } finally {
         await t.close()
       }

@@ -6221,6 +6221,104 @@ test('Check tools shows all outcomes from Flow and the palette without starting 
     await s.close()
   }
 })
+test('Fresh Shell shows unresolved parameters only for active STEP declarations', async () => {
+  await using project = await openTestProject()
+  const { client } = project
+  const source = { kind: 'project' } as const
+  const active = { source, id: 'active' }
+  const excluded = { source, id: 'excluded' }
+  const parameter = '{{report_path}}'
+  for (const [flow, name] of [
+    [active, 'Active'],
+    [excluded, 'Excluded'],
+  ] as const) {
+    await client.workflow.createDefinition({
+      key: { ...flow, kind: 'step' },
+      content: definition(`params:
+  enabled: {type: boolean, default: false}
+  report_path: {type: string}
+outputs:
+  report:
+    paths: ['${parameter}']
+    when: 'enabled == true'`),
+    })
+    await client.workflow.createDefinition({
+      key: { ...flow, kind: 'stage' },
+      content: definition(`steps: [${flow.id}]`),
+    })
+    await client.workflow.createDefinition({
+      key: { ...flow, kind: 'flow' },
+      content: definition(`display_name: ${name}\nstages: [${flow.id}]`),
+    })
+  }
+  const step = { ...active, kind: 'step' } as const
+  const { path, content } = await client.workflow.getDefinition(step)
+  // The disposable project intentionally has no Git working tree.
+  const codes = async (flow: FlowKey) =>
+    (await client.problems.list({ flow })).items.map(({ code }) => code)
+  const initial = await renderShell(projectManifest(client), 160, 46)
+  try {
+    await initial.key('F6')
+    await initial.click('Active')
+    await initial.waitFor(/^.*Active/)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual({
+      ...active,
+      kind: 'flow',
+    })
+    expect(await codes(active)).toEqual(['GIT_REPOSITORY_MISSING'])
+  } finally {
+    initial.close()
+  }
+
+  // Edit the disposable project while unmounted; verify discovery on a fresh
+  // mount, not UI authoring or automatic refresh of an already-open Shell.
+  await Bun.write(path, content.replace('default: false', 'default: true'))
+  const s = await renderShell(projectManifest(client), 160, 46)
+  try {
+    await s.waitFor(/^.*Active/)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual({
+      ...active,
+      kind: 'flow',
+    })
+    const message = `artifact parameter ${parameter} in active.active`
+    const { items } = await client.problems.list({ flow: active })
+    const problem = items.find(({ message: text }) => text.includes(message))
+    if (!problem) throw Error('Missing active STEP artifact diagnostic')
+    const detail = await client.problems.get(problem.id)
+    expect(detail).toMatchObject({
+      severity: 'error',
+      scope: { flow: active },
+      target: { kind: 'definition', definition: step },
+      location: { path },
+      actions: ['open_definition'],
+    })
+    await s.waitFor(`${cod.error} 2`)
+    await s.click(cod.error)
+    await s.waitFor(message)
+    await s.click(message)
+    await s.waitFor(path)
+    await s.key('ESCAPE')
+
+    await s.key('F6')
+    await s.click('Excluded')
+    await s.waitFor(/^.*Excluded/)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual({
+      ...excluded,
+      kind: 'flow',
+    })
+    await s.waitFor(`${cod.error} 1`)
+    await s.waitFor(message, false)
+    expect(await codes(excluded)).toEqual(['GIT_REPOSITORY_MISSING'])
+    const resolved = await client.workflow.resolveFlow(excluded)
+    expect(resolved.stages[0]?.steps[0]).toMatchObject({
+      id: 'excluded.excluded',
+      outputs: [],
+    })
+  } finally {
+    s.close()
+  }
+})
+
 test('Selecting a flow exposes tool readiness before real Check tools without launching tasks', async () => {
   await using project = await openTestProject()
   const { client, home } = project
