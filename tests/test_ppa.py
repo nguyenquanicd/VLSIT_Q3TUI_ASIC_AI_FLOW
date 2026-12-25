@@ -414,15 +414,43 @@ async def test_the_dashboard(proj, llm, world):
         await pilot.pause()
         v = panels.view(app)
         text = panels.card("fmax_mhz", v).plain
-        assert "40.0% better" in text and "started from 150.0" in text and "✓ met" in text and "180.0 to 202.5" in text and text.count("●") == 1
-        near = panels.scale("area_um2", {"predicted": {}, "targets": [], "original": {"area_um2": 12052}, "now": {"area_um2": 12054}}).plain
-        assert "●" in near and "○" not in near  # (the same area: one mark)
-        idle = panels.card("fmax_mhz", {**v, "in_round": False, "predicted": {}, "after": {}}).plain
-        assert "Original  150.0" in idle and "Now       210.0" in idle and not any(w in idle for w in ("Round", "Predicted", "Measured"))
-        assert "Area +4.0%" in v["why"] and "Predicted no change" in panels.card("area_um2", v).plain
+        assert "Original  150.0" in text and "Now       210.0" in text and "40.0% better" in text and "✓ met" in text and "Predicted" not in text
+        e = panels.entries(app)[0]
+        text = panels.card("fmax_mhz", v, e).plain
+        assert "Before    150.0" in text and "Measured  210.0" in text and "180.0 to 202.5" in text
+        assert "Predicted no change" in panels.card("area_um2", v, e).plain
+        # (the plot: rounds along Ox; a reverted round is off the line, one never measured has no value, almost equal values are level)
+        v2 = {"targets": [], "original": {"area_um2": 12052}, "now": {"area_um2": 12054}}
+        rs = [{"n": 1, "after": {"area_um2": 6000}, "decision": "reverted", "result": "worse"}, {"n": 2, "after": None, "decision": "reverted", "result": "broken"}]
+        lines = panels.plot("area_um2", v2, rs, 50).plain.split("\n")
+        level = next(x for x in lines if "○" in x)
+        assert "●" in level and "·" in level and "↩" not in level and any("↩" in x for x in lines) and "×" in lines[-3]
+        assert lines[-1].split() == ["Orig", "R1", "R2", "Now"] and max(map(len, lines)) <= 50
+        many = panels.plot("area_um2", v2, [{**rs[0], "n": n} for n in range(1, 30)], 40).plain.split("\n")
+        assert max(map(len, many)) <= 40 and many[-1].split()[0] == "Orig" and many[-1].split()[-2:] == ["R29", "Now"]
+        assert "no measurement" in panels.plot("area_um2", {"targets": [], "original": {}, "now": {}}, []).plain
+        # (the page: pick a round, then a check or a card; its detail opens, a second press closes it)
         tab = next(iter(app.query("PpaTab")))
-        head = str(tab.query_one("#ppa-head").render())
-        assert "Round 1: met, kept" in head and "function OK" in head and "LEC ✓" in head and tab.query_one("#ppa-fmax_mhz").has_class("met")
+        assert not tab.query_one("#ppa-stages").display and tab.query_one("#ppa-fmax_mhz").has_class("met")
+        tab.query_one("#ppa-fmax_mhz").focus()
+        await pilot.press("right")
+        await pilot.pause()
+        assert tab.chosen == 1 and tab.query_one("#ppa-stages").display and "Round 1: met, kept" in str(tab.query_one("#ppa-head").render())
+        await pilot.press("enter")
+        await pilot.pause()
+        assert tab.shown == "fmax_mhz" and "Round 1" in tab._detail(e)
+        for k, _ in panels.STAGES:
+            tab.pick("show", k)
+            assert tab.shown == k and "Round 1" in tab._detail(e), k
+        tab.pick("show", k)
+        assert tab.shown == ""
+        await pilot.press("left")
+        assert tab.chosen == 0
+        # (a question is answered from the page)
+        asked = []
+        app.answer_question = asked.append
+        tab.pick("answer", "Q-1")
+        assert asked == ["Q-1"]
         # (each step shows its own work: no tab but Tasks is shared, every table has rows and a detail)
         own = [t for name, _ in panels.STEPS for t in panels._tabs(name)]
         assert len({t.id for t in own}) == len(own) == 7
