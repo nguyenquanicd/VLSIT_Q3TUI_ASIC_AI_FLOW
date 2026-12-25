@@ -224,12 +224,12 @@ block by default and support non-blocking requests. Neither requires a declarati
 in STEP.md. The engine supplies the worktree and revision. A report authorizes
 investigation only.
 
-Q3 Studio MUST enforce the task's access scope when listing, searching, reading, or writing
-project files and when invoking tools. Limit listing and search results to readable files.
-A denied operation MUST withhold out-of-scope file names, contents, and existence. Restrict
-scripts and other processes running on behalf of the task to the same authorized project data,
-including when an extension runner invokes the task. Apply the scope to tool results and logs
-included in model context.
+Q3 Studio MUST enforce task grants for built-in file operations, SDK artifact operations,
+`with` artifact mappings and model evidence, including logs, even for extension-run tasks.
+List and search only readable files. Denials MUST NOT reveal other files' names, contents or
+existence. Trusted tools and scripts run with their [configured environment](tools.md#environment-settings)
+and OS permissions, not in a task sandbox. They may use setup resources such as libraries
+and license servers without declaring them as artifacts. This does not expand model grants.
 
 ### Invocations
 
@@ -474,9 +474,9 @@ invalid data.
 - If `lint` runs three times, `pass` uses the third result when the path ends. If the
   RTL changes after that check, the result becomes missing evidence for the current RTL.
   Earlier results remain in the run's history.
-- A Lint task granted RTL and lint rules in a shared worktree can use those files. A DV
-  testbench outside its scope is absent from listings and searches, and direct access through
-  a built-in LLM tool or a script cannot reveal it.
+- A trusted Lint command can use mapped RTL and rules together with a setup-provided library.
+  An out-of-scope DV testbench is absent from built-in LLM listings and searches. A built-in
+  read cannot reveal it, and mapping it as a `with` artifact prevents launch.
 - An LLM task can read and search its authorized Lint report. If it selects Lint as a
   declared successor, the runner launches the configured Lint command in its own task
   invocation and records the result there.

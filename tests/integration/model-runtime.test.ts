@@ -489,6 +489,8 @@ linux(
     const reportBytes = 'fixture warning: reset needs review\n'
     const privatePath = 'dv-testbench.v'
     const privateToken = 'PRIVATE_DV_FIXTURE_SENTINEL'
+    const libraryName = 'fixture-lint-library.txt'
+    const libraryBytes = 'fixture lint library: reset checks enabled\n'
     const prompts: string[] = []
     const select = Promise.withResolvers<void>()
     const actions = [
@@ -593,18 +595,33 @@ Read the existing lint report, then choose a successor.
           writeFileSync(join(root, path), bytes)
         git('add', reportPath, 'design.v', 'lint.rules', privatePath)
         git('commit', '-qm', 'fixture lint and DV inputs')
-        const command = `/bin/sh -c 'set -e; printf "<%s>\\n" "$1" "$2" "$3"; cat "$1" "$2"; printf "reset checked\\n" > "$3"' fixture {rtl} {rules} {report}`
+        const library = join(root, 'user', libraryName)
+        writeFileSync(library, libraryBytes)
+        writeFileSync(
+          join(root, '.q3studio', 'lint-env.sh'),
+          `export FIXTURE_LINT_LIBRARY=${JSON.stringify(library)}\n`,
+        )
+        const command = `/bin/sh -c 'set -e; printf "<%s>\\n" "$1" "$2" "$3"; cat "$1" "$2" "$FIXTURE_LINT_LIBRARY"; printf "reset checked\\n" > "$3"' fixture {rtl} {rules} {report}`
         writeFileSync(
           join(root, '.q3studio', 'config.yaml'),
-          `tools:\n  lint:\n    cmd: ${JSON.stringify(command)}\n  alternate:\n    cmd: /bin/echo alternate\n`,
+          `tools:\n  lint:\n    cmd: ${JSON.stringify(command)}\n    setup_script: lint-env.sh\n  alternate:\n    cmd: /bin/echo alternate\n`,
         )
-        const checks = await c.tools.check()
-        expect(checks).toHaveLength(2)
-        for (const check of checks) {
-          if (check.status !== 'untrusted')
-            throw Error('Missing binding trust.')
+        const granted = []
+        for (let i = 0; i < 3; i++) {
+          const check = (await c.tools.check()).find(
+            (item) => item.status === 'untrusted',
+          )
+          if (!check) throw Error('Missing fixture trust.')
+          granted.push(check.source)
           await c.workspace.trustExternalSource(check.source, check.revision)
         }
+        expect(granted.sort()).toEqual(
+          [
+            join(root, '.q3studio', 'lint-env.sh'),
+            'tool:alternate',
+            'tool:lint',
+          ].sort(),
+        )
       },
     )
     try {
@@ -644,6 +661,8 @@ Read the existing lint report, then choose a successor.
       })
       expect(initial).not.toContain(privatePath)
       expect(initial).not.toContain(privateToken)
+      expect(initial).not.toContain(libraryName)
+      expect(initial).not.toContain(libraryBytes.trim())
       const denied = { error: 'Invalid or unauthorized tool request.' }
       const feedback = [
         { result: [reportPath] },
@@ -694,7 +713,7 @@ Read the existing lint report, then choose a successor.
         exitCode: 0,
       })
       expect((await observer.tools.readLog(callId)).text).toBe(
-        `<${join(run.worktree, 'design.v')}>\n<${join(run.worktree, 'lint.rules')}>\n<${join(run.worktree, 'new-lint.txt')}>\nmodule design; endmodule\ncheck reset\n`,
+        `<${join(run.worktree, 'design.v')}>\n<${join(run.worktree, 'lint.rules')}>\n<${join(run.worktree, 'new-lint.txt')}>\nmodule design; endmodule\ncheck reset\n${libraryBytes}`,
       )
       const result = await observer.review.getResult({ stepRunId: run.id })
       expect(result.canApprove).toBe(true)
@@ -931,6 +950,148 @@ linux(
     }
   },
   120000,
+)
+
+linux(
+  'two STEPs dispatch distinct connections and nested model IDs in one execution',
+  async () => {
+    const choices = [
+      {
+        stepId: 'chip.chip',
+        connectionId: 'team',
+        modelId: 'vendor/lint',
+        artifactId: 'report',
+        amount: 1,
+        bytes: '# Lint result\n',
+      },
+      {
+        stepId: 'verify.verify',
+        connectionId: 'other',
+        modelId: 'sim/deep/model',
+        artifactId: 'independent',
+        amount: 2,
+        bytes: '# Simulation result\n',
+      },
+    ] as const
+    const requests: {
+      connectionId: string
+      modelId: string
+      prompt: string
+    }[] = []
+    const t = await start(
+      async ({ connectionId, modelId, prompt }) => {
+        requests.push({ connectionId, modelId, prompt })
+        const { step: requestedStep } = JSON.parse(prompt)
+        const choice = choices.find(({ stepId }) => stepId === requestedStep)
+        if (!choice) throw Error('Unexpected STEP dispatch.')
+        return {
+          text: choice.bytes,
+          charge: { amount: choice.amount, currency: 'USD' },
+          tokens: { input: choice.amount * 10, output: 1 },
+        }
+      },
+      step.replace('team/vendor/model', 'team/vendor/lint'),
+      'execution:\n  max_parallel_worktrees: 2\n',
+      step
+        .replace('team/vendor/model', 'other/sim/deep/model')
+        .replaceAll('report', 'independent'),
+      '',
+      false,
+      async ({ root }) => {
+        writeFileSync(
+          join(root, 'user', 'config.yaml'),
+          `llm:
+  connections:
+    team: {provider: openai, models: {vendor/lint: {}}}
+    other: {provider: openai, models: {sim/deep/model: {}}}
+`,
+        )
+      },
+    )
+    try {
+      expect((await t.settled())?.status).toBe('waiting')
+      const { observer, id: executionId } = t
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      expect(runs).toHaveLength(2)
+      expect(new Set(runs.map(({ workId }) => workId)).size).toBe(2)
+      expect(new Set(runs.map(({ worktree }) => worktree)).size).toBe(2)
+      expect(requests).toHaveLength(2)
+      const turns = requests.map(({ prompt, ...request }) => ({
+        ...request,
+        context: JSON.parse(prompt),
+      }))
+      const sessions = turns.map(({ context }) => context.step_session_id)
+      expect(sessions).toEqual([expect.any(String), expect.any(String)])
+      expect(new Set(sessions).size).toBe(2)
+      const { items: usage } = await observer.usage.listCalls({
+        scope: 'session',
+        executionId,
+      })
+      expect(usage).toHaveLength(2)
+      expect(new Set(usage.map(({ id }) => id)).size).toBe(2)
+      expect(new Set(usage.map(({ requestId }) => requestId)).size).toBe(2)
+      for (const choice of choices) {
+        const { stepId, connectionId, modelId, artifactId, amount, bytes } =
+          choice
+        const run = runs.find((item) => item.stepId === stepId)
+        const turn = turns.find(({ context }) => context.step === stepId)
+        if (!run || !turn) throw Error(`Missing ${stepId} dispatch.`)
+        expect(run.status).toBe('waiting')
+        const { items } = await observer.execution.listInvocations({
+          stepRunId: run.id,
+        })
+        expect(items).toHaveLength(1)
+        const [invocation] = items
+        if (!invocation) throw Error(`Missing ${stepId} invocation.`)
+        expect(invocation).toMatchObject({ type: 'llm', status: 'completed' })
+        expect(turn).toMatchObject({
+          connectionId,
+          modelId,
+          context: {
+            flow_execution_id: executionId,
+            work_id: run.workId,
+            step: stepId,
+            assignment: {
+              step_run_id: run.id,
+              invocation_id: invocation.id,
+            },
+          },
+        })
+        expect(
+          usage.find((item) => item.connectionId === connectionId),
+        ).toMatchObject({
+          owner: 'step',
+          flow,
+          executionId,
+          stepId,
+          stepRunId: run.id,
+          taskInvocationId: invocation.id,
+          connectionId,
+          modelId,
+          tokens: { input: amount * 10, output: 1 },
+          cost: { kind: 'reported', charge: { amount, currency: 'USD' } },
+        })
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        const output = result.outputs.find(
+          (item) => item.artifactId === artifactId,
+        )
+        if (!output) throw Error(`Missing ${stepId} output.`)
+        expect(
+          (
+            await observer.artifacts.getFileContent({
+              ...output,
+              path: `${artifactId}.md`,
+            })
+          ).content,
+        ).toBe(bytes)
+      }
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
 )
 
 linux(

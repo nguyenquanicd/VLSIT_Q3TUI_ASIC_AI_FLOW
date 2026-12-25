@@ -12,3 +12,4 @@ the resulting design. These records explain why it was chosen.
 | [ADR-0001](ADR-0001-documentation-structure.md) | Documentation structure |
 | [ADR-0002](ADR-0002-shared-workspace.md) | Shared development workspace |
 | [ADR-0003](ADR-0003-delivery-authority.md) | Delivery authority |
+| [ADR-0004](ADR-0004-tool-trust-boundary.md) | Task grants and trusted tool resources |

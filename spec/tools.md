@@ -106,8 +106,8 @@ Preserve call working directories for inspection until their owning work is merg
 The optional `tools.<tool-id>.cwd` is a directory path relative to the assigned worktree.
 An omitted or `null` value uses the call's managed directory. Use `.` to select the worktree
 root. Before launch, check that the resolved directory exists inside the assigned worktree
-or is its root, including after resolving symbolic links. The task's
-[access scope](step.md#task-access) applies within the selected directory.
+or is its root, including after resolving symbolic links. Choosing a directory neither
+expands [task grants](step.md#task-access) nor confines the trusted process to that directory.
 
 ## Process supervision
 

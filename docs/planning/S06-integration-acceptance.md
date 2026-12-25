@@ -99,7 +99,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G20b | S06-G20 | DEV_BE, DEV_UI | Scoped STEP model evidence | Verify [Tools lines 284–286](../../spec/tools.md#L284): supply the call reference, exit code, available counts and authorized report and log references; allow detailed log reads only within scope. | Delivered; combined Tools coverage recorded |
 | S06-G21 | - | DEV_BE, DEV_UI | Tool interruption, retry and process status | Verify [Tools lines 287–291](../../spec/tools.md#L287): interrupt one worktree while another progresses, retain its log and partials until explicit Retry creates a linked call in the same checkout, and show wait reason and time with unavailable versus measured-zero I/O. | Delivered; process status only, not license detection or reporting |
 | S06-G22 | - | DEV_BE, DEV_UI | STEP invocation, diagnostics and check evidence | Verify [STEP lines 465–476](../../spec/step.md#L465): alias evidence without replacing task identity, enforce scoped argument mapping and overrides, resolve only active declarations, distinguish empty JSON evidence from missing fields, and retain earlier invocations when the newest check evidence becomes stale. | Delivered; scoped coverage recorded |
-| S06-G23 | - | DEV_BE, DEV_UI | STEP scoped access and declared successor | Audit and verify [STEP lines 477–482](../../spec/step.md#L477): grant Lint access to RTL and rules but exclude an out-of-scope DV testbench; let an LLM read and search an authorized Lint report and launch a declared Lint successor with its own invocation and result. | Audit underway; verification and QC pending |
+| S06-G23 | - | DEV_BE, DEV_UI | STEP scoped access and declared successor | Verify built-in list, search and read access, authorized Lint inputs, and a separate invocation and result for a declared Lint successor. | Scoped delivery; current [STEP lines 477–482](../../spec/step.md#L477) are Covered under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md), not by sandbox proof |
+| S06-G24 | - | DEV_BE, DEV_UI | LLM budget attribution and model identity | Audit and verify [LLM lines 218–221](../../spec/llm.md#L218): each STEP or Assistant call in the same ticket contributes to only its own budget, and two STEPs in one flow use distinct configured connections and model IDs. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -135,12 +136,12 @@ G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
 of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G23 verification is pending.
+unresolved mention requiring worktree choice. G24 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 54 Covered,
-25 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 55 Covered,
+24 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
