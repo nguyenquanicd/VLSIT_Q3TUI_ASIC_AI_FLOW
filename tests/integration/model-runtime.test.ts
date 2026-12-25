@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import type { ConnectionInfo } from '../../src/api/settings'
+import type { ConnectionInfo, SettingPath } from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -1414,6 +1414,345 @@ linux(
     expect(second.definitions).toEqual(first.definitions)
     expect(second.home).not.toBe(first.home)
     expect(second.executionId).not.toBe(first.executionId)
+  },
+  45000,
+)
+
+linux(
+  'a different provider receives authorized STEP history in the same session',
+  async () => {
+    const decisions = [
+      JSON.stringify({ response: 'Keep the reset check.', next: 'lint' }),
+      JSON.stringify({ response: 'Confirm the reset check.', next: 'lint' }),
+    ]
+    const rawLog = '13\ntool-only fixture bytes\n'
+    const earlier = { connectionId: 'primary_fixture', modelId: 'prior/model' }
+    const later = { connectionId: 'alternate_fixture', modelId: 'later/model' }
+    const turns: (typeof earlier & { prompt: string })[] = []
+    const definition = `---
+schema_version: 1
+version: "1.0.0"
+description: Verify reusable STEP history
+gate: manual
+inputs: [input]
+tasks:
+  - inspect: {type: llm, output_format: text, read: [input]}
+  - lint:
+      type: tool
+      tool: lint
+      read: [input]
+      with: {source: {artifact: input}}
+run:
+  - inspect: {next: [lint]}
+  - lint
+pass:
+  - {kind: tool, call: lint, select: $.exit_code, operator: eq, value: 0}
+---
+<!-- inspect -->
+Decide whether to run the reset check.
+<!-- /inspect -->
+`
+    const t = await setup(
+      `/bin/sh -c 'set -e; wc -c < "$1"; echo tool-only fixture bytes' fixture {source}`,
+      '',
+      step,
+      false,
+      '',
+      async ({ connectionId, modelId, prompt }) => {
+        const text = decisions[turns.length]
+        if (!text) throw Error('Unexpected STEP model dispatch.')
+        turns.push({ connectionId, modelId, prompt })
+        return { ...reply, text }
+      },
+    )
+    try {
+      const { c, observer, root } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        `llm:
+  connections:
+    primary_fixture: {provider: openai, models: {prior/model: {}}}
+    alternate_fixture: {provider: anthropic, models: {later/model: {}}}
+`,
+      )
+      writeFileSync(join(root, 'lint-input.txt'), 'reset active\n')
+      t.git('add', 'lint-input.txt')
+      t.git('commit', '-qm', 'seed lint input')
+      const flowKey = { ...flow, kind: 'flow' } as const
+      const doc = await c.workflow.getDefinition(flowKey)
+      await c.workflow.saveDefinition({
+        key: flowKey,
+        revision: doc.revision,
+        content: doc.content.replace(
+          '\n---\n',
+          '\nsources:\n  input: {paths: [lint-input.txt]}\n---\n',
+        ),
+      })
+      const stepKey = { ...flow, kind: 'step' } as const
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision: (await c.workflow.getDefinition(stepKey)).revision,
+        content: definition,
+      })
+      await t.trust()
+      const run = async ({ connectionId, modelId }: typeof earlier) => {
+        await c.settings.apply({
+          layer: 'session',
+          revision: (await c.settings.get('session')).revision,
+          edits: [
+            {
+              op: 'set',
+              path: ['llm', 'model'],
+              value: `${connectionId}/${modelId}`,
+            },
+          ],
+        })
+        const preview = await c.execution.preview({ flow, force: true })
+        const { executionId } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        await until(
+          () =>
+            t.state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        const { items: runs } = await observer.execution.listStepRuns({
+          executionId,
+        })
+        const [work] = runs
+        if (!work) throw Error('Missing STEP run.')
+        const { items } = await observer.execution.listInvocations({
+          stepRunId: work.id,
+        })
+        expect(items).toMatchObject([
+          { type: 'llm', taskId: 'inspect', status: 'completed' },
+          { type: 'tool', taskId: 'lint', status: 'completed' },
+        ])
+        const [model, lint] = items
+        const callId = lint?.toolCallIds[0]
+        if (!model || !lint || !callId) throw Error('Missing STEP evidence.')
+        const result = await observer.review.getResult({ stepRunId: work.id })
+        expect(result.canApprove).toBe(true)
+        await c.review.approve(result.ref)
+        expect(
+          (await observer.execution.getState(executionId)).execution.status,
+        ).toBe('completed')
+        return { executionId, work, model, lint, callId }
+      }
+      const first = await run(earlier)
+      const second = await run(later)
+      expect(
+        turns.map(({ connectionId, modelId }) => ({ connectionId, modelId })),
+      ).toEqual([earlier, later])
+      const firstPrompt = JSON.parse(turns[0]?.prompt ?? '{}')
+      const laterText = turns[1]?.prompt ?? '{}'
+      const nextPrompt = JSON.parse(laterText)
+      expect(firstPrompt.evidence).toEqual([])
+      expect(firstPrompt.step_session_id).toEqual(expect.any(String))
+      expect(second.executionId).not.toBe(first.executionId)
+      expect(second.work.id).not.toBe(first.work.id)
+      expect(second.work.workId).not.toBe(first.work.workId)
+      expect(second.work.revision).toBe(first.work.revision)
+      expect(nextPrompt).toMatchObject({
+        step_session_id: firstPrompt.step_session_id,
+        step: first.work.stepId,
+        flow_execution_id: second.executionId,
+        assignment: {
+          step_run_id: second.work.id,
+          invocation_id: second.model.id,
+        },
+      })
+      const call = await observer.tools.getCall(first.callId)
+      expect((await observer.tools.readLog(first.callId)).text).toBe(rawLog)
+      const origin = {
+        flow_execution_id: first.executionId,
+        step_run_id: first.work.id,
+        worktree_id: first.work.workId,
+        revision: first.work.revision,
+      }
+      expect(nextPrompt.evidence).toEqual([
+        {
+          ...origin,
+          kind: 'model',
+          task_id: 'inspect',
+          invocation_id: first.model.id,
+          turn: 0,
+          response: decisions[0],
+          input_fingerprints: firstPrompt.workspace.input_fingerprints,
+          next: 'lint',
+        },
+        {
+          ...origin,
+          kind: 'tool',
+          task_id: 'lint',
+          invocation_id: first.lint.id,
+          tool_call_id: first.callId,
+          tool: 'lint',
+          exit_code: 0,
+          errors: call.errors,
+          warnings: call.warnings,
+          input_fingerprints: call.inputRevisions,
+        },
+      ])
+      expect(nextPrompt.access.tools).not.toContain('read_evidence')
+      expect(nextPrompt).not.toHaveProperty('continuation')
+      expect(nextPrompt).not.toHaveProperty('history')
+      expect(laterText).not.toContain(earlier.connectionId)
+      expect(laterText).not.toContain(earlier.modelId)
+      expect(laterText).not.toContain('tool-only fixture bytes')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'only an effective default model change stales paused STEP model work',
+  async () => {
+    const original = 'team/vendor/model'
+    const replacement = 'other/vendor/replacement'
+    const turns: { target: string; prompt: string }[] = []
+    const t = await setup(
+      '/bin/true',
+      '',
+      step.replace(/^model: .+\n/m, ''),
+      false,
+      '',
+      async ({ connectionId, modelId, prompt, signal }) => {
+        const attempt = turns.length
+        turns.push({ target: `${connectionId}/${modelId}`, prompt })
+        if (attempt === 0 || attempt === 2)
+          await new Promise<never>((_, reject) => {
+            const abort = () => reject(new ModelFailure('interrupted'))
+            if (signal.aborted) abort()
+            else signal.addEventListener('abort', abort, { once: true })
+          })
+        return { ...reply, text: `# Attempt ${attempt}\n` }
+      },
+    )
+    try {
+      const { c, observer, root } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        `llm:
+  model: ${original}
+  connections:
+    team: {provider: openai, models: {vendor/model: {}}}
+    other: {provider: anthropic, models: {vendor/replacement: {}}}
+`,
+      )
+      const edit = async <Layer extends 'user' | 'project'>(
+        layer: Layer,
+        value: string,
+      ) => {
+        const path: SettingPath = ['llm', 'model']
+        return {
+          layer,
+          revision: (await c.settings.get(layer)).revision,
+          edits: [{ op: 'set' as const, path, value }],
+        }
+      }
+      await c.settings.apply(await edit('project', original))
+      const startRun = async () => {
+        const preview = await c.execution.preview({ flow, force: true })
+        const { executionId } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        return executionId
+      }
+      const status = (id: string) =>
+        t.state.executions.get(id).state.execution.status
+      const first = await startRun()
+      await until(() => turns.length === 1)
+      await c.execution.pause(first)
+      const shadowed = await edit('user', replacement)
+      expect((await c.settings.validate(shadowed)).staleExecutions).toEqual([])
+      const { settings: user } = await c.settings.apply(shadowed)
+      expect(
+        user.fields.find(({ path }) => path.join('.') === 'llm.model'),
+      ).toMatchObject({
+        value: replacement,
+        effective: { source: 'project', value: original },
+      })
+      expect((await observer.execution.getState(first)).execution.status).toBe(
+        'paused',
+      )
+      expect(turns).toHaveLength(1)
+      await c.execution.resume(first)
+      await until(() => turns.length === 2 && status(first) !== 'running')
+      const context = JSON.parse(turns[0]?.prompt ?? '{}')
+      expect(JSON.parse(turns[1]?.prompt ?? '{}')).toMatchObject({
+        flow_execution_id: first,
+        step_session_id: context.step_session_id,
+        work_id: context.work_id,
+        assignment: {
+          step_run_id: context.assignment.step_run_id,
+          invocation_id: context.assignment.invocation_id,
+        },
+      })
+      const usage = await observer.usage.listCalls({
+        scope: 'project',
+        executionId: first,
+      })
+      const [attempt] = usage.items
+      if (!attempt) throw Error('Missing recorded model request.')
+      expect(usage.items).toMatchObject(
+        Array.from({ length: 2 }, () => ({
+          connectionId: 'team',
+          modelId: 'vendor/model',
+          stepRunId: context.assignment.step_run_id,
+          taskInvocationId: context.assignment.invocation_id,
+          requestId: attempt.requestId,
+        })),
+      )
+      expect(new Set(usage.items.map(({ id }) => id)).size).toBe(2)
+      const result = await observer.review.getResult({
+        stepRunId: context.assignment.step_run_id,
+      })
+      await c.review.approve(result.ref)
+      const second = await startRun()
+      await until(() => turns.length === 3)
+      await c.execution.pause(second)
+      const before = await observer.execution.listStepRuns({
+        executionId: second,
+      })
+      const changed = await edit('project', replacement)
+      expect((await c.settings.validate(changed)).staleExecutions).toEqual([
+        { executionId: second, changed: [['llm', 'model']] },
+      ])
+      await c.settings.apply(changed)
+      await until(() => status(second) === 'stale')
+      expect(
+        (await observer.execution.getState(second)).execution,
+      ).toMatchObject({
+        status: 'stale',
+        reason: 'Settings changed: llm.model',
+      })
+      await expect(c.execution.resume(second)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      expect(turns.map(({ target }) => target)).toEqual([
+        original,
+        original,
+        original,
+      ])
+      expect(
+        await observer.execution.listStepRuns({ executionId: second }),
+      ).toEqual(before)
+      const third = await startRun()
+      await until(() => turns.length === 4 && status(third) !== 'running')
+      expect(turns[3]?.target).toBe(replacement)
+      expect((await observer.execution.getState(third)).execution.status).toBe(
+        'waiting',
+      )
+    } finally {
+      await t.close()
+    }
   },
   45000,
 )

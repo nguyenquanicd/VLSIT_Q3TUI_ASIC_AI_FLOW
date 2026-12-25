@@ -4824,6 +4824,92 @@ linux(
   },
 )
 linux(
+  'Execution hides Resume when the effective default model changes while paused',
+  async () => {
+    let modelRequests = 0
+    const project = await setup(
+      '/bin/sleep 60',
+      '    cwd: .\n',
+      `${definition(`gate: manual
+tasks:
+  - prepare: {type: tool, tool: lint}
+  - assess: {type: llm, output_format: text}`)}<!-- assess -->
+Assess the fixture.
+<!-- /assess -->
+`,
+      false,
+      '',
+      async () => {
+        modelRequests++
+        throw Error('The preparation task must not reach model dispatch.')
+      },
+    )
+    try {
+      const { c } = project
+      await c.settings.apply({
+        layer: 'user',
+        revision: (await c.settings.get('user')).revision,
+        edits: [
+          {
+            op: 'set',
+            path: ['llm', 'connections', 'demo'],
+            value: { provider: 'openai', models: { first: {}, second: {} } },
+          },
+          { op: 'set', path: ['llm', 'model'], value: 'demo/first' },
+        ],
+      })
+      expect(
+        (await c.workflow.resolveFlow(chipFlow)).stages[0]?.steps[0]?.model,
+      ).toBeNull()
+      await project.trust()
+      const executionId = await project.start()
+      await until(() => project.state.tools.live().length === 1)
+      await c.execution.pause(executionId)
+      expect((await c.execution.getState(executionId)).execution).toMatchObject(
+        {
+          id: executionId,
+          status: 'paused',
+        },
+      )
+      const s = await renderExecution(c, 36, 140)
+      try {
+        await s.waitFor('Paused 0/1')
+        await s.key('p', true)
+        await s.type('resume')
+        await s.waitFor('Resume')
+        await s.key('ESCAPE')
+
+        await act(async () => {
+          await c.settings.apply({
+            layer: 'user',
+            revision: (await c.settings.get('user')).revision,
+            edits: [
+              { op: 'set', path: ['llm', 'model'], value: 'demo/second' },
+            ],
+          })
+        })
+        const reason = 'Settings changed: llm.model'
+        await s.waitFor(`Stale - ${reason}`)
+        expect((await c.getSnapshot()).execution?.execution).toMatchObject({
+          id: executionId,
+          status: 'stale',
+          reason,
+        })
+        await s.key('p', true)
+        await s.type('resume')
+        await s.waitFor('No matching commands')
+        expect(s.screen()).not.toContain('Resume')
+        expect(modelRequests).toBe(0)
+      } finally {
+        await s.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+)
+
+linux(
   'Execution commands show the stale reason and preview All, From and To before starting',
   async () => {
     const s = await renderStaleUart(24, 80)
