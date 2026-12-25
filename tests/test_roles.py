@@ -370,3 +370,171 @@ def test_notes_are_updated_by_section_not_rewritten_whole():
     doc = set_section(doc, "ALU", "## alu\nnow also shifts")                 # replaced in place (its own heading dropped)
     assert doc == "## ALU\n\nnow also shifts\n\n## regfile\n\nx0 reads 0\n"
     assert set_section("# Notes\nintro\n", "div", "restores").startswith("# Notes\nintro\n\n## div")
+
+
+def test_a_section_marked_keep_is_always_sent_in_full(tmp_path, monkeypatch):
+    """rv32iv: the planner got the reviewer's findings as "[unchanged …]" (the same block, sent in an earlier run) and resubmitted its plan."""
+    from q3tui.flows.dv.plain import task as tb_prompts
+
+    assert tb_prompts.KEEP == runtime.KEEP == roles.KEEP
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, dedupe_chars: 50}\n")
+    project = Project.open(tmp_path)
+    rec = Recorder()
+    monkeypatch.setattr(runtime, "run_stage", rec)
+    t = roles.Team(project)
+    findings = "## " + roles.KEEP + "Reviewer findings\n" + "- TC-001: the check cannot fail on any DUT bug\n" * 3
+    context = "## Requirements\n" + "- REQ-001 the FIFO keeps order\n" * 4
+
+    def task():
+        return Stage(name="tb_plan", system_prompt="Plan the tests.", prompt=f"# plan\n{context}\n{findings}", cwd=tmp_path, builtin_tools=["Read"])
+
+    anyio.run(lambda: t.run(task(), "verifier", project.cfg, Emit()))
+    anyio.run(lambda: t.run(task(), "verifier", project.cfg, Emit()))
+    second = rec.stages[-1].prompt
+    assert "- REQ-001 the FIFO keeps order" not in second  # context the session has: a reference
+    assert second.count("the check cannot fail on any DUT bug") == 3 and roles.KEEP not in second  # what to act on: in full, marker gone
+
+
+def test_plain_testbench_writers_and_the_planner_get_their_own_sessions():
+    # rv32iv: tb_g1..g11 resumed the verifier's 600k-token session and re-read it every turn ($31 for one tb step)
+    from q3tui.llm import roles
+
+    for name in ("tb_plan", "tb_top", "tb_top_fix", "tb_top_change", "tb_g1", "tb_g12", "tb_fix_g3", "tb_fix_g3_q1", "tb_fix_tc_007_alu",
+                 "tb_upd_g2", "tb_qa_g1", "tb_qa_g12_2"):
+        assert roles.role_of(name) == "verifier" and roles.unit_level(name), name
+    assert roles.role_of("tb_plan_review") is None and roles.role_of("tb_review_g1") is None
+    assert roles.unit_level("tb_plan_questions") and roles.unit_level("tb_plan_questions_2") and not roles.unit_level("triage")
+
+
+def test_every_stage_of_a_test_writers_session_keeps_the_sessions_system_prompt_and_tool_list():
+    """rv32iv: the review (`tb_qa_g<k>`) resumed its writer's session as a task of the verifier — the charter as the system prompt — and the
+    update (`tb_upd_g<k>`) forked the verifier's session: every one wrote 80–190k tokens to the prompt cache again (23 % of a day's cache
+    writes). Every stage the writer's stage builder makes is unit-level, and its result never comes through the SDK's structured-output
+    tool (its schema is in the tool list: a review resuming a writer would have another one)."""
+    import inspect
+    import re
+    from pathlib import Path
+
+    from q3tui.flows.dv.plain import tb
+    from q3tui.llm import roles
+
+    names = re.findall(r'_write_stage\(run, f?"(tb_[a-z_]*)', inspect.getsource(tb))
+    assert {"tb_g", "tb_upd_g", "tb_qa_g", "tb_fix_g", "tb_fix_", "tb_top", "tb_top_fix", "tb_top_change"} <= set(names)
+    for n in set(names):
+        name = n + ("1" if n.endswith("_g") else "tc_001_x" if n.endswith("_") else "")
+        assert roles.unit_level(name), name
+
+    class Run:
+        class ctx:
+            class project:
+                root = Path("/p")
+                model_dir = arch_dir = rtl_dir = Path("/p/x")
+
+            class cfg:
+                class tb:
+                    max_turns = None
+
+        class lay:
+            rtl = sva = tb = Path("/p/src")
+
+        skill_dirs: list = []
+        cached = {"s": "the run's shared context"}
+
+    step = tb.PlainTb.__new__(tb.PlainTb)
+    a, b = step._write_stage(Run, "tb_g1", "write", [], shared="the run's shared context"), step._write_stage(
+        Run, "tb_qa_g1", "review", [], resume="s", output_model=tb.TcReview, shared="ignored: the session's own is kept")
+    assert a.text_json and b.text_json and a.system_prompt == b.system_prompt and a.builtin_tools == b.builtin_tools
+    assert a.shared == b.shared == "the run's shared context"                # (a stage that continues a session sends what the session started with)
+    assert step._write_stage(Run, "tb_fix_g1", "fix", [], resume="a session of an update").shared == ""
+
+
+def test_role_notes_live_in_the_state_folder_and_an_old_file_is_moved(tmp_path):
+    # rv32iv: every test-group writer read the verifier's src/tb/NOTES.md (28k characters of old planning notes)
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true}\n")
+    project = Project.open(tmp_path)
+    old = project.tb_dir / "NOTES.md"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("## tb_plan\n- x\n")
+    p = roles.notes_path(project, "verifier")
+    assert p == project.state_dir / "team" / "verifier" / "NOTES.md" and p.read_text() == "## tb_plan\n- x\n" and not old.exists()
+    assert roles.notes_path(project, "flow") == project.schemas_dir / "NOTES.md"
+
+
+def test_a_long_block_of_one_paragraph_is_sent_in_full_the_first_time(tmp_path, monkeypatch):
+    """rv32iv: a fresh verifier's first task got its requirement list (one line each, no blank line: one paragraph) as
+    "[unchanged, as sent to you earlier …]" — the block was recorded before its paragraphs were checked, and matched itself. It never
+    saw the requirement ids and grouped the spec's own names, every one dropped."""
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, dedupe_chars: 40}\n")
+    project = Project.open(tmp_path)
+    rec = Recorder()
+    monkeypatch.setattr(runtime, "run_stage", rec)
+    t = roles.Team(project)
+    reqs = "## Requirement\n" + "\n".join(f"- REQ-{i:03d}: the core does thing {i}" for i in range(1, 6))
+    task = Stage(name="tb_dvspec_questions", system_prompt="x", prompt=f"# Task\n{reqs}", cwd=tmp_path)
+    anyio.run(lambda: t.run(task, "verifier", project.cfg, Emit()))
+    first = rec.stages[-1].prompt
+    assert "REQ-005" in first and "[unchanged" not in first
+    anyio.run(lambda: t.run(task, "verifier", project.cfg, Emit()))
+    assert "REQ-005" not in rec.stages[-1].prompt and "[unchanged, as sent to you earlier in this session: «## Requirement»" in rec.stages[-1].prompt
+
+
+def test_the_team_is_read_again_when_another_process_changed_it(engine):
+    """rv32iv: the TUI runs steps in a background process; its own copy of the team (read before the run) had no verifier session, so
+    resetting the DV spec cleared nothing and the next run resumed the old session."""
+    import json
+    import os
+
+    proj = engine.project
+    tui = roles.team(proj)
+    assert tui.roles["verifier"].session is None
+    tui.save()
+    data = json.loads(tui.path.read_text())
+    data["verifier"].update(session="s-run", steps=["dvspec"])  # (the background run wrote it)
+    tui.path.write_text(json.dumps(data))
+    os.utime(tui.path, ns=(1, 1))
+    assert roles.team(proj).stale_roles({"dvspec"}) == ["verifier"]
+
+
+def test_a_session_past_max_context_is_compacted_before_parallel_tasks_fork_it(tmp_path, monkeypatch):
+    """rv32iv: parallel tb fixes forked the verifier at 830k tokens while it compacted only after its own first task: every fork wrote the
+    whole context to the cache again ($11 for 5 tests). Past team.max_context — or with a size not known yet — tasks queue, and the session
+    is compacted before the next one runs; only then do forks branch, from the small session."""
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, fork: true, max_context: 10000}\n")
+    project = Project.open(tmp_path)
+    seen, order = [], []
+
+    async def run_stage(stage, cfg, emit):
+        seen.append(stage)
+        order.append(f"start {stage.name}")
+        if stage.name == "rtl_a":
+            await anyio.sleep(0.3)
+        order.append(f"end {stage.name}")
+        if stage.prompt.startswith("/compact") and stage.on_compact:
+            stage.on_compact()
+        size = {"rtl_w": 50_000}.get(stage.name, 3_000)
+        return StageResult("ok", None, 0.01, 1, "main", None, size, last_uuid=f"end-of-{stage.name}")
+
+    monkeypatch.setattr(runtime, "run_stage", run_stage)
+    t = roles.Team(project)
+    t.roles["designer"].session, t.roles["designer"].idle_at = "main", "old"    # (a big session from before: its size not known)
+
+    def task(m):
+        return Stage(name=f"rtl_{m}", system_prompt="x", prompt=m, cwd=tmp_path, builtin_tools=["Read"])
+
+    async def go():
+        async with anyio.create_task_group() as tg:                              # (unknown size: b does not fork it, it waits for w)
+            tg.start_soon(t.run, task("w"), "designer", project.cfg, Emit())
+            await anyio.sleep(0.05)
+            tg.start_soon(t.run, task("b0"), "designer", project.cfg, Emit())
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(t.run, task("a"), "designer", project.cfg, Emit())
+            await anyio.sleep(0.05)
+            tg.start_soon(t.run, task("b"), "designer", project.cfg, Emit())
+
+    anyio.run(go)
+    names = [s.name for s in seen]
+    assert names.index("team_designer_compact") < names.index("rtl_b0")       # (w showed 50k > 10k: compacted before anything else ran)
+    assert not any(s.fork for s in seen if s.name in ("rtl_w", "rtl_b0"))
+    by = {s.name: s for s in seen}
+    assert by["rtl_b"].fork and by["rtl_b"].fork_at != "old"                  # (later forks branch from the compacted session only)
+    assert t.roles["designer"].compactions == 1

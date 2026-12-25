@@ -56,7 +56,7 @@ async def test_the_testplan_step_has_the_tests_and_the_requirements(proj):
         await pilot.pause()
         assert set(tabs) == {"tests", "reqs"}  # (the open issues are the standard Questions tab)
         tests = _rows(tabs["tests"])
-        assert tests["TC-001"][:4] == ["TC-001", "reset", "smoke · v0_1", "1"] and tests["TC-002"][3] == "0"
+        assert tests["TC-001"][:2] + tests["TC-001"][3:6] == ["TC-001", "", "reset", "smoke · v0_1", "1"] and tests["TC-002"][5] == "0"
         reqs = _rows(tabs["reqs"])
         assert reqs["REQ-001"][2:4] == ["planned", "TC-001"] and reqs["REQ-002"][2:4] == ["open", "–"] and reqs["REQ-003"][2] == "not_observable"
         assert panels._req_urgent(app) == 1  # one requirement waits for an answer
@@ -83,7 +83,7 @@ async def test_the_simulate_step_has_the_evidence(proj):
         await pilot.pause()
         tabs = _tabs(app, "simulate")
         await pilot.pause()
-        assert set(tabs) == {"tests", "evidence", "triage"}
+        assert set(tabs) == {"tests", "evidence", "triage", "handoffs", "coverage"}
         ev = _rows(tabs["evidence"])
         assert ev["run-001"][3] == "PASS" and ev["run-002"][3] == "FAIL" and ev["run-002"][4] == "2/0"
         assert panels._evidence_urgent(app) == 1  # a run that failed
@@ -129,7 +129,7 @@ async def test_the_plain_testbench_has_its_plan_its_coverage_and_its_compile_res
         plan = _tabs(app, "testplan")
         await pilot.pause()
         tests = _rows(plan["tests"])
-        assert tests["TC-001"][:4] == ["TC-001", "reset", "–", "1"] and tests["TC-002"][3] == "0"
+        assert tests["TC-001"][:6] == ["TC-001", "", "–", "reset", "–", "1"] and tests["TC-002"][5] == "0"  # (no review: not streamed; – : not run yet)
         reqs = _rows(plan["reqs"])
         assert reqs["REQ-001"][2:4] == ["planned", "TC-001"] and reqs["REQ-002"][2:4] == ["open", "–"] and reqs["REQ-003"][2] == "not_observable"  # (static: not simulated)
         assert reqs["REQ-004"][2] == "excluded" and "a lint rule" in panels._req_detail(app, "REQ-004")  # (the planner's: no simulation can check it, and why)
@@ -172,7 +172,8 @@ async def test_the_simulate_step_lists_every_test_with_its_status_while_the_test
         await pilot.pause()
         rows = _rows(_tabs(app, "simulate")["tests"])
         await pilot.pause()
-        assert rows["TC-002"][2] == "NOT_RUN" and rows["TC-003"][2] == "NOT_RUN" and panels._run_urgent(app) == 2
+        # (not run: grey, with the result before — no new result is not a failure, so not counted as urgent)
+        assert rows["TC-002"][2].startswith("NOT_RUN") and rows["TC-003"][2].startswith("NOT_RUN") and panels._run_urgent(app) == 0
 
 
 async def test_a_panel_that_cannot_be_built_gets_the_plain_one_and_the_tui_stays_up(plain, monkeypatch):
@@ -207,7 +208,150 @@ async def test_the_simulate_step_shows_the_verdicts(plain):
         await pilot.pause()
         tabs = _tabs(app, "simulate")
         await pilot.pause()
-        assert set(tabs) == {"tests", "evidence", "triage"}
+        assert set(tabs) == {"tests", "evidence", "triage", "handoffs", "coverage"}
         rows = _rows(tabs["triage"])
         assert rows["TC-019"][1:3] == ["tb_bug", "→ tb"] and rows["TC-020"][1:4] == ["rtl_bug", "→ rtl flow", "m_core"]
         assert panels._verdict_urgent(app) == 1  # the RTL bug waits for the rtl flow
+
+
+async def test_the_plan_tests_fold_by_group(tmp_path):
+    """A plain plan with groups: one header row per group, folded at first; enter unfolds it (the cursor stays on the header), space on a
+    test folds its group again, `]` unfolds all; the header's detail is the group's summary."""
+    from q3tui.tui.vlsit_panels import GROUP_KEY
+
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: dv}\n")
+    (tmp_path / "schemas").mkdir()
+    plan = {"groups": [{"name": "alu", "title": "the ALU", "req_ids": ["REQ-001"], "not_applicable": [{"function": "add", "kind": "error", "reason": "none in spec"}]},
+                       {"name": "bus", "title": "the bus", "req_ids": ["REQ-002"]}],
+            "test_cases": [{"tc_id": "TC-001", "name": "add", "group": "alu", "req_ids": ["REQ-001"],
+                            "rows": [{"id": "c1", "function": "add", "kind": "normal"}, {"id": "c2", "function": "add", "kind": "boundary"}]},
+                           {"tc_id": "TC-002", "name": "add_rand", "group": "alu", "req_ids": ["REQ-001"], "random": {"domain": "ops", "oracle": "model", "count": 100}},
+                           {"tc_id": "TC-003", "name": "rd", "group": "bus", "req_ids": ["REQ-002"]}],
+            "matrix": [{"group": "alu", "cells": [{"function": "add", "kind": "normal", "status": "covered"}, {"function": "add", "kind": "reset", "status": "missing"}]}]}
+    (tmp_path / "schemas" / "test_plan.json").write_text(json.dumps(plan))
+    app = Q3TUIApp(Project.open(tmp_path))
+    async with app.run_test(size=(170, 50)) as pilot:
+        await pilot.pause()
+        tab = _tabs(app, "testplan")["tests"]
+        await pilot.pause()
+        assert list(_rows(tab)) == [GROUP_KEY + "alu", GROUP_KEY + "bus"]  # (folded at first)
+        assert _rows(tab)[GROUP_KEY + "alu"][:2] == ["▸ alu", "2 row(s)"]
+        table = tab.query_one(DataTable)
+        table.focus()
+        table.move_cursor(row=0)
+        await pilot.pause()
+        md = tab.tab.group_detail(app, "alu")
+        assert "tests: 2 · cases: 2 · random: 1" in md and "missing: add / reset" in md and "none in spec" in md
+        await pilot.press("enter")
+        await pilot.pause()
+        rows = _rows(tab)
+        assert list(rows) == [GROUP_KEY + "alu", "TC-001", "TC-002", GROUP_KEY + "bus"] and table.cursor_row == 0
+        assert rows["TC-001"][4] == "– · 2 case(s)" and rows["TC-002"][4] == "– · random"
+        table.move_cursor(row=1)
+        await pilot.press("space")
+        await pilot.pause()
+        assert list(_rows(tab)) == [GROUP_KEY + "alu", GROUP_KEY + "bus"] and table.cursor_row == 0
+        await pilot.press("right_square_bracket")
+        await pilot.pause()
+        assert list(_rows(tab)) == [GROUP_KEY + "alu", "TC-001", "TC-002", GROUP_KEY + "bus", "TC-003"]
+        tab.refresh_view()  # (a refresh keeps what is folded)
+        assert len(_rows(tab)) == 5
+
+
+async def test_a_streamed_plans_tests_are_reviewed_with_keys_on_the_tests_tab(tmp_path):
+    """tb.stream: the Tests tab shows your review of each test; a approves, A approves the group's tests not reviewed yet, b sends one back with
+    a comment (the planner reworks it), d drops one."""
+    from textual.widgets import TextArea
+
+    from q3tui.flows.dv.plain import review
+    from q3tui.tui.screens import TextPromptScreen
+    from q3tui.tui.vlsit_panels import GROUP_KEY
+
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: dv}\ntb: {stream: true}\n")
+    (tmp_path / "schemas").mkdir()
+    plan = {"groups": [{"name": "alu", "title": "the ALU", "req_ids": ["REQ-001"]}, {"name": "bus", "title": "", "req_ids": ["REQ-002"]}],
+            "test_cases": [{"tc_id": "TC-001", "name": "add", "group": "alu", "req_ids": ["REQ-001"], "description": "adds"},
+                           {"tc_id": "TC-002", "name": "sub", "group": "alu", "req_ids": ["REQ-001"], "description": "subtracts"},
+                           {"tc_id": "TC-003", "name": "rd", "group": "bus", "req_ids": ["REQ-002"], "description": "reads"},
+                           {"tc_id": "TC-004", "name": "wr", "group": "bus", "req_ids": ["REQ-002"], "description": "writes"}]}
+    (tmp_path / "schemas" / "test_plan.json").write_text(json.dumps(plan))
+    proj = Project.open(tmp_path)
+    app = Q3TUIApp(proj)
+    async with app.run_test(size=(170, 50)) as pilot:
+        await pilot.pause()
+        tab = _tabs(app, "testplan")["tests"]
+        table = tab.query_one(DataTable)
+        table.focus()
+        await pilot.press("right_square_bracket")
+        await pilot.pause()
+        keys = list(_rows(tab))
+        assert keys == [GROUP_KEY + "alu", "TC-001", "TC-002", GROUP_KEY + "bus", "TC-003", "TC-004"]
+        assert _rows(tab)["TC-001"][1] == "new"
+        table.move_cursor(row=keys.index("TC-003"))
+        await pilot.press("a")
+        await pilot.pause()
+        table.move_cursor(row=keys.index(GROUP_KEY + "alu"))
+        await pilot.press("A")
+        await pilot.pause()
+        table.move_cursor(row=keys.index("TC-004"))
+        await pilot.press("b")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, TextPromptScreen)
+        screen.query_one(TextArea).text = "write the last address too"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        e = review.load(proj)
+        assert {k: v["decision"] for k, v in e.items()} == {"TC-001": "approved", "TC-002": "approved", "TC-003": "approved", "TC-004": "sent_back"}
+        assert e["TC-004"]["comment"] == "write the last address too"
+        tab.refresh_view()
+        assert _rows(tab)["TC-004"][1] == "sent back" and _rows(tab)["TC-001"][1] == "approved"
+
+
+async def test_ctrl_a_approves_every_test_waiting_for_review_but_not_one_you_sent_back(tmp_path):
+    from q3tui.flows.dv.plain import review
+
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: dv}\ntb: {stream: true}\n")
+    (tmp_path / "schemas").mkdir()
+    plan = {"groups": [{"name": "alu", "title": "", "req_ids": ["REQ-001"]}, {"name": "bus", "title": "", "req_ids": ["REQ-002"]}],
+            "test_cases": [{"tc_id": f"TC-00{k}", "name": f"t{k}", "group": "alu" if k < 3 else "bus", "req_ids": ["REQ-001"], "description": "x"}
+                           for k in (1, 2, 3)]}
+    (tmp_path / "schemas" / "test_plan.json").write_text(json.dumps(plan))
+    proj = Project.open(tmp_path)
+    app = Q3TUIApp(proj)
+    async with app.run_test(size=(170, 50)) as pilot:
+        await pilot.pause()
+        app.ops.send_back_test("TC-003", "check the reset value")
+        tab = _tabs(app, "testplan")["tests"]
+        tab.query_one(DataTable).focus()
+        await pilot.press("ctrl+a")
+        await pilot.pause()
+        e = review.load(proj)
+        assert {k: v["decision"] for k, v in e.items()} == {"TC-001": "approved", "TC-002": "approved", "TC-003": "sent_back"}
+
+
+async def test_the_simulate_step_shows_the_functional_coverage_by_group_with_its_holes(plain):
+    from q3tui.flows.dv import panels
+    from q3tui.flows.dv.plain import coverage as fcov
+    from q3tui.tui.vlsit_panels import GROUP_KEY
+
+    model = {"groups": [{"name": "wr", "sample_at": "each accepted write", "req_ids": ["REQ-001"], "points": [
+        {"name": "cp_len", "what": "burst length", "width": 4, "bins": [{"name": "one", "values": "0"}, {"name": "mid", "values": "[1:14]"},
+                                                                         {"name": "max", "values": "15"}]}]},
+        {"name": "rd", "sample_at": "each read", "points": [{"name": "cp_a", "what": "addr", "width": 1, "bins": [{"name": "z", "values": "0"}]}]}]}
+    (plain.root / "schemas" / fcov.MODEL).write_text(json.dumps(model))
+    (plain.root / "schemas" / fcov.RESULTS).write_text(json.dumps({"tests": {"TC-001": {"sim": {"wr": 33.3333}, "bins": {"wr.cp_len": {"one": 3}}}}}))
+    app = Q3TUIApp(plain)
+    async with app.run_test(size=(170, 50)) as pilot:
+        await pilot.pause()
+        tab = _tabs(app, "simulate")["coverage"]
+        await pilot.pause()
+        rows = _rows(tab)
+        assert list(rows) == [GROUP_KEY + "wr", GROUP_KEY + "rd"]  # (folded by covergroup)
+        assert "33.33%" in rows[GROUP_KEY + "wr"][-1] and "never sampled" in rows[GROUP_KEY + "rd"][-1]
+        assert panels._fcov_summary(app) == "functional coverage 16.67% (goal 100%) · below: 2 group(s)" and panels._fcov_urgent(app) == 2
+        assert "**Holes**: cp_len (1/3 hit): mid = {[1:14]}, max = {15}" in tab.tab.group_detail(app, "wr")
+        d = tab.tab.detail(app, "wr.cp_len")
+        assert "1/3 bins hit" in d and "`one` 3" in d and "Holes: `mid`, `max`" in d and "burst length" in d
+        r = {k: v for k, v in zip(["name", "kind", "hit", "pct", "holes"], [x for x in panels._covitem_rows(app)[0][1:]])}
+        assert (r["name"], r["kind"], r["hit"], str(r["pct"]), r["holes"]) == ("cp_len", "point", "1/3", "33.33%", "mid, max")

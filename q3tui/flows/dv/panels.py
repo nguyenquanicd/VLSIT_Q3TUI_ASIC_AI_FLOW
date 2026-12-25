@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING
 from rich.text import Text
 
 from q3tui.tui.panels import register_panel
-from q3tui.tui.views import short
-from q3tui.tui.vlsit_panels import TabSpec, VlsitPanel, _tick, artifact
+from q3tui.tui.views import SectionsPanel, short
+from q3tui.tui.vlsit_panels import GROUP_KEY, DataTab, TabSpec, VlsitPanel, _tick, artifact
+from textual.binding import Binding
+from textual.widgets import DataTable, Markdown, Static
 
 if TYPE_CHECKING:
     from q3tui.pipeline.base import StepDef
@@ -40,8 +42,15 @@ def _plain(app: "Q3TUIApp") -> bool:
 def _tests(app: "Q3TUIApp") -> list[dict]:
     """The tests as {tc_id, name, kind, requirement_ids, description, detail}: from the contract, or from the plan."""
     if _plain(app):
-        return [{"tc_id": c.get("tc_id", ""), "name": c.get("name", ""), "kind": "–", "requirement_ids": c.get("req_ids") or [], "description": c.get("description", ""),
-                 "detail": (f"- only when `{c['conditional_param']}` is enabled" if c.get("conditional_param") else "")}
+        return [{"tc_id": c.get("tc_id", ""), "name": c.get("name", ""), "kind": c.get("test_type") or "–", "requirement_ids": c.get("req_ids") or [],
+                 "description": c.get("description", ""),
+                 "detail": "\n".join([*([f"- group: {c['group']}" + (f" (with {', '.join(c['with_groups'])})" if c.get("with_groups") else "")] if c.get("group") else []),
+                                      *([f"- functions: {', '.join(c['functions'])}"] if c.get("functions") else []),
+                                      *(f"- case {r['id']} {r['function']} / {r['kind']}: {r.get('stimulus', '')} ⇒ {r.get('expect', '')}" for r in c.get("rows") or []),
+                                      *([f"- random: {c['random']['domain']} × {c['random'].get('count', 100)} (oracle: {c['random'].get('oracle', '')})"] if c.get("random") else []),
+                                      *([f"- observes: {c['observe']}"] if c.get("observe") else []),
+                                      *(f"- FM{k}: {f}" for k, f in enumerate(c.get("failure_modes") or [], 1)),
+                                      *([f"- only when `{c['conditional_param']}` is enabled"] if c.get("conditional_param") else [])])}
                 for c in (artifact(app, PLAN, {}) or {}).get("test_cases", []) if isinstance(c, dict)]
     return [{**t, "kind": f"{t.get('kind', '')} · {t.get('milestone', '')}", "detail": (f"- objectives: {', '.join(t.get('objective_ids') or []) or '–'}\n- scoreboard rules: "
              f"{', '.join(t.get('rule_ids') or []) or '–'}" + (f"\n- only when `{t['conditional_param']}` is enabled" if t.get("conditional_param") else ""))}
@@ -49,8 +58,136 @@ def _tests(app: "Q3TUIApp") -> list[dict]:
 
 
 def _test_rows(app: "Q3TUIApp") -> list[tuple]:
-    return [(t.get("tc_id", ""), t.get("tc_id", ""), t.get("name", ""), str(t.get("kind", "")), str(len(t.get("requirement_ids") or [])), short(t.get("description", ""), 70))
-            for t in _tests(app)]
+    plan = {c.get("tc_id"): c for c in (artifact(app, PLAN, {}) or {}).get("test_cases", []) if isinstance(c, dict)} if _plain(app) else {}
+
+    def kind(t: dict) -> str:
+        c = plan.get(t.get("tc_id")) or {}
+        n = len(c.get("rows") or [])
+        return str(t.get("kind", "")) + (f" · {n} case(s)" if n else "") + (" · random" if c.get("random") else "")
+
+    reviews = _reviews(app) if plan else {}
+    results = {t.get("tc_id"): t.get("status") for t in _runs(app)} if plan else {}
+    # (Review and Result next to the id: a long name pushes the columns after it off the screen)
+    return [(t.get("tc_id", ""), t.get("tc_id", ""), _review_cell(reviews.get(t.get("tc_id"))),
+             _run_status(results.get(t.get("tc_id"))) if results.get(t.get("tc_id")) else "", t.get("name", ""), kind(t),
+             str(len(t.get("requirement_ids") or [])), short(t.get("description", ""), 70)) for t in _tests(app)]
+
+
+_REVIEW_STYLE = {"approved": "green", "new": "yellow", "changed": "yellow", "sent_back": "magenta", "dropped": "grey50"}
+
+
+def _reviews(app: "Q3TUIApp") -> dict[str, str]:
+    """Your review of each test of a streamed plan (tb.stream; empty otherwise: the plan's gate is the review)."""
+    try:
+        if not app.engine.project.cfg.tb.stream:
+            return {}
+        return app.ops.test_reviews()
+    except Exception:  # noqa: BLE001 - a table cell never breaks the refresh
+        return {}
+
+
+def _review_cell(status: str | None) -> Text | str:
+    return Text(status.replace("_", " "), _REVIEW_STYLE.get(status, "")) if status else ""
+
+
+def _review_urgent(app: "Q3TUIApp") -> int:
+    return sum(v in ("new", "changed") for v in _reviews(app).values())
+
+
+class TestsTab(DataTab):
+    """The tests of the plan. Streamed plan (tb.stream): a approve · A approve the group's tests not reviewed yet · b send back with a comment ·
+    d drop — an approved test is built and simulated while the plan goes on."""
+
+    BINDINGS = [Binding("a", "approve", "Approve"), Binding("A", "approve_group", "Approve group"),
+                Binding("ctrl+a", "approve_all", "Approve all"), Binding("b", "send_back", "Send back"), Binding("d", "drop", "Drop")]
+
+    def _test(self) -> str | None:
+        key = self.current_key()
+        return None if key is None or key.startswith(GROUP_KEY) else key
+
+    def _group(self) -> str | None:
+        key = self.current_key()
+        if key is None:
+            return None
+        return key[len(GROUP_KEY):] if key.startswith(GROUP_KEY) else self._group_of.get(key)
+
+    def _do(self, fn) -> None:
+        try:
+            self.app.log_info(fn())  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 - friendly message, never a traceback
+            self.notify_error(exc)
+        self.capp.refresh_all()
+
+    def action_approve(self) -> None:
+        tc = self._test()
+        if tc:
+            self._do(lambda: self.capp.ops.approve_tests([tc]))
+
+    def action_approve_group(self) -> None:
+        g = self._group()
+        if g:
+            self._do(lambda: self.capp.ops.approve_tests(group=g))
+
+    def action_approve_all(self) -> None:  # (every test waiting for your review: new or changed; never one you sent back or dropped)
+        self._do(lambda: self.capp.ops.approve_tests(all_waiting=True))
+
+    def _comment(self, title: str, then, required: bool) -> None:
+        from q3tui.tui.screens import TextPromptScreen
+
+        tc = self._test()
+        if not tc:
+            return
+
+        def done(text: str | None) -> None:
+            if text is None or (required and not text.strip()):
+                return
+            self._do(lambda: then(tc, text))
+
+        self.app.push_screen(TextPromptScreen(f"{title} {tc}", _test_detail(self.capp, tc)), done)
+
+    def action_send_back(self) -> None:
+        self._comment("Send back", lambda tc, text: self.capp.ops.send_back_test(tc, text), True)
+
+    def action_drop(self) -> None:
+        self._comment("Drop", lambda tc, text: self.capp.ops.drop_test(tc, text), False)
+
+
+def _test_groups(app: "Q3TUIApp") -> list[tuple[str, str, list[str]]]:
+    """The plain plan's groups, in its order, with their tests (a test of a group the plan does not list: a group of its own name)."""
+    if not _plain(app):
+        return []
+    plan = artifact(app, PLAN, {}) or {}
+    titles = {g["name"]: g.get("title", "") for g in plan.get("groups") or [] if isinstance(g, dict) and g.get("name")}
+    members: dict[str, list[str]] = {n: [] for n in titles}
+    for c in plan.get("test_cases") or []:
+        if isinstance(c, dict) and c.get("group"):
+            members.setdefault(c["group"], []).append(c.get("tc_id", ""))
+    return [(n, titles.get(n, ""), keys) for n, keys in members.items() if keys or n in titles]
+
+
+def _group_detail(app: "Q3TUIApp", name: str) -> str:
+    plan = artifact(app, PLAN, {}) or {}
+    g = next((g for g in plan.get("groups") or [] if isinstance(g, dict) and g.get("name") == name), {})
+    tests = [c for c in plan.get("test_cases") or [] if isinstance(c, dict) and c.get("group") == name]
+    m = next((m for m in plan.get("matrix") or [] if isinstance(m, dict) and m.get("group") == name), {})
+    cells = m.get("cells") or []
+    n = lambda s: sum(c.get("status") == s for c in cells)  # noqa: E731
+    lines = [f"**group {name}**", "", g.get("title", ""), "",
+             f"- tests: {len(tests)} · cases: {sum(len(c.get('rows') or []) for c in tests)} · random: {sum(1 for c in tests if c.get('random'))}"
+             + f" · with other groups: {sum(1 for c in tests if c.get('with_groups'))}",
+             f"- requirements: {', '.join(g.get('req_ids') or []) or '–'}"]
+    for k, label in (("controls", "controls"), ("live_settings", "live settings"), ("random_domains", "random domains"), ("shares", "shares")):
+        if g.get(k):
+            lines.append(f"- {label}: {', '.join(g[k])}")
+    if cells:
+        lines.append(f"- matrix: {len(cells)} cell(s) — {n('covered')} covered · {n('na')} n/a · {n('missing')} missing")
+        lines += [f"  - missing: {c.get('function') or '(group)'} / {c.get('kind')}" for c in cells if c.get("status") == "missing"]
+    if g.get("not_applicable"):
+        lines += ["", "**not applicable**"] + [f"- {x.get('function') or '(group)'} / {x.get('kind')}: {x.get('reason', '')}" for x in g["not_applicable"]]
+    found = [f for f in plan.get("review") or [] if isinstance(f, dict) and f.get("tc_id") in {c.get("tc_id") for c in tests}]
+    if found:
+        lines += ["", "**plan review**"] + [f"- [{f.get('severity')}] {f.get('tc_id')}: {f.get('problem', '')}" for f in found]
+    return "\n".join(lines)
 
 
 def _test_detail(app: "Q3TUIApp", key: str) -> str:
@@ -122,7 +259,11 @@ def _compile_cell(c: dict) -> Text:
         return _tick(True)
     if st == "fail":
         return _tick(False)
-    return Text(st or "–", "grey50")  # not selected / skipped (no RTL)
+    if st in ("writing", "reviewing"):  # (the tb step is writing it now)
+        return Text(st + " …", "yellow")
+    if st == "written":
+        return Text("written", "cyan")  # (not compiled yet)
+    return Text(st or "–", "grey50")  # queued / not selected / skipped (no RTL)
 
 
 def _case_rows(app: "Q3TUIApp") -> list[tuple]:
@@ -217,9 +358,9 @@ def _evidence_urgent(app: "Q3TUIApp") -> int:
 
 
 LIVE = "dv_test_results.json"
-_RUN_STYLE = {"PASS": "green", "FAIL": "red", "ERROR": "red", "NOT_RUN": "red", "TIMEOUT": "yellow", "BLOCKED": "yellow", "RUNNING": "cyan", "PENDING": "grey50"}
+_RUN_STYLE = {"PASS": "green", "FAIL": "red", "ERROR": "red", "NOT_RUN": "grey50", "TIMEOUT": "yellow", "BLOCKED": "yellow", "RUNNING": "cyan", "PENDING": "grey50"}
 _RUN_ORDER = ("PASS", "FAIL", "TIMEOUT", "BLOCKED", "ERROR", "NOT_RUN", "RUNNING", "PENDING", "–")
-_BAD = ("FAIL", "TIMEOUT", "BLOCKED", "ERROR", "NOT_RUN")
+_BAD = ("FAIL", "TIMEOUT", "BLOCKED", "ERROR")  # (NOT_RUN is no new result, not a bad one: grey, with the result it had before)
 
 
 def _alive(pid) -> bool:
@@ -273,8 +414,19 @@ def _time_cell(t: dict) -> Text:
     return Text(_run_time(t), "yellow" if late else "")
 
 
+def _status_cell(t: dict) -> Text:
+    """A test not run this time (stopped, not started): grey, with its result before — NOT_RUN is no new information, not a failure (rv32iv: 136
+    tests that had passed showed a red NOT_RUN)."""
+    if t.get("status") == "NOT_RUN":
+        cell = Text("NOT_RUN", "grey50")
+        if t.get("last") and t["last"] != "NOT_RUN":
+            cell.append(f" ({t['last']} before)", _RUN_STYLE.get(str(t["last"]), "grey50"))
+        return cell
+    return _run_status(t.get("status"))
+
+
 def _run_rows(app: "Q3TUIApp") -> list[tuple]:
-    return [(t.get("tc_id", ""), t.get("tc_id", ""), str(t.get("name", "")), _run_status(t.get("status")), _time_cell(t), _mmss(t.get("est_s")),
+    return [(t.get("tc_id", ""), t.get("tc_id", ""), str(t.get("name", "")), _status_cell(t), _time_cell(t), _mmss(t.get("est_s")),
              _run_status(t.get("last")), short(t.get("note") or "", 80)) for t in _runs(app)]
 
 
@@ -335,7 +487,16 @@ def _run_summary(app: "Q3TUIApp") -> str:
         return ""
     n = Counter(t.get("status") for t in tests)
     left = _time_left(app, tests)
-    return (f"{len(tests)} tests: " + " · ".join(f"{n[s]} {'not run yet' if s == '–' else s}" for s in _RUN_ORDER if n[s])
+    nr = Counter(t.get("last") for t in tests if t.get("status") == "NOT_RUN" and t.get("last") and t["last"] != "NOT_RUN")
+
+    def label(s: str) -> str:
+        if s == "–":
+            return "not run yet"
+        if s == "NOT_RUN":
+            return "not run this time" + (" (before: " + ", ".join(f"{v} {k}" for k, v in nr.most_common()) + ")" if nr else "") + \
+                " — the next run of simulate runs them"
+        return s
+    return (f"{len(tests)} tests: " + " · ".join(f"{n[s]} {label(s)}" for s in _RUN_ORDER if n[s])
             + ("" if left is None else " · " + ("< 1 min left" if left < 60 else f"≈ {round(left / 60)} min left")))
 
 
@@ -393,18 +554,496 @@ def _verdict_urgent(app: "Q3TUIApp") -> int:
     return sum(v.get("verdict") in ("rtl_bug", "spec_issue", "unsure") for v in _verdicts(app))
 
 
+# -- hand-offs: what the dv flow sent to another step or flow and still waits for (flows/dv/handoff.py) ---------------------------------------
+
+
+def _handoffs(app: "Q3TUIApp") -> list[dict]:
+    from q3tui.flows.dv import handoff
+
+    try:
+        return handoff.pending(app.engine)
+    except Exception:
+        return []
+
+
+_COV_CACHE: dict = {}
+
+
+def _coverage(app: "Q3TUIApp") -> dict | None:
+    """The functional coverage now (coverage.current), recomputed only when its files or the goal change."""
+    from q3tui.flows.dv.plain import coverage as fcov
+
+    sd = app.project.schemas_dir
+    key = (str(sd), getattr(app.project.cfg.tb, "coverage", True), getattr(app.project.cfg.tb, "coverage_goal", 100.0),
+           *((f.stat().st_mtime_ns if f.is_file() else 0) for f in (sd / fcov.MODEL, sd / fcov.RESULTS, sd / fcov.EXCLUDED)))
+    if _COV_CACHE.get("key") != key:
+        try:
+            cur = fcov.current(app.project)
+        except Exception:  # noqa: BLE001  (a file being written: shown at the next refresh)
+            cur = None
+        _COV_CACHE.update(key=key, cur=cur)
+    return _COV_CACHE["cur"]
+
+
+def _pct_text(v: float, goal: float) -> Text:
+    return Text(f"{v:g}%", "green" if v >= goal else "yellow" if v >= goal / 2 else "red")
+
+
+def _covitem_rows(app: "Q3TUIApp") -> list[tuple]:
+    cur = _coverage(app)
+    if not cur:
+        return []
+    return [(f"{g['group']}.{i['name']}", i["name"], i["kind"], f"{i['hit']}/{i['bins']}", _pct_text(i["pct"], cur["goal"]),
+             short(", ".join(i["holes"]) or "–", 90)) for g in cur["groups"] for i in g["items"]]
+
+
+def _covitem_groups(app: "Q3TUIApp") -> list[tuple[str, str, list[str]]]:
+    cur = _coverage(app)
+    if not cur:
+        return []
+    return [(g["group"], f"{g['pct']:g}%" + ("" if g["sampled"] else " — never sampled") + (f" · {', '.join(g['req_ids'])}" if g["req_ids"] else ""),
+             [f"{g['group']}.{i['name']}" for i in g["items"]]) for g in cur["groups"]]
+
+
+def _covgroup_detail(app: "Q3TUIApp", name: str) -> str:
+    from q3tui.flows.dv.plain import coverage as fcov
+
+    cur = _coverage(app)
+    g = next((g for g in (cur or {}).get("groups") or [] if g["group"] == name), None)
+    if g is None:
+        return ""
+    m = next((x for x in fcov.model(app.project) if x.name == name), None)
+    holes = fcov.holes_text(g, m)
+    return (f"**{name}** — {g['pct']:g}% (goal {cur['goal']:g}%)\n\n" + (f"- sampled at: {m.sample_at}\n" if m else "")
+            + f"- requirements: {', '.join(g['req_ids']) or '–'}\n- tests that sampled it ({len(g['tests'])}): {', '.join(g['tests'][:40]) or 'none'}"
+            + ("\n\n**Never sampled**: no passing test reached its `sample(...)` call." if not g["sampled"] else "")
+            + (f"\n\n**Holes**: {holes}" if holes else "") + (f"\n\n{m.notes}" if m and m.notes else ""))
+
+
+def _covitem_detail(app: "Q3TUIApp", key: str) -> str:
+    from q3tui.flows.dv.plain import coverage as fcov
+
+    cur = _coverage(app)
+    name, _, item = key.partition(".")
+    g = next((g for g in (cur or {}).get("groups") or [] if g["group"] == name), None)
+    i = next((i for i in (g or {}).get("items") or [] if i["name"] == item), None)
+    if i is None:
+        return ""
+    m = next((x for x in fcov.model(app.project) if x.name == name), None)
+    p = next((p for p in (m.points if m else []) if p.name == item), None)
+    bins = "".join(f"\n- `{b.name}` ({b.kind}) {{{b.values}}}" for b in p.bins) if p else ""
+    out = [f"**{key}** — {i['kind']}: {i['hit']}/{i['bins']} bins hit, {i['pct']:g}%" + (f"\n\n{p.what}" if p else "")]
+    if bins:
+        out.append("Bins:" + bins)
+    out.append("Hits (over every passing test): " + (", ".join(f"`{b}` {n}" for b, n in sorted(i["counts"].items(), key=lambda kv: -kv[1])[:60]) or "none"))
+    out.append("Holes: " + (", ".join(f"`{h}`" for h in i["holes"]) or "none"))
+    left = [b for b in cur.get("excluded") or [] if b.startswith(f"{key} ")]
+    if left:
+        out.append("Left out by you: " + ", ".join(left))
+    return "\n\n".join(out)
+
+
+def _fcov_summary(app: "Q3TUIApp") -> str:
+    cur = _coverage(app)
+    if not cur:
+        return ""
+    return (f"functional coverage {cur['score']:g}% (goal {cur['goal']:g}%)" + (f" · below: {len(cur['below'])} group(s)" if cur["below"] else "")
+            + (f" · {len(cur['mismatches'])} disagreement(s) with the simulator" if cur.get("mismatches") else ""))
+
+
+def _fcov_urgent(app: "Q3TUIApp") -> int:
+    cur = _coverage(app)
+    return len(cur["below"]) if cur else 0
+
+
+def _handoff_rows(app: "Q3TUIApp") -> list[tuple]:
+    return [(str(k), Text(f"{h['target']}", "magenta" if h["other"] else ""), Text(h["where"], "magenta bold" if h["other"] else "grey50"),
+             h["unit"] or "–", ", ".join(h["tests"]) or "–", short(h["text"], 90)) for k, h in enumerate(_handoffs(app))]
+
+
+def _handoff_detail(app: "Q3TUIApp", key: str) -> str:
+    hs = _handoffs(app)
+    try:
+        h = hs[int(key)]
+    except (ValueError, IndexError):
+        return ""
+    run = (f"Run the {h['where']} (TUI: switch flow, or `q3tui --flow {h['where'].removesuffix(' flow')} run`), then this flow again: "
+           "tb and simulate rerun on the new RTL.") if h["other"] else "This flow's run takes it by itself (the step is out of date)."
+    return (f"**→ {h['target']}{':' + h['unit'] if h['unit'] else ''}** ({h['where']})\n\n- tests: {', '.join(h['tests']) or '–'}\n\n{h['text']}\n\n{run}")
+
+
+def _handoff_urgent(app: "Q3TUIApp") -> int:
+    return sum(h["other"] for h in _handoffs(app))
+
+
+def _handoff_summary(app: "Q3TUIApp") -> str:
+    hs = _handoffs(app)
+    other = [h for h in hs if h["other"]]
+    return (f"{len(other)} waiting in another flow (you run it) · {len(hs) - len(other)} for this flow's steps (its run takes them)") if hs else ""
+
+
+# -- the sign-off: mutation and the verification report --------------------------------------------------------------------------------
+
+
+def _mutation(app: "Q3TUIApp") -> dict:
+    return artifact(app, "dv_mutation.json", {}) or {}
+
+
+def _mutant_rows(app: "Q3TUIApp") -> list[tuple]:
+    d = _mutation(app)
+    out = []
+    for m in d.get("mutants") or []:
+        r = (d.get("results") or {}).get(m["id"]) or {}
+        v = (d.get("survivors") or {}).get(m["id"]) or {}
+        st = r.get("status", "–")
+        style = "green" if st == "caught" else "red" if st == "survived" and v.get("verdict") != "equivalent" else "dim"
+        out.append((m["id"], m["id"], ", ".join(m.get("req_ids") or []) or "–", Text(st + (" (equivalent)" if v.get("verdict") == "equivalent" else ""), style),
+                    r.get("by") or "–", short(m.get("description", ""), 80)))
+    return out
+
+
+def _mutant_detail(app: "Q3TUIApp", key: str) -> str:
+    d = _mutation(app)
+    m = next((m for m in d.get("mutants") or [] if m["id"] == key), None)
+    if m is None:
+        return ""
+    r = (d.get("results") or {}).get(key) or {}
+    v = (d.get("survivors") or {}).get(key) or {}
+    lines = [f"**{key}** — {r.get('status', '–')} ({', '.join(m.get('req_ids') or []) or 'no REQ'}, {m.get('kind') or 'bug'})", "", m.get("description", ""), "",
+             f"`{m['file']}`:", "```diff", *[f"- {ln}" for ln in m["find"].splitlines()], *[f"+ {ln}" for ln in m["replace"].splitlines()], "```"]
+    if r.get("by"):
+        lines += ["", f"caught by {r['by']}: {r.get('check', '')}"]
+    if v:
+        lines += ["", f"review (AI, advisory): **{v.get('verdict')}** — {v.get('reason', '')}", *([f"", f"asked of the testbench: {v['request']}"] if v.get("request") else [])]
+    return "\n".join(lines)
+
+
+def _mutant_urgent(app: "Q3TUIApp") -> int:
+    d = _mutation(app)
+    eq = set(d.get("equivalent") or [])
+    return sum(((d.get("results") or {}).get(m["id"]) or {}).get("status") == "survived" and m["id"] not in eq for m in d.get("mutants") or [])
+
+
+def _mutant_summary(app: "Q3TUIApp") -> str:
+    d = _mutation(app)
+    s = d.get("score") or {}
+    if d.get("status") != "done":
+        return f"mutation: {d.get('status', 'not run')}" + (f" — {d['note']}" if d.get("note") else "")
+    return (f"score {s.get('score')} (threshold {s.get('threshold')}): {s.get('caught')} caught, {s.get('survived')} survived, {s.get('equivalent')} equivalent, "
+            f"{(s.get('mutants') or 0) - (s.get('compiled') or 0)} not compiled · requirements below the threshold: {s.get('below_threshold')}")
+
+
+def _report(app: "Q3TUIApp") -> dict:
+    return artifact(app, "dv_verification_report.json", {}) or {}
+
+
+def _cov_rows(app: "Q3TUIApp") -> list[tuple]:
+    style = {"verified": "green", "partial": "yellow", "failing": "red", "uncovered": "red", "not_run": "yellow"}
+    return [(c["req_id"], c["req_id"], Text(c["status"], style.get(c["status"], "dim")), f"{c['tests_passed']}/{c['tests_total']}",
+             "–" if c.get("mutation_score") is None else str(c["mutation_score"]), str(c.get("mutants", 0))) for c in _report(app).get("coverage_summary") or []]
+
+
+def _cov_detail(app: "Q3TUIApp", key: str) -> str:
+    d = _report(app)
+    tests = [t for t in d.get("tc_results") or [] if key in t.get("req_ids", [])]
+    notes = [x for x in d.get("not_verified") or [] if x.startswith(key + ":") or any(x.startswith(t["tc_id"] + ":") for t in tests)]
+    return "\n".join([f"**{key}**", "", *(f"- {t['tc_id']} `{t['name']}` [{t['test_type']}]: {t['status']}" for t in tests),
+                      *(["", "Not verified:", *(f"- {x}" for x in notes)] if notes else [])])
+
+
+def _cov_urgent(app: "Q3TUIApp") -> int:
+    return sum(c["status"] in ("failing", "uncovered", "partial") for c in _report(app).get("coverage_summary") or [])
+
+
+# -- dvspec: the DV spec's test plan groups and the traceability -------------------------------------------------------------------------
+
+
+def _dv(app: "Q3TUIApp") -> dict:
+    return artifact(app, "dv_spec.json", {}) or {}
+
+
+def _dv_tests(app: "Q3TUIApp") -> dict[str, int]:
+    out: dict[str, int] = {}
+    for c in (artifact(app, "test_plan.json", {}) or {}).get("test_cases") or []:
+        if c.get("selected", True):
+            out[c.get("group") or ""] = out.get(c.get("group") or "", 0) + 1
+    return out
+
+
+def _dvgroup_rows(app: "Q3TUIApp") -> list[tuple]:
+    n = _dv_tests(app)
+    pri = {"high": "red", "medium": "yellow", "low": "dim"}
+    return [(g["name"], g["name"], Text(short(g.get("priority") or "–", 24), pri.get((g.get("priority") or "").split()[0].lower() if g.get("priority") else "", "")),
+             short(g.get("level") or "–", 20), short(g.get("checker") or "–", 40), short(g.get("method") or "–", 24),
+             ", ".join(g.get("features") or []) or "–", str(len(g.get("req_ids") or [])), str(n.get(g["name"], 0))) for g in _dv(app).get("groups") or []]
+
+
+def _dvgroup_detail(app: "Q3TUIApp", key: str) -> str:
+    g = next((g for g in _dv(app).get("groups") or [] if g["name"] == key), None)
+    if g is None:
+        return ""
+    lines = [f"**{g['name']}** — {g.get('title', '')}", ""]
+    for k in ("priority", "level", "checker", "method"):
+        lines.append(f"- {k}: {g.get(k) or '–'}")
+    lines.append(f"- spec features: {', '.join(g.get('features') or []) or '–'}")
+    lines.append(f"- requirements: {', '.join(g.get('req_ids') or [])}")
+    for k in ("controls", "live_settings", "random_domains", "random_constraints", "combinations", "shares"):
+        if g.get(k):
+            lines.append(f"- {k.replace('_', ' ')}: " + "; ".join(g[k]))
+    for x in g.get("not_applicable") or []:
+        lines.append(f"- not needed: {x.get('function') or 'group'} / {x.get('kind')} — {x.get('reason')}")
+    return "\n".join(lines)
+
+
+def _dvgroup_urgent(app: "Q3TUIApp") -> int:
+    return sum(not (g.get("level") and g.get("checker")) for g in _dv(app).get("groups") or [])
+
+
+def _trace(app: "Q3TUIApp") -> list[dict]:
+    from q3tui.flows.dv.plain import dvspec
+
+    try:
+        return dvspec.trace(app.engine)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - a view
+        return []
+
+
+def _trace_rows(app: "Q3TUIApp") -> list[tuple]:
+    style = {"PASS": "green", "FAIL": "red", "no test": "red", "partial": "yellow", "not run": "yellow", "excluded": "dim"}
+    return [(r["req_id"], r["feature"] or "–", r["req_id"], r["group"] or "–", short(", ".join(r["tests"]) or r["reason"] or "–", 60),
+             Text(r["result"], style.get(r["result"], ""))) for r in _trace(app)]
+
+
+def _trace_detail(app: "Q3TUIApp", key: str) -> str:
+    r = next((r for r in _trace(app) if r["req_id"] == key), None)
+    return "" if r is None else (f"**{key}** ({r['feature'] or 'no feature'}) → group {r['group'] or '–'} → {', '.join(r['tests']) or 'no test'}: {r['result']}"
+                                 + (f"\n\nnot simulated: {r['reason']}" if r["reason"] else ""))
+
+
+def _trace_urgent(app: "Q3TUIApp") -> int:
+    return sum(r["result"] in ("no test", "FAIL") for r in _trace(app))
+
+
+def _dvsec(app: "Q3TUIApp") -> list[dict]:
+    from q3tui.flows.dv.plain import dvspec
+
+    try:
+        return dvspec.section_states(app.engine)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - a view
+        return []
+
+
+def _dvsec_status(s: dict) -> Text:
+    if s["code"]:
+        return Text("code (plan / results)", "dim")
+    if not s["written"]:
+        return Text("◌ missing", "grey50")
+    parts, style = (["✔ reviewed"], "green") if s["reviewed"] else (["◌ not reviewed"], "yellow")
+    if s["edited"]:
+        parts.append("✎ edited")
+        style = "cyan" if not s["reviewed"] else style
+    if s["pending"]:
+        parts.append("↻ change pending")
+        style = "magenta"
+    return Text(" ".join(parts), style)
+
+
+def _dvsec_urgent(app: "Q3TUIApp") -> int:
+    return sum(s["written"] and not s["code"] and not s["reviewed"] for s in _dvsec(app))
+
+
+class DvSectionsPanel(SectionsPanel):
+    """The spec's Sections tab (q3tui/tui/views.SectionsPanel: same layout, keys and feedback box) on the DV spec: the template's sections
+    (spec/dv_template.yaml) next to their text in dv_spec.json — Enter edit · v reviewed · w feedback (a change request scoped to the section,
+    ctrl+s sends) · C comment · n add · d delete · [ ] move · E template. The code sections (test inventory, results, coverage) are shown, not
+    edited or reviewed."""
+
+    def __init__(self, tab=None, **kw):
+        super().__init__(classes="refreshable", **kw)
+        self.tab = tab
+
+    def on_mount(self) -> None:  # (Textual runs SectionsPanel.on_mount too: its columns)
+        self.query_one(".hint", Static).update("Enter edit · v reviewed · w feedback · C comment · n add · d delete · [ ] move · E template")
+
+    def _states(self) -> list[dict]:
+        return _dvsec(self.capp)
+
+    def _spec_sections(self) -> dict[str, tuple[str, str]]:
+        return {s["id"]: (s["title"], s["body"]) for s in self._states() if s["body"]}
+
+    def refresh_view(self) -> None:
+        from q3tui.tui.views import fill_table
+
+        table = self.query_one(DataTable)
+        fill_table(table, [(s["id"], str(s["n"]), s["title"], Text("code", "grey50") if s["code"] else Text("req", "white"), _dvsec_status(s))
+                           for s in self._states()])
+        if table.row_count:
+            self._show(self._selected())
+
+    def comment_target(self) -> tuple[str, str] | None:
+        sid = self._selected()
+        if sid is None:
+            return None
+        title, body = self._spec_sections().get(sid, (sid, ""))
+        return f'`docs/dv_spec.md`, section "{title}" ({sid})', body.strip()
+
+    def _show(self, sid: str | None) -> None:
+        from q3tui.tui.views import set_markdown
+
+        s = next((x for x in self._states() if x["id"] == sid), None)
+        if s is None:
+            return
+        text = _dvsec_status(s).plain
+        hints = []
+        if s["code"]:
+            hints.append("written by code from the test plan, the simulation and the sign-off (docs/dv_spec.md)")
+        elif not s["written"]:
+            hints.append("written on the next dvspec run (r)")
+        elif not s["reviewed"]:
+            hints.append("v to mark reviewed")
+        parts = [f"**{text}**" + (f" — {'; '.join(hints)}" if hints else "")]
+        if s["guidance"] and not s["code"]:
+            parts.append(f"_template guidance:_ {s['guidance']}")
+        if s["body"]:
+            parts += [f"## {s['n']}. {s['title']}", s["body"]]
+        set_markdown(self.query_one(Markdown), "\n\n".join(parts))
+        self._show_feedback(s["id"], s["title"])
+
+    def _pending_feedback(self, title: str) -> list[str]:
+        prefix = f"in section '{title.lower()}':"
+        return [f for f in self.capp.engine.state.feedback.get("dvspec", []) if f.lower().startswith(prefix)]
+
+    def _code(self, sid: str | None) -> bool:
+        from q3tui.flows.dv.plain import dvspec
+
+        if sid in dvspec.CODE_SECTIONS:
+            self.capp.notify("this section is written by code (the test plan, the simulation, the sign-off)")
+            return True
+        return False
+
+    def action_send_feedback(self) -> None:
+        from textual.widgets import TextArea
+
+        sid = self._fb_sid
+        box = self.query_one("#spec-feedback-text", TextArea)
+        text = box.text.strip()
+        if not sid or not text:
+            self.capp.notify("write what should change in this section first (w), then ctrl+s", severity="warning")
+            return
+        if self._code(sid):
+            return
+        title = next((s["title"] for s in self._states() if s["id"] == sid), sid)
+        box.load_text("")
+        self._drafts.pop(sid, None)
+        self._do(self.capp.ops.request_change, "dvspec", text, title)
+        self.query_one(DataTable).focus()
+
+    def action_review(self) -> None:
+        from q3tui.flows.dv.plain import dvspec
+
+        s = next((x for x in self._states() if x["id"] == self._selected()), None)
+        if s is None or self._code(s["id"]):
+            return
+        if not s["body"]:
+            self.capp.notify("this section is not written yet")
+            return
+        self._do(lambda: (dvspec.mark_reviewed(self.capp.engine, s["id"], not s["reviewed"]),
+                          f"DV spec: section '{s['title']}' marked {'not reviewed' if s['reviewed'] else 'reviewed'}")[1])
+        left = [x for x in self._states() if not x["code"] and x["written"] and not x["reviewed"]]
+        if not s["reviewed"] and not left and self.capp.engine.evaluate(self.capp.engine.by_name["dvspec"]).gate == "open":
+            self.capp.log_info("all sections reviewed — press a to approve the DV spec")
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Enter: edit this section's text right here."""
+        from q3tui.flows.dv.plain import dvspec
+        from q3tui.tui.screens import EditScreen
+
+        event.stop()
+        sid = event.row_key.value
+        if self._code(sid):
+            return
+        title, body = self._spec_sections().get(sid, (None, ""))
+        if title is None:
+            self.capp.notify("this section is not written yet — run dvspec (r)")
+            return
+
+        def done(values: dict | None) -> None:
+            if values is not None and values["body"].strip() != body.strip():
+                self._do(lambda: (dvspec.set_section(self.capp.engine, sid, values["body"]), f"DV spec: edited section '{title}'")[1])
+
+        self.capp.push_screen(EditScreen(f"Edit section: {title}", [("body", "Markdown", body, "text")],
+                                         "ctrl+s to save · Esc to cancel · the section shows as ✎ edited"), done)
+
+    # -- the template (spec/dv_template.yaml): as the spec's --
+
+    def action_add(self) -> None:
+        from q3tui.flows.dv.plain import dvspec
+
+        after = self._selected()
+
+        def got_title(title: str | None) -> None:
+            if not title:
+                return
+
+            def got_guidance(guidance: str | None) -> None:
+                self._do(dvspec.add_section, self.capp.project, title, guidance or "", after)
+
+            self.capp.push_screen(self.capp.prompt_screen(f"Section '{title}': what should it contain?", "Guidance for the DV spec writer (optional)."),
+                                  got_guidance)
+
+        self.capp.push_screen(self.capp.prompt_screen("New section title", "Inserted after the selected section.", multiline=False), got_title)
+
+    def action_delete(self) -> None:
+        from q3tui.flows.dv.plain import dvspec
+
+        sid = self._selected()
+        if sid:
+            self._do(dvspec.remove_section, self.capp.project, sid)
+
+    def action_toggle(self) -> None:
+        self.capp.notify("every section of the DV spec template is written (d removes one from the template)")
+
+    def action_move(self, delta: int) -> None:
+        from q3tui.flows.dv.plain import dvspec
+
+        sid = self._selected()
+        if not sid:
+            return
+        self._do(dvspec.move_section, self.capp.project, sid, delta)
+        table = self.query_one(DataTable)
+        table.move_cursor(row=max(0, min(table.row_count - 1, table.cursor_row + delta)))
+
+    def action_edit_template(self) -> None:
+        from q3tui.flows.dv.plain import dvspec
+
+        self.capp.edit_file(dvspec.ensure_template(self.capp.project))
+
+
 def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
+    if kind == "dv_spec":
+        return (TabSpec("sections", "Sections", (), lambda app: [], None, "", urgent=_dvsec_urgent, widget=DvSectionsPanel),
+                TabSpec("groups", "Groups", ("Group", "Priority", "Level", "Checker", "Method", "Features", "REQs", "Tests"), _dvgroup_rows, _dvgroup_detail,
+                        "the test plan groups: what to test, how (level, checker, directed / random) and how important — the test plan plans each group's "
+                        "test cases from them · the whole DV spec: docs/dv_spec.md (Files) · change it with a change request (c), then approve",
+                        urgent=_dvgroup_urgent, empty="no dv_spec.json yet — run (r)"),
+                TabSpec("trace", "Traceability", ("Feature", "REQ", "Group", "Tests", "Result"), _trace_rows, _trace_detail,
+                        "spec feature → requirement → group → test cases → the last simulation's result (code) · no test: a requirement planned for that no test checks",
+                        urgent=_trace_urgent, empty="no DV spec yet — run (r)"))
     if kind == "dv_testplan":
-        return (TabSpec("tests", "Tests", ("TC", "Name", "Kind", "REQs", "Description"), _test_rows, _test_detail,
-                        "the tests (the verification contract's, or the plain testbench's test plan) and the requirements each checks — approve the step once the open issues are answered",
-                        empty="no verification_contract.json / test_plan.json yet — run (r)"),
+        return (TabSpec("tests", "Tests", ("TC", "Review", "Result", "Name", "Kind", "REQs", "Description"), _test_rows, _test_detail,
+                        "the tests (the verification contract's, or the plain testbench's test plan, by group: enter / space folds a group, [ folds all, ] unfolds all) "
+                        "and the requirements each checks — approve the step once the open issues are answered · streamed plan (tb.stream): a approve · "
+                        "A approve the group · b send back · d drop; approved tests are built and run meanwhile (Result)",
+                        empty="no verification_contract.json / test_plan.json yet — run (r)", groups=_test_groups, group_detail=_group_detail,
+                        urgent=_review_urgent, widget=TestsTab),
                 TabSpec("reqs", "Requirements", ("REQ", "Category", "Status", "Tests", "Text"), _req_rows, _req_detail,
                         "planned: a test checks it · open / blocked: an issue waits for your answer (the Questions tab) · not_observable / excluded: not simulated, and said so",
                         urgent=_req_urgent, empty="no verification_contract.json / test_plan.json yet — run (r)"))
     if kind == "dv_tb":
         return (TabSpec("cases", "Test cases", ("TC", "Name", "REQs", "Selected", "Compile", "Description"), _case_rows, _case_detail,
                         "plain testbench: each test case and whether it compiles with the RTL — the files are on the Files tab",
-                        urgent=_case_hint, empty="no selected_testplan.json — the plain testbench writes it (the UVM one has the Regions and Conformance tabs)"),
+                        urgent=_case_hint, empty="no selected_testplan.json — the plain testbench writes it (the UVM one has the Regions and Conformance tabs)",
+                        groups=_test_groups, group_detail=_group_detail),
                 TabSpec("worklist", "Regions", ("Region", "Kind", "Owner", "Done", "Where"), _item_rows, _item_detail,
                         "UVM testbench: the regions the agent (or you) implement — the stages never see the RTL",
                         urgent=_item_urgent, empty="no dv_worklist.json — the UVM testbench writes it"),
@@ -426,7 +1065,25 @@ def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
                         urgent=_evidence_urgent, empty="no dv_evidence.json yet — run (r)"),
                 TabSpec("triage", "Triage", ("Test", "Verdict", "Goes to", "RTL module", "Summary"), _verdict_rows, _verdict_detail,
                         "whose fault each failing test is: a testbench bug goes back to tb (the chain runs again), an RTL bug is handed to the rtl flow, a spec issue waits for your answer",
-                        urgent=_verdict_urgent, empty="no failing test judged yet"))
+                        urgent=_verdict_urgent, empty="no failing test judged yet"),
+                TabSpec("handoffs", "Hand-offs", ("To", "Where", "Unit", "Tests", "Request"), _handoff_rows, _handoff_detail,
+                        "what this flow sent and still waits for: a fix for another flow (an RTL bug → the rtl flow) waits until you run that flow; "
+                        "one for this flow's own steps (tb, prepare) is taken by its next run · the same bug sent again replaces its earlier request",
+                        urgent=_handoff_urgent, summary=_handoff_summary, empty="nothing handed off — no change request waits"),
+                TabSpec("coverage", "Coverage", ("Point / cross", "Kind", "Hit", "Coverage", "Holes"), _covitem_rows, _covitem_detail,
+                        "functional coverage: the DV spec's covergroups (src/tb/tb_coverage.svh), merged over every passing test's log · below the goal "
+                        "the holes go to the test plan (until tb.coverage_goal or tb.coverage_rounds rounds) · a bin the planner says no test can "
+                        "reach is a testplan question · reports/dv_coverage.md",
+                        urgent=_fcov_urgent, summary=_fcov_summary, groups=_covitem_groups, group_detail=_covgroup_detail,
+                        empty="no coverage yet — the DV spec writes the model (tb.coverage), simulate measures it"))
+    if kind == "dv_signoff":
+        return (TabSpec("reqs", "Requirements", ("REQ", "Status", "Tests", "Mutation", "Mutants"), _cov_rows, _cov_detail,
+                        "verified: every test passed, every planned failure mode was checked, mutation at the threshold · partial: a check never ran or too few bugs caught · "
+                        "the whole report: reports/dv_verification_report.md (with what was not verified) — approve the step to sign it off",
+                        urgent=_cov_urgent, empty="no dv_verification_report.json yet — run (r)"),
+                TabSpec("mutants", "Mutants", ("Mutant", "REQs", "Result", "Caught by", "Bug"), _mutant_rows, _mutant_detail,
+                        "bugs injected into a copy of the RTL (never src/rtl): caught by a test, or survived — a missing check (handed back to tb) or equivalent (AI review, advisory)",
+                        urgent=_mutant_urgent, summary=_mutant_summary, empty="no mutants yet — the tests must pass first (tb.mutants: 0 switches it off)"))
     return ()
 
 
@@ -437,5 +1094,5 @@ def _builder(kind: str):
     return build
 
 
-for _kind in ("dv_testplan", "dv_tb", "dv_prepare", "dv_simulate"):
+for _kind in ("dv_spec", "dv_testplan", "dv_tb", "dv_prepare", "dv_simulate", "dv_signoff"):
     register_panel(_kind, _builder(_kind))

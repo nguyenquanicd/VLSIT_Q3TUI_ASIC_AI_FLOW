@@ -26,20 +26,22 @@ def _hash_cached(body: str) -> str:
     return h
 
 
-_PARSE_CACHE: dict[tuple[str, int, int], dict[str, tuple[str, str]]] = {}
+_PARSE_CACHE: dict[tuple, dict[str, tuple[str, str]]] = {}
 
 
 def current_sections(engine) -> dict[str, tuple[str, str]]:
-    """Sections of spec/spec.md (cached by mtime/size)."""
-    path = engine.project.spec_dir / "spec.md"
-    if not path.is_file():
+    """Sections of the spec (spec/spec.md, or the files of a template with documents; cached by mtime/size)."""
+    from q3tui.steps.spec import files
+
+    spec_dir = engine.project.spec_dir
+    template = files.template_of(spec_dir, engine.spec_template())
+    key = tuple((str(p), st.st_mtime_ns, st.st_size) for p in files.paths(spec_dir, template) if p.is_file() and (st := p.stat()))
+    if not key:
         return {}
-    st = path.stat()
-    key = (str(path), st.st_mtime_ns, st.st_size)
     if key not in _PARSE_CACHE:
         if len(_PARSE_CACHE) > 16:
             _PARSE_CACHE.clear()
-        _PARSE_CACHE[key] = {sid: (title, body) for sid, title, body in parse_sections(path.read_text())}
+        _PARSE_CACHE[key] = {sid: (title, body) for sid, title, body in parse_sections(files.read(spec_dir, template) or "")}
     return dict(_PARSE_CACHE[key])
 
 

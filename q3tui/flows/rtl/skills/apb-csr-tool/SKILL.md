@@ -5,39 +5,56 @@ description: What the APB-CSR-Generator makes (APB4 slave, field types, ports, C
 
 # The APB-CSR-Generator
 
-Python tool (https://github.com/nguyenquanicd/APB-CSR-Generator). Input: an Excel workbook (a configuration block and register rows; Q3TUI writes it from
-`src/rtl/csr/csr_map.json`). Output: one SystemVerilog **APB4 slave** module, plus a 2-flop synchronizer model (only used when asynchronous):
-`m_csr_sync` from version 2.0 of the tool, `m_vlsi_synch` before. Version 2.0 renamed the bus, clock and reset ports (below), not the behaviour.
+Python tool (https://github.com/nguyenquanicd/APB-CSR-Generator), version 3.7 (its `README.md` "Version history" and
+`spec/CSR_Generator_Specification.md` are the authority). Input: an Excel workbook, one sheet per register block (Q3TUI
+writes it from `src/rtl/csr/csr_map.json`). Output: one SystemVerilog CSR module (`RTL/<module>.sv`, `RTL/filelist.f`)
+and, under `RTL/models/`, the 2-flop synchronizer model `m_csr_sync` (used only when asynchronous). Bus per sheet:
+**APB4** (8/16/32-bit data), AXI4-Lite or AHB-Lite; Q3TUI uses APB4.
 
-## What the module does
-- APB4: SETUP / ACCESS phases, PREADY the cycle after, PSLVERR (when `i_slverr_en`) on a misaligned address (`PADDR[1:0] != 0`), on a partial `PSTRB` write
-  (only full 4-byte writes are accepted) and on a non-secure `PPROT[1]` access when `i_protect_en`.
-- Fields: `rw` (software write, reads back), `ro` (read passes a hardware input straight through: no flop), `rwi` (software write wins over a same-cycle
-  hardware write), `w1c` (software writes 1 to clear, hardware sets through `i_hw_we_*`/`i_hw_wdata_*`). `reserved` reads 0, writes ignored, no ports.
-- Asynchronous = 1: registers flop on the register clock, a request/acknowledge toggle bridge crosses from the APB clock. Asynchronous = 0: one clock, no bridge.
+## What the APB4 module does
+- SETUP / ACCESS; synchronous build: `PREADY` = 1 in the first ACCESS cycle of an error transfer, after one fixed wait
+  state otherwise; `PRDATA` comes from a flop and holds the data of the last read without error. One transfer at a time.
+- `PSTRB` always selects the byte lanes a write updates. With `i_slverr_en` = 1 a SETUP is an error (PSLVERR = 1, no
+  field changes) when the address is not aligned to the data width, when a write has `PSTRB` not all ones, or when
+  `i_protect_en` = 1 and `PPROT[1]` = 1. With `i_slverr_en` = 0 there is no error response and a partial write updates
+  only its lanes. Only `PPROT[1]` is looked at.
+- Field types and the next value of the field's flop (`we` a write to the register, `rd` a read, `hw_we`/`hw_wdata` the
+  hardware load):
+
+| Type | Software read | Software write | Next value |
+|---|---|---|---|
+| `rw` | stored value | loads | `we ? wdata : Q` |
+| `ro` | live input `i_<reg>_<field>` | ignored | no flop |
+| `rwi` | stored value | loads | `hw_we ? hw_wdata : (we ? wdata : Q)` |
+| `w1c` | stored value | a 1 clears the bit | `hw_we ? hw_wdata : (we ? ~wdata & Q : Q)` |
+| `w0c` | stored value | a 0 clears the bit | `hw_we ? hw_wdata : (we ? wdata & Q : Q)` |
+| `w2c` | stored value | any write clears the field | `hw_we ? hw_wdata : (we ? 0 : Q)` |
+| `r2c` | value before the clear | ignored | `hw_we ? hw_wdata : (rd ? 0 : Q)` |
+| `wo` | 0 | loads | `we ? wdata : Q` (a synchronous clear `i_hw_clr_<reg>_<field>`) |
+| `reserved` | 0 | ignored | no flop |
+
+  A hardware load and a software access in the same cycle: **the hardware load wins** for every type that has one, so a
+  hardware event is never lost. Every stored bit has an asynchronous reset to its reset value.
 
 ## Ports of the generated module
-The csr step lists the generated module's real ports (`csr_report.json` `ports`, `q3tui act csr_show`): use those names. They depend on the tool's version:
-
-| | version 2.x | version 1.x |
-|---|---|---|
-| APB clock / reset | `i_clk_apb i_rst_n_apb` | `i_bus_clk i_bus_rstn` |
-| register clock / reset (asynchronous only) | `i_clk_reg i_rst_n_reg` | `i_reg_clk i_reg_rstn` |
-| APB inputs | `i_apb_psel i_apb_penable i_apb_pwrite i_apb_paddr i_apb_pwdata i_apb_pstrb i_apb_pprot` | `i_psel i_penable i_pwrite i_paddr i_pwdata i_pstrb i_pprot` |
-| APB outputs | `o_apb_pready o_apb_pslverr o_apb_prdata` | `o_pready o_pslverr o_prdata` |
-
-Both: `i_protect_en i_slverr_en`. Per field, named `<reg>_<field>`: `ro` -> `i_<reg>_<field>` (hardware drives it); `rw` -> `o_<reg>_<field>`;
-`rwi`/`w1c` -> `o_<reg>_<field>` plus `i_hw_wdata_<reg>_<field>` and `i_hw_we_<reg>_<field>` (one enable bit for the whole field).
+- Clocks / resets: `i_clk_apb i_rst_n_apb`; `i_clk_reg i_rst_n_reg` (tie to the APB ones when `PARA_ASYNCHRONOUS` = 0).
+  The module has no reset synchronizer: the integrator releases each reset synchronously to its clock.
+- APB: `i_apb_psel i_apb_penable i_apb_pwrite i_apb_paddr i_apb_pwdata i_apb_pstrb i_apb_pprot`,
+  `o_apb_pready o_apb_pslverr o_apb_prdata`; static inputs `i_protect_en i_slverr_en` (constant after reset).
+- Per field, `<reg>_<field>`: `ro` -> `i_<reg>_<field>`; `rw` -> `o_<reg>_<field>`; `wo` -> `o_<reg>_<field>` and
+  `i_hw_clr_<reg>_<field>`; `rwi`/`w1c`/`w0c`/`w2c`/`r2c` -> `o_<reg>_<field>`, `i_hw_we_<reg>_<field>` (one bit for
+  the field) and `i_hw_wdata_<reg>_<field>`. Hardware ports belong to the register clock domain.
+- The csr step lists the generated module's real ports (`csr_report.json` `ports`, `q3tui act csr_show`): use those.
 
 ## Connecting it (the design's side)
-- Bus ports connect to the design's own APB slave ports (the top, or the module the spec names); `i_protect_en`/`i_slverr_en` come from the design's ports or are tied
-  as the spec says; the PREADY / PSLVERR / PRDATA outputs go back to the bus.
-- Clocks and resets: the APB clock and reset ports to the bus clock and reset; the register clock and reset ports to the register clock domain.
-- Per-field ports go to the logic that produces (`ro`, hardware writes) or consumes (`rw`/`rwi`/`w1c` outputs) the value. A hardware input port left tied to 0 is a decision the
-  spec must support; say so in a comment.
+- Bus ports connect to the design's own APB slave ports; `i_protect_en`/`i_slverr_en` come from the design's ports or
+  are tied as the spec says; PREADY / PSLVERR / PRDATA go back to the bus.
+- Per-field ports go to the logic that produces (`ro`, hardware loads) or consumes (outputs) the value. A hardware input
+  tied to 0 is a decision the spec must support; say so in a comment.
 
 ## Limits you must respect
-- APB only, 32-bit data, full-strobe writes only (no byte-masked writes), `PPROT[1]` only.
-- The tool does **not** validate the map (duplicate offsets, overlapping bits, bad widths give broken RTL silently): Q3TUI checks before it runs.
-- The synchronizer model (`m_csr_sync` / `m_vlsi_synch`) is a generic behavioural 2-flop model, a placeholder for a verified library cell: the integrator should be told when the design is asynchronous.
-- The generated file is never edited by hand or rewritten by an LLM: change the register map (or the spec) and generate again.
+- One transfer at a time, no pipelining; APB4 only in Q3TUI (no APB5 signals); a field is never wider than the data.
+- The synchronizer model `m_csr_sync` is a placeholder for a verified library cell: tell the integrator when the design
+  is asynchronous.
+- The generated file is never edited by hand or rewritten by an LLM: change the register map (or the spec) and
+  generate again.

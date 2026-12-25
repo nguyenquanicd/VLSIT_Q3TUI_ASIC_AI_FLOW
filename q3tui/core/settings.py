@@ -139,6 +139,34 @@ TABS: tuple[Tab, ...] = (
         Setting("tb.parallel", "Agents at once", "int", "How many test-case agents run in parallel."),
         Setting("tb.max_fix_attempts", "Fix rounds", "int", "Extra rounds when the plan or TB checks still fail."),
         Setting("tb.max_turns", "Turns per stage", "int", "Agent turns for one TB stage."),
+        Setting("tb.review_rounds", "Quality review rounds", "int", "Plain testbench: a fresh reviewer checks each test case can fail on a DUT bug; "
+                "fix rounds for its findings (0 = no review)."),
+        Setting("tb.rigor", "Plan rigor", "choice", "Test plan: normal, or strict for a weaker model — every expected value quotes the spec "
+                "(checked by code), numbers are computed by code, small verifier calls vote on each test, rounds until clean. Slower, same plan.",
+                (("normal", "normal — faster"), ("strict", "strict — for a weaker model"))),
+        Setting("tb.rigor_rounds", "Strict rounds", "int", "Strict plan: the most check-and-fix rounds (they stop when a round fixes nothing)."),
+        Setting("tb.verify_votes", "Verifier votes", "int", "Strict plan: verifier calls per test; two that agree settle it."),
+        Setting("tb.rigor_piece", "Cells per call", "int", "Strict plan: matrix cells (or problems) per planning call."),
+        Setting("tb.stream", "Stream the plan", "bool", "Plain testbench: the plan grows in waves; each test shows as soon as it is checked, you approve it "
+                "(or send it back with a comment), and the approved tests are built and simulated while the planning goes on."),
+        Setting("tb.first_wave", "First wave", "int", "Stream: tests per group in the first wave (the group's main normal behaviour)."),
+        Setting("tb.wave_tests", "Tests per wave", "int", "Stream: new tests per group in each later wave (what is still missing)."),
+        Setting("tb.batch_groups", "Groups per build", "int", "Stream: the approved tests of this many groups are written, compiled and "
+                "simulated before the next ones (0 = all at once)."),
+        Setting("tb.mutants", "Mutants", "int", "Sign-off: bugs injected into a copy of the RTL to show the tests can fail (0 = no mutation testing)."),
+        Setting("tb.mutation_threshold", "Mutation threshold", "float", "Sign-off: the share of the bugs a requirement's tests must catch (0.85)."),
+        Setting("tb.mutation_hand_back", "Hand back missed bugs", "bool", "Sign-off: a bug no test catches becomes a change request for the testbench."),
+        Setting("tb.coverage", "Functional coverage", "bool", "The DV spec's covergroups (one per test plan group), measured from every passing test."),
+        Setting("tb.coverage_goal", "Coverage goal", "float", "Functional coverage (%) the regression must reach; below it the holes go back to the test plan."),
+        Setting("tb.auto_install", "Install missing tools", "bool", "Prepare: a tool the test programs' build needs that is not found is downloaded "
+                "or built into the project's tools/ folder (asked about only when that fails)."),
+        Setting("tb.install_timeout_s", "Install step time limit", "int", "Prepare: seconds each step of a tool's install may take."),
+        Setting("tb.coverage_rounds", "Coverage rounds", "int", "The most rounds of holes handed back to the test plan: it runs until the "
+                "coverage goal is reached or these rounds are used."),
+        Setting("tb.coverage_stop_flat", "Stop when coverage stalls", "bool", "Also stop the coverage rounds at a round that did not raise the "
+                "score (off: on to the goal or the last round)."),
+        Setting("tb.rerun_passed", "Re-run passed tests", "bool", "Simulate: run every test each time, also the ones that passed and whose "
+                "RTL, testbench, test file and programs did not change since (off: their result is kept)."),
         Setting("tb.sim_parallel", "Simulations at once", "int", "How many test simulations run in parallel. "
                 "Empty = 80 % of the CPU cores.", nullable=True, none_label="80% of cores"),
     )),

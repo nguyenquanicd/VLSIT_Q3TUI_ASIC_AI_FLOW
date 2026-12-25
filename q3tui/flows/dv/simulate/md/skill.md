@@ -1,6 +1,6 @@
 ---
 kind: dv_simulate
-label: '6'
+label: '7'
 deps:
 - tb
 - prepare

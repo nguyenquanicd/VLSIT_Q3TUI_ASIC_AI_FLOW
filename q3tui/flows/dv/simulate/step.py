@@ -46,6 +46,32 @@ class SimulateStep(VlsitStep):
     def reset_files(self, engine) -> list[Path]:
         return [*self.outputs(engine), *super().reset_files(engine)]
 
+
+    def notice(self, engine) -> str | None:
+        """Fixes this flow handed to another flow (an RTL bug → the rtl flow) that wait for you to run it (the Hand-offs tab lists them)."""
+        from q3tui.flows.dv import handoff
+
+        return handoff.notice(engine)
+
+    def more_to_do(self, engine) -> str | None:
+        """Tests the last run did not run (stopped after a test failed again, or a cancelled run): simulate is out of date until they ran — the
+        next run picks them up (before, a loop that ended elsewhere left them unrun under a green simulate)."""
+        if not self._plain(engine):
+            return None
+        from q3tui.flows.dv.plain import simulate as plain_sim
+
+        n = plain_sim.not_run(engine.project)
+        return f"{n} test(s) not run in the last run" if n else None
+
+    def partial(self, engine) -> str | None:
+        """A streamed plan built only in part: how much of it this step's result covers."""
+        if not self._plain(engine):
+            return None
+        from q3tui.flows.dv.plain import review
+
+        part = review.built_part(engine.project)
+        return f"{part[0]}/{part[1]} tests run" if part else None
+
     def missing_input(self, engine) -> str | None:
         if self._plain(engine):
             from q3tui.flows.dv.plain import simulate as plain_sim
@@ -71,5 +97,10 @@ class SimulateStep(VlsitStep):
         if self._plain(ctx.engine):
             from q3tui.flows.dv.plain import simulate as plain_sim
 
-            return await plain_sim.run(self, ctx)
+            try:
+                return await plain_sim.run(self, ctx)
+            finally:
+                from q3tui.flows.dv.plain import dvspec as dvspec_doc
+
+                dvspec_doc.refresh(ctx.engine)  # (the DV spec's results follow the simulation)
         await uvm.run_simulate(self, ctx)

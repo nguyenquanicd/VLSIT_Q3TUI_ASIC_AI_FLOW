@@ -7,7 +7,7 @@ from q3tui.core.config import find_config, load_config
 def test_defaults_when_no_file(tmp_path):
     cfg = load_config(cwd=tmp_path)
     assert cfg.source == "<defaults>"
-    assert cfg.llm.model == "claude-sonnet-5-5"
+    assert cfg.llm.model == "claude-sonnet-5-6"
     assert cfg.tools.simulator.adapter == "vcs"
 
 
@@ -64,9 +64,11 @@ def test_settings_of_the_removed_flows_are_ignored(tmp_path):
     assert cfg.llm.steps.rtl.effort == "low" and not hasattr(cfg, "units")
 
 
-def test_spec_step_effort_medium_by_default(tmp_path):
+def test_effort_is_medium_by_default_and_a_step_may_set_its_own(tmp_path):
     llm = load_config(cwd=tmp_path).llm
-    assert llm.for_stage("spec", "spec_write").effort == "medium"
-    assert llm.for_stage("parse", "parse_spec").effort == "high"
-    (tmp_path / "q3tui.yaml").write_text("llm: {steps: {spec: {effort: default}}}\n")
-    assert load_config(cwd=tmp_path).llm.for_stage("spec", "spec_write").effort == "high"
+    assert llm.effort == "medium" and llm.for_stage("spec", "spec_write").effort == "medium"
+    assert llm.for_stage("parse", "parse_spec").effort == "medium"
+    (tmp_path / "q3tui.yaml").write_text("llm: {effort: high, steps: {spec: {effort: low}}}\n")
+    llm = load_config(cwd=tmp_path).llm
+    assert llm.for_stage("spec", "spec_write").effort == "low" and llm.for_stage("parse", "parse_spec").effort == "high"
+

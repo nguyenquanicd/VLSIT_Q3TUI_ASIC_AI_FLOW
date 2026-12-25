@@ -43,7 +43,8 @@ class ParsedReq(BaseModel):
         default_factory=list, description="2–4 answers to ambiguity_question (only when score > 0.3; the "
                                           "default_assumption among them), each with its design impact")
     source_section: str = ""
-    feature_id: str = ""
+    feature_id: str = Field("", description="The spec feature (FEAT-NNN) this requirement belongs to: listed in the feature table, else the "
+                                           "feature whose scope covers it; empty only when none does (coding, flow, file rules)")
     parameters_affected: list[str] = Field(default_factory=list)
     rtl_modules: list[str] = Field(default_factory=list)
     sva_hint: SvaHint | None = None
@@ -120,9 +121,11 @@ def modules_leaves_first(data: dict) -> list[str]:
     return order
 
 
-def assemble(parsed: ParsedSpec, previous: dict | None, meta: dict, decided: set[str]) -> tuple[dict, list[str]]:
+def assemble(parsed: ParsedSpec, previous: dict | None, meta: dict, decided: set[str], keep_features: bool = False) -> tuple[dict, list[str]]:
     """structured_spec.json from the LLM's result: stable ids, needs_review, module / parameter mapping. Returns
-    (data, warnings). `meta` holds the running requirement counter ("max_req")."""
+    (data, warnings). `meta` holds the running requirement counter ("max_req"). `keep_features`: an update that touched no feature (no change
+    request, no FEAT- line in the spec diff) — a requirement whose text did not change keeps its feature (rv32iv: an update for two
+    decisions re-mapped 7 untouched requirements, 3 to no feature)."""
     warnings: list[str] = []
     prev_reqs = {r["req_id"]: r for r in (previous or {}).get("requirements", [])}
     prev_by_text = {_norm(r["text"]): rid for rid, r in prev_reqs.items()}
@@ -137,6 +140,8 @@ def assemble(parsed: ParsedSpec, previous: dict | None, meta: dict, decided: set
             counter += 1
             rid = f"REQ-{counter:03d}"
         used.add(rid)
+        if keep_features and rid in prev_reqs and _norm(prev_reqs[rid]["text"]) == _norm(r.text):
+            r.feature_id = prev_reqs[rid].get("feature_id") or ""
         score = round(min(max(r.ambiguity_score, 0.0), 1.0), 2)
         needs_review = score > AMBIGUITY_THRESHOLD and rid not in decided
         reqs.append({"req_id": rid, "text": r.text.strip(), "category": r.category, "ambiguity_score": score,
@@ -278,6 +283,48 @@ class ParseStep(VlsitStep):
 
     # -- run ------------------------------------------------------------------------------------
 
+    DIFF_CHARS = 30_000  # the spec diff in an update prompt at most (more: the parser reads the whole spec anyway)
+
+    def _parsed_copy(self, engine, doc: Path) -> Path:
+        """The spec document as it was when the requirements were last extracted (.q3tui/parse/last/<path>)."""
+        return engine.project.state_dir / "parse" / "last" / engine.project.rel(doc)
+
+    def _keep_parsed(self, engine, docs: list[Path]) -> None:
+        for d in docs:
+            if d.suffix in (".md", ".txt") and d.is_file():
+                c = self._parsed_copy(engine, d)
+                c.parent.mkdir(parents=True, exist_ok=True)
+                c.write_text(d.read_text(errors="replace"))
+
+    def _spec_diff(self, engine, docs: list[Path]) -> str:
+        """What changed in the spec documents since the last parse, by code (rv32iv: a decision added one sentence to REQ-FUNC-012; given
+        the whole spec and the old requirements, the parser found "no requirement changes in meaning"). Without a copy from the last parse
+        (a project from before the copies), the newest backup of the document that differs from it: the spec step backs it up before an
+        update."""
+        import difflib
+
+        out: list[str] = []
+        for d in docs:
+            if d.suffix not in (".md", ".txt") or not d.is_file():
+                continue
+            now = d.read_text(errors="replace")
+            old_p = self._parsed_copy(engine, d)
+            old = old_p.read_text(errors="replace") if old_p.is_file() else None
+            if old is None:
+                rel = engine.project.rel(d)
+                for b in sorted((engine.project.state_dir / "bkp").glob(f"*/{rel}"), reverse=True):
+                    t = b.read_text(errors="replace")
+                    if t != now:
+                        old = t
+                        break
+            if old is None or old == now:
+                continue
+            lines = [ln for ln in difflib.unified_diff(old.splitlines(), now.splitlines(), lineterm="", n=0)
+                     if not ln.startswith(("---", "+++"))]
+            out += [f"### {engine.project.rel(d)}", *lines]
+        text = "\n".join(out)
+        return text if len(text) <= self.DIFF_CHARS else text[:self.DIFF_CHARS] + "\n… (cut: read the spec for the rest)"
+
     def _answers_to_apply(self, engine, meta: dict) -> list[tuple[str, str, str]]:
         answers = load_answers(self._q_paths(engine)[1])
         closed = engine.state.closed_questions.get(self.name, {})
@@ -301,6 +348,7 @@ class ParseStep(VlsitStep):
 
         block, needs_tools = spec_block(project, docs)
         settled = settled_block(engine.settled_questions(self.name))
+        diff = ""
         if previous is None:
             prompt = parse_prompts.first_prompt(block, settled, ctx.feedback, facts_block(design) if design else "")
             ctx.emit("log", message=f"extracting requirements from {', '.join(project.rel(p) for p in docs)}")
@@ -309,7 +357,9 @@ class ParseStep(VlsitStep):
                                 f"→ {', '.join(r['rtl_modules'])}" for r in previous["requirements"])
             prev_txt = compact + "\nParameters: " + ", ".join(f"{p['name']}={p['default']}" for p in previous["parameters"]) \
                 + "\nModules: " + ", ".join(m["name"] for m in previous["modules"])
-            prompt = parse_prompts.update_prompt(block, prev_txt, new_answers, settled, ctx.feedback, facts_block(design) if design else "")
+            diff = self._spec_diff(engine, docs)
+            prompt = parse_prompts.update_prompt(block, prev_txt, new_answers, settled, ctx.feedback, facts_block(design) if design else "",
+                                                 changed=diff)
             ctx.emit("log", message=f"updating the requirements ({len(new_answers)} new answer(s), {len(ctx.feedback)} change request(s))")
         stage = Stage(name="parse_spec", system_prompt=parse_prompts.SYSTEM, prompt=prompt, cwd=project.spec_dir,
                       builtin_tools=["Read", "Grep", "Glob"] if needs_tools else [], output_model=ParsedSpec)
@@ -322,7 +372,9 @@ class ParseStep(VlsitStep):
         for qid, q, _a in new_answers:
             if _DECISION_MARK in q and (m := re.match(r"(REQ-\d+)", q)):
                 decided.add(m.group(1))
-        data, warnings = assemble(parsed, previous, meta, decided)
+        # (a change request about something else — rv32iv: an answer on a latency limit — re-mapped 11 untouched requirements)
+        keep_features = previous is not None and "FEAT-" not in diff and not any(re.search(r"\bfeature|FEAT-", f, re.I) for f in ctx.feedback)
+        data, warnings = assemble(parsed, previous, meta, decided, keep_features=keep_features)
         if design:
             warnings += fit_to_design(data, design)
         for w in warnings:
@@ -349,6 +401,7 @@ class ParseStep(VlsitStep):
         self.write_questions_file(engine)
         meta["applied_answers"] = sorted(set(meta.get("applied_answers", [])) | {qid for qid, _, _ in new_answers})
         meta["sig"] = sig
+        self._keep_parsed(engine, docs)
         ctx.emit("questions", count=len(questions), blocking=sum(q.blocking for q in questions))
         ctx.emit("log", message=f"{len(data['requirements'])} requirement(s), {len(data['parameters'])} parameter(s), "
                                 f"{len(data['modules'])} module(s); {len(data['ambiguity_flags'])} need review. {parsed.summary}")
@@ -379,7 +432,9 @@ class ParseStep(VlsitStep):
     def _questions_for(self, engine, data: dict, parsed: ParsedSpec, answers: dict, meta: dict, decided: set[str]) -> list[Question]:
         """Ambiguity → questions (rounds counted per requirement), global questions of the LLM; answered ones are gone."""
         previous = self.questions_list(engine)
-        kind = self.question_kind(engine)
+        # option `ambiguity_to: parse`: the questions stay here, answered on the requirements (spec_v2: the HAS and
+        # HDDs are reviewed already; a live run sent new readings back to spec after every pass and never settled)
+        kind = "design_choice" if self.options.get("ambiguity_to") == "parse" else self.question_kind(engine)
         taken = set(answers) | set(engine.state.closed_questions.get(self.name, {}))
         rounds: dict[str, int] = meta.setdefault("rounds", {})
         open_by_req = {m.group(1): q for q in previous if q.id not in answers and (m := re.match(r"(REQ-\d+)", q.question))}

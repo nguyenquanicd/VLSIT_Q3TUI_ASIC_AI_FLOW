@@ -8,7 +8,7 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 ```text
 <project>/
 ├── q3tui.yaml              ← optional project config (overrides ~/.q3tui/q3tui.yaml)                        yours
-├── .gitignore              ← written by `q3tui init`: build/ and .q3tui/
+├── .gitignore              ← written by `q3tui init`: build/, tools/ and .q3tui/
 ├── config/                 ← what you configure                                                             yours
 │   ├── tools.json              tools by role (docs/spec/flows.md): the one place every flow reads; `q3tui tools init` writes it
 │   ├── pdks.json               your standard-cell libraries (the ASIC flow's catalog; same id replaces a built-in)
@@ -35,12 +35,13 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 │                             questions/<step>.{json,answers.json,md} for every step, the spec step included; NOTES.md (flow session)
 ├── reviews/                ← what you decided: parse_reviews.json, config_reviews.json,                     yours, kept on reset
 │                             <role>_answers.json (sanity)
-├── reports/                ← readable results rendered by code (sanity <role>_report.md / .csv; the dv flow's tb_architecture.md, dv_review_report.md, dut_conformance_report.md, dv_test_results.md)             generated
+├── reports/                ← readable results rendered by code (sanity <role>_report.md / .csv; the dv flow's tb_architecture.md, dv_review_report.md, dut_conformance_report.md, dv_test_results.md, dv_mutation.md, dv_verification_report.md)             generated
 ├── docs/                   ← the final specification only (specification.md / .pdf; no flow writes it now)  generated
 ├── build/                  ← tool output, safe to delete                                                    disposable
 │   ├── syn/fpga/  syn/asic/    synth.tcl / synth.ys / lec.tcl, reports/*.rpt, netlist/ (.v, .ddc, .svf), sdc/ (the ASIC's own)
 │   ├── sim/                    lint / synthesis / simulation logs of the rtl step
 │   └── sanity/                 the CDC / RDC setup and waive scripts, the tool's raw reports
+├── tools/                  ← programs a flow installed for itself (dv prepare: tools/<name>/, its install.log)   installed, gitignored
 └── .q3tui/                 ← internal; never visible to LLM stages; safe to delete (loses history)
     ├── pipeline.json           ← step states, gates, input/output hashes, step_meta, answers, change requests
     ├── cache/                  ← stage checkpoints (cache/stages/<step>/), parsed design

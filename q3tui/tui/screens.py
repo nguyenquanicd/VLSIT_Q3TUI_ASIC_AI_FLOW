@@ -241,7 +241,7 @@ class SettingsScreen(Dialog[dict | None]):
             sel = self.query_one(f"#{self._wid(epath)}", Select)
             current = self._now(epath)
             if epath == "llm.effort":
-                fitted = fit_effort(current or ("high" if levels else None), levels) if current or levels else None
+                fitted = fit_effort(current or ("medium" if levels else None), levels) if current or levels else None
                 options = [(e, e) for e in levels] + [("none", _NONE)]
             else:  # a step's: default / none / the levels
                 fitted = current if current in ("default", "none") else fit_effort(current, levels) or "none"
@@ -543,7 +543,7 @@ class ModelScreen(Dialog[dict | None]):
             yield Label("Effort", classes="modal-title")
             with RadioSet(id="effort-set"):
                 for e in EFFORTS:
-                    yield RadioButton(e, value=e == (self.effort or "high"), name=e)
+                    yield RadioButton(e, value=e == (self.effort or "medium"), name=e)
             yield Checkbox("Remember for this project (writes q3tui.yaml)", id="model-save")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Apply", id="apply", variant="success")
