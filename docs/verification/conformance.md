@@ -117,7 +117,7 @@ See [Artifacts acceptance](../../spec/artifacts.md#acceptance).
 
 | Clauses | Expected outcome | Related checks | Review |
 | --- | --- | --- | --- |
-| [L218](../../spec/llm.md#L218), [L221](../../spec/llm.md#L221) | Keep actor context and model identity separate. | [model-context](../../tests/integration/model-context.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts), [assistant-runtime](../../tests/integration/assistant-runtime.test.ts) | Partial |
+| LLM-ACTOR-BUDGETS-AND-STEP-MODELS · [L218](../../spec/llm.md#L218), [L221](../../spec/llm.md#L221) | A STEP and the Assistant responding in the same ticket each charge only their own budget. Two STEPs in one flow dispatch with distinct configured connection and model IDs, preserved in usage records. | [S06 named offline IPC cases](reviews/S06.md#llm-actor-budgets-and-step-models) | Covered |
 | [L222](../../spec/llm.md#L222) | Run both an Assistant turn and a STEP invocation with each required credential type. | Live accounts | Live |
 | [L224](../../spec/llm.md#L224), [L228](../../spec/llm.md#L228), [L230](../../spec/llm.md#L230), [L231](../../spec/llm.md#L231), [L233](../../spec/llm.md#L233) | Preserve model precedence, destination, credential isolation and nested IDs. | [connections](../../tests/integration/connections.test.ts), [opencode-hosts](../../tests/integration/opencode-hosts.test.ts), [opencode-model](../../tests/integration/opencode-model.test.ts), [model-runtime](../../tests/integration/model-runtime.test.ts) | Partial |
 | [L235](../../spec/llm.md#L235) | A tool-only flow completes without a model account. | [fixture-flow](../../tests/integration/fixture-flow.test.ts) | Covered |

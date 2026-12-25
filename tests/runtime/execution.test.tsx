@@ -29,7 +29,8 @@ import {
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { openUartRepairProject } from '../fixtures/flows/uart/repair'
 import { openTestProject } from '../fixtures/project'
-import { seedAuthoringFlow } from '../fixtures/workflow'
+import { openSettingsProject } from '../fixtures/settings'
+import { definition, seedAuthoringFlow } from '../fixtures/workflow'
 import { flow as chipFlow, setup, until } from '../integration/runtime-fixture'
 import { renderTui } from './render-tui'
 
@@ -2521,6 +2522,97 @@ linux(
         text: expect.stringContaining('Transmit'),
       })
       expect(t.blocking).toBe(true)
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Execution Problems identifies only the STEP with an unconfigured flow model override',
+  async () => {
+    // Use the disposable demo model from the settings fixture. No model work
+    // is started, and the missing connection is named only in the FLOW.
+    await using project = await openSettingsProject()
+    const { client } = project
+    const source = { kind: 'project' } as const
+    const flow = { source, id: 'review' }
+    const flowKey = { ...flow, kind: 'flow' } as const
+    const affected = 'review.inspect'
+    const unavailable = 'unset_gateway'
+    const message = 'The selected model or connection is unavailable.'
+    for (const id of ['inspect', 'sibling']) {
+      await client.workflow.createDefinition({
+        key: { source, kind: 'step', id },
+        content: `${definition(`gate: manual
+model: demo/uart
+tasks:
+  - analyze: {type: llm, output_format: text}`)}<!-- analyze -->
+Inspect the fixture.
+<!-- /analyze -->
+`,
+      })
+    }
+    await client.workflow.createDefinition({
+      key: { ...flow, kind: 'stage' },
+      content: `${definition('steps: [inspect, sibling]')}<!-- SYSTEM PROMPT -->
+Review the fixture.
+<!-- /SYSTEM PROMPT -->
+`,
+    })
+    await client.workflow.createDefinition({
+      key: flowKey,
+      content: definition('stages: [review]'),
+    })
+    await client.workflow.selectFlow(flow)
+    const models = async () =>
+      (await client.workflow.resolveFlow(flow)).stages
+        .flatMap(({ steps }) => steps)
+        .map(({ id, model }) => [id, model])
+    expect(await models()).toEqual([
+      [affected, 'demo/uart'],
+      ['review.sibling', 'demo/uart'],
+    ])
+    const connectionProblems = async () =>
+      (await client.problems.list({ flow })).items.filter(
+        ({ code }) => code === 'CONNECTION_UNAVAILABLE',
+      )
+    expect(await connectionProblems()).toEqual([])
+    await client.workflow.saveDefinition({
+      key: flowKey,
+      revision: (await client.workflow.getDefinition(flowKey)).revision,
+      content: definition(`stages:
+  - review:
+      overrides:
+        inspect: {model: ${unavailable}/vendor/model}`),
+    })
+    expect(await models()).toEqual([
+      [affected, `${unavailable}/vendor/model`],
+      ['review.sibling', 'demo/uart'],
+    ])
+
+    const s = await renderExecution(client, 46, 150)
+    try {
+      await s.click('Problems')
+      const row = `${affected} — ${message}`
+      await s.waitFor(row)
+      await s.waitFor(`review.sibling — ${message}`, false)
+      const problems = await connectionProblems()
+      expect(problems).toHaveLength(1)
+      const [problem] = problems
+      if (!problem) throw Error('Missing model override diagnostic')
+      // The row identifies the STEP; the connection identifier is in IPC.
+      expect(await client.problems.get(problem.id)).toMatchObject({
+        affected,
+        message,
+        scope: { flow, stepIds: [affected] },
+        target: { kind: 'connection', connectionId: unavailable },
+        actions: ['select_model', 'open_settings'],
+      })
+      await s.click(row)
+      await s.waitFor('Select model')
+      expect(s.screen()).toContain('Open settings')
+      expect(s.screen()).not.toContain('Reconnect')
     } finally {
       await s.close()
     }

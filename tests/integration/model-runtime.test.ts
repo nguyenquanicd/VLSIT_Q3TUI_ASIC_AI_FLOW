@@ -16,7 +16,9 @@ import {
   ModelFailure,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
+import { modelSender } from '../../src/server/runtime/opencode/model'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
+import { settings } from '../../src/server/workspace/settings'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -1094,6 +1096,328 @@ linux(
   45000,
 )
 
+async function setModelOverride(
+  c: Awaited<ReturnType<typeof setup>>['c'],
+  model?: string,
+) {
+  const key = { ...flow, kind: 'flow' } as const
+  const doc = await c.workflow.getDefinition(key)
+  await c.workflow.saveDefinition({
+    key,
+    revision: doc.revision,
+    content: `---
+schema_version: 1
+version: "1.0.0"
+description: Test STEP model selection
+stages: [${model ? `{chip: {overrides: {chip: {model: ${model}}}}}` : 'chip'}]
+---
+`,
+  })
+}
+
+const modelPrecedenceConfig = `llm:
+  model: defaults/vendor/default
+  connections:
+    defaults:
+      provider: openai-compatible
+      base_url: http://127.0.0.1:1/v1/
+      models: {vendor/default: {}}
+    team:
+      provider: openai-compatible
+      base_url: http://127.0.0.1:1/v1/
+      models: {vendor/model: {}}
+    team_gateway:
+      provider: openai-compatible
+      base_url: http://127.0.0.1:1/v1/
+      models: {vendor/model-id: {}}
+`
+
+linux(
+  'removing a FLOW model override reveals the STEP model and then the default',
+  async () => {
+    const calls: { connectionId: string; modelId: string }[] = []
+    const t = await setup('/bin/true', '', step, false, '', async (input) => {
+      const { connectionId, modelId } = input
+      calls.push({ connectionId, modelId })
+      return { ...reply, text: `# ${connectionId}/${modelId}\n` }
+    })
+    try {
+      const { c, observer, root } = t
+      mkdirSync(join(root, 'user'), { recursive: true })
+      writeFileSync(join(root, 'user', 'config.yaml'), modelPrecedenceConfig)
+      const choices = [
+        { connectionId: 'team_gateway', modelId: 'vendor/model-id' },
+        { connectionId: 'team', modelId: 'vendor/model' },
+        { connectionId: 'defaults', modelId: 'vendor/default' },
+      ] as const
+      await setModelOverride(c, 'team_gateway/vendor/model-id')
+      const run = async (choice: (typeof choices)[number]) => {
+        const executionId = await t.start()
+        await until(
+          () =>
+            t.state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        const { items: runs } = await observer.execution.listStepRuns({
+          executionId,
+        })
+        const [work] = runs
+        if (!work) throw Error('Missing STEP run.')
+        expect(runs).toMatchObject([{ stepId: 'chip.chip', status: 'waiting' }])
+        const { items: invocations } = await observer.execution.listInvocations(
+          { stepRunId: work.id },
+        )
+        const [invocation] = invocations
+        if (!invocation) throw Error('Missing STEP invocation.')
+        expect(invocations).toMatchObject([
+          { type: 'llm', status: 'completed' },
+        ])
+        const usage = await observer.usage.listCalls({
+          scope: 'project',
+          executionId,
+        })
+        expect(usage.items).toMatchObject([
+          {
+            ...choice,
+            owner: 'step',
+            stepId: work.stepId,
+            stepRunId: work.id,
+            executionId,
+            taskInvocationId: invocation.id,
+            cost: { kind: 'reported', charge: reply.charge },
+          },
+        ])
+        const result = await observer.review.getResult({ stepRunId: work.id })
+        const [output] = result.outputs
+        if (!output) throw Error('Missing STEP output.')
+        expect(output.artifactId).toBe('report')
+        const bytes = await observer.artifacts.getFileContent({
+          ...output,
+          path: 'report.md',
+        })
+        expect(bytes.content).toBe(
+          `# ${choice.connectionId}/${choice.modelId}\n`,
+        )
+        await c.review.approve(result.ref)
+        expect(
+          (await observer.execution.getState(executionId)).execution.status,
+        ).toBe('completed')
+      }
+      const [override, defined, fallback] = choices
+      await run(override)
+      await setModelOverride(c)
+      await run(defined)
+      const key = { ...flow, kind: 'step' } as const
+      const doc = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({
+        key,
+        revision: doc.revision,
+        content: doc.content.replace(/^model: .+\n/m, ''),
+      })
+      await run(fallback)
+      expect(calls).toEqual([...choices])
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'an unconfigured FLOW model override blocks its STEP without falling back',
+  async () => {
+    const connectionId = 'missing_override'
+    const model = `${connectionId}/vendor/unused`
+    const attempts: string[] = []
+    let sender: ReturnType<typeof modelSender> | undefined
+    const t = await setup('/bin/true', '', step, false, '', async (input) => {
+      attempts.push(`${input.connectionId}/${input.modelId}`)
+      // Any erroneous fallback is caught here and cannot open a provider host.
+      if (input.connectionId !== connectionId) return reply
+      if (!sender) throw Error('Missing local model sender.')
+      return sender(input)
+    })
+    try {
+      const { c, observer, root } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(join(home, 'config.yaml'), modelPrecedenceConfig)
+      sender = modelSender(home, settings(root, home, t.state))
+      await setModelOverride(c, model)
+      const assertProblem = async (message: string, actions: string[]) => {
+        const { items } = await observer.problems.list({ flow })
+        const matches = items.filter(
+          (item) => item.target.kind === 'connection',
+        )
+        const [summary] = matches
+        if (!summary) throw Error('Missing override diagnostic.')
+        expect(matches).toHaveLength(1)
+        expect(await observer.problems.get(summary.id)).toMatchObject({
+          code: 'CONNECTION_UNAVAILABLE',
+          target: { kind: 'connection', connectionId },
+          scope: { flow, stepIds: ['chip.chip'] },
+          message,
+          actions,
+        })
+      }
+      await assertProblem('The selected model or connection is unavailable.', [
+        'select_model',
+        'open_settings',
+      ])
+      const executionId = await t.start()
+      await until(
+        () =>
+          t.state.executions.get(executionId).state.execution.status !==
+          'running',
+      )
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      const [work] = runs
+      if (!work) throw Error('Missing held STEP run.')
+      expect(runs).toMatchObject([{ stepId: 'chip.chip', status: 'waiting' }])
+      const { items: invocations } = await observer.execution.listInvocations({
+        stepRunId: work.id,
+      })
+      const [invocation] = invocations
+      if (!invocation?.heldRequest) throw Error('Missing held model request.')
+      expect(invocations).toMatchObject([
+        {
+          type: 'llm',
+          status: 'waiting',
+          heldRequest: {
+            connectionId,
+            model,
+            action: 'reconnect',
+            reason: `Reconnect ${connectionId} to continue.`,
+          },
+        },
+      ])
+      await assertProblem('Reconnect the model connection.', [
+        'reconnect',
+        'open_settings',
+      ])
+      // The local sender rejects the missing connection before opening a host,
+      // but the invocation still records its failed dispatch attempt.
+      expect(attempts).toEqual([model])
+      const usage = await observer.usage.listCalls({
+        scope: 'project',
+        executionId,
+      })
+      expect(usage.items).toMatchObject([
+        {
+          owner: 'step',
+          stepRunId: work.id,
+          taskInvocationId: invocation.id,
+          requestId: invocation.heldRequest.requestId,
+          connectionId,
+          modelId: 'vendor/unused',
+          cost: { kind: 'unknown' },
+        },
+      ])
+      expect(usage.items[0]?.tokens).toEqual({})
+      expect(existsSync(join(work.worktree, 'report.md'))).toBe(false)
+    } finally {
+      await sender?.close()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'identical shared definitions select a user-local connection in isolated homes',
+  async () => {
+    const model = 'team_gateway/model-x'
+    async function runUser(label: 'first' | 'second') {
+      const calls: string[] = []
+      const outputBytes = `# Result from ${label}\n`
+      const t = await setup(
+        '/bin/true',
+        '',
+        step.replace('team/vendor/model', model),
+        false,
+        '',
+        async ({ connectionId, modelId }) => {
+          calls.push(`${connectionId}/${modelId}`)
+          return { ...reply, text: outputBytes }
+        },
+      )
+      try {
+        const { observer, root } = t
+        const home = join(root, 'user')
+        const baseUrl = `https://${label}.example.invalid/v1/`
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          `llm:
+  connections:
+    team_gateway:
+      provider: openai-compatible
+      base_url: ${baseUrl}
+      models: {model-x: {}}
+`,
+        )
+        const local = await observer.settings.get('user')
+        if (local.layer !== 'user') throw Error('Missing user settings.')
+        expect(local.connections).toEqual({
+          team_gateway: {
+            provider: 'openai-compatible',
+            base_url: baseUrl,
+            models: { 'model-x': {} },
+          },
+        })
+        const definitions = await Promise.all(
+          (['flow', 'stage', 'step'] as const).map(async (kind) => {
+            const doc = await observer.workflow.getDefinition({ ...flow, kind })
+            return doc.content
+          }),
+        )
+        const executionId = await t.start()
+        await until(
+          () =>
+            t.state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        const { items } = await observer.execution.listStepRuns({ executionId })
+        const [work] = items
+        if (!work) throw Error('Missing user STEP run.')
+        expect(items).toMatchObject([
+          { stepId: 'chip.chip', status: 'waiting' },
+        ])
+        expect(calls).toEqual([model])
+        const usage = await observer.usage.listCalls({ scope: 'project' })
+        expect(usage.items).toMatchObject([
+          {
+            owner: 'step',
+            executionId,
+            stepRunId: work.id,
+            connectionId: 'team_gateway',
+            modelId: 'model-x',
+          },
+        ])
+        const result = await observer.review.getResult({ stepRunId: work.id })
+        const [output] = result.outputs
+        if (!output) throw Error('Missing user STEP output.')
+        const bytes = await observer.artifacts.getFileContent({
+          ...output,
+          path: 'report.md',
+        })
+        expect(bytes.content).toBe(outputBytes)
+        return { home, definitions, executionId }
+      } finally {
+        await t.close()
+      }
+    }
+    const first = await runUser('first')
+    const second = await runUser('second')
+    expect(second.definitions).toEqual(first.definitions)
+    expect(second.home).not.toBe(first.home)
+    expect(second.executionId).not.toBe(first.executionId)
+  },
+  45000,
+)
+
 linux(
   'reauthentication resumes only the STEP using that subscription connection',
   async () => {
@@ -1189,6 +1513,20 @@ linux(
         connectionId: 'team',
         model: 'team/vendor/model',
       })
+      const publicInvocations = async (stepRunId: string) =>
+        (await t.observer.execution.listInvocations({ stepRunId })).items
+      const beforeRecovery = await publicInvocations(a.id)
+      expect(beforeRecovery).toMatchObject([
+        {
+          id: held.id,
+          stepRunId: a.id,
+          status: 'waiting',
+          heldRequest: request,
+        },
+      ])
+      expect(await publicInvocations(b.id)).toMatchObject([
+        { id: finished.id, stepRunId: b.id, status: 'completed' },
+      ])
       expect(finished.status).toBe('completed')
       expect(calls.toSorted()).toEqual([
         'other/vendor/model',
@@ -1208,6 +1546,12 @@ linux(
       expect(t.git('show', 'HEAD:independent.md').toString()).toBe('# other\n')
 
       const problemDetails = await t.observer.problems.get(problem.id)
+      expect(problemDetails).toMatchObject({
+        code: 'CONNECTION_UNAVAILABLE',
+        target: { kind: 'connection', connectionId: 'team' },
+        scope: { flow, stepIds: [a.stepId] },
+        actions: ['reconnect', 'open_settings'],
+      })
       const { revision } = await t.observer.getSnapshot()
       let invalidated = false
       const unsubscribe = t.observer.subscribe((event) => {
@@ -1226,6 +1570,7 @@ linux(
         unsubscribe()
       }
       expect(invocations(a)).toEqual([held])
+      expect(await publicInvocations(a.id)).toEqual(beforeRecovery)
       expect(await t.observer.problems.get(problem.id)).toEqual(problemDetails)
       expect(calls).toHaveLength(2)
 
@@ -1240,6 +1585,11 @@ linux(
       expect(invocations(a)).toMatchObject([
         { id: held.id, status: 'completed' },
       ])
+      const continued = await publicInvocations(a.id)
+      expect(continued).toMatchObject([
+        { id: held.id, stepRunId: a.id, status: 'completed' },
+      ])
+      expect(continued[0]?.heldRequest).toBeUndefined()
       expect(invocations(b)).toEqual([finished])
       expect(runFor('chip.chip')).toMatchObject({
         id: a.id,
