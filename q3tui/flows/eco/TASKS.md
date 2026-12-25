@@ -1,86 +1,86 @@
 # ECO flow — Workflow → Step → Task
 
 ```
-q3tui/flows/eco/                 workflow: FLOW.md, addon.py, panels.py, lib/ (dùng chung)
-  eco_rtl/                       step: md/skill.md (front matter, mô tả), step.py (class Step: inputs / outputs, run = các task theo thứ tự)
-    plan/                        task: task.py (TASK = (tên, mô tả), code) + prompt.md (khi task gọi LLM)
+q3tui/flows/eco/                 workflow: FLOW.md, addon.py, panels.py, lib/ (shared)
+  eco_rtl/                       step: md/skill.md (front matter, description), step.py (class Step: inputs / outputs, run = the tasks in order)
+    plan/                        task: task.py (TASK = (name, description), code) + prompt.md (when the task calls the LLM)
     decide/  edit/  …
 ```
 
-- Mỗi task là một thư mục `<step>/<task>/`: `task.py` chứa code, `prompt.md` chứa prompt nếu task gọi LLM (đọc bằng `task_prompt(__file__)`).
-- `task.py` không bao giờ import `step.py` của step (loader nạp `step.py` theo đường dẫn file).
-- Mỗi task ghi lại việc nó làm trong lần chạy (`EcoStep.task` → `schemas/eco_tasks.json`: done / skipped / waiting / handed / failed); TUI hiện ở tab **Tasks** của step.
-- Không có task `check_inputs`: engine đã gọi `missing_input()` trước khi chạy step, thiếu input thì step không chạy.
+- Each task is a folder `<step>/<task>/`: `task.py` holds the code, `prompt.md` the prompt when the task calls the LLM (read with `task_prompt(__file__)`).
+- `task.py` never imports the step's `step.py` (the loader loads `step.py` by its file path).
+- Each task records what it did in the run (`EcoStep.task` → `schemas/eco_tasks.json`: done / skipped / waiting / handed / failed); the TUI shows it in the step's **Tasks** tab.
+- There is no `check_inputs` task: the engine calls `missing_input()` before it runs a step, and a step with a missing input does not run.
 
 ## eco_inputs
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `inputs` | Chọn ORG RTL, ORG netlist và requirement (mặc định của asic flow hoặc đường dẫn bạn đưa). |
-| `mode` | Xác định RTL là của project (project mode) hay từ ngoài vào (external mode). |
-| `ref` | Lưu bản ORG vào `ref/<name>/` để so sánh và khôi phục về sau. |
-| `record` | Ghi các lựa chọn trên vào `schemas/eco_inputs.json`. |
+| `inputs` | Chooses the ORG RTL, the ORG netlist and the requirement (the asic flow's by default, or the paths you give). |
+| `mode` | Finds out whether the RTL is the project's (project mode) or comes from outside (external mode). |
+| `ref` | Keeps the ORG version in `ref/<name>/` to compare with and to restore from later. |
+| `record` | Writes these choices to `schemas/eco_inputs.json`. |
 
 ## eco_eq1
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `decide` | Chọn dùng lại kết quả LEC của asic flow, chạy Formality, hay bỏ qua. |
-| `formality` | Formality so ORG RTL với ORG netlist, để chắc chúng khớp trước khi sửa. |
-| `advise` | Khi không khớp: AI giải thích lý do và cách xử lý (`eco/reports/eq1.md`). |
+| `decide` | Chooses to reuse the asic flow's LEC result, to run Formality, or to skip. |
+| `formality` | Formality compares the ORG RTL with the ORG netlist, to be sure they match before anything is changed. |
+| `advise` | When they do not match: the AI explains why and what to do (`eco/reports/eq1.md`). |
 
 ## eco_spec
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `check_requirement` | Xem requirement có đổi không: đổi thì làm lại từ spec ORG, không đổi thì chỉ cập nhật theo change request. |
-| `edit` | AI sửa spec theo requirement với thay đổi nhỏ nhất. |
-| `concerns` | Mỗi lo ngại (concern) của AI thành một câu hỏi cho bạn: giữ thay đổi hay trả lời khác. |
-| `diff` | Ghi `eco/spec.diff`: spec mới so với spec ORG. |
+| `check_requirement` | Checks whether the requirement changed: if so, starts again from the ORG spec; if not, only updates from the change requests. |
+| `edit` | The AI edits the spec for the requirement with the smallest change. |
+| `concerns` | Each concern of the AI becomes a question for you: keep the change, or answer otherwise. |
+| `diff` | Writes `eco/spec.diff`: the new spec against the ORG spec. |
 
 ## eco_rtl
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `check_requirement` | Xem requirement và ORG RTL có đổi không: đổi thì làm lại từ ORG, không đổi thì chỉ cập nhật theo change request. |
-| `plan` | AI đọc RTL (không sửa) và tìm thay đổi nhỏ nhất đáp ứng requirement. |
-| `decide` | Hỏi bạn khi có cách nhỏ hơn cách requirement yêu cầu (auto-answer chọn cách nhỏ hơn). |
-| `edit` | AI sửa RTL theo plan đã chốt. |
-| `concerns` | Mỗi lo ngại của AI thành một câu hỏi cho bạn. |
-| `check` | Parse RTL mới và ghi `eco/rtl.diff`. |
+| `check_requirement` | Checks whether the requirement or the ORG RTL changed: if so, starts again from ORG; if not, only updates from the change requests. |
+| `plan` | The AI reads the RTL (no edits) and finds the smallest change that meets the requirement. |
+| `decide` | Asks you when there is a smaller way than the one the requirement asks for (auto-answer takes the smaller one). |
+| `edit` | The AI edits the RTL by the agreed plan. |
+| `concerns` | Each concern of the AI becomes a question for you. |
+| `check` | Parses the new RTL and writes `eco/rtl.diff`. |
 
 ## eco_verify
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `ask` | Hỏi có chạy lại dv + Sanity trước khi sửa netlist không. |
-| `dv` | Chạy dv flow: mọi test phải pass. |
-| `sanity` | Chạy Sanity: không còn CDC / RDC nào mở; lỗi RTL quay về `eco_rtl`. |
+| `ask` | Asks whether to run dv + Sanity again before the netlist is changed. |
+| `dv` | Runs the dv flow: every test must pass. |
+| `sanity` | Runs Sanity: no CDC / RDC may be left open; an RTL error goes back to `eco_rtl`. |
 
 ## eco_patch
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `edits` | AI viết lệnh netlist edit (Design Compiler) từ `eco/rtl.diff` và ORG netlist. |
-| `check` | Tự thêm đường dẫn từ top cho tên instance / net thiếu nó (`tcl.qualify`), rồi từ chối lệnh không phải netlist edit hoặc không khớp netlist (trả lại AI một vòng). |
+| `edits` | The AI writes the netlist edit commands (Design Compiler) from `eco/rtl.diff` and the ORG netlist. |
+| `check` | Adds the path from the top to instance / net names that lack it (`tcl.qualify`), then refuses commands that are not netlist edits or do not match the netlist (returned to the AI for one round). |
 
 ## eco_apply
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `dc` | Design Compiler áp patch lên ORG netlist ra ECO NETLIST; lỗi quay về `eco_patch`. |
+| `dc` | Design Compiler applies the patch to the ORG netlist, giving the ECO NETLIST; an error goes back to `eco_patch`. |
 
 ## eco_eq2
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `formality` | Formality so RTL mới với ECO NETLIST. |
-| `advise` | Khi không khớp: AI tìm nguyên nhân và step nên sửa (`eco_rtl` hay `eco_patch`). |
-| `route` | Chuyển lỗi về đúng step đó, theo câu trả lời của bạn hoặc đề xuất (auto-answer). |
+| `formality` | Formality compares the new RTL with the ECO NETLIST. |
+| `advise` | When they do not match: the AI finds the cause and the step to fix it in (`eco_rtl` or `eco_patch`). |
+| `route` | Sends the error back to that step, by your answer or by the proposal (auto-answer). |
 
 ## eco_sta
 
-| Task | Làm gì |
+| Task | What it does |
 |---|---|
-| `primetime` | PrimeTime kiểm setup / hold của ECO NETLIST với constraint ORG. |
-| `fix` | Khi vi phạm setup: AI viết lệnh sửa timing, rồi quay về `eco_apply`. |
+| `primetime` | PrimeTime checks setup / hold of the ECO NETLIST with the ORG constraints. |
+| `fix` | On a setup violation: the AI writes the timing fix commands, then it goes back to `eco_apply`. |

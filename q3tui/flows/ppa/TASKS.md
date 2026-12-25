@@ -1,42 +1,42 @@
 # PPA flow — Workflow → Step → Task
 
 ```
-q3tui/flows/ppa/                 workflow: FLOW.md, addon.py, panels.py, lib/ (dùng chung)
-  tasks/                         task của cả workflow: step nào cần task nào thì gọi task đó
+q3tui/flows/ppa/                 workflow: FLOW.md, addon.py, panels.py, lib/ (shared)
+  tasks/                         tasks of the whole workflow: any step calls the ones it needs
     ask_user/  trace_spec/  check_synth/  measure/  analyze_rtl/  suggest/  handoff/  check_function/  restore/  summary/
-  ppa_target/ ppa_baseline/ ppa_propose/ ppa_apply/ ppa_verify/      step: md/skill.md, step.py (khai báo `tasks = (...)`, thứ tự gọi)
-  knowledge/                     index.md (LLM luôn nhận), methods/<id>.md (LLM mở khi cần), ppa_methods.html (cho người đọc, EN / VI)
+  ppa_target/ ppa_baseline/ ppa_propose/ ppa_apply/ ppa_verify/      step: md/skill.md, step.py (declares `tasks = (...)`, the call order)
+  knowledge/                     index.md (always given to the LLM), methods/<id>.md (the LLM opens what it needs), ppa_methods.html (for people, EN / VI)
 ```
 
-## Luồng
+## Flow
 
 ```
-ppa_target ─→ ppa_baseline ─→ ppa_propose ─→ ppa_apply ─→ ppa_verify ─┬─ đạt / bạn dừng / hết max_rounds / max_retries → xong
+ppa_target ─→ ppa_baseline ─→ ppa_propose ─→ ppa_apply ─→ ppa_verify ─┬─ met / you stop / max_rounds or max_retries spent → done
                   │                ↑             │            │       │
-                  └→ flow asic     │             └→ rtl, spec,└→ rtl, dv, asic
+                  └→ asic flow     │             └→ rtl, spec,└→ rtl, dv, asic
                                    │                SDC, option       │
-                                   └── vòng sau, học từ vòng trước ───┘  (sau revert, hoặc mode A chưa đạt)
+                                   └── next round, learns from this ──┘  (after a revert, or option A not met yet)
 ```
 
-| Step | Task gọi | Bạn quyết |
+| Step | Tasks called | You decide |
 |---|---|---|
-| `ppa_target` | ask_user, trace_spec, handoff | Option A (đạt spec) hay B (tối ưu thêm); spec không có số thì nhập target |
-| `ppa_baseline` | check_synth, ask_user, handoff, measure | Chạy flow `asic` tại đây hay tự chạy |
-| `ppa_propose` | analyze_rtl, suggest, ask_user | Chọn đề xuất |
-| `ppa_apply` | ask_user, restore, handoff | Gửi và chạy tại đây / chỉ gửi / không gửi |
-| `ppa_verify` | handoff, check_function, check_synth, measure, ask_user, restore, summary | Kết quả không tốt hơn: revert hay giữ (không người duyệt: tự revert, trừ `mixed`); mode B: có làm vòng nữa không |
+| `ppa_target` | ask_user, trace_spec, handoff | Option A (reach the spec) or B (improve further); enter the targets when the spec has no numbers |
+| `ppa_baseline` | check_synth, ask_user, handoff, measure | Run the `asic` flow here or run it yourself |
+| `ppa_propose` | analyze_rtl, suggest, ask_user | Choose the proposals |
+| `ppa_apply` | ask_user, restore, handoff | Send and run here / send only / do not send |
+| `ppa_verify` | handoff, check_function, check_synth, measure, ask_user, restore, summary | Result not better: revert or keep (unattended: reverted by itself, except `mixed`); option B: another round or not |
 
 ## Task
 
-| Task | Làm gì | LLM |
+| Task | What it does | LLM |
 |---|---|---|
-| `ask_user` | Một câu hỏi blocking có lựa chọn, hỏi một lần cho mỗi quyết định. Chạy tự động thì lấy đáp án an toàn và ghi rõ | không |
-| `trace_spec` | Requirement PPA trong spec, kèm câu trích. Code kiểm câu trích có thật trong spec và đổi đơn vị | có, chỉ đọc |
-| `check_synth` | Đã có synthesis của đúng RTL này chưa (sha của RTL, trạng thái `asic_synth`) | không |
-| `measure` | Fmax, area, power từ `schemas/asic_synth.json` so với target | không |
-| `analyze_rtl` | Dòng RTL nào làm mất PPA, kèm bằng chứng. Code bỏ finding có file:line không tồn tại | có, chỉ đọc |
-| `suggest` | Đề xuất từ `knowledge/`, dự đoán theo khoảng. Code kiểm phương pháp, module, SDC; đề xuất đã revert chỉ được thử lại một lần, khi nêu rõ khác gì (`differs`) | có, chỉ đọc |
-| `handoff` | Change request cho rtl / spec, lệnh SDC, option compile; chạy flow khác trong step | không |
-| `check_function` | Formality RTL trước với RTL sau khi chỉ đổi logic; rồi test của flow `dv` | không |
-| `restore` | Bản chép trước mỗi vòng (RTL, SDC, spec, requirement và quyết định của flow chủ); trả lại khi vòng bị revert (bạn chọn, hoặc tự động khi không người duyệt), từ chối nếu RTL đã bị sửa sau khi đo | không |
-| `summary` | `reports/ppa_summary.md`: trước, dự đoán, đo được, từng vòng | không |
+| `ask_user` | One blocking question with a pick list, asked once per decision. Unattended, it takes the safe answer and says so | no |
+| `trace_spec` | The PPA requirements in the spec, with the quote. Code checks that the quote is really in the spec and converts the units | yes, read-only |
+| `check_synth` | Is there a synthesis of exactly this RTL (sha of the RTL, state of `asic_synth`) | no |
+| `measure` | Fmax, area and power from `schemas/asic_synth.json` against the targets | no |
+| `analyze_rtl` | Which RTL lines cost PPA, with evidence. Code drops a finding whose file:line does not exist | yes, read-only |
+| `suggest` | Proposals from `knowledge/`, with predicted ranges. Code checks the method, module and SDC; a reverted proposal may be tried once more, only when it says what is different (`differs`) | yes, read-only |
+| `handoff` | Change requests for rtl / spec, SDC commands, the compile option; runs another flow inside the step | no |
+| `check_function` | Formality on the RTL before and after when only logic changed; then the `dv` flow's tests; after synthesis, LEC of the netlist against the RTL | no |
+| `restore` | A copy before each round (RTL, SDC, spec, the owner flow's requirements and decisions); put back when the round is reverted (your choice, or by itself when unattended), refused when the RTL was edited after the measurement | no |
+| `summary` | `reports/ppa_summary.md`: before, predicted, measured, round by round | no |
