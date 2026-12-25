@@ -25,6 +25,7 @@ spec ──► rtl ──► dv ──► sanity ──► fpga / asic
 | `sanity` | CDC / RDC analysis, every violation sorted into a waiver, an RTL fix or a question. |
 | `fpga`, `asic` | PPA estimation on an FPGA part; synthesis to a standard-cell netlist with an equivalence check. |
 | `eco` | A netlist ECO from a requirement: RTL(F), a netlist patch, equivalence checks and STA ([eco-flow.md](docs/spec/eco-flow.md)). |
+| `ppa` | Power, performance and area: reach the spec's targets or improve beyond them; proposals you choose from, predicted against measured ([ppa-flow.md](docs/spec/ppa-flow.md)). |
 
 How it behaves:
 

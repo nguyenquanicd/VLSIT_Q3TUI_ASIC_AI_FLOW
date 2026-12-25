@@ -107,6 +107,9 @@ class FlowMapScreen(Dialog[str | None]):
                             yield Box(stage("ASIC port", "RTL"))
                             yield Box(stage("ASIC synthesis", "Spec, RTL"))
                             yield Box(stage("LEC", "RTL"))
+                        with self._g("PPA", "ppa"):
+                            yield Box(stage("Targets · baseline · proposals", "Spec, RTL, ASIC synthesis"))
+                            yield Box(stage("Apply · verify", "proposals") + "  " + LOOP.format("RTL"))
                         with self._g("ECO", "eco"):
                             yield Box(stage("EQ(1) · RTL(F) · patch", "ORG RTL, ORG netlist, requirement"))
                             yield Box(stage("ECO NETLIST · EQ(2) · STA", "patch"))
