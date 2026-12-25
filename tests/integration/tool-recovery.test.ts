@@ -2,6 +2,7 @@ import { expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -159,27 +160,96 @@ function expectRtlContinuation(
     })
 }
 
-linux(
-  'an interrupted model response retries the active RTL invocation without replaying its edit',
-  async () => {
+linux.each(['interrupted', 'auth'] as const)(
+  'an active model invocation reuses its recorded tool result after %s',
+  async (kind) => {
     const prompts: string[] = []
-    const t = await setup(
-      rtlEdit,
-      '    cwd: .\n',
-      rtlStep,
-      false,
-      '',
-      async ({ connectionId, modelId, prompt }) => {
-        expect([connectionId, modelId]).toEqual(['team', 'vendor/model'])
-        prompts.push(prompt)
-        if (prompts.length === 1) throw new ModelFailure('interrupted')
-        return rtlReply
-      },
-    )
+    let complete: ((info: ConnectionInfo) => void) | undefined
+    let connected: ConnectionInfo | undefined
+    const worker =
+      kind === 'auth'
+        ? spyOn(subscriptions, 'subscriptionSessions').mockImplementation(
+            (_home, settled) => {
+              complete = settled
+              return {
+                async begin() {
+                  throw Error('Unexpected subscription sign-in.')
+                },
+                state: (info) =>
+                  connected && info.id === connected.id
+                    ? {
+                        info: connected,
+                        models: ['vendor/model'],
+                        async cancel() {},
+                      }
+                    : undefined,
+                async cancel() {},
+                async close() {},
+              }
+            },
+          )
+        : undefined
+    let fixture: Awaited<ReturnType<typeof setup>> | undefined
     try {
+      const t = await setup(
+        rtlEdit,
+        '    cwd: .\n',
+        rtlStep,
+        false,
+        '',
+        async ({ connectionId, modelId, prompt }) => {
+          expect([connectionId, modelId]).toEqual(['team', 'vendor/model'])
+          prompts.push(prompt)
+          if (prompts.length === 1) throw new ModelFailure(kind)
+          return rtlReply
+        },
+      )
+      fixture = t
+      const home = join(t.root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: chatgpt}}}\n',
+      )
       await t.trust()
       const id = await t.start()
       const current = () => t.state.executions.get(id)
+      if (kind === 'auth') {
+        await until(
+          () =>
+            current().state.execution.status === 'waiting' &&
+            current().runs.some((run) =>
+              t.state.tools
+                .invocations(run.id)
+                .some(
+                  (invocation) =>
+                    invocation.heldRequest?.action === 'reconnect',
+                ),
+            ),
+        )
+        const saved = recordedEdit(t.state, id)
+        const { items } = await t.observer.execution.listInvocations({
+          stepRunId: saved.run.id,
+        })
+        expect(items.at(-1)).toMatchObject({
+          id: saved.model.id,
+          heldRequest: { action: 'reconnect', connectionId: 'team' },
+        })
+        const usage = await t.observer.usage.listCalls({
+          scope: 'project',
+          executionId: id,
+        })
+        expect(usage.items).toHaveLength(1)
+        expect(prompts).toHaveLength(1)
+        if (!complete) throw Error('Missing synthetic reconnect callback.')
+        connected = {
+          id: 'team',
+          provider: 'chatgpt',
+          method: 'chatgpt',
+          status: 'connected',
+        }
+        complete(connected)
+      }
       await until(() => {
         const record = current()
         const run = record.runs[0]
@@ -190,20 +260,27 @@ linux(
         )
       })
       const saved = recordedEdit(t.state, id)
-      expect(t.state.models.get(saved.model.id)?.retries).toBe(1)
+      expect(t.state.models.get(saved.model.id)?.retries).toBe(
+        kind === 'interrupted' ? 1 : 0,
+      )
       expectRtlContinuation(t.state, saved, prompts)
+      expect(await t.observer.tools.getCall(saved.call.id)).toEqual(saved.call)
       const result = await t.c.review.getResult({ stepRunId: saved.run.id })
       expect(result.canApprove).toBe(true)
     } finally {
-      await t.close()
+      try {
+        await fixture?.close()
+      } finally {
+        worker?.mockRestore()
+      }
     }
   },
   45000,
 )
 
-linux(
-  'a crash during RTL reconnect restores eligibility but requires Resume to reuse the recorded edit',
-  async () => {
+linux.each(['auth', 'quota'] as const)(
+  'a crash during a model %s hold requires Resume without tool replay',
+  async (kind) => {
     const dir = mkdtempSync(join(tmpdir(), 'q3-rtl-restart-'))
     const marker = join(dir, 'held.json')
     const fixture = new URL('./runtime-fixture.ts', import.meta.url).href
@@ -219,16 +296,20 @@ linux(
         import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
         import { join } from 'node:path'
         import { setup, until } from ${JSON.stringify(fixture)}
-        import { ModelFailure } from ${JSON.stringify(types)}
-        const marker = ${JSON.stringify(marker)}
-        const prompts = []
+         import { ModelFailure } from ${JSON.stringify(types)}
+         const marker = ${JSON.stringify(marker)}
+         const kind = ${JSON.stringify(kind)}
+         const action = kind === 'auth' ? 'reconnect' : 'wait'
+         const prompts = []
+         let reset
         const t = await setup(
           ${JSON.stringify(rtlEdit)}, '    cwd: .\\n',
           ${JSON.stringify(rtlStep)}, false, '', async ({ connectionId, modelId, prompt }) => {
-            if (connectionId !== 'team' || modelId !== 'vendor/model')
-              throw Error('Unexpected model selection.')
-            prompts.push(prompt)
-            throw new ModelFailure('auth')
+             if (connectionId !== 'team' || modelId !== 'vendor/model')
+               throw Error('Unexpected model selection.')
+             prompts.push(prompt)
+             reset = kind === 'quota' ? new Date(Date.now() + 5000).toISOString() : undefined
+             throw new ModelFailure(kind, reset)
           },
         )
         const home = join(t.root, 'user')
@@ -245,10 +326,10 @@ linux(
           if (!run || record.state.steps[run.stepId]?.status !== 'waiting')
             return false
           const invocation = t.state.tools.invocations(run.id).at(-1)
-          return invocation?.heldRequest?.action === 'reconnect'
-            && t.state.models.get(invocation.id)?.held?.action === 'reconnect'
-        })
-        writeFileSync(marker + '.pending', JSON.stringify({ root: t.root, id, prompts }))
+           return invocation?.heldRequest?.action === action
+             && t.state.models.get(invocation.id)?.held?.action === action
+         })
+         writeFileSync(marker + '.pending', JSON.stringify({ root: t.root, id, prompts, reset }))
         renameSync(marker + '.pending', marker)
         await Bun.sleep(60000)
         `,
@@ -267,12 +348,13 @@ linux(
         throw Error(
           `Child exited before persisting the RTL hold: ${await stderr}`,
         )
-      const { root, id, prompts } = JSON.parse(
+      const { root, id, prompts, reset } = JSON.parse(
         readFileSync(marker, 'utf8'),
       ) as {
         root: string
         id: string
         prompts: string[]
+        reset?: string
       }
       expect(prompts).toHaveLength(1)
       child.kill('SIGKILL')
@@ -321,9 +403,10 @@ linux(
           throw Error('Missing durable reconnect hold.')
         expect(checkpoint.held).toEqual(saved.model.heldRequest)
         expect(checkpoint.held).toMatchObject({
-          action: 'reconnect',
+          action: kind === 'auth' ? 'reconnect' : 'wait',
           connectionId: info.id,
           requestId: checkpoint.requestId,
+          ...(kind === 'quota' ? { retryAt: reset, quotaResetAt: reset } : {}),
         })
         const before = state.usage.executionCalls(id)
         expect(before).toHaveLength(1)
@@ -349,15 +432,32 @@ linux(
             const current = () => state.executions.get(id).state
             const recovered = current().execution
             expect(recovered.status, recovered.reason).toBe('paused')
-            if (!complete) throw Error('Missing synthetic reconnect callback.')
-            restored = true
-            complete(info)
-            await until(
-              () =>
-                current().steps[saved.run.stepId]?.status === 'pending' &&
-                !state.models.get(saved.model.id)?.held &&
-                !state.tools.invocation(saved.model.id).heldRequest,
-            )
+            if (kind === 'auth') {
+              if (!complete)
+                throw Error('Missing synthetic reconnect callback.')
+              restored = true
+              complete(info)
+              await until(
+                () =>
+                  current().steps[saved.run.stepId]?.status === 'pending' &&
+                  !state.models.get(saved.model.id)?.held &&
+                  !state.tools.invocation(saved.model.id).heldRequest,
+              )
+            } else {
+              if (!reset) throw Error('Missing persisted quota reset.')
+              expect(await c.usage.getQuota(info.id)).toEqual({
+                status: 'exhausted',
+                resetAt: reset,
+              })
+              await Bun.sleep(Math.max(0, Date.parse(reset) - Date.now() + 25))
+              const { items } = await c.execution.listInvocations({
+                stepRunId: saved.run.id,
+              })
+              expect(items.at(-1)?.heldRequest).toEqual(checkpoint.held)
+              expect((await c.execution.getState(id)).execution.status).toBe(
+                'paused',
+              )
+            }
             expect(current().execution.status).toBe('paused')
             expect(prompts).toHaveLength(1)
             expect(state.usage.executionCalls(id)).toEqual(before)
@@ -373,6 +473,7 @@ linux(
             )
             expect(state.usage.executionCalls(id)).toContainEqual(heldAttempt)
             expectRtlContinuation(state, saved, prompts)
+            expect(await c.tools.getCall(saved.call.id)).toEqual(saved.call)
           } finally {
             await c.close()
           }

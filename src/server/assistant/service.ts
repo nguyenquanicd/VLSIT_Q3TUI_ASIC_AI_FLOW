@@ -205,6 +205,15 @@ export function assistant(
         },
         job.requestId,
         job.continuation,
+        (request) => {
+          // The active model loop owns this timer; do not start another job.
+          signal.throwIfAborted()
+          if (closed || queues.get(sessionId)?.[0] !== job) conflict()
+          if (request) {
+            job.requestId = request.requestId
+            transition(job, { status: 'held', request })
+          } else transition(job, { status: 'running' })
+        },
       )
       signal.throwIfAborted()
       delete job.requestId
@@ -505,7 +514,8 @@ export function assistant(
         const job = q[0]
         if (
           job?.user.state.status === 'held' &&
-          job.user.state.request.action === 'wait'
+          job.user.state.request.action === 'wait' &&
+          !job.user.state.request.retryAt
         )
           start(job)
       }

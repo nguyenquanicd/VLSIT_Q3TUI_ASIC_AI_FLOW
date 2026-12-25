@@ -1891,6 +1891,13 @@ linux(
         scope: { flow, stepIds: [a.stepId] },
         actions: ['reconnect', 'open_settings'],
       })
+      const activities = async () =>
+        (await t.observer.execution.listActivities({ executionId: id })).items
+      const reconnectActivity = (await activities()).find(
+        ({ message, stepRunId }) =>
+          stepRunId === a.id && message === request.reason,
+      )
+      if (!reconnectActivity) throw Error('Missing reconnect activity.')
       const { revision } = await t.observer.getSnapshot()
       let invalidated = false
       const unsubscribe = t.observer.subscribe((event) => {
@@ -1962,6 +1969,7 @@ linux(
       await expect(t.observer.problems.get(problem.id)).rejects.toMatchObject({
         code: 'NOT_FOUND',
       })
+      expect(await activities()).toContainEqual(reconnectActivity)
       const recovered = await t.c.review.getResult({ stepRunId: a.id })
       await t.c.review.approve(recovered.ref)
       expect(current().state.execution.status).toBe('completed')
@@ -2408,6 +2416,192 @@ linux(
       expect(t.history().map((i) => i.taskId)).toEqual(['inspect', 'draft'])
       expect(t.state.models.choice(t.history()[0]?.id ?? '')).toBe('draft')
       expect(t.state.results.get(t.run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'scheduled rate limits preserve the retry allowance through Pause and Resume',
+  async () => {
+    const turns: { at: number; prompt: string; target: string }[] = []
+    let due = 0
+    const t = await start(async ({ connectionId, modelId, prompt }) => {
+      const at = Date.now()
+      turns.push({ at, prompt, target: `${connectionId}/${modelId}` })
+      if (turns.length === 1) due = at + 2500
+      if (turns.length <= 4)
+        throw new ModelFailure(
+          'retry',
+          new Date(turns.length === 1 ? due : at).toISOString(),
+        )
+      return reply
+    })
+    try {
+      const { c, observer, id, run } = t
+      const invocations = async () =>
+        (await observer.execution.listInvocations({ stepRunId: run.id })).items
+      const usage = async () =>
+        (await observer.usage.listCalls({ scope: 'project', executionId: id }))
+          .items
+      await t.settled()
+      const [invocation] = await invocations()
+      const waiting = invocation?.heldRequest
+      if (!invocation || !waiting) throw Error('Missing scheduled retry.')
+      const retryAt = new Date(due).toISOString()
+      expect(waiting).toMatchObject({
+        action: 'wait',
+        connectionId: 'team',
+        model: 'team/vendor/model',
+        reason: 'Model request rate limited.',
+        retryAt,
+      })
+      expect(waiting.quotaResetAt).toBeUndefined()
+      expect(await observer.usage.getQuota('team')).toEqual({
+        status: 'rate_limited',
+        retryAt,
+      })
+      await c.execution.pause(id)
+      expect(turns).toHaveLength(1)
+      await Bun.sleep(Math.max(0, due - Date.now() + 20))
+      expect(await usage()).toHaveLength(1)
+      await c.execution.resume(id)
+      await until(
+        () =>
+          t.history()[0]?.heldRequest?.action === 'retry' &&
+          t.current().state.execution.status === 'waiting',
+      )
+      expect(turns).toHaveLength(4)
+      expect(turns[1]?.at).toBeGreaterThanOrEqual(due)
+      expect(await invocations()).toMatchObject([
+        {
+          id: invocation.id,
+          status: 'waiting',
+          heldRequest: {
+            requestId: waiting.requestId,
+            action: 'retry',
+            reason: waiting.reason,
+          },
+        },
+      ])
+      const { items: activities } = await observer.execution.listActivities({
+        executionId: id,
+      })
+      const retries = activities.filter(({ message }) =>
+        message.startsWith(`${waiting.reason} ${waiting.model}, invocation `),
+      )
+      expect(retries).toHaveLength(3)
+      for (const n of [1, 2, 3]) {
+        const attemptAt = turns[n - 1]?.at
+        if (attemptAt === undefined) throw Error('Missing dispatch time.')
+        const at = new Date(n === 1 ? due : attemptAt).toISOString()
+        expect(retries).toContainEqual(
+          expect.objectContaining({
+            stepRunId: run.id,
+            message: `${waiting.reason} ${waiting.model}, invocation ${invocation.id}, retry ${n} of 3 at ${at}`,
+          }),
+        )
+      }
+      const before = await usage()
+      await c.execution.pause(id)
+      await c.execution.resume(id)
+      await t.settled()
+      expect(await usage()).toEqual(before)
+      await expect(
+        observer.connections.retryRequest(waiting.requestId),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await c.connections.retryRequest(waiting.requestId)
+      await until(() => t.history()[0]?.status === 'completed')
+      await t.settled()
+      expect(await invocations()).toMatchObject([
+        { id: invocation.id, status: 'completed' },
+      ])
+      const calls = await usage()
+      expect(calls).toHaveLength(5)
+      expect(new Set(calls.map(({ id }) => id)).size).toBe(5)
+      for (const call of calls)
+        expect(call).toMatchObject({
+          owner: 'step',
+          requestId: waiting.requestId,
+          connectionId: 'team',
+          modelId: 'vendor/model',
+          stepRunId: run.id,
+          taskInvocationId: invocation.id,
+        })
+      const initial = JSON.parse(turns[0]?.prompt ?? '{}')
+      expect(initial.step_session_id).toEqual(expect.any(String))
+      expect(turns).toHaveLength(5)
+      for (const turn of turns) {
+        expect(turn.target).toBe(waiting.model)
+        expect(JSON.parse(turn.prompt)).toMatchObject({
+          step_session_id: initial.step_session_id,
+          assignment: { step_run_id: run.id, invocation_id: invocation.id },
+        })
+      }
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'an active quota reset retries once and a repeated elapsed reset requires Retry',
+  async () => {
+    const dispatches: number[] = []
+    let reset = ''
+    const t = await start(async () => {
+      dispatches.push(Date.now())
+      if (dispatches.length === 1)
+        reset = new Date(Date.now() + 2000).toISOString()
+      if (dispatches.length <= 2) throw new ModelFailure('quota', reset)
+      return reply
+    })
+    try {
+      const { observer, id, run } = t
+      const status = async () =>
+        (await observer.execution.listInvocations({ stepRunId: run.id }))
+          .items[0]
+      await t.settled()
+      const waiting = await status()
+      if (!waiting?.heldRequest) throw Error('Missing scheduled quota reset.')
+      const { requestId } = waiting.heldRequest
+      expect(waiting.heldRequest).toMatchObject({
+        action: 'wait',
+        reason: 'Subscription quota exhausted.',
+        quotaResetAt: reset,
+        retryAt: reset,
+      })
+      expect(Date.now()).toBeLessThan(Date.parse(reset))
+      expect(await observer.usage.getQuota('team')).toEqual({
+        status: 'exhausted',
+        resetAt: reset,
+      })
+      await until(() => t.history()[0]?.heldRequest?.action === 'retry')
+      await t.settled()
+      const held = await status()
+      expect(held).toMatchObject({
+        id: waiting.id,
+        heldRequest: {
+          requestId,
+          action: 'retry',
+          quotaResetAt: reset,
+        },
+      })
+      expect(held?.heldRequest?.retryAt).toBeUndefined()
+      expect(dispatches).toHaveLength(2)
+      expect(dispatches[1]).toBeGreaterThanOrEqual(Date.parse(reset))
+      const { items } = await observer.usage.listCalls({
+        scope: 'project',
+        executionId: id,
+      })
+      expect(new Set(items.map(({ id }) => id)).size).toBe(2)
+      expect(items.map(({ requestId }) => requestId)).toEqual([
+        requestId,
+        requestId,
+      ])
     } finally {
       await t.close()
     }

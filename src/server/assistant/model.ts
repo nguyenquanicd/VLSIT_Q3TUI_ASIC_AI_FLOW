@@ -44,6 +44,7 @@ export function assistantModel(
     onText: (s: string) => void = () => {},
     requestId: string = crypto.randomUUID(),
     continuation?: { model: string; retries: number },
+    onRetryWait?: (request: HeldModelRequest | null) => void,
   ) => {
     const override =
       continuation?.model ?? state.assistant.session(sessionId).modelOverride
@@ -62,6 +63,7 @@ export function assistantModel(
       continuation?.retries,
       // Delegated decisions have an execution and their own JSON protocol.
       executionId === undefined,
+      onRetryWait,
     )
   }
 }
@@ -81,6 +83,7 @@ export function modelDispatch(
     onText: (s: string) => void = () => {},
     retries = 0,
     assistantActions = false,
+    onRetryWait?: (request: HeldModelRequest | null) => void,
   ) => {
     const model = typeof ref === 'string' ? ref : ''
     const slash = model.indexOf('/')
@@ -102,6 +105,7 @@ export function modelDispatch(
       requestId,
       retries,
     }
+    let resuming = false
     for (;;) {
       signal.throwIfAborted()
       const held =
@@ -123,6 +127,11 @@ export function modelDispatch(
           attempt.retries,
         )
       }
+      if (resuming) {
+        onRetryWait?.(null)
+        signal.throwIfAborted()
+        resuming = false
+      }
       const call: UsageCall = {
         ...attribution,
         id: crypto.randomUUID(),
@@ -136,6 +145,7 @@ export function modelDispatch(
       }
       state.usage.put(call)
       let streamed = false
+      let retryAt: string
       try {
         const reply = await send({
           assistantActions,
@@ -179,10 +189,13 @@ export function modelDispatch(
             streamed ? { ...request, action: 'retry' } : request,
             attempt.retries,
           )
-        await waitUntil(request.retryAt, signal)
+        retryAt = request.retryAt
+        resuming = !!onRetryWait && Date.parse(retryAt) > Date.now()
+        if (resuming) onRetryWait?.(request)
       } finally {
         notify()
       }
+      await waitUntil(retryAt, signal)
     }
   }
 }

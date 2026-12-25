@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { basename, join } from 'node:path'
-import { RGBA } from '@opentui/core'
+import { RGBA, TextAttributes } from '@opentui/core'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
@@ -8,6 +8,7 @@ import { ApiError } from '../../src/api/error'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
 import type { LogChunk, LogRead } from '../../src/api/tools'
+import { ModelFailure } from '../../src/server/runtime/models/types'
 import {
   codeWindow,
   indexCode,
@@ -383,14 +384,19 @@ async function renderExecution(
       `${id} did not become an enabled mouse target (${geometry}) in ${screen()}`,
     )
   }
-  async function waitFor(label: string | RegExp, present = true) {
+  async function waitFor(
+    label: string | RegExp | (() => boolean),
+    present = true,
+  ) {
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
         const frameText = screen()
         const matches =
-          typeof label === 'string'
-            ? frameText.includes(label)
-            : label.test(frameText)
+          typeof label === 'function'
+            ? label()
+            : typeof label === 'string'
+              ? frameText.includes(label)
+              : label.test(frameText)
         if (matches === present) return
       } catch (error) {
         if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
@@ -2065,6 +2071,20 @@ linux(
     const s = await renderGeneration(40)
     try {
       await s.waitFor('generate · rtl/uart.sv')
+      // Overview initially renders the same path as plain declaration text.
+      // The underlined file is the interactive row after output metadata loads.
+      await s.hover('Overview')
+      await s.waitFor(function reportLinkIsVisible() {
+        return s
+          .spans()
+          .lines.some(({ spans }) =>
+            spans.some(
+              ({ text, attributes }) =>
+                text.includes('reports/report.md') &&
+                (attributes & TextAttributes.UNDERLINE) !== 0,
+            ),
+          )
+      })
       await s.click('reports/report.md')
       await s.waitFor('8N1')
       await s.drag('8N1', 'baud')
@@ -5060,6 +5080,111 @@ linux('Execution commands are unavailable for an observer', async () => {
     await s.close()
   }
 })
+linux(
+  'Execution shows a scheduled model retry in Activities and the held STEP',
+  async () => {
+    const retryAt = new Date(Date.now() + 60_000).toISOString()
+    const reason = 'Model request rate limited.'
+    const project = await setup(
+      '/bin/true',
+      '',
+      `${definition(`gate: manual
+display_name: Analyze evidence
+tasks:
+  - assess: {type: llm, output_format: text}`)}<!-- assess -->
+Assess the fixture.
+<!-- /assess -->
+`,
+      false,
+      '',
+      async () => {
+        throw new ModelFailure('retry', retryAt)
+      },
+    )
+    try {
+      const { c } = project
+      await c.settings.apply({
+        layer: 'user',
+        revision: (await c.settings.get('user')).revision,
+        edits: [
+          {
+            op: 'set',
+            path: ['llm', 'connections', 'demo'],
+            value: { provider: 'openai', models: { 'vendor/model': {} } },
+          },
+          { op: 'set', path: ['llm', 'model'], value: 'demo/vendor/model' },
+        ],
+      })
+      const executionId = await project.start()
+      await until(() =>
+        project.state.executions
+          .get(executionId)
+          .activities.some(({ message }) => message.startsWith(reason)),
+      )
+      const { items: runs } = await c.execution.listStepRuns({ executionId })
+      const run = runs.find(({ stepId }) => stepId === 'chip.chip')
+      if (!run) throw Error('Missing scheduled retry run')
+      const { items: invocations } = await c.execution.listInvocations({
+        stepRunId: run.id,
+      })
+      const [invocation] = invocations
+      const request = invocation?.heldRequest
+      if (!request) throw Error('Missing scheduled retry request')
+      expect(invocations).toHaveLength(1)
+      expect(invocation).toMatchObject({
+        stepRunId: run.id,
+        taskId: 'assess',
+        status: 'waiting',
+        heldRequest: {
+          connectionId: 'demo',
+          model: 'demo/vendor/model',
+          reason,
+          retryAt,
+          action: 'wait',
+        },
+      })
+      expect(request.quotaResetAt).toBeUndefined()
+      const message = `${reason} demo/vendor/model, invocation ${invocation.id}, retry 1 of 3 at ${retryAt}`
+      expect(
+        (await c.execution.listActivities({ executionId })).items,
+      ).toContainEqual(
+        expect.objectContaining({
+          executionId,
+          stepId: run.stepId,
+          stepRunId: run.id,
+          message,
+        }),
+      )
+      expect(
+        (await c.usage.listCalls({ scope: 'project', executionId })).items,
+      ).toMatchObject([
+        { requestId: request.requestId, taskInvocationId: invocation.id },
+      ])
+      // Fit the full activity message, including the invocation and timestamp.
+      const s = await renderExecution(c, 52, 285)
+      try {
+        await s.waitFor('Activities')
+        await s.waitFor(message)
+        expect(
+          s
+            .screen()
+            .split('\n')
+            .find((row) => row.includes(message)),
+        ).toContain('Analyze evidence')
+        await s.click('Analyze evidence', false, false, true)
+        await s.waitFor(`assess / ${invocation.id}`)
+        await s.waitFor(`Scheduled retry: ${retryAt}`)
+        expect(s.screen()).not.toContain('Quota reset:')
+        expect(s.screen()).not.toMatch(/\bRetry\b/)
+      } finally {
+        await s.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+)
+
 linux(
   'Execution commands show held requests with separate quota and retry times',
   async () => {

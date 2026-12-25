@@ -601,6 +601,243 @@ linux(
   },
 )
 
+linux.each(['retry', 'quota'] as const)(
+  'Assistant preserves a timed %s request until an explicit Retry',
+  async (kind) => {
+    const dispatches: { at: number; target: string; prompt: string }[] = []
+    const automaticAttempts = kind === 'retry' ? 4 : 2
+    const model = 'team/vendor/model'
+    let deadline = ''
+    const t = await fixture(({ connectionId, modelId, prompt }) => {
+      const at = Date.now()
+      dispatches.push({ at, target: `${connectionId}/${modelId}`, prompt })
+      if (dispatches.length === 1) deadline = new Date(at + 2200).toISOString()
+      if (dispatches.length <= automaticAttempts)
+        throw new ModelFailure(
+          kind,
+          kind === 'quota' || dispatches.length === 1
+            ? deadline
+            : new Date(at).toISOString(),
+        )
+      return 'Completed after Retry.'
+    })
+    const events: AssistantTurn[] = []
+    const unsubscribe = t.observer.subscribe((event) => {
+      if (event.type === 'assistant.updated') events.push(event.turn)
+    })
+    try {
+      const { observer } = t
+      const turn = await t.send('Check the fixture.')
+      await until(() => dispatches.length === 1)
+      const timed =
+        kind === 'quota'
+          ? { status: 'exhausted' as const, resetAt: deadline }
+          : { status: 'rate_limited' as const, retryAt: deadline }
+      expect(await observer.usage.getQuota('team')).toEqual(timed)
+      const messages = async () =>
+        (await observer.assistant.listMessages(turn.sessionId)).items
+      const [pending, pendingReply] = await messages()
+      const reason =
+        kind === 'quota'
+          ? 'Subscription quota exhausted.'
+          : 'Model request rate limited.'
+      expect(pending).toMatchObject({
+        turnId: turn.turnId,
+        sessionId: turn.sessionId,
+        state: {
+          status: 'held',
+          request: {
+            action: 'wait',
+            connectionId: 'team',
+            model,
+            reason,
+            retryAt: deadline,
+            ...(kind === 'quota' ? { quotaResetAt: deadline } : {}),
+          },
+        },
+      })
+      if (pending?.state.status !== 'held') throw Error('Missing timed hold.')
+      if (pendingReply?.role !== 'assistant')
+        throw Error('Missing Assistant reply during the timed hold.')
+      expect(pendingReply.state).toEqual(pending.state)
+      const { requestId } = pending.state.request
+      const updates = () =>
+        events.filter(({ turnId }) => turnId === turn.turnId)
+      await until(() => updates().some(({ state }) => state.status === 'held'))
+      expect(updates()).toContainEqual({
+        sessionId: turn.sessionId,
+        turnId: turn.turnId,
+        state: pending.state,
+      })
+      expect(Date.now()).toBeLessThan(Date.parse(deadline))
+      await expect(
+        t.c.connections.retryRequest(requestId),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await t.c.settings.apply({
+        layer: 'session',
+        revision: (await t.c.settings.get('session')).revision,
+        edits: [
+          {
+            op: 'set',
+            path: ['assistant', 'llm_budget', 'amount'],
+            value: 100,
+          },
+          {
+            op: 'set',
+            path: ['assistant', 'llm_budget', 'currency'],
+            value: 'USD',
+          },
+        ],
+      })
+      expect(dispatches).toHaveLength(1)
+      expect(
+        (await messages()).find(({ id }) => id === pending.id)?.state,
+      ).toEqual(pending.state)
+      await until(
+        () =>
+          t.current(turn)?.status === 'held' &&
+          dispatches.length === automaticAttempts,
+      )
+      const held = await t.wait(turn, 'held')
+      if (held?.status !== 'held')
+        throw Error('Missing held Assistant request.')
+      const publicHeld = (await messages()).find(({ role }) => role === 'user')
+      expect(publicHeld?.state).toMatchObject({
+        status: 'held',
+        request: {
+          requestId,
+          action: 'retry',
+          connectionId: 'team',
+          model,
+          reason,
+        },
+      })
+      await until(() =>
+        updates().some(
+          ({ state }) =>
+            state.status === 'held' && state.request.action === 'retry',
+        ),
+      )
+      const states = updates().map(({ state }) =>
+        state.status === 'held' ? state.request.action : state.status,
+      )
+      expect(states.slice(0, 4)).toEqual([
+        'running',
+        'wait',
+        'running',
+        'retry',
+      ])
+      expect(held.request.quotaResetAt).toBe(
+        kind === 'quota' ? deadline : undefined,
+      )
+      expect(held.request.retryAt).toBeUndefined()
+      expect(dispatches).toHaveLength(automaticAttempts)
+      expect(dispatches[1]?.at).toBeGreaterThanOrEqual(Date.parse(deadline))
+      const calls = async () =>
+        (await observer.usage.listCalls({ scope: 'project' })).items
+      expect(await calls()).toHaveLength(automaticAttempts)
+      await expect(
+        observer.connections.retryRequest(requestId),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await t.c.connections.retryRequest(requestId)
+      await t.wait(turn, 'completed')
+      expect(await messages()).toMatchObject([
+        {
+          id: pending?.id,
+          role: 'user',
+          turnId: turn.turnId,
+          sessionId: turn.sessionId,
+          text: 'Check the fixture.',
+        },
+        {
+          id: pendingReply.id,
+          role: 'assistant',
+          turnId: turn.turnId,
+          sessionId: turn.sessionId,
+          text: 'Completed after Retry.',
+        },
+      ])
+      const attempts = await calls()
+      expect(attempts).toHaveLength(automaticAttempts + 1)
+      expect(new Set(attempts.map(({ id }) => id)).size).toBe(attempts.length)
+      for (const attempt of attempts)
+        expect(attempt).toMatchObject({
+          owner: 'assistant',
+          requestId,
+          connectionId: 'team',
+          modelId: 'vendor/model',
+          sessionId: t.c.project.session.id,
+        })
+      expect(dispatches.map(({ target }) => target)).toEqual(
+        Array.from({ length: automaticAttempts + 1 }, () => model),
+      )
+      expect(new Set(dispatches.map(({ prompt }) => prompt)).size).toBe(1)
+      expect(await observer.usage.getQuota('team')).toEqual({
+        status: 'available',
+      })
+    } finally {
+      unsubscribe()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'stopping a timed Assistant hold lets its queued successor run without retrying',
+  async () => {
+    let reset = ''
+    const prompts: string[] = []
+    const t = await fixture(({ prompt }) => {
+      prompts.push(JSON.parse(prompt).user)
+      if (prompts.length === 1) {
+        reset = new Date(Date.now() + 2000).toISOString()
+        throw new ModelFailure('quota', reset)
+      }
+      return 'Queued turn completed.'
+    })
+    try {
+      const first = await t.send('Wait for quota.')
+      const held = await t.wait(first, 'held')
+      if (held?.status !== 'held') throw Error('Missing timed hold.')
+      expect(held.request).toMatchObject({ action: 'wait', retryAt: reset })
+      const second = await t.send('Follow-up.', 'queue')
+      expect(second.state).toEqual({ status: 'queued' })
+      expect(prompts).toEqual(['Wait for quota.'])
+      await t.api.stop(first.turnId)
+      await t.wait(second, 'completed')
+      await Bun.sleep(Math.max(0, Date.parse(reset) - Date.now() + 25))
+      expect(prompts).toEqual(['Wait for quota.', 'Follow-up.'])
+      const { items } = await t.observer.assistant.listMessages(first.sessionId)
+      expect(items).toMatchObject([
+        { role: 'user', turnId: first.turnId, state: { status: 'stopped' } },
+        {
+          role: 'assistant',
+          turnId: first.turnId,
+          state: { status: 'stopped' },
+        },
+        { role: 'user', turnId: second.turnId, state: { status: 'completed' } },
+        {
+          role: 'assistant',
+          turnId: second.turnId,
+          state: { status: 'completed' },
+          text: 'Queued turn completed.',
+        },
+      ])
+      const { items: calls } = await t.observer.usage.listCalls({
+        scope: 'project',
+      })
+      expect(calls).toHaveLength(2)
+      expect(
+        calls.filter(({ requestId }) => requestId === held.request.requestId),
+      ).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'subscription completion resumes the matching Assistant turn once on its original model',
   async () => {
