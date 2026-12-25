@@ -25,6 +25,7 @@ import {
 } from '../../src/server/runtime/tools/process'
 import { ensureStopped } from '../../src/server/runtime/tools/recovery'
 import { discoverProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 import { setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -488,8 +489,7 @@ linux.each(['auth', 'quota'] as const)(
       if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL')
       await child.exited
       await stderr
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       rmSync(dir, { recursive: true, force: true })
     }
   },
@@ -916,8 +916,7 @@ tasks:
     } finally {
       if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL')
       await child.exited
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       rmSync(dir, { recursive: true, force: true })
     }
   },

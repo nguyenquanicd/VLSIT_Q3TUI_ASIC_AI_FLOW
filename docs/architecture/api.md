@@ -448,6 +448,9 @@ The Assistant can inspect sites through `workflow/listSites`. Proposals for
 `workflow/deleteDefinition` require confirmation. Bind site changes to the
 scope and expected revision. Installing a site grants no trust. Recheck
 dependencies before deleting a definition. Preserve the source when duplicating.
+Its `q3_` tools call the application API. An explicit request is recorded as an
+`assistant_request` authorization; operations that need confirmation also carry
+`assistant_confirmation`.
 
 [AssistantApi](../../src/api/assistant.ts) uses one active conversation per project.
 Initialize an empty local conversation without contacting a provider. If local
@@ -473,6 +476,28 @@ unauthorized commands with PERMISSION_DENIED. Report a denied operation during
 an accepted turn as rejected. Keep restricted STEP data and credentials out of
 public messages, events and errors. Publish delegated decisions after the shared
 operation succeeds, recording the Assistant as actor and the delegation separately.
+
+A reply records each tool call or application operation with its kind, optional
+detail and `textOffset`, the UTF-16 position in the reply text where it occurred.
+Interleave text and activity by that offset. Several operations can be active at
+once, so match updates by operation ID.
+
+The `confirmation` turn state is a permission request. `confirm` takes `once`,
+`always` or `reject`. A message of up to 4,000 code units is accepted with
+`reject`. `always` requires the request's `rule` and otherwise fails with
+VALIDATION_ERROR. A request without a rule can only be allowed once.
+
+Load output with `getOperationOutput` when `hasOutput` is set. Offsets count
+UTF-16 code units and a page holds at most 65,536. Follow `nextOffset`.
+`truncated` means the recorded output itself was cut. Load the diff of an applied
+change with `getOperationDiff` when `hasDiff` is set, and the diff of a pending
+request with `getConfirmationDiff`. Missing content returns NOT_FOUND.
+
+`listPermissionRules` is available to observers. Only the manager can call
+`removePermissionRule`. Rules belong to the project. The client reads whether
+`full` is active from the effective `assistant.permissions` setting. The
+Assistant cannot propose a change to that setting, and its file tools cannot edit
+User or Project `config.yaml`.
 
 ## Settings and connections
 

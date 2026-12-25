@@ -12,6 +12,7 @@ const icons = {
   Execution: cod.play,
   Tickets: cod.issues,
   Models: cod.hubot,
+  Assistant: cod.shield,
   Connections: cod.plug,
   Tools: cod.tools,
 }
@@ -46,6 +47,7 @@ export function SettingsTree({
     })
     for (const group of groups) {
       if (group === 'Connections' && scope !== 'user') continue
+      if (group === 'Assistant' && scope === 'project') continue
       const key = `${scope}/${group}`
       const current = s.layer === scope && s.group === group
       const items =

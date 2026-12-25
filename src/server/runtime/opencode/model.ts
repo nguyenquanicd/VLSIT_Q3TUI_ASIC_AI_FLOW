@@ -1,8 +1,9 @@
 import { fork } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
 import type { settings } from '../../workspace/settings'
 import {
@@ -11,11 +12,14 @@ import {
   type ModelReply,
   type ModelSend,
 } from '../models/types'
+import { type CredentialSource, credentialSource } from './agent-credentials'
+import { loginStore } from './agent-login'
 import {
   ConnectionHosts,
   connectionProblem,
   environmentKey,
-  integrationId,
+  removeWorkerDirectory,
+  shareRefreshLocks,
 } from './hosts'
 import { inference } from './inference'
 
@@ -26,10 +30,7 @@ type RequestMessage =
       cancel: false
       config: ConnectionConfig
       key?: string
-      input: Pick<
-        ModelInput,
-        'connectionId' | 'modelId' | 'prompt' | 'assistantActions'
-      >
+      input: Pick<ModelInput, 'connectionId' | 'modelId' | 'prompt'>
     }
 type Reply = { id: string } & (
   | { delta: string }
@@ -52,27 +53,36 @@ function failure(error: unknown, signal: AbortSignal) {
 }
 
 // Load the SDK only after isolating environment, home, config search and cwd.
-// One worker owns one connection database. Concurrent turns use separate sessions.
+// One worker serves one connection. Its sessions are one-shot and stay in its
+// temporary directory; the connection's database only supplies the login.
 export function runModelWorker() {
-  if (!process.send || !process.env.Q3_MODEL_DATABASE)
+  if (
+    !process.send ||
+    !process.env.Q3_MODEL_DATABASE ||
+    !process.env.Q3_MODEL_ACCOUNTS
+  )
     throw new ModelFailure('invalid')
   const runtime = inference((request) => fetch(request), process.env.Q3_GATEWAY)
-  const host = import('@opencode/sdk').then(async ({ OpenCode }) => {
-    const sdk = await OpenCode.create({
-      ...runtime.options,
-      database: { path: process.env.Q3_MODEL_DATABASE },
-    })
-    const integrationID = process.env.Q3_ENV_INTEGRATION
-    // Activate the SDK adapter in a disposable database. Only the HTTP hook
-    // receives the environment credential, separately for each request.
-    if (integrationID)
-      await sdk.credential.create({
-        integrationID,
-        value: { type: 'key', key: 'q3-runtime-placeholder' },
-        activate: true,
-      })
-    return sdk
-  })
+  const logins = loginStore(process.env.Q3_MODEL_ACCOUNTS)
+  let host: Promise<OpenCode.Interface> | undefined
+  function open(source: CredentialSource) {
+    host ??= import('@opencode/sdk').then(({ OpenCode }) =>
+      OpenCode.create({
+        ...runtime.options,
+        database: { path: process.env.Q3_MODEL_DATABASE },
+        // Let the SDK read what the account offers, and nothing else.
+        ...(source.fetch && {
+          fetch: async (input, init) =>
+            new Request(input, init).method === 'GET' && source.fetch
+              ? source.fetch(input, init)
+              : new Response(null, { status: 403 }),
+        }),
+      }),
+    )
+    return host
+  }
+  // Concurrent requests must not each store a stand-in.
+  let registering: Promise<unknown> = Promise.resolve()
   const controllers = new Map<string, AbortController>()
   const post = (reply: Reply) => {
     if (process.connected) process.send?.(reply)
@@ -87,15 +97,20 @@ export function runModelWorker() {
     controllers.set(id, controller)
     const signal = controller.signal
     try {
+      const source = credentialSource(message, logins)
+      const sdk = await open(source)
+      const registered = registering.then(() => source.register(sdk, signal))
+      registering = registered.catch(() => {})
+      await registered
       const result = await runtime.send(
-        await host,
+        sdk,
         message.config,
         {
           ...message.input,
           signal,
           onText: (delta) => post({ id, delta }),
         },
-        message.key,
+        source.current,
       )
       post({ id, result })
     } catch (error) {
@@ -108,7 +123,8 @@ export function runModelWorker() {
   process.on('disconnect', async () => {
     for (const controller of controllers.values()) controller.abort()
     try {
-      await (await host).close()
+      await (await host?.catch(() => undefined))?.close()
+      await logins.close()
     } finally {
       process.exit(0)
     }
@@ -124,22 +140,24 @@ if (
 )
   runModelWorker()
 
-function worker(database: string, config: ConnectionConfig) {
+const workerEntry = compiled ? '--internal-model' : import.meta.path
+
+function worker(database: string, config: ConnectionConfig, entry: string) {
   const claude = config.provider === 'claude-agent'
   const cli = claude ? Bun.which('claude') : null
   if (claude && !cli) throw new ModelFailure('auth')
   const env = 'credential_env' in config && config.credential_env
   const dir = mkdtempSync(join(tmpdir(), 'q3-inference-'))
   const home = claude ? dirname(resolve(database)) : dir
-  const cleanup = () => rmSync(dir, { recursive: true, force: true })
+  const cleanup = () => removeWorkerDirectory(dir)
   const launch = () =>
-    fork(compiled ? '--internal-model' : import.meta.path, [], {
+    fork(entry, [], {
       cwd: dir,
       silent: true,
       execArgv: compiled ? [] : ['--no-install'],
       env: {
-        Q3_MODEL_DATABASE: env ? join(dir, 'accounts.db') : resolve(database),
-        Q3_ENV_INTEGRATION: env ? integrationId(config) : undefined,
+        Q3_MODEL_DATABASE: join(dir, 'sessions.db'),
+        Q3_MODEL_ACCOUNTS: resolve(database),
         Q3_GATEWAY:
           config.provider === 'openai-compatible' ? config.base_url : undefined,
         HOME: home,
@@ -157,14 +175,20 @@ function worker(database: string, config: ConnectionConfig) {
         XDG_CONFIG_HOME: join(dir, 'config'),
         XDG_DATA_HOME: join(dir, 'data'),
         XDG_CACHE_HOME: join(dir, 'cache'),
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
         XDG_STATE_HOME: join(dir, 'state'),
       },
     })
   let child: ReturnType<typeof launch>
   try {
+    // The database is <home>/credentials/opencode/<connection>/accounts.db.
+    shareRefreshLocks(
+      resolve(dirname(database), '../../..'),
+      join(dir, 'state'),
+    )
     child = launch()
   } catch (error) {
-    cleanup()
+    void cleanup()
     throw error
   }
   child.stdout?.resume()
@@ -175,8 +199,7 @@ function worker(database: string, config: ConnectionConfig) {
   const closed = new Promise<void>((done) =>
     child.once('close', () => {
       for (const [id, finish] of pending) finish({ id, kind: 'interrupted' })
-      cleanup()
-      done()
+      void cleanup().then(done)
     }),
   )
   return {
@@ -235,7 +258,6 @@ function worker(database: string, config: ConnectionConfig) {
             connectionId,
             modelId,
             prompt,
-            assistantActions: input.assistantActions,
           },
         }
         child.send(message, (error) => {
@@ -249,9 +271,10 @@ function worker(database: string, config: ConnectionConfig) {
 export function modelSender(
   home: string,
   config: ReturnType<typeof settings>,
+  entry = workerEntry,
 ): ModelSend & { close(): Promise<void> } {
   const pool = new ConnectionHosts(home, async (path, connection) =>
-    worker(path, connection),
+    worker(path, connection, entry),
   )
   const send: ModelSend = async (input) => {
     const { connectionId, modelId, signal } = input

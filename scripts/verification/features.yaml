@@ -53,7 +53,9 @@ settings:
     ]
   suites:
     - tests/integration/settings.test.ts
+    - tests/integration/user-home.test.ts
     - tests/runtime/connection.test.tsx
+    - tests/runtime/assistant-activity.test.tsx
     - tests/runtime/shell.test.tsx
 sites:
   paths:
@@ -143,15 +145,21 @@ assistant:
       src/server/assistant/**,
       src/server/application/assistant-requests.ts,
       src/server/persistence/assistant-store.ts,
+      src/server/runtime/opencode/agent*.ts,
       src/tui/features/assistant/**,
     ]
   suites:
+    - tests/integration/agent-operations.test.ts
+    - tests/integration/agent-runtime.test.ts
+    - tests/integration/agent-worker.test.ts
     - tests/integration/assistant-actor.test.ts
     - tests/integration/assistant-context.test.ts
     - tests/integration/assistant-delegation.test.ts
     - tests/integration/assistant-runtime.test.ts
     - tests/integration/assistant-store.test.ts
     - tests/integration/assistant-transport.test.ts
+    - src/server/assistant/permissions.test.ts
+    - tests/runtime/assistant-activity.test.tsx
     - tests/runtime/shell.test.tsx
 models:
   paths:

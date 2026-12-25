@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { sameFlow } from '@tui/features/execution/utils/flow-tree'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import type { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type { Page } from '../../../../api/common'
@@ -122,6 +124,25 @@ export function resolutionAction(ticket: Ticket) {
     (!feedback.repairRunId || status === 're-open')
   )
     return 'Preview repair'
+}
+
+/** Whether a decision offered for one read of a ticket still fits another. */
+export function sameDecision(shown: Ticket, fresh?: Ticket) {
+  return (
+    !!fresh &&
+    shown.id === fresh.id &&
+    shown.executionId === fresh.executionId &&
+    sameFlow(shown.flow, fresh.flow) &&
+    shown.status === fresh.status &&
+    resolutionAction(shown) === resolutionAction(fresh) &&
+    isDeepStrictEqual(shown.context, fresh.context) &&
+    isDeepStrictEqual(shown.feedback, fresh.feedback) &&
+    isDeepStrictEqual(shown.proposal, fresh.proposal) &&
+    isDeepStrictEqual(shown.evidence, fresh.evidence) &&
+    isDeepStrictEqual(shown.openQuestions, fresh.openQuestions) &&
+    isDeepStrictEqual(shown.recipient, fresh.recipient) &&
+    isDeepStrictEqual(shown.requester, fresh.requester)
+  )
 }
 
 export function agentStatus(

@@ -13,3 +13,4 @@ the resulting design. These records explain why it was chosen.
 | [ADR-0002](ADR-0002-shared-workspace.md) | Shared development workspace |
 | [ADR-0003](ADR-0003-delivery-authority.md) | Delivery authority |
 | [ADR-0004](ADR-0004-tool-trust-boundary.md) | Task grants and trusted tool resources |
+| [ADR-0005](ADR-0005-assistant-agent.md) | Assistant as an agent with working tools |

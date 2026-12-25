@@ -16,6 +16,7 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
+import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { ProblemList } from '@tui/features/problems/components/problem-list'
 import { useProblemDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
@@ -259,7 +260,7 @@ function FlowManager() {
               >
                 <TabsList>
                   <TabsTrigger value="Explorer" />
-                  <TabsTrigger value="Assistant" />
+                  <AssistantTab />
                 </TabsList>
                 <Button
                   variant="ghost"

@@ -11,6 +11,25 @@ existing records before accepting work.
 | Filesystem | Definitions, configuration, resources, artifacts, tool logs, caches and backups. |
 | Git | Revision history, worktree bases, pending commits and integration into the execution target. |
 
+Schema 15 adds the Assistant's saved permission rules and the diffs of applied
+changes, keyed by operation ID. Operations stored by earlier versions load with
+kind `operation`, text offset 0 and no output or diff.
+
+Schema 16 adds bounded, sanitized operation output and the Agent SDK session
+kept for each conversation and model connection, with the last reply that session
+has seen. Conversation history and recorded activity remain authoritative.
+
+The SDK session database is project state, one per connection, at
+`.q3studio/state/assistant/<connection key>.db` in a 0700 directory, with 0600
+files and its account marker and lock beside it. It holds no key or token; the
+login stays in the connection's `accounts.db` in the private user home, which
+holds logins only. No code creates a session there; sessions left by earlier
+versions are deleted once no other process has the file open. It is a disposable cache of the
+conversation: it needs no migration or backup, and a moved or copied project is
+seeded again from Q3 history. Nothing else about the conversation is kept in the
+user home, apart from what the Claude CLI writes in its own configuration
+directory.
+
 Keep log contents and large artifacts in files. Index them by stable work identities.
 Keep project-local run data out of version control. Follow the workspace rules for
 user-wide and project definitions and the configuration rules for session overrides.

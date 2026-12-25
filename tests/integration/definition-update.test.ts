@@ -9,6 +9,7 @@ import { signature } from '../../src/server/engine/definition-update'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 import { flow, setup, until } from './runtime-fixture'
 
 function step(prompt: string, output = 'report') {
@@ -541,8 +542,7 @@ test.skipIf(process.platform !== 'linux')(
       expect(session.state.executions.list(flow)).toHaveLength(2)
     } finally {
       await session?.close()
-      if (previous === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = previous
+      restoreUserHome(previous)
       await rm(root, { recursive: true, force: true })
     }
   },

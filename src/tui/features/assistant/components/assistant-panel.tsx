@@ -1,11 +1,14 @@
 import type { ScrollBoxRenderable } from '@opentui/core'
 import { type Ref, useLayoutEffect, useRef, useState } from 'react'
 import type { TextareaHandle } from '@tui/components/ui/textarea'
+import { stepStatus } from '@tui/features/execution/lib/step-status'
 import { useFocusInfo } from '@tui/hooks/use-focus-info'
+import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type { AssistantContext } from '../../../../api/assistant'
 import type { StepRun } from '../../../../api/execution'
 import { useAssistantPrompt } from '../hooks/use-assistant-prompt'
+import { useFullPermissions } from '../hooks/use-full-permissions'
 import { assistantFocus } from '../lib/focus-info'
 import { AssistantMessage } from './assistant-message'
 import { AssistantPrompt } from './assistant-prompt'
@@ -29,6 +32,7 @@ export function AssistantPanel({
     run,
     context,
   )
+  const full = useFullPermissions()
   const scroll = useRef<ScrollBoxRenderable>(null)
   const session = messages[0]?.sessionId
   const [window, setWindow] = useState<{ session: string; start: number }>()
@@ -66,6 +70,11 @@ export function AssistantPanel({
   return (
     <box flexDirection="column" flexGrow={1} minHeight={0}>
       <AssistantToolbar {...prompt} />
+      {full && (
+        <text flexShrink={0} fg={stepStatus.waiting.color}>
+          {`${cod.warning} Full permissions: no prompts`}
+        </text>
+      )}
       <scrollbox
         ref={scroll}
         flexGrow={1}

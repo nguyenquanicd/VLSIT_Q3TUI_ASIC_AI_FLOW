@@ -1,13 +1,23 @@
+import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { OpenCode } from '@opencode/sdk'
 import { ApiError } from '../../../api/error'
 import type { ConnectionConfig } from '../../../api/settings'
 
 type Entry<T> = {
   host: Promise<T>
+  /** The resolved host. */
+  value?: T
   users: number
   timer?: ReturnType<typeof setTimeout>
 }
@@ -81,6 +91,122 @@ export async function privateDirectory(home: string, id: string) {
   return dir
 }
 
+/**
+ * The SDK locks OAuth refresh under `<state>/opencode/locks`. Every worker keeps
+ * its own state directory and links only the locks to one private directory, so
+ * a refresh token is never spent twice. It is outside the connection stores.
+ */
+export function shareRefreshLocks(home: string, state: string) {
+  const shared = join(resolve(home), 'credentials', 'locks')
+  mkdirSync(resolve(home), { recursive: true, mode: 0o700 })
+  for (const dir of [dirname(shared), shared]) {
+    try {
+      mkdirSync(dir, { mode: 0o700 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    const info = lstatSync(dir)
+    if (
+      !info.isDirectory() ||
+      info.uid !== process.getuid?.() ||
+      (info.mode & 0o077) !== 0
+    )
+      throw new ApiError(
+        'PERMISSION_DENIED',
+        'Private lock directory required.',
+      )
+  }
+  const link = join(state, 'opencode', 'locks')
+  mkdirSync(dirname(link), { recursive: true, mode: 0o700 })
+  const linked = () => {
+    try {
+      return readlinkSync(link) === shared
+    } catch {
+      return false
+    }
+  }
+  if (linked()) return
+  // Sign-in keeps its state between runs and may hold an unshared directory.
+  rmSync(link, { recursive: true, force: true })
+  try {
+    symlinkSync(shared, link, 'junction')
+  } catch (error) {
+    if (!linked()) throw error
+  }
+}
+
+/**
+ * Remove a worker's temporary directory. The SDK's helper process exits just
+ * after its worker, and until then a network file system reports its open files
+ * as busy. Retry briefly, then leave the directory rather than fail.
+ */
+export async function removeWorkerDirectory(directory: string) {
+  for (let delay = 50; delay <= 800; delay *= 2) {
+    try {
+      rmSync(directory, { recursive: true, force: true })
+      return
+    } catch {
+      await Bun.sleep(delay)
+    }
+  }
+}
+
+function hasSessions(database: string) {
+  const db = new Database(database)
+  try {
+    db.run('PRAGMA busy_timeout = 5000')
+    const count = (sql: string) => {
+      const query = db.prepare(sql)
+      const { n } = query.get() as { n: number }
+      query.finalize()
+      return n
+    }
+    return (
+      count(
+        "SELECT count(*) AS n FROM sqlite_master WHERE name = 'session_v2'",
+      ) > 0 && count('SELECT count(*) AS n FROM session_v2') > 0
+    )
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * A login database holds no session: a host resumes unfinished ones as it
+ * opens. Earlier versions ran model requests there, so remove what they left
+ * before a host sees it. Their parts, messages and inbox cascade.
+ *
+ * An older process may still be running one. It holds the database open, so
+ * delete only under an exclusive lock, which that prevents. Otherwise leave
+ * everything for a later open.
+ */
+export function removeSessions(database: string) {
+  if (!existsSync(database) || !hasSessions(database)) return
+  const db = new Database(database)
+  try {
+    db.run('PRAGMA locking_mode = EXCLUSIVE')
+    db.run('PRAGMA foreign_keys = ON')
+    db.transaction(() => {
+      // Their events, which hold the prompts too, where the schema has them.
+      const events = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_sequence'",
+      )
+      const stored = events.get()
+      events.finalize()
+      if (stored)
+        db.run(
+          'DELETE FROM event_sequence WHERE aggregate_id IN (SELECT id FROM session_v2)',
+        )
+      db.run('DELETE FROM session_v2')
+    }).exclusive()
+  } catch (error) {
+    if (!(error as { code?: string }).code?.startsWith('SQLITE_BUSY'))
+      throw error
+  } finally {
+    db.close()
+  }
+}
+
 // Credentials are active across all sessions of an SDK host. Keep both the
 // host and its credential database scoped to one connection and destination.
 export class ConnectionHosts<
@@ -88,6 +214,8 @@ export class ConnectionHosts<
 > {
   private readonly entries = new Map<string, Entry<T>>()
   private readonly closing = new Map<string, Promise<void>>()
+  /** Discarded hosts that other requests are still using. */
+  private readonly retiring = new Set<Entry<T>>()
   private stopped = false
   constructor(
     private readonly home: string,
@@ -113,6 +241,7 @@ export class ConnectionHosts<
           'Private connection database required.',
         )
     }
+    removeSessions(db)
     return this.create(db, config)
   }
   private retire(key: string, entry: Entry<T>) {
@@ -148,9 +277,12 @@ export class ConnectionHosts<
         if (this.entries.get(key) === entry) this.entries.delete(key)
         throw error
       })
+      entry.value = host
       return await run(host)
     } finally {
       entry.users--
+      if (!entry.users && this.retiring.delete(entry))
+        void this.shut(entry).catch(() => {})
       if (!entry.users && this.entries.get(key) === entry) {
         const idle = entry
         entry.timer = setTimeout(() => {
@@ -160,10 +292,38 @@ export class ConnectionHosts<
       }
     }
   }
+  private readonly shutting = new Set<Promise<void>>()
+  private shut(entry: Entry<T>) {
+    const done = entry.host
+      .then(
+        (host) => host.close(),
+        () => {},
+      )
+      .finally(() => this.shutting.delete(done))
+    this.shutting.add(done)
+    return done
+  }
+  /**
+   * Make the next use start a new host. With `host`, only if that one is still
+   * current, and it is closed once no request is using it.
+   */
+  discard(id: string, config: ConnectionConfig, host?: T) {
+    const key = connectionKey(id, config)
+    const entry = this.entries.get(key)
+    if (!entry || (host && entry.value !== host)) return
+    if (!host || !entry.users) {
+      void this.retire(key, entry)?.catch(() => {})
+      return
+    }
+    this.entries.delete(key)
+    this.retiring.add(entry)
+  }
   async close() {
     this.stopped = true
     for (const [key, entry] of this.entries) this.retire(key, entry)
-    await Promise.all(this.closing.values())
+    for (const entry of this.retiring) void this.shut(entry).catch(() => {})
+    this.retiring.clear()
+    await Promise.all([...this.closing.values(), ...this.shutting])
   }
 }
 export function embeddedHosts(

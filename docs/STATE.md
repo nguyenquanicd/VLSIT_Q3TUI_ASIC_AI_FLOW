@@ -1,12 +1,13 @@
 # Q3 Studio project state
 
-Updated 2026-12-25. Tracked checkpoint: `fd3504e` (S06-G29).
+Updated 2026-12-26. Tracked checkpoint: `f71d706` (S06-G30).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
 Resume from this tracked checkpoint, the [roadmap](ROADMAP.md), and the active
-[S06 integration and acceptance plan](planning/S06-integration-acceptance.md).
+[S07 plan](planning/S07-assistant-agent.md). The
+[S06 plan](planning/S06-integration-acceptance.md) holds the remaining gaps.
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
@@ -19,18 +20,20 @@ staged regression passed 1044/1044 across 82 files. See the
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 60 Covered,
-19 Partial and 1 Live numbered entries, plus a separate Partial File menu
+The [conformance inventory](verification/conformance.md) has 62 Covered,
+20 Partial and 2 Live numbered entries, plus a separate Partial File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
 
 ## Next checkpoint
 
-G30 is auditing [Scope lines 53–55](../spec/scope.md#L53): common
-validation across workflow sources and diagnostics that identify an
-offending third-party declaration before execution. Verification and QC
-are pending.
+The owner approved [S07 · Assistant agent](planning/S07-assistant-agent.md) and
+prioritized it over the remaining S06 gaps. S07-B to S07-G are implemented. The
+next action is feature verification of the integrated candidate, then independent
+QC and the live S07-H journey. Nothing from S07 is committed or accepted.
+S06-G30 was delivered at `f71d706`; continue with the S06 gaps after S07.
+
 The [credential routing clause](../spec/llm.md#L233) remains
 Partial: G25 verified distinct local settings, not credential delivery.
 [LLM lines 222–223](../spec/llm.md#L222) remain Live and run last.

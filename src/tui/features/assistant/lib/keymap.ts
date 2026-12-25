@@ -6,4 +6,5 @@ export const assistantKeymap = {
   steer: { key: 'Enter', label: 'Steer' },
   queue: { key: 'Ctrl+Enter', label: 'Queue' },
   newline: { key: 'Shift+Enter', label: 'New line' },
+  reject: { key: 'Enter', label: 'Reject' },
 } as const

@@ -1,11 +1,19 @@
 import { strict as assert } from 'node:assert'
 import { execFileSync, fork } from 'node:child_process'
-import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ApiError } from '../src/api/error'
 import { connectProject } from '../src/api/transport/project-client'
 import { projectEndpoint } from '../src/cli/launcher'
+import { checkAssistantServer } from '../tests/fixtures/assistant-server'
 import {
   checkChipFixture,
   prepareChipFixture,
@@ -14,12 +22,26 @@ import {
 // Only the transport client runs from source. Never let the launcher start
 // a development server in place of the binary under test.
 const source = resolve('dist/q3studio')
+// The server needs `rev-parse --path-format`. The system git may predate it, so
+// the check uses the caller's, and only that, from outside the system paths.
+const git = Bun.which('git')
+const version = git
+  ? execFileSync(git, ['--version'], { encoding: 'utf8' }).trim()
+  : 'no git on PATH'
+const [major = 0, minor = 0] =
+  /(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number) ?? []
+if (!git || major < 2 || (major === 2 && minor < 31))
+  throw Error(`This check needs git 2.31 or newer; found ${version}.`)
+
 const dir = realpathSync(mkdtempSync(join(tmpdir(), 'q3-server-check-')))
 const exe = join(dir, 'q3studio')
+const tools = join(dir, 'bin')
+mkdirSync(tools)
+symlinkSync(git, join(tools, 'git'))
 const env = {
   HOME: dir,
   TMPDIR: dir,
-  PATH: '/usr/bin:/bin',
+  PATH: `${tools}:/usr/bin:/bin`,
   Q3STUDIO_HOME: join(dir, 'home'),
   XDG_CONFIG_HOME: join(dir, 'config'),
   XDG_DATA_HOME: join(dir, 'data'),
@@ -34,7 +56,9 @@ async function checkModel() {
     cwd: dir,
     env: {
       ...env,
-      Q3_MODEL_DATABASE: join(dir, 'empty.sqlite'),
+      Q3_MODEL_DATABASE: join(dir, 'sessions.db'),
+      // A login database without a login.
+      Q3_MODEL_ACCOUNTS: join(dir, 'accounts.db'),
     },
     silent: true,
   })
@@ -253,11 +277,26 @@ async function checkLifecycle() {
   }
 }
 
+async function checkAssistant() {
+  const root = join(dir, 'assistant project')
+  execFileSync(exe, ['init', root], { cwd: dir, env, timeout: 10000 })
+  await checkAssistantServer({
+    command: [exe, '--internal-server'],
+    root,
+    dir,
+    env,
+  })
+  console.log(
+    'Standalone Assistant ran and stopped shell commands, wrote a file, and left nothing behind after SIGTERM.',
+  )
+}
+
 try {
   copyFileSync(source, exe)
   await checkModel()
   await checkAddon()
   await checkLifecycle()
+  await checkAssistant()
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

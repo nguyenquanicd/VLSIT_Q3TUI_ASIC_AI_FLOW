@@ -2,17 +2,17 @@ import type { Plugin } from '@opencode/plugin'
 import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
 import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
+import type { Credential } from './agent-credentials'
 import { connectionProblem, integrationId } from './hosts'
 import { subscriptionModels } from './subscriptions'
 
 type Attempt = {
-  actions: boolean
   input: ModelInput
   sent: boolean
   failure?: ModelFailure
   subscription: boolean
   config: ConnectionConfig
-  key?: string
+  credential?: () => Promise<Credential | undefined>
   charge?: ModelReply['charge']
   reported: { input: boolean; output: boolean }
 }
@@ -60,7 +60,10 @@ export async function rejection(response: Response, subscription: boolean) {
 
 // SDK step counters normalize missing values to zero. Track which totals the
 // provider actually reported without storing or re-emitting response content.
-function observeUsage(response: Response, attempt: Attempt) {
+export function observeUsage(
+  response: Response,
+  attempt: Pick<Attempt, 'charge' | 'reported'>,
+) {
   if (!response.body) return response
   const decoder = new TextDecoder()
   let pending = ''
@@ -115,19 +118,27 @@ export function providerRequest(
   body: Record<string, unknown>,
   config: ConnectionConfig,
   input: Pick<ModelInput, 'modelId' | 'signal'>,
-  key?: string,
+  credential?: Credential,
 ) {
   if (connectionProblem(config)) throw new ModelFailure('invalid')
-  if ('credential_env' in config && config.credential_env && !key)
+  if ('credential_env' in config && config.credential_env && !credential)
     throw new ModelFailure('auth')
   const headers = new Headers(request.headers)
-  if (key) {
+  if (credential) {
+    const { token, accountId } = credential
     headers.delete('authorization')
     headers.delete('x-api-key')
-    if (config.provider === 'anthropic') headers.set('x-api-key', key)
-    else headers.set('authorization', `Bearer ${key}`)
+    if (config.provider === 'anthropic') headers.set('x-api-key', token)
+    else headers.set('authorization', `Bearer ${token}`)
+    if (accountId) headers.set('chatgpt-account-id', accountId)
   }
   let url = request.url
+  // A ChatGPT login goes only where its sign-in method belongs.
+  if (
+    config.provider === 'chatgpt' &&
+    new URL(url).hostname !== credential?.host
+  )
+    throw new ModelFailure('invalid')
   if ('base_url' in config && config.base_url) {
     const base = config.base_url.replace(/\/+$/, '')
     const path =
@@ -151,8 +162,41 @@ export function providerRequest(
   })
 }
 
-const gatewayModel = 'q3-gateway'
-const actionName = 'Q3_ACTION'
+export const gatewayModel = 'q3-gateway'
+
+type ProviderEditor = Parameters<
+  Parameters<Plugin.Context['provider']['transform']>[0]
+>[0]
+
+// The adapter supplies the wire format. The selected gateway owns the model
+// name, capabilities and pricing, independent of the catalog.
+export function gatewayProvider(
+  editor: ProviderEditor,
+  gateway: string,
+  tools: boolean,
+) {
+  const template = editor.get('openai')?.models.values().next().value
+  if (!template) return
+  const id = gatewayModel as typeof template.id
+  editor.models.set('openai', [
+    {
+      ...template,
+      id,
+      modelID: id,
+      name: id,
+      type: 'chat',
+      enabled: true,
+      status: 'active',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: gateway, provider: 'openai' },
+      headers: {},
+      body: {},
+      variants: [],
+      cost: [],
+      capabilities: { tools, input: ['text'], output: ['text'] },
+    },
+  ])
+}
 export function inference(transport: Transport, gateway?: string) {
   const attempts = new Map<string, Attempt>()
   const plugin: Plugin.Plugin = {
@@ -166,48 +210,10 @@ export function inference(transport: Transport, gateway?: string) {
             encoding: 'none',
           }
         })
-        if (gateway) {
-          // The adapter supplies the wire format. The selected gateway owns the
-          // model name, capabilities and pricing, independent of the catalog.
-          const template = editor.get('openai')?.models.values().next().value
-          if (!template) return
-          const id = gatewayModel as typeof template.id
-          editor.models.set('openai', [
-            {
-              ...template,
-              id,
-              modelID: id,
-              name: id,
-              type: 'chat',
-              enabled: true,
-              status: 'active',
-              package: '@opencode/ai/providers/openai-compatible',
-              settings: { baseURL: gateway, provider: 'openai' },
-              headers: {},
-              body: {},
-              variants: [],
-              cost: [],
-              capabilities: { tools: false, input: ['text'], output: ['text'] },
-            },
-          ])
-        }
+        if (gateway) gatewayProvider(editor, gateway, false)
       })
       await ctx.tool.transform((editor) => {
         for (const tool of editor.list()) editor.remove(tool.id)
-        editor.add({
-          name: actionName,
-          options: { codemode: false },
-          description:
-            'Request one operation described in the Assistant prompt. Supply its input directly. Do not combine with text or another call.',
-          input: {
-            type: 'object',
-            properties: { operation: { type: 'string' }, input: {} },
-            required: ['operation'],
-            additionalProperties: false,
-          },
-          // Only the Assistant server can validate, authorize and apply a request.
-          execute: async () => ({ content: '' }),
-        })
       })
       await ctx.session.hook('title', (event) => {
         event.result = 'Q3'
@@ -219,8 +225,7 @@ export function inference(transport: Transport, gateway?: string) {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
         event.system = []
-        const action = attempt.actions && event.tools[actionName]
-        event.tools = action ? { [actionName]: action } : {}
+        event.tools = {}
         event.messages = [
           {
             role: 'user',
@@ -247,11 +252,7 @@ export function inference(transport: Transport, gateway?: string) {
         const content = message?.content
         const prompt = attempt.input.prompt
         if (
-          (body.tools?.length &&
-            (!attempt.actions ||
-              body.tools.length !== 1 ||
-              (body.tools[0]?.name ?? body.tools[0]?.function?.name) !==
-                actionName)) ||
+          body.tools?.length ||
           body.system?.length ||
           body.instructions?.length ||
           body.previous_response_id ||
@@ -275,7 +276,7 @@ export function inference(transport: Transport, gateway?: string) {
               body,
               attempt.config,
               attempt.input,
-              attempt.key,
+              await attempt.credential?.(),
             ),
           )
           if (!response.ok)
@@ -300,7 +301,7 @@ export function inference(transport: Transport, gateway?: string) {
     host: OpenCode.Interface,
     config: ConnectionConfig,
     input: ModelInput,
-    key?: string,
+    credential?: Attempt['credential'],
   ): Promise<ModelReply> {
     const { modelId, prompt, signal, onText } = input
     signal.throwIfAborted()
@@ -352,30 +353,20 @@ export function inference(transport: Transport, gateway?: string) {
             cache_write: price.cache.write,
           }
         : undefined)
-    const actions =
-      input.assistantActions === true &&
-      selected.capabilities.tools &&
-      config.provider !== 'claude-agent'
     const session = await host.sessions.create(
       {
         title: 'Q3',
         model: { providerID, id: selectedId },
         location: { directory: process.cwd() },
-        permissions: [
-          { action: '*', resource: '*', effect: 'deny' },
-          ...(actions
-            ? [{ action: actionName, resource: '*', effect: 'allow' as const }]
-            : []),
-        ],
+        permissions: [{ action: '*', resource: '*', effect: 'deny' }],
       },
       { signal },
     )
     const sessionID = session.id
     const attempt: Attempt = {
-      actions,
       input,
       config,
-      key,
+      credential,
       sent: false,
       subscription,
       reported: { input: false, output: false },
@@ -391,13 +382,10 @@ export function inference(transport: Transport, gateway?: string) {
         'session.execution.succeeded',
         'session.step.ended',
         'session.retry.scheduled',
-        'session.tool.called',
         'session.tool.input.started',
       ],
     })
     let text = ''
-    let callId: string | undefined
-    let action: string | undefined
     let tokens: ModelReply['tokens'] = {}
     let finished = false
     let started = false
@@ -414,25 +402,8 @@ export function inference(transport: Transport, gateway?: string) {
           text += event.data.delta
           onText(event.data.delta)
         } else if (event.type === 'session.tool.input.started') {
-          if (
-            !actions ||
-            callId !== undefined ||
-            event.data.name !== actionName
-          )
-            break
-          callId = event.data.id
-        } else if (event.type === 'session.tool.called') {
-          const args = event.data.input
-          if (
-            event.data.executed ||
-            event.data.id !== callId ||
-            action !== undefined ||
-            typeof args.operation !== 'string' ||
-            !args.operation.trim() ||
-            Object.keys(args).some((k) => k !== 'operation' && k !== 'input')
-          )
-            break
-          action = `${actionName} ${JSON.stringify(args)}`
+          // No tool is offered. End before the SDK can follow up on a call.
+          break
         } else if (event.type === 'session.step.ended') {
           const t = event.data.tokens
           tokens = {
@@ -449,24 +420,6 @@ export function inference(transport: Transport, gateway?: string) {
             (config.provider === 'claude-agent' && t.output > 0)
               ? { output: t.output, reasoning: t.reasoning }
               : {}),
-          }
-          if (callId !== undefined) {
-            if (
-              !action ||
-              text.trim() ||
-              !attempt.sent ||
-              event.data.finish !== 'tool-calls'
-            )
-              break
-            signal.throwIfAborted()
-            // End this SDK turn before any follow-up. The server owns continuation.
-            return {
-              text: action,
-              tokens,
-              rates,
-              subscription,
-              charge: attempt.charge,
-            }
           }
           finished = event.data.finish === 'stop'
         } else if (

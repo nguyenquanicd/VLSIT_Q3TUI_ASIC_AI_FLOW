@@ -45,6 +45,10 @@ export function defaults(layers: SettingField[][]) {
       value: root.tickets.properties.max_repair_rounds.default,
     },
     { path: ['llm', 'model'] },
+    {
+      path: ['assistant', 'permissions'],
+      value: root.assistant.properties.permissions.default,
+    },
   ]
   for (const owner of ['execution', 'assistant'] as const) {
     fields.push(
@@ -149,6 +153,16 @@ export function decodeSettings(layer: SettingsLayer, document: unknown) {
           path,
           severity: 'warning',
           message: 'Unknown setting ignored.',
+        })
+      } else if (
+        layer === 'project' &&
+        parts[0] === 'assistant' &&
+        key === 'permissions'
+      ) {
+        diagnostics.push({
+          path,
+          severity: 'warning',
+          message: 'Permissions are ignored in Project settings.',
         })
       } else if (
         path[0] === 'llm' &&

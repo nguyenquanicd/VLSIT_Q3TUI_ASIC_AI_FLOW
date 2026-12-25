@@ -4,18 +4,35 @@ import { join } from 'node:path'
 import type { ProjectClient } from '../../src/api/client'
 import type { ProjectInfo } from '../../src/api/project'
 import { connectProject } from '../../src/api/transport/project-client'
+import type { Agent } from '../../src/server/assistant/agent'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { ModelSend } from '../../src/server/runtime/models/types'
 import { initializeProject } from '../../src/server/workspace/project'
+import { replyingAgent } from './agent'
+import { assertTestHome, enterUserHome } from './home'
 
 export async function openTestProject(
-  options: { home?: string; send?: ModelSend; restartAfterEnd?: boolean } = {},
+  options: {
+    home?: string
+    /** Model requests of Group Chat, delegated decisions and STEP. */
+    send?: ModelSend
+    /**
+     * Runs Assistant chat turns, for example replyingAgent or scriptedAgent.
+     * Without one, chat gets a fixed reply: tests never start a real worker.
+     */
+    agent?: Agent
+    restartAfterEnd?: boolean
+  } = {},
 ) {
+  if (options.home !== undefined) assertTestHome(options.home)
+  // One agent for every server generation, so a reopened project resumes it.
+  const agent =
+    options.agent ??
+    replyingAgent(async () => ({ text: 'Fixture reply.', tokens: {} }))
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'q3-test-')))
-  const previousHome = process.env.Q3STUDIO_HOME
   const home = options.home ?? join(dir, 'home')
-  process.env.Q3STUDIO_HOME = home
+  const restoreHome = enterUserHome(home)
 
   let generation: ReturnType<typeof start> | undefined
   let initial: ProjectClient | undefined
@@ -25,6 +42,9 @@ export async function openTestProject(
   function start(project: ProjectInfo, socket: string) {
     const state = ProjectState.open(project.path)
     try {
+      // The server reads the variable as it starts. Another project may have
+      // changed it since this one was opened.
+      process.env.Q3STUDIO_HOME = home
       const server = serveProject(
         socket,
         project,
@@ -32,6 +52,7 @@ export async function openTestProject(
         () => {},
         15000,
         options.send,
+        agent,
       )
       return { socket, state, server }
     } catch (error) {
@@ -75,8 +96,7 @@ export async function openTestProject(
     try {
       await stopGeneration()
     } finally {
-      if (previousHome === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = previousHome
+      restoreHome()
       await rm(dir, { recursive: true, force: true })
     }
   }

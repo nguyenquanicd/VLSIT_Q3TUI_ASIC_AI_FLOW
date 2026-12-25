@@ -10,6 +10,7 @@ import {
   checkChipFixture,
   prepareChipFixture,
 } from '../fixtures/flows/chip/harness'
+import { restoreUserHome } from '../fixtures/home'
 
 test.skipIf(process.platform !== 'linux')(
   'chip completes through real tools, manual review and Git publication',
@@ -47,8 +48,7 @@ test.skipIf(process.platform !== 'linux')(
         state.close()
       }
     } finally {
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       rmSync(dir, { recursive: true, force: true })
     }
   },

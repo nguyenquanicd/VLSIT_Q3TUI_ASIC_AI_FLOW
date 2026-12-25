@@ -13,6 +13,7 @@ import {
   save,
 } from '../../src/server/tickets/questions'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 import { flow as fixtureFlow, setup, until } from './runtime-fixture'
 
 const flow = { id: 'test', source: { kind: 'project' as const } }
@@ -510,8 +511,7 @@ test.skipIf(process.platform !== 'linux')(
         state.close()
       }
     } finally {
-      if (previous === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = previous
+      restoreUserHome(previous)
       await rm(root, { recursive: true, force: true })
     }
   },

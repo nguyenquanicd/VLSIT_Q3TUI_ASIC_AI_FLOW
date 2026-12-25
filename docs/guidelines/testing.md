@@ -10,6 +10,11 @@ Use `bun:test` for automated checks and OpenTUI test utilities for component beh
 Copy writable fixtures from `tests/fixtures/` into temporary directories. Keep test
 credentials and project state isolated from the developer's environment.
 
+Run `bun test` from the repository root. The [preload](../../tests/preload.ts) gives
+every test process a private `Q3STUDIO_HOME`. Never point a test or trial at the
+real user home; use `.q3studio-dev/home/` for manual and live trials. When `/tmp` is
+a network file system, set `TMPDIR` to a private local directory.
+
 ## Client test fixtures
 
 The application, `bun run dev`, and TUI integration tests use the project

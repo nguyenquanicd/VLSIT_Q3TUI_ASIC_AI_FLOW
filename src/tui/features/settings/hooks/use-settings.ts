@@ -249,7 +249,9 @@ export function useSettings(destination?: SettingDestination) {
     if (observer || busy || refreshRequired || savedRevision.current) return
     const fieldKey = key(path)
     const resetDraft =
-      (path[0] === 'tools' || (path[0] === 'llm' && path[1] === 'model')) &&
+      (path[0] === 'tools' ||
+        (path[0] === 'llm' && path[1] === 'model') ||
+        (path[0] === 'assistant' && path[1] === 'permissions')) &&
       value === undefined &&
       view?.fields.find((field) => key(field.path) === fieldKey)?.value ===
         undefined

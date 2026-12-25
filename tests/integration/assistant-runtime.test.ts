@@ -2,21 +2,46 @@ import { expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AssistantEvent, AssistantTurn } from '../../src/api/assistant'
+import {
+  type AssistantEvent,
+  type AssistantTurn,
+  assistantMessageLimit,
+} from '../../src/api/assistant'
 import { ApiError } from '../../src/api/error'
 import type { ConnectionInfo } from '../../src/api/settings'
+import { operationTools } from '../../src/server/assistant/operation-tools'
 import { assistant } from '../../src/server/assistant/service'
 import type { Call } from '../../src/server/assistant/types'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { modelHold } from '../../src/server/runtime/models/requests'
 import {
   ModelFailure,
   type ModelInput,
+  type ModelSend,
 } from '../../src/server/runtime/models/types'
+import * as agentModule from '../../src/server/runtime/opencode/agent'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
+import { q3, replyingAgent } from '../fixtures/agent'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const home = { workbench: 'home' } as const
+/** Runs Assistant turns with `reply` in place of the agent runtime. */
+async function composed(reply: ModelSend, ...args: Parameters<typeof setup>) {
+  const runtime = spyOn(agentModule, 'agentRuntime').mockImplementation(() => ({
+    ...replyingAgent(reply),
+    close: async () => {},
+  }))
+  const [cmd, extra, step, consumer, consumerArgs] = args
+  const t = await setup(cmd, extra, step, consumer, consumerArgs, reply)
+  return {
+    ...t,
+    async close() {
+      await t.close()
+      runtime.mockRestore()
+    },
+  }
+}
 function serviceFixture(responses: string[], call: Call = async () => []) {
   const root = mkdtempSync(join(tmpdir(), 'q3-assistant-service-'))
   const state = ProjectState.open(root)
@@ -27,13 +52,27 @@ function serviceFixture(responses: string[], call: Call = async () => []) {
   const unexpected = async (): Promise<never> => {
     throw Error('Unexpected decision')
   }
+  const decisions = { approve: unexpected, answer: unexpected }
+  const agent = replyingAgent(async ({ prompt }) => {
+    prompts.push(prompt)
+    return { text: responses.shift() ?? 'Finished', tokens: {} }
+  })
   const service = assistant(
     state,
     call,
-    { approve: unexpected, answer: unexpected },
-    async (prompt) => {
-      prompts.push(prompt)
-      return responses.shift() ?? 'Finished'
+    {
+      agent,
+      meter: {
+        model: async (id) =>
+          state.assistant.session(id).modelOverride ?? 'team/model',
+        held: async () => false,
+        dispatch: () => () => {},
+        failed: (attempt, error) => modelHold(attempt, error),
+      },
+      policy: () => ({ effect: 'allow' }),
+      mode: async () => 'ask',
+      instructions: 'test',
+      tools: operationTools(call, decisions, () => 'REF'),
     },
     (event) => {
       if (event.type !== 'assistant.operation') return
@@ -93,10 +132,7 @@ for (const action of ['install', 'restore', 'update', 'uninstall']) {
     let sites = action === 'install' ? [] : [site]
     const writes: unknown[] = []
     const t = serviceFixture(
-      [
-        'Q3_ACTION ' +
-          JSON.stringify({ operation: 'workflow/changeSite', input }),
-      ],
+      [q3('q3_change_site', input)],
       async (route, data, auth) => {
         if (route === 'GET /workflow/listSites')
           return [{ ...site, scope: 'project' }, ...sites]
@@ -108,16 +144,18 @@ for (const action of ['install', 'restore', 'update', 'uninstall']) {
       await t.send()
       const { state } = await t.reply()
       if (state.status !== 'confirmation') throw Error('Missing confirmation')
-      expect(state.description).toContain('user site tools')
+      expect(state.detail).toContain('user site tools')
       expect(writes).toHaveLength(0)
       if (action === 'update') {
         sites = [{ ...site, source: '/another' }]
-        await expect(
-          t.api.confirm(state.confirmationId, 'confirm'),
-        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        await t.api.confirm(state.confirmationId, 'once')
+        expect((await t.reply()).operations).toMatchObject([
+          { status: 'failed', reason: expect.stringContaining('changed') },
+        ])
         expect(writes).toHaveLength(0)
       } else {
-        await t.api.confirm(state.confirmationId, 'confirm')
+        await t.api.confirm(state.confirmationId, 'once')
+        await t.reply()
         expect(writes).toEqual([
           {
             data: input,
@@ -144,11 +182,14 @@ for (const duplicate of [true, false]) {
     const operation = duplicate
       ? 'workflow/duplicateDefinition'
       : 'workflow/deleteDefinition'
-    const input = duplicate ? { source, destination } : source
+    const input = duplicate
+      ? { source, destination }
+      : { key: source, revision: 'old' }
     let revision = 'old'
     const writes: unknown[] = []
+    const tool = duplicate ? 'q3_duplicate_definition' : 'q3_delete_definition'
     const t = serviceFixture(
-      [`Q3_ACTION ${JSON.stringify({ operation, input })}`],
+      [q3(tool, input)],
       async (route, data, auth, pin) => {
         if (route === 'GET /workflow/getDefinition') {
           if ((data as typeof source).id === destination.id)
@@ -178,14 +219,16 @@ for (const duplicate of [true, false]) {
       ).rejects.toMatchObject({ code: 'CONFLICT' })
       if (duplicate) {
         revision = 'old'
-        await t.api.confirm(state.confirmationId, 'confirm')
+        await t.api.confirm(state.confirmationId, 'once')
+        await t.reply()
         expect(writes).toEqual([
           { data: input, pin: 'old', auth: 'assistant_confirmation' },
         ])
       } else {
-        await expect(
-          t.api.confirm(state.confirmationId, 'confirm'),
-        ).rejects.toMatchObject({ code: 'CONFLICT' })
+        await t.api.confirm(state.confirmationId, 'once')
+        expect((await t.reply()).operations).toMatchObject([
+          { status: 'failed' },
+        ])
         expect(writes).toHaveLength(0)
       }
     } finally {
@@ -195,41 +238,34 @@ for (const duplicate of [true, false]) {
 }
 
 test('Assistant cannot delete site or referenced definitions or install with credentials', async () => {
+  const dependent = { ...flow, kind: 'flow' }
   for (const request of [
-    {
-      operation: 'workflow/deleteDefinition',
-      input: {
+    q3('q3_delete_definition', {
+      key: {
         ...flow,
         kind: 'flow',
         source: { kind: 'site', siteId: 'project:tools' },
       },
-    },
-    {
-      operation: 'workflow/deleteDefinition',
-      input: { ...flow, kind: 'flow' },
-    },
-    {
-      operation: 'workflow/changeSite',
-      input: {
-        action: 'install',
-        id: 'tools',
-        scope: 'user',
-        version: 'main',
-        source: 'https://user:password@example.invalid/tools',
-      },
-    },
+      revision: '1',
+    }),
+    q3('q3_delete_definition', { key: dependent, revision: '1' }),
+    q3('q3_change_site', {
+      action: 'install',
+      id: 'tools',
+      scope: 'user',
+      version: 'main',
+      source: 'https://user:password@example.invalid/tools',
+    }),
   ]) {
     const writes: string[] = []
-    const t = serviceFixture(
-      [`Q3_ACTION ${JSON.stringify(request)}`],
-      async (route, key) => {
-        if (route === 'GET /workflow/getDefinition')
-          return { key, content: 'flow', revision: '1' }
-        if (route === 'GET /workflow/getDefinitionDependents') return [flow]
-        if (route.startsWith('POST /workflow/')) writes.push(route)
-        return []
-      },
-    )
+    const t = serviceFixture([request], async (route, key) => {
+      if (route === 'GET /workflow/getDefinition')
+        return { key, content: 'flow', revision: '1' }
+      if (route === 'GET /workflow/getDefinitionDependents')
+        return [{ key: dependent }]
+      if (route.startsWith('POST /workflow/')) writes.push(route)
+      return []
+    })
     try {
       await t.send()
       const reply = await t.reply()
@@ -242,10 +278,12 @@ test('Assistant cannot delete site or referenced definitions or install with cre
   }
 })
 
-const executeRequest = `Q3_ACTION ${JSON.stringify({
-  operation: 'execution/execute',
-  input: { flow, scope: { type: 'to', to: 'chip.chip' } },
-})}`
+// A forced run is one of the operations that the user confirms.
+const executeRequest = q3('q3_execute_flow', {
+  flow,
+  scope: { type: 'to', to: 'chip.chip' },
+  force: true,
+})
 const preview: Call = async (route) =>
   route === 'POST /execution/preview'
     ? {
@@ -254,7 +292,7 @@ const preview: Call = async (route) =>
         flow,
         mode: 'manual',
         steps: [],
-        force: false,
+        force: true,
       }
     : []
 
@@ -316,16 +354,116 @@ test('blocked previews fail the operation and leave the model free to explain', 
   }
 })
 
+test('a rejection message reaches the model and invalid decisions leave the request pending', async () => {
+  const t = serviceFixture([executeRequest], preview)
+  try {
+    await t.send()
+    const { state, operations } = await t.reply()
+    if (state.status !== 'confirmation') throw Error('Missing confirmation')
+    expect(state.rule).toBeUndefined()
+    expect(operations).toMatchObject([
+      {
+        id: state.operationId,
+        kind: 'operation',
+        status: 'confirmation',
+        textOffset: 0,
+        hasOutput: false,
+        hasDiff: false,
+      },
+    ])
+    const invalid = { code: 'VALIDATION_ERROR' }
+    for (const [decision, message] of [
+      ['always'],
+      ['once', 'Do it'],
+      ['reject', ' '],
+      ['reject', 'x'.repeat(assistantMessageLimit + 1)],
+    ] as const)
+      await expect(
+        t.api.confirm(state.confirmationId, decision, message),
+      ).rejects.toMatchObject(invalid)
+    expect((await t.reply()).state).toEqual(state)
+    await t.api.confirm(state.confirmationId, 'reject', 'Only run lint.')
+    await t.reply()
+    expect(
+      JSON.parse(t.prompts.at(-1) ?? '{}').observations.at(-1).result,
+    ).toMatchObject({ message: 'Only run lint.' })
+    await expect(
+      t.api.getOperationDiff(state.operationId),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+  } finally {
+    await t.close()
+  }
+})
+
+test('the Assistant cannot propose a change to its own permissions', async () => {
+  const writes: string[] = []
+  const t = serviceFixture(
+    [
+      q3('q3_apply_settings', {
+        layer: 'session',
+        revision: 'r',
+        edits: [
+          { op: 'set', path: ['assistant', 'permissions'], value: 'full' },
+        ],
+      }),
+    ],
+    async (route) => {
+      if (route.startsWith('POST ')) writes.push(route)
+      return { revision: 'r', fields: [] }
+    },
+  )
+  try {
+    await t.send()
+    expect(await t.reply()).toMatchObject({
+      state: { status: 'completed' },
+      operations: [{ status: 'failed' }],
+    })
+    expect(writes).toEqual([])
+  } finally {
+    await t.close()
+  }
+})
+
+test('a change whose diff cannot be shown still applies and saves no diff', async () => {
+  // Saving a user definition is confirmed.
+  const key = { ...flow, kind: 'step', source: { kind: 'user' } }
+  const content = 'password=hidden-value\n'
+  const input = { key, revision: 'original', content }
+  let writes = 0
+  const t = serviceFixture([q3('q3_save_definition', input)], async (route) => {
+    if (route === 'GET /workflow/getDefinition')
+      return { key, revision: input.revision, content: 'old line\n' }
+    if (route === 'POST /workflow/saveDefinition') writes++
+    return []
+  })
+  try {
+    await t.send()
+    const { state } = await t.reply()
+    if (state.status !== 'confirmation') throw Error('Missing confirmation')
+    const denied = { code: 'PERMISSION_DENIED' }
+    await expect(
+      t.api.getConfirmationDiff(state.confirmationId),
+    ).rejects.toMatchObject(denied)
+    await t.api.confirm(state.confirmationId, 'once')
+    expect((await t.reply()).operations).toMatchObject([
+      { status: 'completed', hasDiff: false },
+    ])
+    expect(writes).toBe(1)
+    await expect(
+      t.api.getOperationDiff(state.operationId),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+  } finally {
+    await t.close()
+  }
+})
+
 test('definition previews recheck revision and cannot outlive a confirmation', async () => {
-  const key = { ...flow, kind: 'step' }
+  const key = { ...flow, kind: 'step', source: { kind: 'user' } }
   const input = { key, revision: 'original', content: 'new line\n' }
   let revision = input.revision
   let writes = 0
   const t = serviceFixture(
-    [
-      'Q3_ACTION ' +
-        JSON.stringify({ operation: 'workflow/saveDefinition', input }),
-    ],
+    [q3('q3_save_definition', input)],
     async (route, data) => {
       if (route === 'GET /workflow/getDefinition')
         return { key, revision, content: 'old line\n' }
@@ -350,10 +488,14 @@ test('definition previews recheck revision and cannot outlive a confirmation', a
     expect(writes).toBe(0)
     revision = input.revision
     const late = diff()
-    await t.api.confirm(state.confirmationId, 'confirm')
+    await t.api.confirm(state.confirmationId, 'once')
     await expect(late).rejects.toMatchObject({ code: 'CONFLICT' })
     await expect(diff()).rejects.toMatchObject({ code: 'CONFLICT' })
-    expect((await t.reply()).operations?.[0]?.status).toBe('completed')
+    const [applied] = (await t.reply()).operations ?? []
+    expect(applied).toMatchObject({ status: 'completed', hasDiff: true })
+    // The diff stays available although the definition has since changed.
+    revision = 'applied'
+    expect(await t.api.getOperationDiff(state.operationId)).toEqual(view)
     expect(t.events.map((e) => e.operation.status)).toEqual([
       'running',
       'confirmation',
@@ -367,10 +509,7 @@ test('definition previews recheck revision and cannot outlive a confirmation', a
 })
 
 test('operations persist before delivery and cancellation continues the same reply', async () => {
-  const t = serviceFixture(
-    ['Q3_ACTION {"operation":"workflow/listFlows"}', executeRequest],
-    preview,
-  )
+  const t = serviceFixture([q3('q3_list_flows'), executeRequest], preview)
   try {
     const turn = await t.send()
     const pending = await t.reply()
@@ -379,8 +518,8 @@ test('operations persist before delivery and cancellation continues the same rep
     expect(s).toMatchObject({
       hasDiff: false,
       title: expect.any(String),
-      description: expect.any(String),
-      confirmLabel: expect.any(String),
+      detail: expect.any(String),
+      reason: expect.any(String),
       destructive: expect.any(Boolean),
     })
     await expect(t.api.getConfirmationDiff(s.confirmationId)).rejects.toThrow()
@@ -391,10 +530,10 @@ test('operations persist before delivery and cancellation continues the same rep
       )?.status,
     ).toBe('confirmation')
     await t.api.switchSession(turn.sessionId)
-    await t.api.confirm(s.confirmationId, 'cancel')
-    await expect(
-      t.api.confirm(s.confirmationId, 'confirm'),
-    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await t.api.confirm(s.confirmationId, 'reject')
+    await expect(t.api.confirm(s.confirmationId, 'once')).rejects.toMatchObject(
+      { code: 'CONFLICT' },
+    )
     const done = await t.reply()
     expect(done).toMatchObject({
       id: pending.id,
@@ -402,8 +541,8 @@ test('operations persist before delivery and cancellation continues the same rep
       state: { status: 'completed' },
     })
     expect(
-      JSON.parse(t.prompts.at(-1) ?? '{}').observations.at(-1).cancelled,
-    ).toEqual(s.target)
+      JSON.parse(t.prompts.at(-1) ?? '{}').observations.at(-1).result.result,
+    ).toContain('declined')
     expect(
       t.events.every(
         (e) =>
@@ -443,26 +582,24 @@ test('operations persist before delivery and cancellation continues the same rep
 
 test('a declined operation cannot be retried with reordered input in the same turn', async () => {
   let previews = 0
-  const retry = {
-    input: {
-      scope: { to: 'chip.chip', type: 'to' },
-      flow: { id: flow.id, source: flow.source },
-    },
-    operation: 'execution/execute',
-  }
-  const t = serviceFixture(
-    [executeRequest, `Q3_ACTION ${JSON.stringify(retry)}`],
-    async (route) => {
-      if (route === 'POST /execution/preview') previews++
-      return preview(route)
-    },
-  )
+  const retry = q3('q3_execute_flow', {
+    force: true,
+    scope: { to: 'chip.chip', type: 'to' },
+    flow: { id: flow.id, source: flow.source },
+  })
+  const t = serviceFixture([executeRequest, retry], async (route) => {
+    if (route === 'POST /execution/preview') previews++
+    return preview(route)
+  })
   try {
     await t.send()
     const { state } = await t.reply()
     if (state.status !== 'confirmation') throw Error('Missing confirmation')
-    await t.api.confirm(state.confirmationId, 'cancel')
-    expect((await t.reply()).state.status).toBe('rejected')
+    await t.api.confirm(state.confirmationId, 'reject')
+    expect((await t.reply()).operations?.map((op) => op.status)).toEqual([
+      'cancelled',
+      'failed',
+    ])
     expect(previews).toBe(1)
   } finally {
     await t.close()
@@ -476,7 +613,7 @@ test('inactive confirmations cannot be consumed and stop cancels the pending ope
     const { state } = await t.reply()
     if (state.status !== 'confirmation') throw Error('Missing confirmation')
     await t.api.newSession()
-    for (const decision of ['confirm', 'cancel'] as const)
+    for (const decision of ['once', 'reject'] as const)
       await expect(
         t.api.confirm(state.confirmationId, decision),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
@@ -493,9 +630,8 @@ test('inactive confirmations cannot be consumed and stop cancels the pending ope
 
 test('stop keeps a late read from completing the operation or resuming the turn', async () => {
   const read = Promise.withResolvers<void>()
-  const t = serviceFixture(
-    ['Q3_ACTION {"operation":"usage/getSummary"}'],
-    async (route) => (route === 'GET /usage/getSummary' ? read.promise : []),
+  const t = serviceFixture([q3('q3_get_usage_summary')], async (route) =>
+    route === 'GET /usage/getSummary' ? read.promise : [],
   )
   try {
     const turn = await t.send()
@@ -518,14 +654,10 @@ test('stop keeps a late read from completing the operation or resuming the turn'
 })
 
 test('failed operations expose no raw error details', async () => {
-  const t = serviceFixture(
-    ['Q3_ACTION {"operation":"usage/getSummary"}'],
-    async (route) => {
-      if (route === 'GET /usage/getSummary')
-        throw Error('password=hidden-value')
-      return []
-    },
-  )
+  const t = serviceFixture([q3('q3_get_usage_summary')], async (route) => {
+    if (route === 'GET /usage/getSummary') throw Error('password=hidden-value')
+    return []
+  })
   try {
     await t.send()
     const result = await t.reply()
@@ -539,17 +671,14 @@ test('failed operations expose no raw error details', async () => {
   }
 })
 async function fixture(reply: (input: ModelInput) => Promise<string> | string) {
-  const t = await setup(
-    '/bin/true',
-    '    cwd: .\n',
-    undefined,
-    false,
-    '',
+  const t = await composed(
     async (input) => ({
       text: await reply(input),
       tokens: { input: 2, output: 1 },
       charge: { currency: 'USD', amount: 1 },
     }),
+    '/bin/true',
+    '    cwd: .\n',
   )
   const api = t.c.assistant
   const sessionId = (await api.setModel('team/vendor/model')).id
@@ -1057,10 +1186,10 @@ linux(
     const t = await fixture(({ prompt }) =>
       JSON.parse(prompt).observations.length
         ? 'Execution accepted.'
-        : 'Q3_ACTION ' +
-          JSON.stringify({
-            operation: 'execution/execute',
-            input: { flow, scope: { type: 'to', to: 'chip.chip' } },
+        : q3('q3_execute_flow', {
+            flow,
+            scope: { type: 'to', to: 'chip.chip' },
+            force: true,
           }),
     )
     try {
@@ -1068,15 +1197,15 @@ linux(
       const turn = await t.send('Execute to chip.chip')
       const s = await t.wait(turn, 'confirmation')
       if (s?.status !== 'confirmation') throw Error('No confirmation')
-      expect(s.confirmLabel).toBe('Execute')
+      expect(s.title).toBe('Force run')
       expect(s.hasDiff).toBe(false)
       expect(t.state.executions.latest()).toBeNull()
       await expect(
-        t.observer.assistant.confirm(s.confirmationId, 'confirm'),
+        t.observer.assistant.confirm(s.confirmationId, 'once'),
       ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
-      await t.api.confirm(s.confirmationId, 'confirm')
+      await t.api.confirm(s.confirmationId, 'once')
       await expect(
-        t.api.confirm(s.confirmationId, 'confirm'),
+        t.api.confirm(s.confirmationId, 'once'),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
       await t.wait(turn, 'completed')
       expect(t.state.executions.latest()?.state.execution.scope).toMatchObject({
@@ -1103,7 +1232,18 @@ linux(
       accepted: 'Execution accepted; the work has not completed.',
     }
     const observations: unknown[] = []
-    const t = await setup(
+    const t = await composed(
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        const [observation] = request.observations
+        if (observation) observations.push(observation)
+        const text = observation
+          ? request.user === 'Try Execute to Lint on detached HEAD'
+            ? replies.blocked
+            : replies.accepted
+          : q3('q3_execute_flow', input)
+        return { text, tokens: { input: 2, output: 1 } }
+      },
       "/bin/sh -c 'echo approved-rtl > source.sv'",
       `    cwd: .
   inspect:
@@ -1117,19 +1257,6 @@ tasks:
 pass: [{kind: exists, artifact: rtl}]
 ---
 `,
-      false,
-      '',
-      async ({ prompt }) => {
-        const request = JSON.parse(prompt)
-        const [observation] = request.observations
-        if (observation) observations.push(observation)
-        const text = observation
-          ? request.user === 'Try Execute to Lint on detached HEAD'
-            ? replies.blocked
-            : replies.accepted
-          : `Q3_ACTION ${JSON.stringify({ operation: 'execution/execute', input })}`
-        return { text, tokens: { input: 2, output: 1 } }
-      },
     )
     const { c, observer, git, root, state } = t
     const head = () => git('rev-parse', 'HEAD').toString().trim()
@@ -1231,6 +1358,7 @@ tasks:
       expect(observations).toHaveLength(1)
       const observed = observations[0] as { result: { id: unknown } }
       const { id: observedId, ...observedPlan } = observed.result
+      // The tool result is the preview itself, with its blocker.
       expect(typeof observedId).toBe('string')
       expect(observedId).not.toBe('')
       expect(observedId).not.toBe(blockedPreviewId)
@@ -1250,36 +1378,19 @@ tasks:
           { stepId: lint, action: 'run', gate: 'manual' },
         ],
       })
+      // An explicit request runs without a confirmation.
       const positive = await send('Execute to Lint')
-      await until(() => turnState(positive)?.status === 'confirmation')
-      const pending = turnState(positive)
-      if (pending?.status !== 'confirmation')
-        throw Error('Missing confirmation.')
-      expect(pending).toMatchObject({
-        confirmLabel: 'Execute',
-        destructive: false,
-        target: { kind: 'execution_preview' },
-        description: `Run project/chip in default mode. Steps: ${direct.steps
-          .map(({ stepId, action, gate }) => `${stepId} (${action}, ${gate})`)
-          .join(', ')}.`,
-      })
-      expect(pending.target.id).not.toBe(directId)
-      await noDispatch()
-      await c.assistant.confirm(pending.confirmationId, 'confirm')
-      await expect(
-        c.assistant.confirm(pending.confirmationId, 'confirm'),
-      ).rejects.toMatchObject({ code: 'CONFLICT' })
       await until(() => turnState(positive)?.status === 'completed')
       const [started] = await executions()
       if (!started) throw Error('Missing Assistant execution.')
       const executionId = started.id
       expect(await executions()).toHaveLength(1)
       const current = () => state.executions.get(executionId)
-      expect(current().preview).toEqual({ ...direct, id: pending.target.id })
+      expect(current().preview.id).not.toBe(directId)
+      expect(current().preview).toEqual({ ...direct, id: current().preview.id })
       expect(started.scope).toEqual(input.scope)
       expect(observations[1]).toMatchObject({
-        confirmed: pending.target,
-        result: { executionId, outcome: 'started' },
+        result: { result: { executionId, outcome: 'started' } },
       })
       const accepted = (
         await observer.assistant.listMessages(sessionId)
@@ -1439,17 +1550,14 @@ linux(
 )
 
 linux(
-  'manual approval requires a current confirmation bound to the exact result',
+  'an explicit approval request binds to the exact result and an assessment approves nothing',
   async () => {
     let ref: unknown
     const t = await fixture(({ prompt }) => {
       const request = JSON.parse(prompt)
       if (request.observations.length) return 'Approved'
       if (request.user === 'Assess') return 'All checks passed'
-      return (
-        'Q3_ACTION ' +
-        JSON.stringify({ operation: 'review/approve', input: ref })
-      )
+      return q3('q3_approve_result', ref)
     })
     try {
       await t.trust()
@@ -1463,15 +1571,10 @@ linux(
       await t.wait(await t.send('Assess'), 'completed')
       expect(result().approval).toBeNull()
       const turn = await t.send('Approve')
-      const s = await t.wait(turn, 'confirmation')
-      if (s?.status !== 'confirmation') throw Error('Missing confirmation')
-      expect(s.target.revision).toBe(result().ref.revision)
-      expect(result().approval).toBeNull()
-      await t.api.confirm(s.confirmationId, 'confirm')
       await t.wait(turn, 'completed')
       expect(result().approval).toMatchObject({
         actor: 'assistant',
-        authorization: { id: s.confirmationId },
+        authorization: { kind: 'assistant_request', id: turn.turnId },
       })
     } finally {
       await t.close()
@@ -1481,7 +1584,7 @@ linux(
 )
 
 linux(
-  'ambiguous Lint approval asks for a choice and an exact confirmed approval leaves the other gate waiting',
+  'ambiguous Lint approval asks for a choice and an exact requested approval leaves the other gate waiting',
   async () => {
     const header =
       '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
@@ -1490,10 +1593,32 @@ linux(
     const approve = 'Approve this selected Lint result.'
     const question = 'Which Lint result: main.lint or other.lint?'
     const checked = 'The selected Lint report exists and its check passed.'
-    const request = (operation: string, input: unknown) =>
-      `Q3_ACTION ${JSON.stringify({ operation, input })}`
     const prompts: string[] = []
-    const t = await setup(
+    const t = await composed(
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        const { user, binding, observations } = JSON.parse(prompt)
+        let text: string
+        if (user === ambiguous) text = q3('q3_ask_user', { question })
+        else if (user === assess) {
+          if (!observations.length)
+            text = q3('q3_get_checks', binding.result.ref)
+          else {
+            const [check] = observations[0].result
+            if (
+              check?.status !== 'passed' ||
+              check.check.artifact !== 'main_report'
+            )
+              throw Error('Missing selected Lint check evidence.')
+            text = checked
+          }
+        } else if (user === approve)
+          text = observations.length
+            ? 'Approved the selected Lint result.'
+            : q3('q3_approve_result', binding.result.ref)
+        else throw Error('Unexpected Assistant approval request.')
+        return { text, tokens: { input: 2, output: 1 } }
+      },
       "/bin/sh -c 'echo main-lint > main.txt'",
       `    cwd: .
   other:
@@ -1509,32 +1634,6 @@ tasks:
 pass: [{kind: exists, artifact: main_report}]
 ---
 `,
-      false,
-      '',
-      async ({ prompt }) => {
-        prompts.push(prompt)
-        const { user, binding, observations } = JSON.parse(prompt)
-        let text: string
-        if (user === ambiguous) text = request('clarify', question)
-        else if (user === assess) {
-          if (!observations.length)
-            text = request('review/getChecks', binding.result.ref)
-          else {
-            const [check] = observations[0].result
-            if (
-              check?.status !== 'passed' ||
-              check.check.artifact !== 'main_report'
-            )
-              throw Error('Missing selected Lint check evidence.')
-            text = checked
-          }
-        } else if (user === approve)
-          text = observations.length
-            ? 'Approved the selected Lint result.'
-            : request('review/approve', binding.result.ref)
-        else throw Error('Unexpected Assistant approval request.')
-        return { text, tokens: { input: 2, output: 1 } }
-      },
     )
     const { c, observer, git, root, state } = t
     const api = c.assistant
@@ -1630,7 +1729,8 @@ pass: [{kind: exists, artifact: other_report}]
         text: question,
         state: { status: 'clarification', question },
       })
-      expect(clarification.operations ?? []).toEqual([])
+      // The question itself is the only activity.
+      expect(clarification.operations).toMatchObject([{ kind: 'question' }])
       const unbound = JSON.parse(prompts[0] ?? '{}').binding
       expect(unbound.binding).toEqual(noSelection)
       expect(unbound.result).toBeUndefined()
@@ -1653,39 +1753,20 @@ pass: [{kind: exists, artifact: other_report}]
         result: { ref: selected.ref },
       })
       expect(JSON.parse(prompts[2] ?? '{}').observations).toEqual([
-        { request: request('review/getChecks', selected.ref), result: checks },
+        { request: q3('q3_get_checks', selected.ref), result: checks },
       ])
       await unchanged()
 
       const explicit = await api.send({ sessionId, message: approve, context })
-      await until(() => turnState(explicit)?.status === 'confirmation')
-      const pending = turnState(explicit)
-      if (pending?.status !== 'confirmation')
-        throw Error('Missing exact approval confirmation.')
-      expect(pending.confirmLabel).toBe('Approve')
-      expect(pending.target).toEqual({
-        kind: 'result',
-        id: main.id,
-        revision: selected.ref.revision,
-      })
-      const userMessage = (await api.listMessages(sessionId)).items.find(
-        (m) => m.turnId === explicit.turnId && m.role === 'user',
-      )
-      if (!userMessage) throw Error('Missing explicit user approval request.')
-      await unchanged()
-      await expect(
-        observer.assistant.confirm(pending.confirmationId, 'confirm'),
-      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
-      await api.confirm(pending.confirmationId, 'confirm')
       await until(() => turnState(explicit)?.status === 'completed')
       expect(await observer.review.getResult(selected.ref)).toMatchObject({
         approval: {
           actor: 'assistant',
           result: selected.ref,
           authorization: {
-            kind: 'assistant_confirmation',
-            id: pending.confirmationId,
-            revision: userMessage.id,
+            kind: 'assistant_request',
+            id: explicit.turnId,
+            revision: sessionId,
           },
         },
       })
@@ -1713,21 +1794,17 @@ pass: [{kind: exists, artifact: other_report}]
 )
 
 linux(
-  'a confirmed discussion records the Assistant sender separately from the user request',
+  'a requested discussion records the Assistant sender separately from the user request',
   async () => {
     let context: unknown
     const t = await fixture(({ prompt }) =>
       JSON.parse(prompt).observations.length
         ? 'Discussion opened.'
-        : 'Q3_ACTION ' +
-          JSON.stringify({
-            operation: 'tickets/createFeedback',
-            input: {
-              context,
-              target: { kind: 'step' },
-              intent: 'discuss',
-              content: 'Review the timing assumptions.',
-            },
+        : q3('q3_open_feedback', {
+            context,
+            target: { kind: 'step' },
+            intent: 'discuss',
+            content: 'Review the timing assumptions.',
           }),
     )
     try {
@@ -1743,10 +1820,6 @@ linux(
         workId: run.workId,
       }
       const turn = await t.send('Open a discussion about timing.')
-      const pending = await t.wait(turn, 'confirmation')
-      if (pending?.status !== 'confirmation')
-        throw Error('Missing confirmation')
-      await t.api.confirm(pending.confirmationId, 'confirm')
       await t.wait(turn, 'completed')
       const first = (await t.c.tickets.listMessages({ flow })).items[0]
       if (!first) throw Error('Missing thread')
@@ -1754,9 +1827,7 @@ linux(
       const ticket = await t.c.tickets.getTicket(first.ticketId)
       expect(
         ticket.evidence.some(
-          (e) =>
-            e.kind === 'assistant_confirmation' &&
-            e.id === pending.confirmationId,
+          (e) => e.kind === 'assistant_request' && e.id === turn.turnId,
         ),
       ).toBe(true)
       expect(ticket.blocking).toBe(false)
@@ -1768,7 +1839,7 @@ linux(
 )
 
 linux(
-  'private ticket explanations stay private and a confirmed RTL relay receives a same-thread reply',
+  'private ticket explanations stay private and a requested RTL relay receives a same-thread reply',
   async () => {
     const privateRequestMarker = 'private-request-cobalt'
     const privateAnswerMarker = 'private-answer-amber'
@@ -1783,7 +1854,25 @@ linux(
     const privatePrompts: string[] = []
     const releaseRtl = Promise.withResolvers<void>()
     let relay: unknown
-    const t = await setup(
+    const t = await composed(
+      async ({ prompt }) => {
+        const request = JSON.parse(prompt)
+        let text: string
+        if (request.discussion) {
+          rtlPrompts.push(prompt)
+          await releaseRtl.promise
+          text = JSON.stringify({ content: publicReply })
+        } else {
+          privatePrompts.push(prompt)
+          if (request.user === privateRequest) text = privateAnswer
+          else if (request.user === relayRequest)
+            text = request.observations.length
+              ? 'Question relayed.'
+              : q3('q3_send_ticket_message', relay)
+          else throw Error('Unexpected Assistant request.')
+        }
+        return { text, tokens: { input: 2, output: 1 } }
+      },
       "/bin/sh -c 'echo checked > rtl.txt'",
       '    cwd: .\n',
       `---
@@ -1798,29 +1887,6 @@ tasks:
 pass: [{kind: exists, artifact: rtl}]
 ---
 `,
-      false,
-      '',
-      async ({ prompt }) => {
-        const request = JSON.parse(prompt)
-        let text: string
-        if (request.discussion) {
-          rtlPrompts.push(prompt)
-          await releaseRtl.promise
-          text = JSON.stringify({ content: publicReply })
-        } else {
-          privatePrompts.push(prompt)
-          if (request.user === privateRequest) text = privateAnswer
-          else if (request.user === relayRequest)
-            text = request.observations.length
-              ? 'Question relayed.'
-              : `Q3_ACTION ${JSON.stringify({
-                  operation: 'tickets/sendMessage',
-                  input: relay,
-                })}`
-          else throw Error('Unexpected Assistant request.')
-        }
-        return { text, tokens: { input: 2, output: 1 } }
-      },
     )
     const { c, observer, git, state } = t
     const api = c.assistant
@@ -1922,27 +1988,13 @@ stages: [{chip: {as: rtl}}]
         message: relayRequest,
         context: binding,
       })
-      await until(() => turnState(turn)?.status === 'confirmation')
-      const pending = turnState(turn)
-      if (pending?.status !== 'confirmation')
-        throw Error('Missing relay confirmation.')
-      expect(pending.target.id).toBe(ticketId)
-      expect(pending.confirmLabel).toBe('Send')
-      expect(privatePrompts).toHaveLength(2)
+      await until(() => rtlPrompts.length > 0)
       expect(privatePrompts[1]).toContain(privateRequest)
       expect(privatePrompts[1]).toContain(privateAnswer)
-      const relayMessage = (await api.listMessages(sessionId)).items.find(
-        (message) => message.turnId === turn.turnId && message.role === 'user',
-      )
-      if (!relayMessage) throw Error('Missing private relay request.')
-      await unchanged()
-
-      await api.confirm(pending.confirmationId, 'confirm')
-      await until(() => rtlPrompts.length > 0)
       const [rtlPrompt] = rtlPrompts
       if (!rtlPrompt) throw Error('Missing RTL discussion invocation.')
       const [, posted] = await shared()
-      if (!posted) throw Error('Missing confirmed relay.')
+      if (!posted) throw Error('Missing posted relay.')
       expect(posted).toMatchObject({
         ticketId,
         sender: assistantActor,
@@ -1955,12 +2007,8 @@ stages: [{chip: {as: rtl}}]
       const confirmed = await tickets.getTicket(ticketId)
       expect(confirmed.evidence).toEqual([
         ...ticket.evidence,
-        {
-          kind: 'assistant_confirmation',
-          id: pending.confirmationId,
-          revision: relayMessage.id,
-        },
-        { kind: 'message', id: posted.id, revision: pending.confirmationId },
+        { kind: 'assistant_request', id: turn.turnId, revision: sessionId },
+        { kind: 'message', id: posted.id, revision: turn.turnId },
       ])
       expect(JSON.parse(rtlPrompt)).toMatchObject({
         discussion: {
@@ -2022,34 +2070,20 @@ linux(
     const unrelated = 'unrelated-file-ochre'
     const compareRequest = 'Compare the DV and Lint report counts.'
     const outsideRequest = 'Read the unrelated file through the Lint report.'
-    const operation = 'artifacts/getFileContent'
-    const action = (input: unknown) =>
-      `Q3_ACTION ${JSON.stringify({ operation, input })}`
+    const action = (input: unknown) => q3('q3_get_artifact_file', input)
     const prompts: string[] = []
     const comparison = 'DV reports 7; Lint reports 2; difference: 5.'
     let reads: unknown[] = []
     let outside: unknown
-    const t = await setup(
-      '/bin/sh -c \'echo "DV count: 7" > dv.txt\'',
-      `    cwd: .
-  report:
-    cmd: "/bin/sh -c 'echo Lint count: 2 > lint.txt'"
-    cwd: .
-`,
-      `${header}gate: manual
-outputs: {dv_report: {paths: [dv.txt]}}
-tasks:
-  - report: {type: tool, tool: lint, write: [dv_report]}
-pass: [{kind: exists, artifact: dv_report}]
----
-`,
-      false,
-      '',
+    const t = await composed(
       async ({ prompt }) => {
         prompts.push(prompt)
         const { user, observations } = JSON.parse(prompt)
         let text: string
-        if (user === outsideRequest) text = action(outside)
+        if (user === outsideRequest)
+          text = observations.length
+            ? 'That file is not part of the report.'
+            : action(outside)
         else if (user === compareRequest) {
           if (observations.length < reads.length)
             text = action(reads[observations.length])
@@ -2070,6 +2104,19 @@ pass: [{kind: exists, artifact: dv_report}]
         } else throw Error('Unexpected Assistant comparison request.')
         return { text, tokens: { input: 2, output: 1 } }
       },
+      '/bin/sh -c \'echo "DV count: 7" > dv.txt\'',
+      `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'echo Lint count: 2 > lint.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+outputs: {dv_report: {paths: [dv.txt]}}
+tasks:
+  - report: {type: tool, tool: lint, write: [dv_report]}
+pass: [{kind: exists, artifact: dv_report}]
+---
+`,
     )
     const { c, observer, git, root, state } = t
     const head = () => git('rev-parse', 'HEAD').toString().trim()
@@ -2199,11 +2246,12 @@ pass: [{kind: exists, artifact: lint_report}]
       })
 
       const refused = await send(outsideRequest)
-      await until(() => turnState(refused)?.status === 'rejected')
-      expect(prompts).toHaveLength(4)
-      expect(JSON.parse(prompts[3] ?? '{}').observations).toEqual([])
+      await until(() => turnState(refused)?.status === 'completed')
+      expect(prompts).toHaveLength(5)
+      expect(
+        JSON.parse(prompts[4] ?? '{}').observations[0].result.error.code,
+      ).toBe('NOT_FOUND')
       expect(await reply(refused)).toMatchObject({
-        state: { status: 'rejected' },
         operations: [{ status: 'failed' }],
       })
       expect(JSON.stringify(prompts)).not.toContain(unrelated)
@@ -2263,23 +2311,7 @@ linux(
     const release = Promise.withResolvers<void>()
     let feedbackInput: unknown
     let mentionInput: unknown
-    const t = await setup(
-      "/bin/sh -c 'echo generated-rtl > design.sv'",
-      `    cwd: .
-  report:
-    cmd: "/bin/sh -c 'test -f design.sv && echo Lint report > lint.txt && echo Reset warning >> lint.txt'"
-    cwd: .
-`,
-      `${header}gate: manual
-model: team/vendor/model
-outputs: {rtl: {paths: [design.sv]}}
-tasks:
-  - generate: {type: tool, tool: lint, write: [rtl]}
-pass: [{kind: exists, artifact: rtl}]
----
-`,
-      false,
-      '',
+    const t = await composed(
       async ({ prompt }) => {
         const input = JSON.parse(prompt)
         if (input.discussion) {
@@ -2295,14 +2327,25 @@ pass: [{kind: exists, artifact: rtl}]
           ? feedback
             ? privateAnswer
             : 'RTL was asked in the existing ticket.'
-          : `Q3_ACTION ${JSON.stringify({
-              operation: feedback
-                ? 'tickets/createFeedback'
-                : 'tickets/sendMessage',
-              input: feedback ? feedbackInput : mentionInput,
-            })}`
+          : feedback
+            ? q3('q3_open_feedback', feedbackInput)
+            : q3('q3_send_ticket_message', mentionInput)
         return { text, tokens: {} }
       },
+      "/bin/sh -c 'echo generated-rtl > design.sv'",
+      `    cwd: .
+  report:
+    cmd: "/bin/sh -c 'test -f design.sv && echo Lint report > lint.txt && echo Reset warning >> lint.txt'"
+    cwd: .
+`,
+      `${header}gate: manual
+model: team/vendor/model
+outputs: {rtl: {paths: [design.sv]}}
+tasks:
+  - generate: {type: tool, tool: lint, write: [rtl]}
+pass: [{kind: exists, artifact: rtl}]
+---
+`,
     )
     const { c, observer, git, root, state } = t
     const api = c.assistant
@@ -2312,13 +2355,6 @@ pass: [{kind: exists, artifact: rtl}]
       return state.assistant
         .messages(turn.sessionId)
         .find((message) => message.turnId === turn.turnId)?.state
-    }
-    async function confirmation(turn: AssistantTurn) {
-      await until(() => turnState(turn)?.status === 'confirmation')
-      const pending = turnState(turn)
-      if (pending?.status !== 'confirmation')
-        throw Error('Missing Assistant confirmation.')
-      return pending
     }
     try {
       const localHome = join(root, 'user')
@@ -2430,19 +2466,6 @@ pass: [{kind: exists, artifact: lint_report}]
           revision: lintResult.ref.revision,
         },
       })
-      const create = await confirmation(turn)
-      expect(create).toMatchObject({
-        confirmLabel: 'Request changes',
-        target: { kind: 'tickets/createFeedback', id: lintRun.id },
-      })
-      expect((await tickets.listTickets({ flow })).items).toEqual([])
-      expect((await tickets.listMessages({ flow })).items).toEqual([])
-      expect(rtlPrompts).toEqual([])
-      expect(await observer.review.getResult(lintResult.ref)).toEqual(
-        lintResult,
-      )
-
-      await api.confirm(create.confirmationId, 'confirm')
       await until(() => turnState(turn)?.status === 'completed')
       const { items: opened } = await tickets.listTickets({ flow })
       expect(opened).toHaveLength(1)
@@ -2501,20 +2524,11 @@ pass: [{kind: exists, artifact: lint_report}]
         message: relayRequest,
         context: { workbench: 'group_chat', ticketId, messageId: opening.id },
       })
-      const post = await confirmation(relay)
-      expect(post.target).toMatchObject({
-        kind: 'tickets/sendMessage',
-        id: ticketId,
-      })
-      expect(await shared()).toEqual([opening])
-      expect(rtlPrompts).toEqual([])
-      expect(await observer.tools.listHistory()).toEqual(calls)
+      await until(() => rtlPrompts.length === 1)
       expect(privatePrompts[2]).toContain(requestMarker)
       expect(privatePrompts[2]).toContain(answerMarker)
-      await api.confirm(post.confirmationId, 'confirm')
-      await until(() => rtlPrompts.length === 1)
       const [, message] = await shared()
-      if (!message) throw Error('Missing confirmed RTL mention.')
+      if (!message) throw Error('Missing posted RTL mention.')
       expect(message).toMatchObject({
         ticketId,
         sender: assistantActor,
@@ -2544,10 +2558,10 @@ pass: [{kind: exists, artifact: lint_report}]
       const evidence = (await tickets.getTicket(ticketId)).evidence
       expect(evidence).toMatchObject([
         resultRef,
-        { kind: 'assistant_confirmation', id: create.confirmationId },
-        { kind: 'message', id: opening.id, revision: create.confirmationId },
-        { kind: 'assistant_confirmation', id: post.confirmationId },
-        { kind: 'message', id: message.id, revision: post.confirmationId },
+        { kind: 'assistant_request', id: turn.turnId },
+        { kind: 'message', id: opening.id, revision: turn.turnId },
+        { kind: 'assistant_request', id: relay.turnId },
+        { kind: 'message', id: message.id, revision: relay.turnId },
       ])
       expect(JSON.parse(prompt).discussion.ticket.evidence).toEqual(evidence)
       expect(evidence).not.toContainEqual(
@@ -2606,15 +2620,10 @@ linux(
   async () => {
     const t = await fixture(({ prompt }) => {
       const { binding, observations } = JSON.parse(prompt)
-      if (observations.length === 1)
-        return 'Q3_ACTION {"operation":"tools/check"}'
-      if (observations.length > 2) return 'Done'
-      const updated = observations[0]?.result.settings
-      return `Q3_ACTION ${JSON.stringify({
-        operation: 'settings/apply',
-        input: {
-          layer: updated ? 'user' : 'project',
-          revision: updated?.revision ?? binding.revision,
+      const apply = (layer: string, revision: string) =>
+        q3('q3_apply_settings', {
+          layer,
+          revision,
           edits: [
             {
               op: 'set',
@@ -2622,8 +2631,14 @@ linux(
               value: '/bin/echo lint',
             },
           ],
-        },
-      })}`
+        })
+      if (!observations.length) return apply('project', binding.revision)
+      if (observations.length === 1) return q3('q3_check_tools')
+      if (observations.length === 2)
+        return q3('q3_get_settings', { layer: 'user' })
+      if (observations.length === 3)
+        return apply('user', observations[2].result.revision)
+      return 'Done'
     })
     try {
       const project = await t.c.settings.get('project')
@@ -2641,34 +2656,15 @@ linux(
           setting: 'tools.lint',
         },
       })
-      const first = await t.wait(turn, 'confirmation')
-      if (first?.status !== 'confirmation')
-        throw Error('Expected a Project confirmation')
-      expect(first.description).toContain('project settings')
-      await t.api.confirm(first.confirmationId, 'confirm')
-      await until(() => {
-        const next = t.current(turn)
-        if (
-          next &&
-          next.status !== 'running' &&
-          next.status !== 'confirmation'
-        ) {
-          throw Error(`Unexpected turn status: ${next.status}`)
-        }
-        return (
-          next?.status === 'confirmation' &&
-          next.confirmationId !== first.confirmationId
-        )
-      })
-      const second = t.current(turn)
+      const second = await t.wait(turn, 'confirmation')
       if (second?.status !== 'confirmation')
         throw Error('Expected separate User confirmation')
-      expect(second.description).toContain('user settings')
+      expect(second.detail).toContain('user settings')
       expect((await t.c.settings.get('project')).revision).not.toBe(
         project.revision,
       )
       expect(await userCommand()).toEqual(original)
-      await t.api.confirm(second.confirmationId, 'cancel')
+      await t.api.confirm(second.confirmationId, 'reject')
       await t.wait(turn, 'completed')
       expect(await userCommand()).toEqual(original)
       const reply = t.state.assistant
@@ -2676,6 +2672,7 @@ linux(
         .find((m) => m.role === 'assistant')
       if (reply?.role !== 'assistant') throw Error('Missing reply')
       expect(reply.operations?.map((op) => op.status)).toEqual([
+        'completed',
         'completed',
         'completed',
         'cancelled',
@@ -2689,13 +2686,11 @@ linux(
 )
 
 linux(
-  'confirmed Assistant edits publish their affected areas to both clients',
+  'requested Assistant edits publish their affected areas to both clients',
   async () => {
-    let action: unknown
+    let action = ''
     const t = await fixture(({ prompt }) =>
-      JSON.parse(prompt).observations.length
-        ? 'Saved.'
-        : `Q3_ACTION ${JSON.stringify(action)}`,
+      JSON.parse(prompt).observations.length ? 'Saved.' : action,
     )
     try {
       const events = [t.c, t.observer].map((client) => {
@@ -2707,18 +2702,15 @@ linux(
         return areas
       })
       async function apply(operation: string, input: unknown, area: string) {
-        action = { operation, input }
-        const turn = await t.send(operation)
-        const s = await t.wait(turn, 'confirmation')
-        if (s?.status !== 'confirmation') throw Error('No confirmation')
+        action = q3(operation, input)
         for (const seen of events) expect(seen.has(area)).toBe(false)
-        await t.api.confirm(s.confirmationId, 'confirm')
+        const turn = await t.send(operation)
         await t.wait(turn, 'completed')
         await until(() => events.every((seen) => seen.has(area)))
       }
       const view = await t.c.settings.get('project')
       await apply(
-        'settings/apply',
+        'q3_apply_settings',
         {
           layer: 'project',
           revision: view.revision,
@@ -2733,7 +2725,7 @@ linux(
       )
       const key = { ...flow, kind: 'step' as const, id: 'extra' }
       await apply(
-        'workflow/createDefinition',
+        'q3_create_definition',
         { key, content: await t.c.workflow.getDefinitionTemplate('step') },
         'workflow',
       )
@@ -2748,12 +2740,18 @@ linux(
 linux(
   'a stale file proposal cannot overwrite a newer edit after viewing the diff',
   async () => {
-    const key = { ...flow, kind: 'step' as const, id: 'diffcheck' }
+    // A user definition, so that the save is confirmed with its diff.
+    const key = {
+      source: { kind: 'user' as const },
+      kind: 'step' as const,
+      id: 'diffcheck',
+    }
     let revision = ''
     let content = ''
-    const t = await fixture(
-      () =>
-        `Q3_ACTION ${JSON.stringify({ operation: 'workflow/saveDefinition', input: { key, revision, content } })}`,
+    const t = await fixture(({ prompt }) =>
+      JSON.parse(prompt).observations.length
+        ? 'The definition changed.'
+        : q3('q3_save_definition', { key, revision, content }),
     )
     try {
       const original = await t.c.workflow.createDefinition({
@@ -2774,9 +2772,8 @@ linux(
         content: `${original.content}\nLocal edit.\n`,
       })
       await expect(diff()).rejects.toMatchObject({ code: 'CONFLICT' })
-      await expect(
-        t.api.confirm(s.confirmationId, 'confirm'),
-      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await t.api.confirm(s.confirmationId, 'once')
+      await t.wait(turn, 'completed')
       expect((await t.c.workflow.getDefinition(key)).revision).toBe(
         edited.revision,
       )

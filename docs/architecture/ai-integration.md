@@ -29,6 +29,11 @@ credential on a host used by a different account. Release idle hosts once calls
 finish. Wait for the selected integration method to appear before attempting
 authentication. Use the SDK catalog for available models and their metadata.
 
+A connection's credential database holds logins only. STEP, Group Chat and
+delegated requests are one-shot: their SDK session lives in a database in the
+worker's temporary directory with a stand-in login, and the real credential is
+added to each outgoing request.
+
 Track usage per model attempt, including retries. Persist the owning execution or
 Assistant budget and the project session. A delegated Assistant decision counts
 toward the Assistant budget. Counting it in the session summary must not charge
@@ -77,13 +82,14 @@ Verify both providers' live sign-in and requests in the final live checks. Offli
 tests cover the SDK browser prompt, cancellation, manager access and adapter
 responses. They do not establish provider access or inference.
 
-## Assistant operations through OpenCode
+## Single-request inference through OpenCode
 
-For Assistant chat on OpenCode models advertising tool support, expose only
-`Q3_ACTION`. Claude Agent and the custom gateway use the text envelope.
-Accept one operation per response. Reject additional calls and keep the SDK
-from executing built-in tools or initiating an automatic follow-up. The server
-validates the operation, checks permissions and requests any required confirmation.
-Models without this capability can return the text envelope. Step and ticket
-inference do not receive the Assistant tool. The offline transport checks the
-protocol. Provider and subscription behavior still need live verification.
+STEP, ticket discussion and delegated decision requests carry no tools. A
+returned tool call fails the request before the SDK can execute it or follow up.
+The offline transport checks this.
+
+Assistant chat instead runs on the [agent host](backend/assistant.md): a worker
+per connection with a persistent SDK session per conversation, the SDK's working
+tools and Q3 operations as typed tools. The server decides every permission,
+runs the operations, and meters each model call before it is sent. Provider and
+subscription behavior still need live verification.

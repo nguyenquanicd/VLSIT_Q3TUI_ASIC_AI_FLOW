@@ -38,6 +38,7 @@ export type SettingPath =
   | ['execution' | 'assistant', 'llm_budget', 'amount' | 'currency']
   | ['tickets', 'max_discussion_turns' | 'max_repair_rounds']
   | ['llm', 'model']
+  | ['assistant', 'permissions']
   | [
       'tools',
       string,

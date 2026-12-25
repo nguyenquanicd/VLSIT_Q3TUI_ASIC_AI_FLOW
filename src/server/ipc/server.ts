@@ -20,6 +20,7 @@ import type {
   ProjectUpdate,
 } from '../../api/sync'
 import { createOperations } from '../application/operations'
+import type { Agent } from '../assistant/agent'
 import { ownsSlot } from '../engine/scheduler'
 import type { ProjectState } from '../persistence/project-state'
 import type { ModelSend } from '../runtime/models/types'
@@ -176,6 +177,7 @@ export function serveProject(
   onIdle: () => void,
   idleMs = 15000,
   send?: ModelSend,
+  agent?: Agent,
 ) {
   const clients = new Map<string, Client>()
   let active: ReturnType<typeof createOperations> | undefined
@@ -201,6 +203,7 @@ export function serveProject(
           if (event.type !== 'assistant.delta') scheduleProblems()
         }
       },
+      agent,
     )
     return active
   }

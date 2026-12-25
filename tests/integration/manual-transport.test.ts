@@ -11,6 +11,7 @@ import { resultRequest } from '../../src/server/application/result-requests'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 const list = 'GET /artifacts/listManualEdits'
 const confirm = 'POST /artifacts/confirmManualEdit'
@@ -151,8 +152,7 @@ test.skipIf(process.platform !== 'linux')(
         state.close()
       }
     } finally {
-      if (previous === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = previous
+      restoreUserHome(previous)
       await rm(root, { recursive: true, force: true })
     }
   },

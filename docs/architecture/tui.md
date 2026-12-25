@@ -63,6 +63,30 @@ AssistantPrompt. Keep panel placement out of AppShell. Follow the
 Keep shared domain-independent controls in `components/`. Reserve `components/ui/`
 and `lib/ui/` for TCN-managed source. Compose product behavior outside those paths.
 
+## Assistant conversation
+
+`assistant/lib/activity.ts` interleaves a reply with its operations by
+`textOffset`, moving a position inside a code fence past the fence, and groups
+consecutive reads and searches. Key rows by their first operation so a growing
+group keeps its expansion and focus. Rows read output only while expanded and
+read diffs only when the user opens them. Missing content is an empty state.
+
+The inline permission request is the only decision control. It takes focus on
+Reject when a destructive request appears, unless another editor or typed
+prompt text holds the cursor. Enter in its message field rejects. A replaced
+request mounts fresh, so no message or decision carries over.
+
+The shell's panel state tracks the pending request, so the Assistant tab and
+status bar can announce it while the panel is unmounted; both read that one
+state, and every SidePanel composes the same marked Assistant tab. A request in
+a narrow panel drops its indentation and stacks the decisions so their labels
+stay whole. The mounted request
+reports whether its controls are inside the conversation viewport, and selecting
+the announcement makes it scroll into view and focus Reject.
+
+The SidePanel reads `full` permissions from the effective Session settings. The permission mode and saved rules live in the settings
+feature, in the Assistant group of the User and This session layers.
+
 ## Keymaps and focus info
 
 Apply these rules when adding or changing keyboard actions, focusable controls,

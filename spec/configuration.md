@@ -44,6 +44,7 @@ uses the effective command and its invocation arguments.
 | `execution.max_step_loops` | Positive integer | `5` | Maximum automatic return transitions in one step run, counted under [loop limits](step.md#loop-limits). |
 | `execution.llm_budget` | Map with a positive `amount` and three-letter uppercase `currency` | Unset | Threshold for new model calls covered by each [flow execution budget](llm.md#execution-budget). |
 | `assistant.llm_budget` | Map with a positive `amount` and three-letter uppercase `currency` | Unset | Threshold for new [Assistant calls](llm.md#assistant-budget) in the active project session. |
+| `assistant.permissions` | `ask` or `full` | `ask` | Whether the Assistant asks before [risky actions](assistant.md#permissions). Accept it only from the User and Session layers. In a Project layer, warn and ignore it. |
 | `tickets.max_discussion_turns` | Positive integer | `6` | Automated discussion limit for one ticket. |
 | `tickets.max_repair_rounds` | Positive integer | `5` | Repair and verification limit for one ticket. |
 | `llm.model` | Model reference | Unset | Default model for steps and the Assistant. Apply [step and flow overrides](llm.md#selection-order) or the [Assistant selection](assistant.md#assistant-model-selection) as applicable. |
@@ -107,6 +108,8 @@ by the extension runner.
   leaves the execution paused and Resume retains the captured value.
 - Maps from two layers retain their different keys. A higher-layer list replaces the
   lower list. Removing the higher-layer setting restores inheritance.
+- A project file that sets `assistant.permissions` to `full` produces a warning and does
+  not change the effective permissions.
 - An unknown key warns and allows opening. A recognized setting with an invalid value
   prevents opening even if a higher layer overrides it.
 - Two independent worktrees can execute by default. Setting the limit to one schedules

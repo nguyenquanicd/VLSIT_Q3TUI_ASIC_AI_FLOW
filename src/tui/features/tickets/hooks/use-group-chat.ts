@@ -10,7 +10,7 @@ import type {
   TicketResolution,
   TicketSummary,
 } from '../../../../api/tickets'
-import { canAnswer, collect } from '../utils/ticket'
+import { canAnswer, collect, sameDecision } from '../utils/ticket'
 
 interface Conversation {
   flow?: FlowKey
@@ -300,7 +300,11 @@ export function useGroupChat(initial?: string) {
         ? owner.resolutionTicket
         : undefined
     const ticket = read()
-    return ticket && ticket === visible?.ticket ? read : undefined
+    // A reload publishes its ticket before the view renders. Requiring the same
+    // object would silently drop a press in that gap.
+    return visible?.ticket && sameDecision(visible.ticket, ticket)
+      ? read
+      : undefined
   }
   return {
     id,

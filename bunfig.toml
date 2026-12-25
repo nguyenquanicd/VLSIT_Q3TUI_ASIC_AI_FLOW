@@ -1,0 +1,3 @@
+[test]
+# Gives every test process a private Q3STUDIO_HOME.
+preload = ["./tests/preload.ts"]

@@ -22,6 +22,7 @@ import { ProjectState } from '../../src/server/persistence/project-state'
 import { askDuringTask, submitAnswer } from '../../src/server/tickets/questions'
 import { initializeProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
+import { restoreUserHome } from '../fixtures/home'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const source = { kind: 'project' as const }
@@ -472,8 +473,7 @@ linux(
       await Promise.allSettled([client.close(), observer.close()])
       await server.stop(true)
       state.close()
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       cleanup()
     }
   },

@@ -1,180 +1,25 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useMemo } from 'react'
 import { Button } from '@tui/components/ui/button'
-import { Spinner } from '@tui/components/ui/spinner'
 import { DiagramViewer } from '@tui/features/execution/components/diagram-viewer'
-import { stepStatus } from '@tui/features/execution/lib/step-status'
 import {
   markdownBlocks,
   renderMarkdown,
 } from '@tui/features/execution/utils/markdown'
-import { useProject } from '@tui/features/project/lib/client'
-import { usePanels } from '@tui/features/shell/hooks/use-panels'
-import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type {
   AssistantOperation,
   AssistantMessage as Message,
 } from '../../../../api/assistant'
 import type { HeldModelRequest } from '../../../../api/settings'
-import { useAssistantSubmissionScope } from '../hooks/assistant-submission-scope'
-import { ConfirmationDialog } from './confirmation-dialog'
+import { replyParts } from '../lib/activity'
+import { ActivityRow } from './activity-row'
+import { PermissionRequest } from './permission-request'
 
 const replyLabels: Partial<Record<Message['state']['status'], string>> = {
   failed: 'Failed',
   rejected: 'Rejected',
   held: 'Held',
   stopped: 'Stopped',
-}
-
-type Proposal = Extract<Message['state'], { status: 'confirmation' }>
-
-function ProposalControls({
-  confirmation,
-  spaced,
-}: {
-  confirmation: Proposal
-  spaced: boolean
-}) {
-  const client = useProject()
-  const scope = useAssistantSubmissionScope()
-  const { prompt } = usePanels()
-  const theme = useTheme()
-  const [dialog, setDialog] = useState<{
-    mode: 'diff' | 'destructive'
-    owner: typeof scope
-    current: () => boolean
-  }>()
-  const [decisionState, setDecisionState] = useState<'pending' | 'accepted'>()
-  const decisionLock = useRef(false)
-  const mounted = useRef(false)
-  const [error, setError] = useState<{ owner: typeof scope; text: string }>()
-  const observer = client.info.access !== 'manager'
-  const unavailable = !scope.connected || client.connectionState !== 'connected'
-  const visible =
-    dialog?.owner === scope &&
-    dialog.current() &&
-    (dialog.mode === 'diff' || !observer)
-      ? dialog
-      : undefined
-
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  function open(mode: 'diff' | 'destructive') {
-    const current =
-      mode === 'diff' ? scope.reservePreview(client) : scope.reserve(client)
-    if (!current || !mounted.current || decisionLock.current) return
-    setDialog({ mode, owner: scope, current })
-  }
-
-  async function decide(
-    decision: 'confirm' | 'cancel',
-    opened?: NonNullable<typeof dialog>,
-  ) {
-    const authorized = scope.reserve(client)
-    if (
-      !authorized ||
-      !mounted.current ||
-      decisionLock.current ||
-      (opened && (opened.owner !== scope || !opened.current()))
-    )
-      return
-    decisionLock.current = true
-    setDecisionState('pending')
-    setError(undefined)
-    let accepted = false
-    try {
-      const request = client.assistant.confirm(
-        confirmation.confirmationId,
-        decision,
-      )
-      // Move focus with the user's action, never with a delayed response.
-      if (mounted.current && authorized()) prompt.current?.focus()
-      await request
-      accepted = true
-    } catch (cause) {
-      if (mounted.current && authorized())
-        setError({
-          owner: scope,
-          text:
-            cause instanceof Error
-              ? cause.message
-              : 'Could not submit the decision.',
-        })
-    } finally {
-      // History may still show this proposal after the server consumed it.
-      decisionLock.current = accepted
-      if (mounted.current) setDecisionState(accepted ? 'accepted' : undefined)
-    }
-  }
-
-  return (
-    <box marginTop={spaced ? 1 : 0} flexShrink={0}>
-      <text>
-        <strong>{confirmation.title}</strong>
-      </text>
-      <text>{confirmation.description}</text>
-      {error?.owner === scope && (
-        <text fg={theme.destructive}>{error.text}</text>
-      )}
-      <box
-        marginTop={1}
-        flexDirection="row"
-        flexWrap="wrap"
-        gap={1}
-        justifyContent="flex-end"
-      >
-        {confirmation.hasDiff && (
-          <Button
-            variant="secondary"
-            focusRing={false}
-            disabled={unavailable || !!decisionState}
-            onPress={() => open('diff')}
-          >
-            View diff
-          </Button>
-        )}
-        {!observer && (
-          <>
-            <Button
-              variant="ghost"
-              focusRing={false}
-              disabled={unavailable || !!decisionState}
-              onPress={() => void decide('cancel')}
-            >
-              Cancel
-            </Button>
-            <Button
-              focusRing={false}
-              disabled={unavailable || !!decisionState}
-              onPress={() =>
-                confirmation.destructive
-                  ? open('destructive')
-                  : void decide('confirm')
-              }
-            >
-              {confirmation.confirmLabel}
-            </Button>
-          </>
-        )}
-      </box>
-      {visible && (
-        <ConfirmationDialog
-          confirmation={confirmation}
-          mode={visible.mode}
-          current={visible.current}
-          close={() =>
-            setDialog((opened) => (opened === visible ? undefined : opened))
-          }
-          confirm={() => void decide('confirm', visible)}
-        />
-      )}
-    </box>
-  )
 }
 
 export const AssistantMessage = memo(function AssistantMessage({
@@ -195,12 +40,20 @@ export const AssistantMessage = memo(function AssistantMessage({
   const theme = useTheme()
   const user = role === 'user'
   const running = state.status === 'running'
-  const blocks = useMemo(() => {
-    if (user || !text) return []
-    // Keep incomplete diagram fences as code until the turn settles.
-    if (running) return [{ offset: 0, text: renderMarkdown(text, theme) }]
-    return markdownBlocks(text, theme)
-  }, [user, text, theme, running])
+  const parts = useMemo(() => {
+    if (user) return []
+    return replyParts(text, operations).map((part) =>
+      part.kind === 'activity'
+        ? part
+        : {
+            ...part,
+            // Keep incomplete diagram fences as code until the turn settles.
+            blocks: running
+              ? [{ offset: 0, text: renderMarkdown(part.text.trim(), theme) }]
+              : markdownBlocks(part.text, theme),
+          },
+    )
+  }, [user, text, operations, theme, running])
   if (user)
     return (
       <box flexShrink={0} alignItems="flex-end" marginBottom={1}>
@@ -231,60 +84,41 @@ export const AssistantMessage = memo(function AssistantMessage({
       'Working...')
   return (
     <box flexShrink={0} marginBottom={1}>
-      {operations?.map((op) => {
-        const mark =
-          op.status === 'confirmation'
-            ? stepStatus.waiting
-            : op.status === 'cancelled'
-              ? { icon: cod.close, color: theme.mutedForeground }
-              : stepStatus[op.status]
-        return (
-          <box key={op.id} flexShrink={0}>
-            {op.status === 'running' ? (
-              <Spinner label={op.label} />
-            ) : (
-              <box flexDirection="row" gap={1}>
-                <text fg={mark.color}>{mark.icon}</text>
-                <text
-                  flexShrink={1}
-                  fg={
-                    op.status === 'cancelled'
-                      ? theme.mutedForeground
-                      : theme.foreground
-                  }
-                >
-                  {op.label}
-                </text>
-              </box>
-            )}
-            {op.reason && <text fg={theme.destructive}>{op.reason}</text>}
-          </box>
-        )
-      })}
+      <box flexShrink={0} gap={1}>
+        {parts.map((part) =>
+          part.kind === 'activity' ? (
+            <box key={part.rows[0]?.[0]?.id} flexShrink={0}>
+              {part.rows.map((row) => (
+                <ActivityRow key={row[0]?.id} operations={row} />
+              ))}
+            </box>
+          ) : (
+            <box key={`text-${part.offset}`} flexShrink={0}>
+              {part.blocks.map((block) =>
+                'diagram' in block ? (
+                  <DiagramViewer
+                    key={block.offset}
+                    diagram={block.diagram}
+                    offset={part.offset + block.offset}
+                  />
+                ) : (
+                  <text key={block.offset} selectable content={block.text} />
+                ),
+              )}
+            </box>
+          ),
+        )}
+      </box>
       {status && (
         <text fg={failure ? theme.destructive : theme.mutedForeground}>
           {status}
         </text>
       )}
-      {operations?.length && blocks.length > 0 ? (
-        <box height={1} flexShrink={0} />
-      ) : null}
-      {blocks.map((block) =>
-        'diagram' in block ? (
-          <DiagramViewer
-            key={block.offset}
-            diagram={block.diagram}
-            offset={block.offset}
-          />
-        ) : (
-          <text key={block.offset} selectable content={block.text} />
-        ),
-      )}
       {confirmation && (
-        <ProposalControls
+        <PermissionRequest
           key={confirmation.confirmationId}
-          confirmation={confirmation}
-          spaced={Boolean(operations?.length || text)}
+          request={confirmation}
+          spaced={parts.length > 0}
         />
       )}
       {failure && operations?.at(-1)?.reason !== state.reason && (

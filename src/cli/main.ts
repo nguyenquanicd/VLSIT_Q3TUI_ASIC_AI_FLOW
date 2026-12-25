@@ -37,6 +37,7 @@ export async function main(args: string[]) {
       '--internal-supervise',
       '--internal-addon',
       '--internal-model',
+      '--internal-agent',
       '--internal-accounts',
       '--internal-subscription',
     ].includes(command)

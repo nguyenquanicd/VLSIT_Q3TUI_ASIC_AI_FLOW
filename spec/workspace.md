@@ -90,6 +90,7 @@ Look up names separately by definition kind, so a stage and a step can both use 
 
 Create or duplicate a flow, stage, or step under the chosen User (`$Q3STUDIO_HOME`)
 or Project (`<project>/.q3studio`) root using an unused ID for that kind of definition.
+A directory holding only supporting files does not use its ID; keep those files on creation.
 Edit existing definitions in place. Site definitions are read-only and can be duplicated
 into either writable root.
 

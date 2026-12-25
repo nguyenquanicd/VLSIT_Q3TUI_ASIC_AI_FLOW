@@ -251,12 +251,19 @@ Use a spinner for running work and distinct icons for completed, failed,
 cancelled and waiting operations. Show an available failure reason below the row.
 Replace the pending decision with the operation outcome after the user decides.
 
-Show the decision inline with Cancel and a verb describing the change. Offer
-View diff for definition changes. Open a scrollable dialog on demand and
-distinguish added and removed lines by sign and color. Closing a preview
-leaves the proposal pending. For destructive changes require an additional
-dialog with Cancel focused. Dismissing that dialog returns to the proposal.
-Only the inline Cancel declines it. Hide decision controls for read-only clients.
+Group consecutive reads and searches into one expandable row. Expand a row to
+see its command, target and output. Offer View diff for file and definition
+changes. Open a scrollable dialog on demand and distinguish added and removed
+lines by sign and color.
+
+Show a [permission request](assistant.md#permissions) inline with the exact
+command or target, the reason, and Reject, Always allow and Allow once. Show the
+rule that Always allow saves. Reject accepts an optional message. Focus Reject
+initially for a deletion. Closing a preview leaves the request pending. Hide
+decision controls for read-only clients. While a request is pending, mark the Assistant
+tab and show Permission needed in the status bar unless the request is visible.
+Selecting it opens the request. Indicate in the SidePanel when `full`
+permissions are active. Let the user review and remove saved rules in Settings.
 
 ### Assistant prompt
 

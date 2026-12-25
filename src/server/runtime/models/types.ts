@@ -10,7 +10,6 @@ import type { ExecutionRecord } from '../../persistence/execution-store'
 import type { ProjectState } from '../../persistence/project-state'
 
 export interface ModelInput {
-  assistantActions?: boolean
   connectionId: string
   modelId: string
   prompt: string

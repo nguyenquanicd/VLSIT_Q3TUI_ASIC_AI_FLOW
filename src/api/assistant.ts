@@ -67,11 +67,23 @@ export interface AssistantSubmission {
   delivery?: 'steer' | 'queue'
 }
 
+export type AssistantOperationKind =
+  'read' | 'search' | 'edit' | 'shell' | 'web' | 'question' | 'operation'
+
+/** One tool call or application operation. Several can be active at once. */
 export interface AssistantOperation {
   id: string
   label: string
   status: 'running' | 'completed' | 'failed' | 'cancelled' | 'confirmation'
   reason?: string
+  kind: AssistantOperationKind
+  /** Sanitized command, path, URL or target. */
+  detail?: string
+  /** Position in the reply text where it occurred, in UTF-16 code units. */
+  textOffset: number
+  hasOutput: boolean
+  /** The diff of an applied change is available from getOperationDiff. */
+  hasDiff: boolean
 }
 
 export interface AssistantConfirmationDiff {
@@ -80,20 +92,55 @@ export interface AssistantConfirmationDiff {
   patch: string
 }
 
+/** Largest output page and its default, in UTF-16 code units. */
+export const assistantOutputLimit = 65_536
+
+export interface AssistantOutputRange {
+  /** Defaults to 0. */
+  offset?: number
+  /** From 2 to assistantOutputLimit, which is the default. */
+  limit?: number
+}
+
+export interface AssistantOperationOutput {
+  /** Sanitized text starting at the requested offset. */
+  text: string
+  /** Pass as the next offset. Omitted at the end of the recorded output. */
+  nextOffset?: number
+  /** The recorded output was cut. The omitted text cannot be retrieved. */
+  truncated: boolean
+}
+
+/** Longest rejection message, in UTF-16 code units. */
+export const assistantMessageLimit = 4_000
+
+export type AssistantDecision = 'once' | 'always' | 'reject'
+
+/** A saved Always allow rule of this project. */
+export interface AssistantPermissionRule {
+  id: string
+  action: string
+  pattern: string
+  createdAt: Timestamp
+}
+
 export type AssistantState =
   | { status: 'queued' | 'running' | 'completed' | 'stopped' }
   | { status: 'held'; request: HeldModelRequest }
   | { status: 'clarification'; question: string }
   | {
+      /** A permission request waiting for the user. */
       status: 'confirmation'
       confirmationId: string
-      target: DetailRef
-      prompt: string
+      operationId: string
       title: string
-      description: string
-      confirmLabel: string
+      reason: string
+      /** Exact command or target. */
+      detail: string
       destructive: boolean
       hasDiff: boolean
+      /** What Always allow saves. Absent when it can only be allowed once. */
+      rule?: string
     }
   | { status: 'rejected' | 'failed'; reason: string }
 
@@ -160,5 +207,23 @@ export interface AssistantApi {
     confirmationId: string,
     options?: RequestOptions,
   ): Promise<AssistantConfirmationDiff>
-  confirm(confirmationId: string, decision: 'confirm' | 'cancel'): Promise<void>
+  /** A message is accepted only with reject. Always requires a rule. */
+  confirm(
+    confirmationId: string,
+    decision: AssistantDecision,
+    message?: string,
+  ): Promise<void>
+  getOperationOutput(
+    operationId: string,
+    range?: AssistantOutputRange,
+    options?: RequestOptions,
+  ): Promise<AssistantOperationOutput>
+  getOperationDiff(
+    operationId: string,
+    options?: RequestOptions,
+  ): Promise<AssistantConfirmationDiff>
+  listPermissionRules(
+    options?: RequestOptions,
+  ): Promise<AssistantPermissionRule[]>
+  removePermissionRule(id: string): Promise<void>
 }

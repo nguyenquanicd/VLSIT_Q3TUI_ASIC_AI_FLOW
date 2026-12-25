@@ -1,4 +1,9 @@
-import type { AssistantApi, AssistantContext } from '../../api/assistant'
+import {
+  type AssistantApi,
+  type AssistantContext,
+  assistantMessageLimit,
+  assistantOutputLimit,
+} from '../../api/assistant'
 import type { DefinitionSource, FlowKey, PageRequest } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { DefinitionKey } from '../../api/workflow'
@@ -29,21 +34,24 @@ function id(value: unknown) {
   return result
 }
 
+function integer(value: unknown, min: number, max: number) {
+  if (value === undefined) return undefined
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  )
+    invalid()
+  return value
+}
+
 function page(value: unknown): PageRequest | undefined {
   if (value === undefined) return undefined
   const { cursor, limit } = fields(value, 'cursor', 'limit')
   const result: PageRequest = {}
   if (cursor !== undefined) result.cursor = id(cursor)
-  if (limit !== undefined) {
-    if (
-      typeof limit !== 'number' ||
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > 500
-    )
-      invalid()
-    result.limit = limit
-  }
+  if (limit !== undefined) result.limit = integer(limit, 1, 500)
   return result
 }
 
@@ -221,14 +229,39 @@ export async function assistantRequest(
     case 'POST /assistant/stop':
       return api.stop(id(input))
     case 'POST /assistant/confirm': {
-      const { confirmationId, decision } = fields(
+      const { confirmationId, decision, message } = fields(
         input,
         'confirmationId',
         'decision',
+        'message',
       )
-      if (decision !== 'confirm' && decision !== 'cancel') invalid()
-      return api.confirm(id(confirmationId), decision)
+      if (decision !== 'once' && decision !== 'always' && decision !== 'reject')
+        invalid()
+      if (message === undefined)
+        return api.confirm(id(confirmationId), decision)
+      if (decision !== 'reject' || id(message).length > assistantMessageLimit)
+        invalid()
+      return api.confirm(id(confirmationId), decision, id(message))
     }
+    case 'GET /assistant/getOperationOutput': {
+      const { operationId, offset, limit } = fields(
+        input,
+        'operationId',
+        'offset',
+        'limit',
+      )
+      return api.getOperationOutput(id(operationId), {
+        offset: integer(offset, 0, Number.MAX_SAFE_INTEGER),
+        limit: integer(limit, 2, assistantOutputLimit),
+      })
+    }
+    case 'GET /assistant/getOperationDiff':
+      return api.getOperationDiff(id(input))
+    case 'GET /assistant/listPermissionRules':
+      if (input !== undefined) invalid()
+      return api.listPermissionRules()
+    case 'POST /assistant/removePermissionRule':
+      return api.removePermissionRule(id(input))
     default:
       throw new ApiError('NOT_FOUND', 'Unknown Assistant operation.')
   }

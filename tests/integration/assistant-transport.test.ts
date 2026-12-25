@@ -8,6 +8,9 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { assistantRequest } from '../../src/server/application/assistant-requests'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { q3, replyingAgent } from '../fixtures/agent'
+import { restoreUserHome } from '../fixtures/home'
+import { openTestProject } from '../fixtures/project'
 
 function unexpected(): never {
   throw Error('Invalid input reached the Assistant.')
@@ -27,6 +30,10 @@ test('Assistant requests reject malformed workbench bindings and forged authorit
     stop: unexpected,
     getConfirmationDiff: unexpected,
     confirm: unexpected,
+    getOperationOutput: unexpected,
+    getOperationDiff: unexpected,
+    listPermissionRules: unexpected,
+    removePermissionRule: unexpected,
   }
   const submission = {
     message: 'Inspect',
@@ -55,6 +62,29 @@ test('Assistant requests reject malformed workbench bindings and forged authorit
     ['POST /assistant/saveDraft', { text: '', sessionId: 's', extra: true }],
     ['POST /assistant/stop', ' '],
     ['POST /assistant/confirm', { confirmationId: 'c', decision: 'approve' }],
+    ['POST /assistant/confirm', { confirmationId: 'c', decision: 'confirm' }],
+    ['POST /assistant/confirm', { confirmationId: ' ', decision: 'once' }],
+    ...[
+      { decision: 'once', message: 'No' },
+      { decision: 'always', message: 'No' },
+      { decision: 'reject', message: ' ' },
+      { decision: 'reject', message: 'a\0' },
+      { decision: 'reject', message: 1 },
+      { decision: 'reject', message: 'x'.repeat(4001) },
+    ].map((request): [string, unknown] => [
+      'POST /assistant/confirm',
+      { confirmationId: 'c', ...request },
+    ]),
+    ['GET /assistant/getOperationOutput', 'o'],
+    ['GET /assistant/getOperationOutput', { operationId: '' }],
+    ['GET /assistant/getOperationOutput', { operationId: 'o', offset: -1 }],
+    ['GET /assistant/getOperationOutput', { operationId: 'o', limit: 1 }],
+    ['GET /assistant/getOperationOutput', { operationId: 'o', limit: 65537 }],
+    ['GET /assistant/getOperationOutput', { operationId: 'o', page: 1 }],
+    ['GET /assistant/getOperationDiff', ' '],
+    ['GET /assistant/listPermissionRules', {}],
+    ['POST /assistant/removePermissionRule', ''],
+    ['POST /assistant/removePermissionRule', { id: 'r' }],
     [
       'POST /assistant/send',
       { ...submission, authorization: { kind: 'user' } },
@@ -96,6 +126,32 @@ test('Assistant requests reject malformed workbench bindings and forged authorit
   expect(
     await assistantRequest('GET /assistant/getConfirmationDiff', 'c', api),
   ).toEqual({ path: 'c', patch: '+text' })
+  const calls: unknown[][] = []
+  api.confirm = async (...args) => void calls.push(args)
+  api.getOperationOutput = async (...args) => {
+    calls.push(args)
+    return { text: '', truncated: false }
+  }
+  await assistantRequest(
+    'POST /assistant/confirm',
+    { confirmationId: 'c', decision: 'reject', message: 'Keep it.' },
+    api,
+  )
+  await assistantRequest(
+    'POST /assistant/confirm',
+    { confirmationId: 'c', decision: 'always' },
+    api,
+  )
+  await assistantRequest(
+    'GET /assistant/getOperationOutput',
+    { operationId: 'o', offset: 4, limit: 2 },
+    api,
+  )
+  expect(calls).toEqual([
+    ['c', 'reject', 'Keep it.'],
+    ['c', 'always'],
+    ['o', { offset: 4, limit: 2 }],
+  ])
 })
 
 async function waitFor(events: ClientEvent[], turnId: string, status: string) {
@@ -119,16 +175,25 @@ test('Assistant transport validates operations, confirmations and diff replies',
   const state = {
     status: 'confirmation',
     confirmationId: 'c&1',
-    target: { kind: 'file', id: 'FLOW.md' },
-    prompt: 'Apply?',
+    operationId: 'o',
     title: 'Edit',
-    description: 'Edit FLOW.md',
-    confirmLabel: 'Apply',
+    reason: 'Changes a file',
+    detail: 'Edit FLOW.md',
     destructive: false,
     hasDiff: true,
+    rule: 'edit FLOW.md',
   } as const
   const turn = { sessionId: 's', turnId: 't', state }
-  const operation = { id: 'o', label: 'Edit', status: 'confirmation' } as const
+  const operation = {
+    id: 'o',
+    label: 'Edit',
+    status: 'confirmation',
+    kind: 'edit',
+    detail: 'FLOW.md',
+    textOffset: 0,
+    hasOutput: true,
+    hasDiff: false,
+  } as const
   const message = {
     ...turn,
     role: 'assistant' as const,
@@ -184,7 +249,10 @@ test('Assistant transport validates operations, confirmations and diff replies',
         return Response.json(reply)
       if (
         request.method === 'GET' &&
-        (url.pathname === '/assistant/listMessages' ||
+        (url.pathname === '/assistant/getOperationOutput' ||
+          url.pathname === '/assistant/getOperationDiff' ||
+          url.pathname === '/assistant/listPermissionRules' ||
+          url.pathname === '/assistant/listMessages' ||
           url.pathname === '/assistant/listSessions' ||
           (url.pathname === '/assistant/getConfirmationDiff' &&
             url.searchParams.get('input') ===
@@ -243,13 +311,55 @@ test('Assistant transport validates operations, confirmations and diff replies',
         { operations: [{ ...operation, status: 'queued' }] },
         { operations: [{ ...operation, reason: 42 }] },
         { state: { ...state, title: undefined } },
-        { state: { ...state, description: null } },
-        { state: { ...state, confirmLabel: '' } },
+        { state: { ...state, reason: null } },
+        { state: { ...state, detail: '' } },
         { state: { ...state, destructive: 0 } },
         { state: { ...state, hasDiff: 'yes' } },
+        { state: { ...state, operationId: undefined } },
+        { state: { ...state, reason: '' } },
+        { state: { ...state, rule: '' } },
+        { operations: [{ ...operation, kind: 'other' }] },
+        { operations: [{ ...operation, kind: undefined }] },
+        { operations: [{ ...operation, textOffset: -1 }] },
+        { operations: [{ ...operation, detail: 2 }] },
+        { operations: [{ ...operation, hasOutput: undefined }] },
+        { operations: [{ ...operation, hasDiff: 'yes' }] },
       ]) {
         reply = { items: [{ ...message, ...invalid }] }
         await expect(history()).rejects.toMatchObject(unavailable)
+      }
+      const output = (limit?: number) =>
+        client.assistant.getOperationOutput('o', { offset: 2, limit })
+      reply = { text: 'ok', nextOffset: 4, truncated: true }
+      expect(await output()).toEqual(reply as never)
+      for (const invalid of [
+        { text: 1, truncated: false },
+        { text: 'ok' },
+        { text: 'ok', truncated: false, nextOffset: 2 },
+      ]) {
+        reply = invalid
+        await expect(output()).rejects.toMatchObject(unavailable)
+      }
+      reply = { text: 'long', truncated: false }
+      await expect(output(2)).rejects.toMatchObject(unavailable)
+      reply = diff
+      expect(await client.assistant.getOperationDiff('o')).toEqual(diff)
+      reply = { path: 'FLOW.md' }
+      await expect(
+        client.assistant.getOperationDiff('o'),
+      ).rejects.toMatchObject(unavailable)
+      const rule = { id: 'r', action: 'shell', pattern: 'git *', createdAt }
+      reply = [rule]
+      expect(await client.assistant.listPermissionRules()).toEqual([rule])
+      for (const invalid of [
+        { pattern: '' },
+        { action: 1 },
+        { createdAt: 'today' },
+      ]) {
+        reply = [{ ...rule, ...invalid }]
+        await expect(
+          client.assistant.listPermissionRules(),
+        ).rejects.toMatchObject(unavailable)
       }
     } finally {
       await client.close()
@@ -260,11 +370,64 @@ test('Assistant transport validates operations, confirmations and diff replies',
   }
 })
 
+test('the test project runs a scripted chat agent through a rejected permission', async () => {
+  const replies: string[] = []
+  await using project = await openTestProject({
+    agent: replyingAgent(async () => ({
+      text: replies.shift() ?? 'Finished',
+      tokens: {},
+    })),
+  })
+  const { client } = project
+  const events: ClientEvent[] = []
+  client.subscribe((event) => events.push(event))
+  // Saving a user definition asks for permission.
+  const key = {
+    kind: 'step' as const,
+    id: 'demo',
+    source: { kind: 'user' as const },
+  }
+  const original = await client.workflow.createDefinition({
+    key,
+    content: await client.workflow.getDefinitionTemplate('step'),
+  })
+  replies.push(
+    q3('q3_save_definition', {
+      key,
+      revision: original.revision,
+      content: `${original.content}\nMore.\n`,
+    }),
+    'Kept the definition.',
+  )
+  await client.assistant.setModel('local/provider/model')
+  const { sessionId, turnId } = await client.assistant.send({
+    sessionId: (await client.assistant.getSession()).id,
+    message: 'Add a line',
+    context: { workbench: 'home' },
+  })
+  const pending = await waitFor(events, turnId, 'confirmation')
+  if (pending.status !== 'confirmation') throw Error('Missing permission.')
+  await client.assistant.confirm(pending.confirmationId, 'reject')
+  await waitFor(events, turnId, 'completed')
+  expect((await client.workflow.getDefinition(key)).revision).toBe(
+    original.revision,
+  )
+  const { items } = await client.assistant.listMessages(sessionId)
+  expect(items.find((m) => m.role === 'assistant')?.text).toBe(
+    'Kept the definition.',
+  )
+}, 30000)
+
 test('Assistant IPC preserves held turns, UTF-16 offsets, session history and manager access', async () => {
   const { serveProject } = await import('../../src/server/ipc/server')
   const root = await mkdtemp(join(tmpdir(), 'q3-chat-'))
   const previous = process.env.Q3STUDIO_HOME
   process.env.Q3STUDIO_HOME = join(root, 'home')
+  const agent = replyingAgent(async ({ onText }) => {
+    onText('🧪')
+    onText(' done')
+    return { text: '🧪 done', tokens: { input: 1, output: 2 } }
+  })
   try {
     const project = await initializeProject(root)
     const state = ProjectState.open(root)
@@ -275,11 +438,8 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
       state,
       () => {},
       15000,
-      async ({ onText }) => {
-        onText('🧪')
-        onText(' done')
-        return { text: '🧪 done', tokens: { input: 1, output: 2 } }
-      },
+      undefined,
+      agent,
     )
     const clients: Awaited<ReturnType<typeof connectProject>>[] = []
     try {
@@ -321,8 +481,25 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
       const queued = await chat.send({ ...submission, delivery: 'queue' })
       await chat.stop(queued.turnId)
       await waitFor(events, queued.turnId, 'stopped')
-      await expect(chat.confirm('missing', 'cancel')).rejects.toMatchObject({
+      await expect(chat.confirm('missing', 'reject')).rejects.toMatchObject({
         code: 'CONFLICT',
+      })
+      await expect(
+        observer.assistant.confirm('missing', 'once'),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      const saved = state.assistant.addRule('shell', 'git push *')
+      expect(await observer.assistant.listPermissionRules()).toEqual([saved])
+      await expect(
+        observer.assistant.removePermissionRule(saved.id),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      expect(await chat.listPermissionRules()).toEqual([saved])
+      await chat.removePermissionRule(saved.id)
+      expect(await observer.assistant.listPermissionRules()).toEqual([])
+      await expect(chat.removePermissionRule(saved.id)).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      })
+      await expect(chat.getOperationOutput('missing')).rejects.toMatchObject({
+        code: 'NOT_FOUND',
       })
       const model = 'local/provider/model'
       expect((await chat.setModel(model)).modelOverride).toBe(model)
@@ -399,8 +576,7 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
       state.close()
     }
   } finally {
-    if (previous === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = previous
+    restoreUserHome(previous)
     await rm(root, { recursive: true, force: true })
   }
 }, 30000)

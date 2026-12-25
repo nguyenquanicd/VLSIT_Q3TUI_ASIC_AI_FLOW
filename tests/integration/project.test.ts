@@ -19,6 +19,7 @@ import {
   discoverProject,
   initializeProject,
 } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 let root: string
 let previous: string | undefined
@@ -29,8 +30,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  if (previous === undefined) delete process.env.Q3STUDIO_HOME
-  else process.env.Q3STUDIO_HOME = previous
+  restoreUserHome(previous)
   await rm(root, { recursive: true, force: true, maxRetries: 5 })
 })
 

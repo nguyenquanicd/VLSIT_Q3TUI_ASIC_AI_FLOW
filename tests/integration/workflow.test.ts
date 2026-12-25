@@ -64,6 +64,52 @@ test('templates create a real cross-scope flow and selection survives reopening'
   expect((await api.previewStep({ step })).resolved?.tasks[0]?.type).toBe('llm')
 })
 
+test('creates a definition beside supporting files and keeps them', async () => {
+  const content = await api.getDefinitionTemplate('step')
+  const target = { kind: 'step', id: 'assets', source } as const
+  const folder = join(root, '.q3studio', 'steps', 'assets')
+  mkdirSync(join(folder, 'md'), { recursive: true })
+  writeFileSync(join(folder, 'md', 'rules.md'), 'rules')
+  // A rejected create leaves the directory and its files.
+  await expect(
+    api.createDefinition({ key: target, content: 'invalid' }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect(readFileSync(join(folder, 'md', 'rules.md'), 'utf8')).toBe('rules')
+  const doc = await api.createDefinition({ key: target, content })
+  expect(readFileSync(doc.path, 'utf8')).toBe(content)
+  expect(readFileSync(join(folder, 'md', 'rules.md'), 'utf8')).toBe('rules')
+  await expect(
+    api.createDefinition({ key: target, content }),
+  ).rejects.toMatchObject({ code: 'CONFLICT' })
+})
+
+test('refuses to create or duplicate into a claimed or linked directory', async () => {
+  const content = await api.getDefinitionTemplate('step')
+  const original = { kind: 'step', id: 'original', source } as const
+  await api.createDefinition({ key: original, content })
+  const steps = join(root, '.q3studio', 'steps')
+  mkdirSync(join(root, 'elsewhere'))
+  symlinkSync(join(root, 'elsewhere'), join(steps, 'linked'))
+  writeFileSync(join(steps, 'file'), 'not a directory')
+  for (const id of ['linked', 'file'])
+    await expect(
+      api.createDefinition({
+        key: { kind: 'step', id, source },
+        content,
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+  expect(existsSync(join(root, 'elsewhere', 'STEP.md'))).toBe(false)
+  mkdirSync(join(steps, 'copy'))
+  writeFileSync(join(steps, 'copy', 'notes.md'), 'mine')
+  await expect(
+    api.duplicateDefinition({
+      source: original,
+      destination: { kind: 'step', id: 'copy', source },
+    }),
+  ).rejects.toMatchObject({ code: 'CONFLICT' })
+  expect(existsSync(join(steps, 'copy', 'STEP.md'))).toBe(false)
+})
+
 test('revalidates saves, preserves bytes and rejects stale or colliding writes', async () => {
   const content = await api.getDefinitionTemplate('step')
   const doc = await api.createDefinition({ key: step, content })

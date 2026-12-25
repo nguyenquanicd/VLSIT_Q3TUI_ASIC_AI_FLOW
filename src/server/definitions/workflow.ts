@@ -490,13 +490,24 @@ export function workflow(
       )
     return get(key)
   }
-  function save(draft: DefinitionDraft, create: boolean, revision?: string) {
+  /** A local directory holding only supporting files can take a definition. */
+  function taken(path: string) {
+    const folder = entry(dirname(path))
+    return !!folder && (!folder.isDirectory() || !!entry(path))
+  }
+  function save(
+    draft: DefinitionDraft,
+    create: boolean,
+    revision?: string,
+    /** Keeps the supporting files of an existing directory. */
+    adopt = create,
+  ) {
     const key = checked(draft?.key, true)
     const path = location(key)
     const scope = key.source.kind === 'user' ? 'user' : 'project'
     if (
       create &&
-      (entry(dirname(path)) ||
+      ((adopt ? taken(path) : entry(dirname(path))) ||
         registeredSites(roots[scope], scope).some((site) =>
           site.links.some(
             (link) => link.kind === key.kind && link.alias === key.id,
@@ -519,11 +530,12 @@ export function workflow(
       })
     if (create) {
       location(key, true)
-      mkdirSync(dirname(path))
+      const made = !entry(dirname(path))
+      if (made) mkdirSync(dirname(path))
       try {
         writeFileSync(path, draft.content, { flag: 'wx' })
       } catch (error) {
-        if (!entry(path)) rmdirSync(dirname(path))
+        if (made && !entry(path)) rmdirSync(dirname(path))
         throw error
       }
     } else replace(path, draft.content)
@@ -651,7 +663,13 @@ export function workflow(
         const source = checked(request?.source)
         const key = checked(request.destination, true)
         if (key.kind !== source.kind) invalid('Definition kinds must match.')
-        return save({ key, content: get(source).content }, true)
+        // A copy brings no resources, so leftover files would become its own.
+        return save(
+          { key, content: get(source).content },
+          true,
+          undefined,
+          false,
+        )
       }),
     deleteDefinition: async (key) =>
       edit(key, () => {

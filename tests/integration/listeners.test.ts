@@ -7,6 +7,7 @@ import type { ClientEvent } from '../../src/api/sync'
 import { connectProject } from '../../src/api/transport/project-client'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 test('real settings conflict includes the submitted target and current revision', async () => {
   const { serveProject } = await import('../../src/server/ipc/server')
@@ -47,8 +48,7 @@ test('real settings conflict includes the submitted target and current revision'
       state.close()
     }
   } finally {
-    if (previous === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = previous
+    restoreUserHome(previous)
     await rm(root, { recursive: true, force: true })
   }
 }, 15000)

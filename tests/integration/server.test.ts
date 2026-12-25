@@ -8,6 +8,7 @@ import { launcher, projectEndpoint } from '../../src/cli/launcher'
 import { serveProject } from '../../src/server/ipc/server'
 import { serverMain } from '../../src/server/main'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { restoreUserHome } from '../fixtures/home'
 import { openTestProject } from '../fixtures/project'
 
 let home: string
@@ -18,8 +19,7 @@ beforeEach(async () => {
   process.env.Q3STUDIO_HOME = home
 })
 afterEach(async () => {
-  if (previous === undefined) delete process.env.Q3STUDIO_HOME
-  else process.env.Q3STUDIO_HOME = previous
+  restoreUserHome(previous)
   await rm(home, { recursive: true, force: true })
 })
 const linux = test.skipIf(process.platform !== 'linux')

@@ -17,6 +17,7 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
+import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { usePanels } from '@tui/features/shell/hooks/use-panels'
 import { pageFocus } from '@tui/features/shell/lib/focus-info'
 import { ExecutionBudgetAction } from '@tui/features/tickets/components/execution-budget-action'
@@ -132,7 +133,7 @@ export default function GroupChatPage() {
             >
               <TabsList>
                 <TabsTrigger value="Tickets" />
-                <TabsTrigger value="Assistant" />
+                <AssistantTab />
               </TabsList>
               <TabsContent value="Tickets">
                 <TicketList chat={chat} create={() => setCreating(flow)} />

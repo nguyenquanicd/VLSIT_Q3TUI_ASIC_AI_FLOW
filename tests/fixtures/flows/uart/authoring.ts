@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ModelSend } from '../../../../src/server/runtime/models/types'
+import { replyingAgent } from '../../agent'
 import { openTestProject } from '../../project'
 import { definition } from '../../workflow'
 
@@ -18,7 +19,8 @@ export async function openUartAuthoringProject(
     | 'lint-context' = false,
   send: ModelSend = async () => ({ text: 'Fixture reply.', tokens: {} }),
 ) {
-  const project = await openTestProject({ send })
+  // The same replies serve the Assistant and every other model request.
+  const project = await openTestProject({ send, agent: replyingAgent(send) })
   const { client, root, home } = project
   const lintContext = run === 'lint-context'
   const publishedRepair = run === 'published-repair'

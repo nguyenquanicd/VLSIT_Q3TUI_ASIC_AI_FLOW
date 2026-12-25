@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { usePendingPermission } from '@tui/features/assistant/hooks/use-pending-permission'
 import { useProblems } from '@tui/features/problems/hooks/use-problems'
 import { createStrictContext } from '@tui/lib/ui/create-context'
 import type { FocusableHandle } from '@tui/lib/ui/focus/use-focusable'
@@ -31,7 +32,9 @@ export function usePanelState(client: ProjectClient) {
     setSideTab(open ? 'Assistant' : null)
   const prompt = useRef<FocusableHandle>(null)
   const problems = useProblems(client)
+  const permission = usePendingPermission(client)
   return {
+    permission,
     managerTab,
     setManagerTab,
     setExplorerOpen,

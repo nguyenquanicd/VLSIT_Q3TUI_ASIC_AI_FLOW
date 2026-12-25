@@ -10,6 +10,12 @@ let root: string
 let state: ProjectState
 const createdAt = '2026-12-18T00:00:00.000Z'
 const draft = 'Review this step.\nKeep this line.  '
+const activity = {
+  kind: 'read',
+  textOffset: 0,
+  hasOutput: false,
+  hasDiff: false,
+} as const
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'q3-assistant-store-'))
@@ -171,8 +177,18 @@ test('recovery cancels unfinished operations while preserving ordered reply hist
   const id = state.assistant.session().id
   const message = reply(id)
   message.text = ''
-  const first = { id: 'one', label: 'Read', status: 'completed' } as const
-  const second = { id: 'two', label: 'Preview', status: 'running' } as const
+  const first = {
+    id: 'one',
+    label: 'Read',
+    status: 'completed',
+    ...activity,
+  } as const
+  const second = {
+    id: 'two',
+    label: 'Preview',
+    status: 'running',
+    ...activity,
+  } as const
   state.assistant.put(message)
   state.assistant.put({ ...message, operations: [first, second] })
   expect(() =>
@@ -207,11 +223,10 @@ test('only explicit startup recovery stops abandoned messages across conversatio
     {
       status: 'confirmation',
       confirmationId: 'confirm',
-      target: { kind: 'result', id: 'run' },
-      prompt: 'Approve?',
+      operationId: 'approval',
       title: 'Approve result',
-      description: 'Approve this result?',
-      confirmLabel: 'Approve',
+      reason: 'Needs your decision.',
+      detail: 'Approve this result?',
       destructive: false,
       hasDiff: false,
     },
@@ -228,7 +243,12 @@ test('only explicit startup recovery stops abandoned messages across conversatio
     ...(value.status === 'confirmation'
       ? {
           operations: [
-            { id: 'approval', label: 'Approve', status: value.status },
+            {
+              id: 'approval',
+              label: 'Approve',
+              status: value.status,
+              ...activity,
+            },
           ],
         }
       : {}),
@@ -373,6 +393,87 @@ test('v11 assigns the project draft only to the active conversation and restores
     updatedAt: createdAt,
     status: 'running',
   })
+})
+
+test('v14 loads legacy operations with defaults and adds rules and diffs', () => {
+  const id = state.assistant.session().id
+  const legacy = [
+    { id: 'done', label: 'Read', status: 'completed' },
+    { id: 'open', label: 'Edit', status: 'running' },
+  ]
+  const db = new Database(join(root, '.q3studio', 'state', 'project.sqlite'))
+  try {
+    db.run('INSERT INTO assistant_messages(record) VALUES (?)', [
+      JSON.stringify({ ...reply(id), operations: legacy }),
+    ])
+    db.run(`DROP TABLE assistant_rules;
+      DROP TABLE assistant_operation_diffs;
+      PRAGMA user_version=14;`)
+  } finally {
+    db.close()
+  }
+  reopen()
+  const defaults = {
+    kind: 'operation',
+    textOffset: 0,
+    hasOutput: false,
+    hasDiff: false,
+  } as const
+  const loaded = state.assistant.messages(id)[0]
+  expect(loaded).toMatchObject({
+    operations: legacy.map((op) => ({ ...op, ...defaults })),
+  })
+  expect(state.assistant.rules()).toEqual([])
+  // A completed legacy record accepts later writes of the upgraded shape.
+  if (loaded) state.assistant.put({ ...loaded, state: { status: 'completed' } })
+  state.assistant.interrupt()
+  expect(() => state.assistant.diff('done')).toThrow(
+    expect.objectContaining({ code: 'NOT_FOUND' }),
+  )
+})
+
+test('operation kind and text position are fixed once recorded', () => {
+  const message = reply(state.assistant.session().id)
+  const op = {
+    id: 'one',
+    label: 'Read',
+    status: 'running',
+    ...activity,
+  } as const
+  const other = { ...op, id: 'two' }
+  state.assistant.put({ ...message, operations: [op, other] })
+  for (const change of [{ kind: 'edit' }, { textOffset: 3 }] as const)
+    expect(() =>
+      state.assistant.put({
+        ...message,
+        operations: [{ ...op, ...change }, other],
+      }),
+    ).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  // Either of several active operations can finish first.
+  const operations = [{ ...op, status: 'completed' } as const, other]
+  state.assistant.put({ ...message, operations })
+  state.assistant.interrupt()
+  expect(state.assistant.messages(message.sessionId)).toMatchObject([
+    { operations: [{ status: 'completed' }, { status: 'cancelled' }] },
+  ])
+})
+
+test('permission rules and applied diffs persist in the project', () => {
+  const rule = state.assistant.addRule('shell', 'git push *')
+  expect(state.assistant.addRule('shell', 'git push *')).toEqual(rule)
+  const second = state.assistant.addRule('edit', '/tmp/notes')
+  state.assistant.saveDiff('operation', { path: 'STEP.md', patch: '+line' })
+  reopen()
+  expect(state.assistant.rules()).toEqual([rule, second])
+  expect(state.assistant.diff('operation')).toEqual({
+    path: 'STEP.md',
+    patch: '+line',
+  })
+  state.assistant.removeRule(rule.id)
+  expect(state.assistant.rules()).toEqual([second])
+  expect(() => state.assistant.removeRule(rule.id)).toThrow(
+    expect.objectContaining({ code: 'NOT_FOUND' }),
+  )
 })
 
 test('opening an earlier v10 database adds claims without replacing the conversation', () => {

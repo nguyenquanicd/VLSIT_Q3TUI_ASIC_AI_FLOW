@@ -24,6 +24,12 @@
       "properties": {
         "llm_budget": {
           "$ref": "#/$defs/llmBudget"
+        },
+        "permissions": {
+          "type": "string",
+          "enum": ["ask", "full"],
+          "default": "ask",
+          "description": "Whether the Assistant asks before risky actions. Ignored in the Project layer."
         }
       }
     },

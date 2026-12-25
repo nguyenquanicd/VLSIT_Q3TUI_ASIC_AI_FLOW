@@ -21,6 +21,7 @@ import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
+import { restoreUserHome } from '../fixtures/home'
 import { setup, until } from './runtime-fixture'
 
 let dir: string, root: string, home: string, user: string, project: string
@@ -283,8 +284,7 @@ test('external settings and registry edits invalidate views once per change', as
       await ops.close()
     }
   } finally {
-    if (old === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = old
+    restoreUserHome(old)
   }
 })
 
@@ -324,6 +324,18 @@ test.skipIf(process.platform !== 'linux')(
               edits: [{ op: 'set', path: key, value }],
             })
           }
+          // Permissions are not captured by executions.
+          const permitted = await writer.settings.apply({
+            layer: 'user',
+            revision: (await writer.settings.get('user')).revision,
+            edits: [
+              { op: 'set', path: ['assistant', 'permissions'], value: 'full' },
+            ],
+          })
+          expect(permitted.staleExecutions).toEqual([])
+          await until(() => areas.has('settings'))
+          expect(execution().status).toBe('paused')
+          areas.clear()
           await save(path, 8)
           await until(() => areas.has('settings'))
           expect(areas.has('connections')).toBe(true)
@@ -367,6 +379,44 @@ test.skipIf(process.platform !== 'linux')(
   },
   30000,
 )
+
+test('full permissions are effective from User and Session settings only', async () => {
+  const permissions: SettingPath = ['assistant', 'permissions']
+  const effective = async () =>
+    field(await api.get('session'), permissions)?.effective
+  expect(await effective()).toEqual({ source: 'defaults', value: 'ask' })
+  writeFileSync(project, 'assistant: {permissions: full}\n')
+  expect(await effective()).toEqual({ source: 'defaults', value: 'ask' })
+  const ignored = {
+    path: permissions,
+    severity: 'warning',
+    message: 'Permissions are ignored in Project settings.',
+  } as const
+  const edit = { op: 'set', path: permissions, value: 'full' } as const
+  const request = async (layer: 'user' | 'project' | 'session') => ({
+    layer,
+    revision: (await api.get(layer)).revision,
+    edits: [edit],
+  })
+  const applied = await api.apply(await request('project'))
+  expect(applied.diagnostics).toEqual([ignored])
+  expect(field(applied.settings, permissions)?.value).toBeUndefined()
+  expect(await effective()).toEqual({ source: 'defaults', value: 'ask' })
+  for (const layer of ['user', 'session'] as const) {
+    await api.apply(await request(layer))
+    expect(await effective()).toEqual({ source: layer, value: 'full' })
+  }
+  await expect(
+    api.apply({
+      ...(await request('session')),
+      edits: [{ ...edit, value: 'always' }],
+    }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  writeFileSync(user, 'assistant: {permissions: none}\n')
+  expect(() => settings(root, home, state)).toThrow(
+    expect.objectContaining({ code: 'VALIDATION_ERROR' }),
+  )
+})
 
 test('budget validation considers inherited currency and rejects its removal', async () => {
   writeFileSync(user, 'execution: {llm_budget: {currency: USD, amount: 2}}')

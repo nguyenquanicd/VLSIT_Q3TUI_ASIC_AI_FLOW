@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createOperations } from '../../src/server/application/operations'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { restoreUserHome } from '../fixtures/home'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -263,8 +264,7 @@ linux(
         state.close()
       }
     } finally {
-      if (before === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = before
+      restoreUserHome(before)
       rmSync(dir, { recursive: true, force: true })
     }
   },

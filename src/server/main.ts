@@ -61,6 +61,9 @@ export async function serverMain(command: string) {
   } else if (command === '--internal-model') {
     const { runModelWorker } = await import('./runtime/opencode/model')
     runModelWorker()
+  } else if (command === '--internal-agent') {
+    const { runAgentWorker } = await import('./runtime/opencode/agent-worker')
+    runAgentWorker()
   } else if (command === '--internal-accounts') {
     const { runAccountWorker } = await import('./runtime/opencode/connections')
     runAccountWorker()

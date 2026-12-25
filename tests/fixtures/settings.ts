@@ -1,6 +1,7 @@
 import type { ProjectClient } from '../../src/api/client'
 import type { SettingsRequest } from '../../src/api/settings'
 import type { ModelSend } from '../../src/server/runtime/models/types'
+import { replyingAgent } from './agent'
 import { openTestProject } from './project'
 
 export function fixtureModelCatalog(client: ProjectClient) {
@@ -36,7 +37,8 @@ export async function openSettingsProject(
   layered = false,
   send: ModelSend = async () => ({ text: 'Fixture reply.', tokens: {} }),
 ) {
-  const project = await openTestProject({ send })
+  // The same replies serve the Assistant and every other model request.
+  const project = await openTestProject({ send, agent: replyingAgent(send) })
   const { settings } = project.client
   type Edits =
     | Omit<Extract<SettingsRequest, { layer: 'user' }>, 'revision'>

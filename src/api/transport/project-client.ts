@@ -1,4 +1,9 @@
 import type { ArtifactContext, ArtifactKey } from '../artifacts'
+import {
+  type AssistantDecision,
+  type AssistantOutputRange,
+  assistantOutputLimit,
+} from '../assistant'
 import type { ProjectClient as Client } from '../client'
 import type { FlowKey, PageRequest, RequestOptions } from '../common'
 import { ApiError, type ApiErrorCode, type ApiErrorDetails } from '../error'
@@ -59,6 +64,7 @@ type Routes = {
 type WireInput<Path extends keyof Routes> = Path extends
   | 'assistant/getSession'
   | 'assistant/getDraft'
+  | 'assistant/listPermissionRules'
   | 'usage/getSummary'
   | 'workflow/listFlows'
   | 'workflow/listSites'
@@ -72,12 +78,18 @@ type WireInput<Path extends keyof Routes> = Path extends
       : Path extends 'assistant/listMessages'
         ? { sessionId: string; page?: PageRequest }
         : Path extends 'assistant/confirm'
-          ? { confirmationId: string; decision: 'confirm' | 'cancel' }
-          : Path extends 'tools/readLog'
-            ? { id: string; read?: LogRead }
-            : Path extends `workspace/${string}`
-              ? { source: string; revision: string }
-              : Parameters<Routes[Path]>[0]
+          ? {
+              confirmationId: string
+              decision: AssistantDecision
+              message?: string
+            }
+          : Path extends 'assistant/getOperationOutput'
+            ? { operationId: string } & AssistantOutputRange
+            : Path extends 'tools/readLog'
+              ? { id: string; read?: LogRead }
+              : Path extends `workspace/${string}`
+                ? { source: string; revision: string }
+                : Parameters<Routes[Path]>[0]
 
 interface Hello {
   info: ClientInfo
@@ -831,13 +843,13 @@ function assistantState(value: unknown) {
     case 'confirmation':
       return (
         nonempty(value.confirmationId) &&
-        detailRef(value.target) &&
-        nonempty(value.prompt) &&
+        nonempty(value.operationId) &&
         nonempty(value.title) &&
-        nonempty(value.description) &&
-        nonempty(value.confirmLabel) &&
+        nonempty(value.reason) &&
+        nonempty(value.detail) &&
         boolean(value.destructive) &&
-        boolean(value.hasDiff)
+        boolean(value.hasDiff) &&
+        optional(nonempty)(value.rule)
       )
     case 'rejected':
     case 'failed':
@@ -865,9 +877,45 @@ const assistantOperation = shape({
   label: nonempty,
   status: oneOf('running', 'completed', 'failed', 'cancelled', 'confirmation'),
   reason: optional(nonempty),
+  kind: oneOf(
+    'read',
+    'search',
+    'edit',
+    'shell',
+    'web',
+    'question',
+    'operation',
+  ),
+  detail: optional(nonempty),
+  textOffset: (value) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0,
+  hasOutput: boolean,
+  hasDiff: boolean,
 })
 const assistantOperations = optional(list(assistantOperation))
 const assistantConfirmationDiff = shape({ path: nonempty, patch: string })
+const assistantPermissionRules = list(
+  shape({
+    id: nonempty,
+    action: nonempty,
+    pattern: nonempty,
+    createdAt: timestamp,
+  }),
+)
+function assistantOutput({
+  offset = 0,
+  limit = assistantOutputLimit,
+}: AssistantOutputRange = {}): Check {
+  return (value) =>
+    record(value) &&
+    typeof value.text === 'string' &&
+    value.text.length <= limit &&
+    boolean(value.truncated) &&
+    (value.nextOffset === undefined ||
+      (typeof value.nextOffset === 'number' &&
+        Number.isSafeInteger(value.nextOffset) &&
+        value.nextOffset > offset))
+}
 function assistantMessage(value: unknown) {
   return (
     record(value) &&
@@ -1328,6 +1376,8 @@ function fieldPath(value: unknown) {
   )
     return value.length === 3 && (item === 'amount' || item === 'currency')
   switch (group) {
+    case 'assistant':
+      return value.length === 2 && field === 'permissions'
     case 'execution':
       return (
         value.length === 2 &&
@@ -2180,8 +2230,39 @@ export async function connectProject(socket: string): Promise<Client> {
           assistantConfirmationDiff,
           options,
         ),
-      confirm: (confirmationId, decision) =>
-        call('assistant/confirm', 'POST', { confirmationId, decision }, null),
+      confirm: (confirmationId, decision, message) =>
+        call(
+          'assistant/confirm',
+          'POST',
+          { confirmationId, decision, message },
+          null,
+        ),
+      getOperationOutput: (operationId, range, options) =>
+        call(
+          'assistant/getOperationOutput',
+          'GET',
+          { operationId, ...range },
+          assistantOutput(range),
+          options,
+        ),
+      getOperationDiff: (operationId, options) =>
+        call(
+          'assistant/getOperationDiff',
+          'GET',
+          operationId,
+          assistantConfirmationDiff,
+          options,
+        ),
+      listPermissionRules: (options) =>
+        call(
+          'assistant/listPermissionRules',
+          'GET',
+          undefined,
+          assistantPermissionRules,
+          options,
+        ),
+      removePermissionRule: (id) =>
+        call('assistant/removePermissionRule', 'POST', id, null),
     },
     usage: {
       getSummary: (options) =>

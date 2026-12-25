@@ -9,6 +9,7 @@ import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { ModelSend } from '../../src/server/runtime/models/types'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 export const flow = { source: { kind: 'project' as const }, id: 'chip' }
 export async function setup(
@@ -110,8 +111,7 @@ export async function setup(
       await Promise.allSettled([c.close(), observer.close()])
       await server.stop(true)
       state.close()
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       rmSync(root, { recursive: true, force: true })
     },
   }

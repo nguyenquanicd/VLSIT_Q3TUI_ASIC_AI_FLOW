@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,6 +7,7 @@ import {
   ConnectionHosts,
   connectionKey,
   connectionProblem,
+  removeSessions,
 } from '../../src/server/runtime/opencode/hosts'
 
 test('connection identity includes destination and credential source but excludes pricing', () => {
@@ -85,6 +87,70 @@ test.skipIf(process.platform !== 'linux')(
     await expect(get('a')).rejects.toMatchObject({ code: 'UNAVAILABLE' })
   },
 )
+
+test.skipIf(process.platform !== 'linux')(
+  'a discarded host closes after its last request, and only while current',
+  async () => {
+    const home = await mkdtemp(join(tmpdir(), 'q3-hosts-discard-'))
+    const closed: number[] = []
+    let opened = 0
+    const hosts = new ConnectionHosts(home, async () => {
+      const id = ++opened
+      return {
+        id,
+        async close() {
+          closed.push(id)
+        },
+      }
+    })
+    const config = { provider: 'openai' as const }
+    const release = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<{ id: number; close(): unknown }>()
+    try {
+      const held = hosts.use('a', config, async (host) => {
+        started.resolve(host as never)
+        await release.promise
+      })
+      const first = (await started.promise) as never
+      await hosts.use('a', config, async () => {
+        hosts.discard('a', config, first)
+      })
+      await hosts.use('a', config, async (host) => expect(host.id).toBe(2))
+      expect(closed).toEqual([])
+      // A late report of the old host leaves its replacement in place.
+      hosts.discard('a', config, first)
+      await hosts.use('a', config, async (host) => expect(host.id).toBe(2))
+      release.resolve()
+      await held
+      await Bun.sleep(0)
+      expect(closed).toEqual([1])
+    } finally {
+      release.resolve()
+      await hosts.close()
+      await rm(home, { recursive: true, force: true })
+    }
+    expect(closed).toEqual([1, 2])
+  },
+)
+
+test('leftover sessions are removed where there is no event table', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'q3-leftover-'))
+  try {
+    const path = join(dir, 'accounts.db')
+    const db = new Database(path)
+    db.run('CREATE TABLE session_v2 (id TEXT PRIMARY KEY)')
+    db.run("INSERT INTO session_v2 VALUES ('s')")
+    db.close()
+    removeSessions(path)
+    const after = new Database(path)
+    expect(after.query('SELECT count(*) AS n FROM session_v2').get()).toEqual({
+      n: 0,
+    })
+    after.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test.skipIf(process.platform !== 'linux')(
   'rejects linked credential directories and databases before opening a host',

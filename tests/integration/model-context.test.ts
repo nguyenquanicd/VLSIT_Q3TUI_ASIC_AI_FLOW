@@ -26,6 +26,7 @@ import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence
 import { toolFeedback, turnPrompt } from '../../src/server/runtime/models/turn'
 import type { ModelContext } from '../../src/server/runtime/models/types'
 import { checkedLog, openLog } from '../../src/server/runtime/tools/log'
+import { restoreUserHome } from '../fixtures/home'
 
 let ctx: ModelContext
 let root: string
@@ -1165,8 +1166,7 @@ test('resource fallback is confined to the selected resource and rejects travers
       code: 'PERMISSION_DENIED',
     })
   } finally {
-    if (old === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = old
+    restoreUserHome(old)
   }
 })
 

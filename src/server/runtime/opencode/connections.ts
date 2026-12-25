@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { RequestOptions } from '../../../api/common'
@@ -17,6 +17,8 @@ import {
   environmentKey,
   hasAccountStore,
   integrationId,
+  removeWorkerDirectory,
+  shareRefreshLocks,
 } from './hosts'
 import { subscriptionSessions } from './subscription-worker'
 
@@ -54,24 +56,25 @@ function start(home: string) {
         XDG_CONFIG_HOME: join(dir, 'config'),
         XDG_DATA_HOME: join(dir, 'data'),
         XDG_CACHE_HOME: join(dir, 'cache'),
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
         XDG_STATE_HOME: join(dir, 'state'),
       },
     })
   }
-  const cleanup = () => rmSync(dir, { recursive: true, force: true })
+  const cleanup = () => removeWorkerDirectory(dir)
   let child: ReturnType<typeof launch>
   try {
+    shareRefreshLocks(home, join(dir, 'state'))
     child = launch()
   } catch {
-    cleanup()
+    void cleanup()
     throw unavailable()
   }
   child.stdout?.resume()
   child.stderr?.resume()
   const exited = new Promise<void>((done) =>
     child.once('close', () => {
-      cleanup()
-      done()
+      void cleanup().then(done)
     }),
   )
   child.on('error', () => child.kill())

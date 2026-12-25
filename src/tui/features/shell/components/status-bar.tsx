@@ -10,10 +10,12 @@ import { useExecutionContext } from '@tui/features/execution/hooks/use-execution
 import {
   executionDetails,
   executionStatus,
+  stepStatus,
 } from '@tui/features/execution/lib/step-status'
 import { ProblemCounts } from '@tui/features/problems/components/problem-counts'
 import { useFocusInfo } from '@tui/hooks/use-focus-info'
 import type { Shortcut } from '@tui/lib/keymap'
+import { Pressable } from '@tui/lib/ui/pressable'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { formatShortcut } from '@tui/utils/format-shortcut'
 import { usePanels } from '../hooks/use-panels'
@@ -43,8 +45,11 @@ function fitPath(path: readonly string[], width: number) {
   return [suffix(last, width)]
 }
 
-export function StatusBar() {
+const permissionLabel = 'Permission needed'
+
+export function StatusBar({ openRequest }: { openRequest: () => void }) {
   const {
+    permission,
     setStatusTipOpen,
     managerBottom,
     setManagerBottom,
@@ -93,9 +98,15 @@ export function StatusBar() {
   const warnings = problems.items.filter((p) => p.severity === 'warning').length
   const counterWidth =
     7 + String(errors).length + String(warnings).length + (flow ? 0 : 1)
-  const showCounts = width >= statusWidth + counterWidth + 3
+  // Icon, space and padding around the label, plus the gap after it. A waiting
+  // request takes priority over the problem counters.
+  const permissionWidth = permission.needed
+    ? Bun.stringWidth(permissionLabel) + 5
+    : 0
+  const showCounts = width >= statusWidth + permissionWidth + counterWidth + 3
   // Status, padded counters, and the gaps before the path and hints.
-  const fixed = statusWidth + (showCounts ? counterWidth : 0) + 2 + 1
+  const fixed =
+    statusWidth + (showCounts ? counterWidth : 0) + permissionWidth + 2 + 1
   const first = hints[0] ? hintWidth(hints[0]) : 0
   const available = width - fixed
   const items = fitPath(
@@ -148,6 +159,23 @@ export function StatusBar() {
           />
         )}
       </box>
+      {permission.needed && (
+        <box flexShrink={0}>
+          <Pressable
+            id="permission-needed"
+            label={permissionLabel}
+            focusRing={false}
+            onPress={openRequest}
+          >
+            <text wrapMode="none" selectable={false} fg={theme.foreground}>
+              <span fg={stepStatus.waiting.color}>
+                {stepStatus.waiting.icon}
+              </span>{' '}
+              {permissionLabel}
+            </text>
+          </Pressable>
+        </box>
+      )}
       {items.length > 0 && <FocusBreadcrumb items={items} />}
       <KeyHints items={visible} />
     </box>

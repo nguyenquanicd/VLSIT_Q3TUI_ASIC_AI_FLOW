@@ -8,6 +8,7 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { problemRequest } from '../../src/server/application/problem-requests'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 async function until(ready: () => boolean) {
   for (let i = 0; i < 400; i++) {
@@ -128,8 +129,7 @@ test('real project broadcasts settings diagnostics and clears only the repaired 
       state.close()
     }
   } finally {
-    if (previous === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = previous
+    restoreUserHome(previous)
     await rm(root, { recursive: true, force: true })
   }
 }, 30000)

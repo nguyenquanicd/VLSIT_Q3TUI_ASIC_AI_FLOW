@@ -18,8 +18,10 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
+import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { useProblemDestination } from '@tui/features/problems/lib/destination'
 import { Connections } from '@tui/features/settings/components/connections'
+import { Permissions } from '@tui/features/settings/components/permissions'
 import { SettingField } from '@tui/features/settings/components/setting-field'
 import { SettingsTree } from '@tui/features/settings/components/settings-tree'
 import { Tools } from '@tui/features/settings/components/tools'
@@ -55,7 +57,9 @@ export default function SettingsPage() {
       ? 'llm.connections'
       : s.group === 'Models'
         ? 'llm.model'
-        : s.group.toLowerCase(),
+        : s.group === 'Assistant'
+          ? 'assistant.permissions'
+          : s.group.toLowerCase(),
     item,
   ]
     .filter(Boolean)
@@ -82,7 +86,7 @@ export default function SettingsPage() {
             <box height={1} flexShrink={0}>
               <TabsList>
                 <TabsTrigger value="Settings" />
-                <TabsTrigger value="Assistant" />
+                <AssistantTab />
               </TabsList>
             </box>
             <TabsContent value="Settings">
@@ -127,6 +131,12 @@ export default function SettingsPage() {
                       description={description}
                     />
                   ))
+              ) : s.group === 'Assistant' ? (
+                s.layer === 'project' ? (
+                  <text>Set permissions in User or This session.</text>
+                ) : (
+                  <Permissions state={s} />
+                )
               ) : s.group === 'Tools' ? (
                 <Tools state={s} />
               ) : s.group === 'Connections' ? (

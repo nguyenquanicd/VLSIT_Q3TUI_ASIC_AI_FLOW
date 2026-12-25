@@ -28,8 +28,13 @@ import {
   resultService,
   reusable,
 } from '../artifacts/service'
+import type { Agent } from '../assistant/agent'
+import { instructions } from '../assistant/agent-format'
+import { reference } from '../assistant/context'
 import { delegation } from '../assistant/delegation'
-import { assistantModel } from '../assistant/model'
+import { agentMeter, assistantModel } from '../assistant/model'
+import { operationTools } from '../assistant/operation-tools'
+import { permissionPolicy } from '../assistant/policy'
 import { assistant } from '../assistant/service'
 import type { Call, Decisions } from '../assistant/types'
 import {
@@ -43,6 +48,7 @@ import { verifyTicketEdit } from '../engine/repair-run'
 import { ownsSlot, scheduler } from '../engine/scheduler'
 import type { ProjectState } from '../persistence/project-state'
 import type { ModelSend } from '../runtime/models/types'
+import { agentRuntime } from '../runtime/opencode/agent'
 import { connections } from '../runtime/opencode/connections'
 import { modelSender } from '../runtime/opencode/model'
 import { bindings } from '../runtime/tools/environment'
@@ -255,6 +261,8 @@ export function createOperations(
   toolEvent: (callId?: string) => void,
   send?: ModelSend,
   emit: (event: AssistantEvent) => void = () => {},
+  /** Replaces the SDK agent of the Assistant chat in tests. */
+  injected?: Agent,
 ) {
   const home = resolve(
     process.env.Q3STUDIO_HOME || join(homedir(), '.q3studio'),
@@ -535,7 +543,55 @@ export function createOperations(
     },
   }
   const ask = assistantModel(state, config, accounting, sender, notify)
-  const chat = assistant(state, call, decisions, ask, emit)
+  // Starts no worker before the first turn.
+  const agent: Agent & { close?(): Promise<void> } =
+    injected ?? agentRuntime(home, root, config)
+  async function permissionMode() {
+    try {
+      // The effective value. Project settings never grant permissions.
+      const { fields } = await config.get('session')
+      const field = fields.find(
+        (f) => f.path.join('.') === 'assistant.permissions',
+      )
+      return field?.effective?.value === 'full' ? 'full' : 'ask'
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      return 'ask'
+    }
+  }
+  const projectState = join(root, '.q3studio', 'state')
+  const policy = permissionPolicy({
+    mode: permissionMode,
+    rules: () => state.assistant.rules(),
+    paths: () => ({
+      projectRoot: root,
+      projectState,
+      // User definitions beside it stay available.
+      credentialStores: [join(home, 'credentials')],
+      stepWorktrees:
+        store
+          .latest()
+          ?.runs.filter((run) => run.status !== 'completed')
+          .map((run) => run.worktree) ?? [],
+      settingsFiles: [
+        join(home, 'config.yaml'),
+        join(root, '.q3studio', 'config.yaml'),
+      ],
+    }),
+  })
+  const chat = assistant(
+    state,
+    call,
+    {
+      agent,
+      meter: agentMeter(state, config, accounting, notify),
+      policy,
+      mode: permissionMode,
+      instructions: instructions(root, home),
+      tools: operationTools(call, decisions, reference),
+    },
+    emit,
+  )
   delegated = delegation(state, ask, decisions, emit, notify)
   const settingsAreas: ChangedArea[] = [
     'settings',
@@ -1212,6 +1268,7 @@ export function createOperations(
         engine.close(),
         group.close(),
         chat.close(),
+        agent.close?.(),
         pending?.close(),
       ])
       await Promise.all([

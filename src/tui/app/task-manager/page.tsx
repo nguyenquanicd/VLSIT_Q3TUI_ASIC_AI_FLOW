@@ -13,6 +13,7 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
+import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { usePanels } from '@tui/features/shell/hooks/use-panels'
 import { InterruptDialog } from '@tui/features/tools/components/interrupt-dialog'
 import { ToolCallDetails } from '@tui/features/tools/components/tool-call-details'
@@ -51,7 +52,7 @@ export default function TaskManagerPage() {
                   justifyContent="space-between"
                 >
                   <TabsList>
-                    <TabsTrigger value="Assistant" />
+                    <AssistantTab />
                   </TabsList>
                   <Button
                     variant="ghost"

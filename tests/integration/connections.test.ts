@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -147,6 +148,21 @@ test.skipIf(process.platform !== 'linux')(
         'connected',
       )
       await api.close()
+      // Storing a login and listing models create no session beside it.
+      const stores = [
+        ...new Bun.Glob('credentials/opencode/*/accounts.db').scanSync({
+          cwd: f.home,
+          absolute: true,
+        }),
+      ]
+      expect(stores.length).toBeGreaterThan(0)
+      for (const store of stores) {
+        const db = new Database(store)
+        const query = db.prepare('SELECT count(*) AS n FROM session_v2')
+        expect(query.get()).toEqual({ n: 0 })
+        query.finalize()
+        db.close()
+      }
       api = f.open(20)
       expect((await api.reconnect('a')).status).toBe('connected')
       await Bun.sleep(100)

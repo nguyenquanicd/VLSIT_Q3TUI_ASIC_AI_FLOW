@@ -11,9 +11,17 @@ export const assistantFocus = {
     path: ['Assistant', 'View diff'],
     hints: [commonKeymap.focus, commonKeymap.close],
   },
-  confirmation: {
-    path: ['Assistant', 'Confirm action'],
-    hints: [commonKeymap.focus, assistantKeymap.activate, commonKeymap.close],
+  activity: (action: string) => ({
+    path: ['SidePanel', 'Assistant', action],
+    hints: [commonKeymap.focus, assistantKeymap.activate],
+  }),
+  permission: (action: string) => ({
+    path: ['SidePanel', 'Assistant', 'Permission', action],
+    hints: [commonKeymap.focus, assistantKeymap.activate],
+  }),
+  rejectionMessage: {
+    path: ['SidePanel', 'Assistant', 'Permission', 'Message'],
+    hints: [assistantKeymap.reject, assistantKeymap.newline],
   },
   prompt: (home: boolean, running = false) => ({
     path: home ? ['Home', 'Assistant'] : ['SidePanel', 'Assistant', 'Prompt'],

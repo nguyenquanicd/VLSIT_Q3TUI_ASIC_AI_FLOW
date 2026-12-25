@@ -7,6 +7,7 @@ import type { UsageCall } from '../../src/api/usage'
 import { usageRequest } from '../../src/server/application/usage-requests'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { initializeProject } from '../../src/server/workspace/project'
+import { restoreUserHome } from '../fixtures/home'
 
 const flow = { id: 'chip', source: { kind: 'site', siteId: 'lab' } } as const
 const group = { owner: 'step', flow, stepId: 'rtl.lint' } as const
@@ -180,8 +181,7 @@ test('usage queries and snapshots share stored attempts while mutations require 
       state.close()
     }
   } finally {
-    if (previous === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = previous
+    restoreUserHome(previous)
     await rm(root, { recursive: true, force: true })
   }
 }, 30000)

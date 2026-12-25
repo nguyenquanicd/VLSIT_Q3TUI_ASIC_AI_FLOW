@@ -173,6 +173,30 @@ const migrations = [
     call_id TEXT PRIMARY KEY REFERENCES tool_calls(id),
     record TEXT NOT NULL CHECK (json_valid(record))
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS assistant_rules (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    action TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (action, pattern)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS assistant_operation_diffs (
+    operation_id TEXT PRIMARY KEY,
+    record TEXT NOT NULL CHECK (json_valid(record))
+  ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS assistant_operation_outputs (
+    operation_id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1))
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS assistant_agent_sessions (
+    session_id TEXT NOT NULL REFERENCES assistant_sessions(id),
+    connection_id TEXT NOT NULL,
+    agent_session_id TEXT NOT NULL,
+    seen_message_id TEXT,
+    PRIMARY KEY (session_id, connection_id)
+  ) STRICT;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {

@@ -16,6 +16,7 @@ export const groups = [
   'Execution',
   'Tickets',
   'Models',
+  'Assistant',
   'Connections',
   'Tools',
 ] as const
@@ -80,7 +81,9 @@ export function groupOf(path: FieldPath) {
       : path[0] === 'tickets'
         ? 'Tickets'
         : path[0] === 'assistant'
-          ? 'Models'
+          ? path[1] === 'permissions'
+            ? 'Assistant'
+            : 'Models'
           : 'Execution'
 }
 function parse(path: FieldPath, value: string) {
@@ -90,7 +93,12 @@ function parse(path: FieldPath, value: string) {
       throw Error('Enter comma-separated exit codes.')
     return codes.map(Number)
   }
-  if (path[0] !== 'tools' && path[0] !== 'llm' && path[2] !== 'currency')
+  if (
+    path[0] !== 'tools' &&
+    path[0] !== 'llm' &&
+    path[1] !== 'permissions' &&
+    path[2] !== 'currency'
+  )
     return Number(value)
   return value
 }

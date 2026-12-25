@@ -23,6 +23,7 @@ import { tickets } from '../../src/server/tickets/service'
 import { initializeProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
 import { prepareWorktree } from '../../src/server/workspace/worktrees'
+import { restoreUserHome } from '../fixtures/home'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const producer = 'verify.producer',
@@ -41,8 +42,7 @@ async function setup(handback = false) {
   const previous = process.env.Q3STUDIO_HOME
   process.env.Q3STUDIO_HOME = home
   cleanup.push(() => {
-    if (previous === undefined) delete process.env.Q3STUDIO_HOME
-    else process.env.Q3STUDIO_HOME = previous
+    restoreUserHome(previous)
     rmSync(root, { recursive: true, force: true })
   })
   await initializeProject(root)

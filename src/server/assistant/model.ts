@@ -4,6 +4,7 @@ import type { ProjectState } from '../persistence/project-state'
 import { modelHold, waitUntil } from '../runtime/models/requests'
 import { ModelFailure, type ModelSend } from '../runtime/models/types'
 import { beforeCall, price } from '../runtime/usage'
+import type { CallUsage } from './agent'
 
 export class Hold extends Error {
   constructor(
@@ -61,8 +62,6 @@ export function assistantModel(
       requestId,
       onText,
       continuation?.retries,
-      // Delegated decisions have an execution and their own JSON protocol.
-      executionId === undefined,
       onRetryWait,
     )
   }
@@ -82,7 +81,6 @@ export function modelDispatch(
     requestId: string,
     onText: (s: string) => void = () => {},
     retries = 0,
-    assistantActions = false,
     onRetryWait?: (request: HeldModelRequest | null) => void,
   ) => {
     const model = typeof ref === 'string' ? ref : ''
@@ -148,7 +146,6 @@ export function modelDispatch(
       let retryAt: string
       try {
         const reply = await send({
-          assistantActions,
           connectionId,
           modelId,
           prompt,
@@ -200,3 +197,66 @@ export function modelDispatch(
   }
 }
 export type AssistantModel = ReturnType<typeof assistantModel>
+
+/** Accounting of an agent turn: one record and budget check per model call. */
+export function agentMeter(
+  state: ProjectState,
+  settings: SettingsApi,
+  usage: UsageApi,
+  notify: () => void,
+) {
+  return {
+    async model(sessionId: string, signal: AbortSignal) {
+      const ref =
+        state.assistant.session(sessionId).modelOverride ??
+        (await settings.get('user', { signal })).fields.find(
+          (x) => x.path[0] === 'llm' && x.path[1] === 'model',
+        )?.effective?.value
+      return typeof ref === 'string' ? ref : ''
+    },
+    async held(signal: AbortSignal) {
+      return !!(await usage.getBudget({ owner: 'assistant' }, { signal }))?.held
+    },
+    /** Record the dispatch. The returned function adds what was reported. */
+    dispatch(connectionId: string, modelId: string, requestId: string) {
+      const call: UsageCall = {
+        owner: 'assistant',
+        id: crypto.randomUUID(),
+        sessionId: state.session.id,
+        requestId,
+        connectionId,
+        modelId,
+        dispatchedAt: new Date().toISOString(),
+        tokens: {},
+        cost: { kind: 'unknown' },
+      }
+      state.usage.put(call)
+      notify()
+      return (reply: CallUsage) => {
+        state.usage.put({ ...call, tokens: reply.tokens, cost: price(reply) })
+        state.usage.quota(connectionId, { status: 'available' })
+        notify()
+      }
+    },
+    /** The same retry and quota rules as other model requests. */
+    failed(
+      attempt: Parameters<typeof modelHold>[0],
+      error: ModelFailure,
+    ): HeldModelRequest {
+      const request = modelHold(attempt, error)
+      if (error.kind === 'quota')
+        state.usage.quota(attempt.connectionId, {
+          status: 'exhausted',
+          resetAt: request.quotaResetAt,
+        })
+      if (error.kind === 'retry')
+        state.usage.quota(attempt.connectionId, {
+          status: 'rate_limited',
+          retryAt: request.retryAt,
+        })
+      notify()
+      return request
+    },
+  }
+}
+export type AgentMeter = ReturnType<typeof agentMeter>

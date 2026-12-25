@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { sameFlow } from '@tui/features/execution/utils/flow-tree'
 import { useProject } from '@tui/features/project/lib/client'
@@ -8,7 +7,7 @@ import type {
   RepairPreview,
 } from '../../../../api/review'
 import type { FeedbackDecision, Ticket } from '../../../../api/tickets'
-import { resolutionAction } from '../utils/ticket'
+import { sameDecision as matches, resolutionAction } from '../utils/ticket'
 import type { useGroupChat } from './use-group-chat'
 
 type Dialog = {
@@ -16,24 +15,6 @@ type Dialog = {
   kind: 'resolve' | 'repair'
   read: () => Ticket | undefined
   before?: Ticket
-}
-
-function matches(open: Ticket, fresh?: Ticket) {
-  return (
-    !!fresh &&
-    open.id === fresh.id &&
-    open.executionId === fresh.executionId &&
-    sameFlow(open.flow, fresh.flow) &&
-    open.status === fresh.status &&
-    resolutionAction(open) === resolutionAction(fresh) &&
-    isDeepStrictEqual(open.context, fresh.context) &&
-    isDeepStrictEqual(open.feedback, fresh.feedback) &&
-    isDeepStrictEqual(open.proposal, fresh.proposal) &&
-    isDeepStrictEqual(open.evidence, fresh.evidence) &&
-    isDeepStrictEqual(open.openQuestions, fresh.openQuestions) &&
-    isDeepStrictEqual(open.recipient, fresh.recipient) &&
-    isDeepStrictEqual(open.requester, fresh.requester)
-  )
 }
 
 function sourceMatches(expected: StepRun, current: StepRun) {

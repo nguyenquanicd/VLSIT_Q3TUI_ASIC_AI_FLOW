@@ -34,14 +34,14 @@ if (!process.env.Q3_OFFLINE_MODEL) {
       { stream_options: {} },
       config,
       input,
-      'a',
+      { token: 'a' },
     )
     const second = providerRequest(
       original,
       {},
       { ...config, stream_usage: true },
       input,
-      'b',
+      { token: 'b' },
     )
     expect(first.url).toBe(
       'https://gateway.example.invalid/team/v1/chat/completions',
@@ -65,7 +65,7 @@ if (!process.env.Q3_OFFLINE_MODEL) {
       {},
       { provider: 'anthropic', base_url, credential_env: 'TEST_KEY' },
       input,
-      'c',
+      { token: 'c' },
     )
     expect(anthropic.headers.get('x-api-key')).toBe('c')
     expect(anthropic.url).toBe(
@@ -162,34 +162,23 @@ if (!process.env.Q3_OFFLINE_MODEL) {
   if (process.env.Q3_OFFLINE_MODEL !== process.cwd())
     throw new Error('Private directory required')
   let host: import('@opencode/sdk').OpenCode.Interface
-  let mode:
-    | 'limited'
-    | 'normal'
-    | 'missing'
-    | 'zero'
-    | 'action'
-    | 'foreign'
-    | 'multiple' = 'limited'
+  let mode: 'limited' | 'normal' | 'missing' | 'zero' | 'tool' = 'limited'
   const calls: string[] = []
   const authorized: boolean[] = []
   const runtime = inference(async (request) => {
     authorized.push(request.headers.get('authorization') === 'Bearer offline')
     calls.push(await request.text())
-    if (mode === 'action' || mode === 'foreign' || mode === 'multiple') {
-      const output = Array.from(
-        { length: mode === 'multiple' ? 2 : 1 },
-        (_, index) => ({
+    if (mode === 'tool') {
+      const output = [
+        {
           type: 'function_call',
-          id: `fc_${index}`,
-          call_id: `call_${index}`,
-          name: mode === 'foreign' ? 'bash' : 'Q3_ACTION',
-          arguments: JSON.stringify({
-            operation: 'clarify',
-            input: 'Which flow?',
-          }),
+          id: 'fc_0',
+          call_id: 'call_0',
+          name: 'bash',
+          arguments: JSON.stringify({ command: 'ls' }),
           status: 'completed',
-        }),
-      )
+        },
+      ]
       const response = { id: 'resp_tool', model: 'gpt-5.4' }
       const frames = [
         { type: 'response.created', response: { ...response, output: [] } },
@@ -363,7 +352,6 @@ if (!process.env.Q3_OFFLINE_MODEL) {
       const reply = await adapter.send(isolated, config, {
         connectionId: 'gateway',
         modelId: 'vendor/nested/model',
-        assistantActions: true,
         prompt: 'test',
         signal: AbortSignal.timeout(15000),
         onText: () => {},
@@ -489,44 +477,27 @@ if (!process.env.Q3_OFFLINE_MODEL) {
       })),
     )
   }, 45000)
-  test('only Assistant chat can request one native Q3 action without an SDK follow-up', async () => {
+  test('offers no tools and rejects a tool call without an SDK follow-up', async () => {
     const chunks: string[] = []
-    const send = (assistantActions: boolean) =>
+    const start = calls.length
+    mode = 'tool'
+    await expect(
       runtime.send(
         host,
         { provider: 'openai' },
         {
           connectionId: 'local',
           modelId: 'gpt-5.4',
-          prompt: 'Choose a flow',
-          assistantActions,
+          prompt: 'List files',
           signal: AbortSignal.timeout(15000),
           onText: (text) => chunks.push(text),
         },
-      )
-    const start = calls.length
-    mode = 'action'
-    const reply = await send(true)
-    expect(reply.text).toBe(
-      'Q3_ACTION {"operation":"clarify","input":"Which flow?"}',
-    )
-    expect(reply.tokens).toMatchObject({ input: 12, output: 7 })
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid' })
     expect(chunks).toEqual([])
     expect(calls).toHaveLength(start + 1)
-    expect(JSON.parse(calls[start] ?? '').tools).toMatchObject([
-      { type: 'function', name: 'Q3_ACTION' },
-    ])
-    await expect(send(false)).rejects.toMatchObject({ kind: 'invalid' })
-    expect(JSON.parse(calls[start + 1] ?? '').tools).toBeUndefined()
-    mode = 'foreign'
-    await expect(send(true)).rejects.toMatchObject({ kind: 'invalid' })
-    mode = 'multiple'
-    await expect(send(true)).rejects.toMatchObject({ kind: 'invalid' })
-    mode = 'normal'
-    expect((await send(true)).text).toBe('Hello')
-    expect(chunks.join('')).toBe('Hello')
-    expect(calls).toHaveLength(start + 5)
-  }, 90000)
+    expect(JSON.parse(calls[start] ?? '').tools).toBeUndefined()
+  }, 45000)
   test('distinguishes missing provider usage from reported zero after SDK normalization', async () => {
     const send = () =>
       runtime.send(

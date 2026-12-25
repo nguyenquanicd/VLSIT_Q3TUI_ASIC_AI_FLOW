@@ -5,7 +5,7 @@ import {
   useLayoutEffect,
   useState,
 } from 'react'
-import { usePathname } from 'tcn-router/navigation'
+import { usePathname, useRouter } from 'tcn-router/navigation'
 import { AssistantSubmissionScope } from '@tui/features/assistant/hooks/assistant-submission-scope'
 import { DefinitionUpdateDialog } from '@tui/features/execution/components/definition-update-dialog'
 import { ExecuteDialog } from '@tui/features/execution/components/execute-dialog'
@@ -56,6 +56,7 @@ export function AppShell({
   const panels = usePanelState(client)
   const renderer = useRenderer()
   const pathname = usePathname()
+  const router = useRouter()
   const [focus, setFocus] = useState<{ pathname: string; info: FocusInfo }>()
   const [overlays, setOverlays] = useState<readonly OverlayFocus[]>([])
   const info =
@@ -76,6 +77,13 @@ export function AppShell({
     if (pathname === '/task-manager') panels.setTaskAssistant(show)
     if (pathname === '/settings') panels.setSettingsAssistant(show)
     if (show) queueMicrotask(() => panels.prompt.current?.focus())
+  }
+  function openRequest() {
+    panels.permission.requestReveal()
+    if (pathname !== '/') return setVisible(true)
+    // Home has no conversation; show it beside the execution workbench.
+    panels.setAssistantOpen(true)
+    router.push('/execution')
   }
 
   return (
@@ -134,7 +142,7 @@ export function AppShell({
                     {children}
                   </box>
                 </AssistantSubmissionScope>
-                <StatusBar />
+                <StatusBar openRequest={openRequest} />
                 {controls.target || controls.error ? (
                   <ExecuteDialog controls={controls} />
                 ) : (

@@ -20,9 +20,11 @@ import {
   ModelFailure,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
+import * as agentModule from '../../src/server/runtime/opencode/agent'
 import { modelSender } from '../../src/server/runtime/opencode/model'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { settings } from '../../src/server/workspace/settings'
+import { q3, replyingAgent } from '../fixtures/agent'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -4913,6 +4915,24 @@ linux.each([
       'Finished the scoped Lint check.',
     ]
     let targetHead: () => string
+    const assistantAgent = replyingAgent(async ({ prompt }) => {
+      const request = JSON.parse(prompt)
+      if (!discussionRouting || request.user !== userRequest)
+        throw Error('Unexpected Assistant request.')
+      if (request.observations.length)
+        return { ...reply, text: 'The answer was recorded.' }
+      if (!answerQuestionId) throw Error('Missing DV question to answer.')
+      return {
+        ...reply,
+        text: q3('q3_answer_question', {
+          questionId: answerQuestionId,
+          content: answerContent,
+        }),
+      }
+    })
+    const runtime = spyOn(agentModule, 'agentRuntime').mockImplementation(
+      () => ({ ...assistantAgent, close: async () => {} }),
+    )
     const t = await setup(
       '/bin/true',
       `    cwd: .
@@ -4929,18 +4949,6 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
       '',
       async ({ prompt }) => {
         const request = JSON.parse(prompt)
-        if (discussionRouting && request.user === userRequest) {
-          if (request.observations.length)
-            return { ...reply, text: 'The answer was recorded.' }
-          if (!answerQuestionId) throw Error('Missing DV question to answer.')
-          return {
-            ...reply,
-            text: `Q3_ACTION ${JSON.stringify({
-              operation: 'tickets/submitAnswer',
-              input: { questionId: answerQuestionId, content: answerContent },
-            })}`,
-          }
-        }
         if (discussionRouting && request.discussion?.application)
           return {
             ...reply,
@@ -5978,24 +5986,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
         const pending = () =>
           state.assistant.messages(sessionId).find((m) => m.turnId === turnId)
             ?.state
-        await until(() => pending()?.status === 'confirmation')
-        const confirmation = pending()
-        if (confirmation?.status !== 'confirmation')
-          throw Error('Missing answer confirmation.')
-        expect(confirmation.target).toEqual({
-          kind: 'question',
-          id: questionId,
-          revision: dvContext.revision,
-        })
-        const requestMessage = (await api.listMessages(sessionId)).items.find(
-          (m) => m.role === 'user' && m.turnId === turnId,
-        )
-        if (!requestMessage) throw Error('Missing user authorization request.')
-        await expect(
-          observer.assistant.confirm(confirmation.confirmationId, 'confirm'),
-        ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
-        expect(await observer.tickets.getQuestion(questionId)).toEqual(question)
-        await api.confirm(confirmation.confirmationId, 'confirm')
+        // The explicit request authorizes the answer without a confirmation.
         await until(() => pending()?.status === 'completed')
         await until(
           () => state.tickets.get(ticket.id).ticket.discussionTurns === 4,
@@ -6007,9 +5998,9 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
             content: answerContent,
             author: { type: 'assistant' },
             authorization: {
-              kind: 'assistant_confirmation',
-              id: confirmation.confirmationId,
-              revision: requestMessage.id,
+              kind: 'assistant_request',
+              id: turnId,
+              revision: sessionId,
             },
             targets: [
               {
@@ -6480,6 +6471,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
       finish.dv.resolve()
       finish.lint.resolve()
       await t.close()
+      runtime.mockRestore()
     }
   },
   45000,

@@ -19,6 +19,7 @@ import type {
   Thread,
 } from '../../src/server/persistence/ticket-store'
 import { settings } from '../../src/server/workspace/settings'
+import { restoreUserHome } from '../fixtures/home'
 
 const flow = { id: 'chip', source: { kind: 'project' } } as const
 const step = 'verify.lint'
@@ -215,8 +216,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   state.close()
-  if (previous === undefined) delete process.env.Q3STUDIO_HOME
-  else process.env.Q3STUDIO_HOME = previous
+  restoreUserHome(previous)
   rmSync(root, { recursive: true, force: true })
 })
 function git(...args: string[]) {

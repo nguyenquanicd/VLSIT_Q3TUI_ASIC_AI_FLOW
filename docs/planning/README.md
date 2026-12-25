@@ -10,6 +10,7 @@ exit criteria; reviews record the scope and limits of independent acceptance.
 - [S04 · Assistant and collaboration](S04-assistant-collaboration.md)
 - [S05 · Offline AI](S05-offline-ai.md)
 - [S06 · Integration and acceptance](S06-integration-acceptance.md)
+- [S07 · Assistant agent](S07-assistant-agent.md)
 
 ## Sprint plan format
 

@@ -20,9 +20,10 @@ import type { ProjectClient, ProjectLauncher } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
 import type { ExecutionSummary, StepRun } from '../../src/api/execution'
-import type { AgentActivity } from '../../src/api/tickets'
+import type { AgentActivity, Ticket } from '../../src/api/tickets'
 import type { LogChunk } from '../../src/api/tools'
 import type { CallCost, UsageBreakdown, UsageCall } from '../../src/api/usage'
+import type { ModelSend } from '../../src/server/runtime/models/types'
 import {
   askQuestion,
   escalate,
@@ -43,6 +44,7 @@ import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
 import { ProjectWorkspace, projectRoutes } from '../../src/tui/start'
+import { q3, replyingAgent } from '../fixtures/agent'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import {
   openUartDetachProject,
@@ -62,7 +64,12 @@ import { flow as chipFlow, setup, until } from '../integration/runtime-fixture'
 import { renderTui } from './render-tui'
 
 let shellProject: Awaited<ReturnType<typeof openTestProject>> | undefined
+// A test that times out keeps running. Its screens are stopped here, or their
+// act() calls would overlap and break the tests that follow.
+const screens = new Set<() => Promise<void>>()
 afterEach(async () => {
+  for (const stop of screens) await stop()
+  screens.clear()
   const project = shellProject
   shellProject = undefined
   await project?.[Symbol.asyncDispose]()
@@ -90,8 +97,25 @@ async function renderShell(
     ),
     { width, height, kittyKeyboard: true },
   )
+  let stopped = false
+  let step = Promise.resolve()
+  function drive(work: () => Promise<void>) {
+    if (stopped) throw Error('The test that owns this screen has ended.')
+    step = (async () => {
+      await act(work)
+    })()
+    return step
+  }
+  const close = async () => {
+    if (!ui.renderer.isDestroyed) await act(() => ui.renderer.destroy())
+  }
+  screens.add(async () => {
+    stopped = true
+    await step.catch(() => {})
+    await close()
+  })
   const frame = async () => {
-    await act(async () => {
+    await drive(async () => {
       await Bun.sleep(15)
       await ui.renderOnce()
     })
@@ -111,13 +135,13 @@ async function renderShell(
     const row = rows[y]
     if (!row) throw Error(`Missing ${label} in ${ui.captureCharFrame()}`)
     const x = Bun.stringWidth(row.slice(0, row.indexOf(label)))
-    await act(async () => {
+    await drive(async () => {
       await ui.mockMouse.click(x + offset, y)
     })
     if (!ui.renderer.isDestroyed) await frame()
   }
   async function key(name: string, ctrl = false, shift = false) {
-    await act(async () => {
+    await drive(async () => {
       ui.mockInput.pressKey(name, { ctrl, shift })
     })
     await frame()
@@ -142,7 +166,7 @@ async function renderShell(
         if (!(error instanceof Error) || !error.message.includes('OutputBusy'))
           throw error
       }
-      await act(async () => {
+      await drive(async () => {
         await Bun.sleep(10)
       })
       await frame()
@@ -158,8 +182,9 @@ async function renderShell(
     key,
     frame,
     waitFor,
-    screen: () => ui.captureCharFrame(),
-    close: () => act(() => ui.renderer.destroy()),
+    // A stopped screen has no buffer left to read for a failure message.
+    screen: () => (stopped ? '(screen stopped)' : ui.captureCharFrame()),
+    close,
   }
 }
 
@@ -1856,7 +1881,8 @@ test('Reopened Home recovers its durable draft after restored connections withou
     })
   const s = await renderShell(projectManifest(uiClient), 120, 32)
   try {
-    await s.waitFor(() => sessionReads === 1)
+    // The prompt reads first; the shell's pending-request tracking reads too.
+    await s.waitFor(() => sessionReads >= 1)
     await restored()
     await s.waitFor('Unable to restore the conversation draft.')
     await restored()
@@ -2125,10 +2151,11 @@ async function openProposalProject() {
     tokens: {},
   }))
   try {
+    // Saving a user definition asks for permission; a project one would not.
     const key = {
       id: 'uart',
       kind: 'step',
-      source: { kind: 'project' },
+      source: { kind: 'user' },
     } as const
     const workflow = project.client.workflow
     await workflow.createDefinition({
@@ -2137,16 +2164,11 @@ async function openProposalProject() {
     })
     const original = await workflow.getDefinition(key)
     const content = original.content.replace('gate: manual', 'gate: auto')
-    for (const [operation, input] of [
-      ['workflow/getDefinition', key],
-      ['workflow/validateDefinition', { key, content }],
-      [
-        'workflow/saveDefinition',
-        { key, content, revision: original.revision },
-      ],
-    ]) {
-      replies.push(`Q3_ACTION ${JSON.stringify({ operation, input })}`)
-    }
+    replies.push(
+      q3('q3_get_definition', { key }),
+      q3('q3_validate_definition', { key, content }),
+      q3('q3_save_definition', { key, content, revision: original.revision }),
+    )
     return project
   } catch (error) {
     await project[Symbol.asyncDispose]()
@@ -2154,7 +2176,7 @@ async function openProposalProject() {
   }
 }
 
-for (const choice of ['Cancel', 'Apply'] as const) {
+for (const choice of ['Reject', 'Allow once'] as const) {
   test(`Assistant previews a change on demand and handles ${choice} inline`, async () => {
     await using project = await openProposalProject()
     const { client } = project
@@ -2189,21 +2211,27 @@ for (const choice of ['Cancel', 'Apply'] as const) {
       expect(s.screen()).not.toContain('+gate: auto')
       expect(confirm.mock.calls.length).toBe(0)
       await s.click(choice)
-      await s.waitFor('View diff', false)
+      await s.waitFor('Allow once', false)
       expect(confirm.mock.calls).toHaveLength(1)
       expect(confirm.mock.calls[0]?.[0]).toBe(preview.mock.calls[0]?.[0])
       expect(confirm.mock.calls[0]?.[1]).toBe(
-        choice === 'Apply' ? 'confirm' : 'cancel',
+        choice === 'Allow once' ? 'once' : 'reject',
       )
       expect(s.ui.renderer.currentFocusedEditor?.id).toBe('assistant-prompt')
-      expect(s.screen()).not.toContain('View diff')
+      // An applied change stays inspectable; a rejected one has no diff.
+      if (choice === 'Allow once') {
+        await s.click('View diff')
+        await s.waitFor('+gate: auto')
+        await s.key('ESCAPE')
+        await s.waitFor('+gate: auto', false)
+      } else expect(s.screen()).not.toContain('View diff')
       const key = {
         id: 'uart',
         kind: 'step',
-        source: { kind: 'project' },
+        source: { kind: 'user' },
       } as const
       expect((await client.workflow.getDefinition(key)).content).toContain(
-        choice === 'Apply' ? 'gate: auto' : 'gate: manual',
+        choice === 'Allow once' ? 'gate: auto' : 'gate: manual',
       )
       expect(s.screen()).not.toContain('Stopped')
       const session = await client.assistant.getSession()
@@ -2211,7 +2239,7 @@ for (const choice of ['Cancel', 'Apply'] as const) {
         await client.assistant.listMessages(session.id)
       ).items.find((m) => m.role === 'assistant')
       expect(reply?.operations?.at(-1)?.status).toBe(
-        choice === 'Apply' ? 'completed' : 'cancelled',
+        choice === 'Allow once' ? 'completed' : 'cancelled',
       )
     } finally {
       preview.mockRestore()
@@ -2221,74 +2249,6 @@ for (const choice of ['Cancel', 'Apply'] as const) {
     }
   })
 }
-
-test('Assistant requires a second confirmation for a destructive proposal', async () => {
-  await using project = await openProposalProject()
-  const { client } = project
-  const api = { ...client.assistant }
-  await api.saveDraft('Preview a UART step change')
-  const confirm = spyOn(api, 'confirm')
-  const s = await renderShell(
-    projectManifest({
-      ...client,
-      assistant: {
-        ...api,
-        listMessages: async (id, page) => {
-          const result = await api.listMessages(id, page)
-          for (const m of result.items)
-            if (m.state.status === 'confirmation') {
-              Object.assign(m.state, {
-                destructive: true,
-                hasDiff: false,
-                title: 'Replace execution?',
-                description: 'Existing results will be replaced.',
-                confirmLabel: 'Execute',
-              })
-            }
-          return result
-        },
-      },
-    }),
-    135,
-    36,
-  )
-  try {
-    await s.waitFor('Preview a UART step change')
-    await s.key('RETURN')
-    await s.waitFor('Execute')
-    expect(s.screen()).not.toContain('View diff')
-    await s.click('Execute')
-    await s.frame()
-    expect(s.screen()).toContain('Confirm action')
-    const rows = s.screen().split('\n')
-    // Ignore the inline proposal visible behind the centered dialog.
-    const title = rows.findIndex(
-      (row) => row.lastIndexOf('Replace execution?') > 1,
-    )
-    expect(title).toBeGreaterThan(0)
-    const left = rows[title]?.lastIndexOf('Replace execution?') ?? -1
-    expect(
-      rows[title + 2]?.lastIndexOf('Existing results will be replaced.'),
-    ).toBe(left)
-    // One blank row and the top of the Cancel focus ring precede the buttons.
-    expect(rows[title + 5]?.slice(left)).toMatch(/Cancel\s+.*Execute/)
-    await s.key('RETURN')
-    await s.frame()
-    expect(confirm.mock.calls.length).toBe(0)
-    expect(s.screen()).not.toContain('Confirm action')
-    await s.click('Execute')
-    await s.frame()
-    await s.key('TAB')
-    await s.key('RETURN')
-    await s.frame()
-    expect(confirm.mock.calls.length).toBe(1)
-    expect(confirm.mock.calls[0]?.[1]).toBe('confirm')
-  } finally {
-    confirm.mockRestore()
-    s.close()
-    await client.close()
-  }
-})
 
 test('Assistant discards a held preview across reconnect and lets observers reopen it', async () => {
   await using project = await openProposalProject()
@@ -2340,7 +2300,7 @@ test('Assistant discards a held preview across reconnect and lets observers reop
     await s.click('Dismiss')
     await s.waitFor('Read-only project', false)
     await s.waitFor('View diff')
-    await s.waitFor('Apply', false)
+    await s.waitFor('Allow once', false)
     await act(async () =>
       late.resolve({ path: 'expired-preview', patch: '+old generation' }),
     )
@@ -2358,15 +2318,13 @@ test('Assistant discards a held preview across reconnect and lets observers reop
   }
 })
 
-test('Assistant requires a fresh destructive click after reconnect or proposal replacement', async () => {
+test('A replaced Assistant request starts fresh and is decided inline once', async () => {
   await using project = await openProposalProject()
   const { client } = project
   await client.assistant.saveDraft('Inspect the destructive proposal')
   let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
   let replacement = false
-  const confirm = mock(
-    async (_id: string, _decision: 'confirm' | 'cancel') => {},
-  )
+  const confirm = mock<ProjectClient['assistant']['confirm']>(async () => {})
   const s = await renderShell(
     projectManifest({
       ...client,
@@ -2393,9 +2351,6 @@ test('Assistant requires a fresh destructive click after reconnect or proposal r
                   destructive: true,
                   hasDiff: false,
                   title: replacement ? 'Replace second?' : 'Replace first?',
-                  confirmLabel: replacement
-                    ? 'Execute second'
-                    : 'Execute first',
                 },
               }
             }),
@@ -2409,19 +2364,19 @@ test('Assistant requires a fresh destructive click after reconnect or proposal r
   try {
     await s.waitFor('Inspect the destructive proposal')
     await s.key('RETURN')
-    await s.click('Execute first')
-    await s.waitFor('Confirm action')
+    await s.waitFor('Replace first?')
+    await s.click('Optional message')
+    for (const char of 'stale') await s.key(char)
+    await s.waitFor('stale')
     await act(async () =>
       emit({ type: 'connection.changed', state: 'reconnecting' }),
     )
-    await s.waitFor('Confirm action', false)
+    await s.click('Allow once')
     await act(async () =>
       emit({ type: 'connection.changed', state: 'connected' }),
     )
     await s.waitFor('Reconnecting to project', false)
     await s.waitFor('Refreshing project', false)
-    await s.click('Execute first')
-    await s.waitFor('Confirm action')
     expect(confirm).not.toHaveBeenCalled()
     // Model a history refresh that skips the running state between proposals
     // on the same reply. Keep the underlying service operation unchanged.
@@ -2431,19 +2386,15 @@ test('Assistant requires a fresh destructive click after reconnect or proposal r
       emit({ type: 'project.changed', revision, areas: ['assistant'] }),
     )
     await s.waitFor('Replace second?')
-    await s.waitFor('Confirm action', false)
+    // The replacement starts with an empty message.
+    await s.waitFor('Optional message')
+    expect(s.screen()).not.toContain('stale')
     expect(confirm).not.toHaveBeenCalled()
-    await s.click('Execute second')
-    await s.waitFor('Confirm action')
-    await s.key('TAB')
-    await s.key('RETURN')
-    expect(confirm.mock.calls).toEqual([
-      ['replacement-confirmation', 'confirm'],
-    ])
+    await s.click('Allow once')
+    expect(confirm.mock.calls).toEqual([['replacement-confirmation', 'once']])
     // The fixture deliberately keeps B in the available history after ACK.
-    await s.click('Execute second')
-    await s.click('Cancel')
-    expect(s.screen()).not.toContain('Confirm action')
+    await s.click('Allow once')
+    await s.click('Reject')
     expect(confirm).toHaveBeenCalledTimes(1)
   } finally {
     await s.close()
@@ -2468,7 +2419,7 @@ for (const outcome of ['accept', 'reject'] as const) {
     try {
       await s.waitFor('Inspect before navigation')
       await s.key('RETURN')
-      await s.click('Apply')
+      await s.click('Allow once')
       expect(confirm).toHaveBeenCalledTimes(1)
       await s.click('View')
       await s.click('Task Manager')
@@ -6142,7 +6093,8 @@ test('Settings Assistant uses the selected scope and preserves pending edits', a
     expect(s.screen()).toContain('Discussion turns *')
     expect(s.screen()).toContain('This session / Tickets')
     await s.click('View')
-    await s.click(' Assistant', 2, 5)
+    // The settings tree also has an Assistant row, above the menu item.
+    await s.click(' Assistant', 2, 12)
     expect(s.screen()).toContain('Ask Assistant')
   } finally {
     s.close()
@@ -7588,35 +7540,34 @@ test('Group Chat queues a direct question, not a plain User mention, and shows t
   const queued = /│[^\n]*Needs your reply/
   let questionId: string | undefined
   let stepTurns = 0
+  // One function answers Group Chat participants and the private Assistant.
+  const reply: ModelSend = async ({ prompt }) => {
+    const request = JSON.parse(prompt)
+    const discussion = request.discussion
+    const text = discussion?.application
+      ? '{"content":"Parity clarified.","application":{"kind":"information"}}'
+      : discussion?.actor === 'rtl.spec'
+        ? JSON.stringify(
+            ++stepTurns === 1
+              ? { content: 'Consult @Assistant', mentions: ['Assistant'] }
+              : {
+                  content: question,
+                  question: { to: 'User', blocking: false },
+                },
+          )
+        : discussion?.actor === 'Assistant'
+          ? JSON.stringify({ content: notice, mentions: ['User'] })
+          : request.observations?.length
+            ? 'Answer request handled.'
+            : questionId
+              ? q3('q3_answer_question', { questionId, content: answer })
+              : 'Unexpected request before the question.'
+    return { text, tokens: {} }
+  }
   await using project = await openTicketProject(
     'Review parity routing',
     false,
-    async ({ prompt }) => {
-      const request = JSON.parse(prompt)
-      const discussion = request.discussion
-      const text = discussion?.application
-        ? '{"content":"Parity clarified.","application":{"kind":"information"}}'
-        : discussion?.actor === 'rtl.spec'
-          ? JSON.stringify(
-              ++stepTurns === 1
-                ? { content: 'Consult @Assistant', mentions: ['Assistant'] }
-                : {
-                    content: question,
-                    question: { to: 'User', blocking: false },
-                  },
-            )
-          : discussion?.actor === 'Assistant'
-            ? JSON.stringify({ content: notice, mentions: ['User'] })
-            : request.observations?.length
-              ? 'Answer request handled.'
-              : questionId
-                ? `Q3_ACTION ${JSON.stringify({
-                    operation: 'tickets/submitAnswer',
-                    input: { questionId, content: answer },
-                  })}`
-                : 'Unexpected request before the question.'
-      return { text, tokens: {} }
-    },
+    reply,
   )
   const { client, ticketId } = project
   const s = await renderShell(projectManifest(client), 150, 44)
@@ -7648,45 +7599,22 @@ test('Group Chat queues a direct question, not a plain User mention, and shows t
       asker: { type: 'step', stepId: 'rtl.spec' },
     })
     await s.key('F7')
-    for (const choice of ['Cancel', 'Submit answer'] as const) {
-      await s.click('Ask Assistant')
-      for (const key of 'Answer the parity question') await s.key(key)
-      await s.key('RETURN')
-      await s.waitFor(/Cancel[^\n]*Submit answer/, true, 5000)
-      const row = s
-        .screen()
-        .split('\n')
-        .findIndex((line) => /Cancel.*Submit answer/.test(line))
-      const session = await client.assistant.getSession()
-      const proposal = (
-        await client.assistant.listMessages(session.id)
-      ).items.findLast(
-        (message) => message.state?.status === 'confirmation',
-      )?.state
-      if (proposal?.status !== 'confirmation')
-        throw Error('Missing answer confirmation')
-      expect(proposal.target).toMatchObject({ kind: 'question', id: open })
-      expect((await current()).answer).toBeUndefined()
-      await s.click(choice, 1, row)
-      await s.waitFor(/Cancel[^\n]*Submit answer/, false)
-      if (choice === 'Cancel') {
-        const pending = await current()
-        expect(pending.status).toBe('open')
-        expect(pending.answer).toBeUndefined()
-      } else {
-        await s.waitFor('Assistant answered')
-        const saved = await current()
-        expect(saved.answer).toMatchObject({
-          author: { type: 'assistant' },
-          authorization: { id: proposal.confirmationId },
-          content: answer,
-        })
-        const messages = await client.tickets.listMessages({ ticketId })
-        expect(
-          messages.items.find(({ id }) => id === saved.messageId)?.answers,
-        ).toContainEqual(saved.answer)
-      }
-    }
+    await s.click('Ask Assistant')
+    for (const key of 'Answer the parity question') await s.key(key)
+    await s.key('RETURN')
+    // The user asked for this answer, so it is saved without a confirmation.
+    await s.waitFor('Assistant answered', true, 5000)
+    expect(s.screen()).not.toMatch(/Reject[^\n]*Allow once/)
+    const saved = await current()
+    expect(saved.answer).toMatchObject({
+      author: { type: 'assistant' },
+      authorization: { id: expect.any(String) },
+      content: answer,
+    })
+    const messages = await client.tickets.listMessages({ ticketId })
+    expect(
+      messages.items.find(({ id }) => id === saved.messageId)?.answers,
+    ).toContainEqual(saved.answer)
     await s.key('F7')
     await s.waitFor(/Assistant answered[^\n]*\n[^\n]*Enable even parity\./)
     expect(s.screen()).not.toMatch(queued)
@@ -9333,6 +9261,116 @@ for (const invalidation of ['reconnect', 'context'] as const) {
   })
 }
 
+async function reloadableResolution() {
+  const reload = {
+    emit: (() => {}) as Parameters<ProjectClient['subscribe']>[0],
+    fail: false,
+    hold: undefined as Promise<void> | undefined,
+    change: (ticket: Ticket) => ticket,
+    loaded: () => {},
+  }
+  const fixture = await resolutionFixture('discuss', (c) => ({
+    ...c,
+    subscribe(listener) {
+      reload.emit = listener
+      return c.subscribe(listener)
+    },
+    tickets: {
+      ...c.tickets,
+      async getTicket(id, options) {
+        await reload.hold
+        if (reload.fail) throw Error('Read failed')
+        return reload.change(await c.tickets.getTicket(id, options))
+      },
+      // The last read of a reload, so its result is about to be published.
+      async getResolution(id, options) {
+        const result = await c.tickets.getResolution(id, options)
+        reload.loaded()
+        return result
+      },
+    },
+  }))
+  const { s, client } = fixture
+  await s.click('View')
+  await s.click('Group Chat')
+  await s.click('  Reset polarity', 3)
+  const action = () =>
+    s.ui.renderer.root.findDescendantById('ticket-resolution')
+  await s.waitFor(() => (action()?.width ?? 0) > 0)
+  const { revision } = await client.getSnapshot()
+  const changed = () =>
+    reload.emit({ type: 'project.changed', revision, areas: ['tickets'] })
+  return { ...fixture, reload, action, changed }
+}
+
+for (const decision of ['unchanged', 'changed'] as const) {
+  test(`Group Chat handles a press between a reload and its render when the decision is ${decision}`, async () => {
+    const { s, client, reload, action, changed } = await reloadableResolution()
+    try {
+      const button = action()
+      if (!button) throw Error('Missing the ticket action.')
+      const loaded = Promise.withResolvers<void>()
+      reload.loaded = loaded.resolve
+      reload.change = (ticket) => ({
+        ...ticket,
+        title: 'Reloaded title',
+        context:
+          decision === 'changed'
+            ? { ...ticket.context, workId: 'different-checkout' }
+            : ticket.context,
+      })
+      // React holds the reload's update until this scope ends, so the press
+      // lands after the ticket was published and before it is shown.
+      await act(async () => {
+        changed()
+        await loaded.promise
+        await Bun.sleep(20)
+        await s.ui.renderOnce()
+        expect(s.screen()).not.toContain('Reloaded title')
+        await s.ui.mockMouse.click(button.screenX + 1, button.screenY)
+      })
+      await s.waitFor('Reloaded title')
+      await s.frame()
+      if (decision === 'unchanged') await s.waitFor('Resolve ticket')
+      else expect(s.screen()).not.toContain('Resolve ticket')
+    } finally {
+      await s.close()
+      await client.close()
+    }
+  })
+}
+
+test('Group Chat withholds the ticket action after a failed reload and until a reconnect has read again', async () => {
+  const { s, client, reload, action, changed } = await reloadableResolution()
+  try {
+    reload.fail = true
+    await act(async () => changed())
+    await s.waitFor('Retry')
+    expect(action()).toBeUndefined()
+
+    reload.fail = false
+    await act(async () => changed())
+    await s.waitFor(() => !!action())
+
+    const release = Promise.withResolvers<void>()
+    reload.hold = release.promise
+    await act(async () =>
+      reload.emit({ type: 'connection.changed', state: 'reconnecting' }),
+    )
+    await s.waitFor(() => !action())
+    await act(async () =>
+      reload.emit({ type: 'connection.changed', state: 'connected' }),
+    )
+    await s.frame()
+    expect(action()).toBeUndefined()
+    await act(async () => release.resolve())
+    await s.waitFor(() => !!action())
+  } finally {
+    await s.close()
+    await client.close()
+  }
+})
+
 test('Group Chat discards a held repair preview and requires a fresh affected choice after reconnect', async () => {
   let emit: Parameters<ProjectClient['subscribe']>[0] = () => {}
   let forwardEvents = true
@@ -9917,10 +9955,11 @@ test.skipIf(process.platform !== 'linux')(
     const title = 'Review UART fanout'
     const anchor = 'Check the receive register fanout.'
     let modelCalls = 0
-    await using project = await openUartAuthoringProject(true, async () => {
+    const answer: ModelSend = async () => {
       if (++modelCalls !== 1) throw Error('Unexpected offline model dispatch')
       return { text: explanation, tokens: {} }
-    })
+    }
+    await using project = await openUartAuthoringProject(true, answer)
     const { client } = project
     const snapshot = await client.getSnapshot()
     const executionId = snapshot.execution?.execution.id
@@ -10045,19 +10084,19 @@ test.skipIf(process.platform !== 'linux')(
     const scope = { type: 'to', to: 'dv.lint' } as const
     const request = 'Execute to Lint using the default gates.'
     const reply = 'Execution accepted.'
-    const action = `Q3_ACTION ${JSON.stringify({
-      operation: 'execution/execute',
-      input: { flow, scope, mode: 'default', force: false },
-    })}`
+    const action = q3('q3_execute_flow', {
+      flow,
+      scope,
+      mode: 'default',
+      force: false,
+    })
     let dispatches = 0
-    await using project = await openUartAuthoringProject(
-      'unstarted',
-      async () => {
-        if (++dispatches === 1) return { text: action, tokens: {} }
-        if (dispatches === 2) return { text: reply, tokens: {} }
-        throw Error('Unexpected offline model dispatch')
-      },
-    )
+    const answer: ModelSend = async () => {
+      if (++dispatches === 1) return { text: action, tokens: {} }
+      if (dispatches === 2) return { text: reply, tokens: {} }
+      throw Error('Unexpected offline model dispatch')
+    }
+    await using project = await openUartAuthoringProject('unstarted', answer)
     const { client } = project
     const preview = client.execution.preview
     let dialogPlan: Awaited<ReturnType<typeof preview>> | undefined
@@ -10130,29 +10169,13 @@ test.skipIf(process.platform !== 'linux')(
         return editor?.id === 'assistant-prompt' && editor.plainText === request
       })
       await s.key('RETURN')
-      await s.waitFor('Run project/uart in default mode.', true, 5000)
-      const proposal = (await assistantReply())?.state
-      expect(proposal).toMatchObject({
-        status: 'confirmation',
-        confirmLabel: 'Execute',
-        destructive: false,
-        description: `Run project/uart in default mode. Steps: ${plan.steps
-          .map(({ stepId, action, gate }) => `${stepId} (${action}, ${gate})`)
-          .join(', ')}.`,
-      })
-      expect((await listExecutions()).items).toEqual([])
-      expect(dispatches).toBe(1)
-      await s.waitFor(/Cancel[^\n]*Execute/)
-
-      // Skip the "Execute flow" operation label; select the inline action row.
-      const actionRow = s
-        .screen()
-        .split('\n')
-        .findIndex((row) => row.includes('Cancel') && row.includes('Execute'))
-      if (actionRow < 0) throw Error(s.screen())
-      await s.click('Execute', 1, actionRow)
+      // The user asked to execute, so it starts without a confirmation.
       await s.waitFor(reply, true, 5000)
       await s.waitFor('Waiting 0/3', true, 5000)
+      expect(s.screen()).not.toMatch(/Reject[^\n]*Allow once/)
+      expect((await assistantReply())?.state).toMatchObject({
+        status: 'completed',
+      })
       const { items: executions } = await listExecutions()
       expect(executions).toHaveLength(1)
       const [execution] = executions
@@ -10205,18 +10228,16 @@ test.skipIf(process.platform !== 'linux')(
     const settingsReply = 'Configured by the project.'
     const releaseLint = Promise.withResolvers<void>()
     const prompts: unknown[] = []
-    await using project = await openUartAuthoringProject(
-      'lint-context',
-      async ({ prompt }) => {
-        prompts.push(JSON.parse(prompt))
-        if (prompts.length === 1) {
-          await releaseLint.promise
-          return { text: lintReply, tokens: {} }
-        }
-        if (prompts.length === 2) return { text: settingsReply, tokens: {} }
-        throw Error('Unexpected offline model dispatch')
-      },
-    )
+    const answer: ModelSend = async ({ prompt }) => {
+      prompts.push(JSON.parse(prompt))
+      if (prompts.length === 1) {
+        await releaseLint.promise
+        return { text: lintReply, tokens: {} }
+      }
+      if (prompts.length === 2) return { text: settingsReply, tokens: {} }
+      throw Error('Unexpected offline model dispatch')
+    }
+    await using project = await openUartAuthoringProject('lint-context', answer)
     const { client } = project
     const afterUpdate = async <T,>(
       label: string,
@@ -10415,13 +10436,14 @@ test.skipIf(process.platform !== 'linux')(
     const secondRequest = 'Compare South with North'
     const secondReply = 'South is also ready.'
     const prompts: unknown[] = []
+    // One agent across both servers, so the reopened one resumes its session.
     await using project = await openTestProject({
-      send: async ({ prompt }) => {
+      agent: replyingAgent(async ({ prompt }) => {
         prompts.push(JSON.parse(prompt))
         if (prompts.length === 1) return { text: firstReply, tokens: {} }
         if (prompts.length === 2) return { text: secondReply, tokens: {} }
         throw Error('Unexpected offline model dispatch')
-      },
+      }),
     })
     const { client } = project
     const source = { kind: 'project' } as const

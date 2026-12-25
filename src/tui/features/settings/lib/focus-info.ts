@@ -14,6 +14,13 @@ export const deleteConnectionFocus = {
   hints: [commonKeymap.focus, commonKeymap.close],
 }
 
+export function permissionRuleFocus(pattern: string) {
+  return {
+    path: ['Settings', `Remove rule ${pattern}`],
+    hints: [commonKeymap.focus, { key: 'Enter', label: 'Remove' }],
+  }
+}
+
 export function settingsTreeFocus(label: string, leaf: boolean) {
   return {
     path: ['SidePanel', 'Settings', label],

@@ -4,7 +4,12 @@ import type {
   AuthenticationResult,
   ConnectionInfo,
 } from '../../../api/settings'
-import { connectionKey, embeddedHosts, privateDirectory } from './hosts'
+import {
+  connectionKey,
+  embeddedHosts,
+  privateDirectory,
+  shareRefreshLocks,
+} from './hosts'
 
 type Provider = 'chatgpt' | 'claude-agent'
 type Prompt = NonNullable<AuthenticationResult['signIn']>
@@ -90,6 +95,8 @@ export function subscriptionSessions(
       models: [],
       cancel: async () => {},
     }
+    // Fail before registering, so a refused directory leaves no pending sign-in.
+    shareRefreshLocks(home, join(dir, 'state'))
     sessions.set(id, session)
     const child = fork(
       compiled ? '--internal-subscription' : import.meta.path,
@@ -113,6 +120,7 @@ export function subscriptionSessions(
           XDG_DATA_HOME: join(dir, 'data'),
           XDG_STATE_HOME: join(dir, 'state'),
           XDG_CACHE_HOME: join(dir, 'cache'),
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
         },
       },
     )

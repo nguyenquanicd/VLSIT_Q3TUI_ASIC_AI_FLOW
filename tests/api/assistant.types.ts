@@ -63,13 +63,18 @@ export function nextAction(
     case 'confirmation':
       return {
         title: state.title,
-        description: state.description,
-        label: state.confirmLabel,
+        detail: state.detail,
+        reason: state.reason,
         destructive: state.destructive,
         preview: state.hasDiff
           ? () => assistant.getConfirmationDiff(state.confirmationId)
           : undefined,
-        confirm: () => assistant.confirm(state.confirmationId, 'confirm'),
+        allow: () => assistant.confirm(state.confirmationId, 'once'),
+        always: state.rule
+          ? () => assistant.confirm(state.confirmationId, 'always')
+          : undefined,
+        reject: (message?: string) =>
+          assistant.confirm(state.confirmationId, 'reject', message),
       }
     case 'clarification':
       return state.question
@@ -78,6 +83,17 @@ export function nextAction(
     default:
       return state.status
   }
+}
+
+export async function inspect(
+  { assistant }: ProjectClient,
+  operationId: string,
+) {
+  const output = await assistant.getOperationOutput(operationId, { offset: 0 })
+  const diff = await assistant.getOperationDiff(operationId)
+  for (const rule of await assistant.listPermissionRules())
+    await assistant.removePermissionRule(rule.id)
+  return { output, diff }
 }
 
 export function observe(

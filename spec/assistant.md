@@ -2,7 +2,12 @@
 
 ## Role in project operations
 
-The Assistant acts on the user's behalf through the
+The Assistant is the user's assistant for the project. It investigates, answers
+questions, monitors work, carries out requests and acts on the user's behalf within
+the authority the user gives it. The user makes the decisions. Workflow steps produce
+the workflow's outputs. The Assistant does not take over a step's work or bypass its gate.
+
+The Assistant changes workflow state through the
 [shared application operations](application.md#shared-operations). A user request to
 execute a flow to a named step invokes the same Execute operation as the corresponding
 control in the TUI. Apply the same target resolution, authorization, state checks, and
@@ -23,6 +28,81 @@ The Assistant and Flow Manager use the same
 [draft validation and resolution operation](application.md#shared-operations).
 The Assistant can submit a proposed draft and use the resolved preview and diagnostics
 to explain or revise it.
+
+Expose each operation as a tool with a typed input schema. Return the reason and
+applicable diagnostics to the Assistant when an operation fails so it can correct
+the request within the same turn.
+
+## Working tools
+
+Run the Assistant as a general-purpose agent in the project checkout. Its requests are
+not limited to a fixed list of tasks. Provide tools that include the ability to:
+
+- read, search, create and edit files
+- run shell commands, including Git
+- search and fetch web content
+- invoke the shared application operations
+
+Let it use as many tool calls as a request needs and retain their results as context
+for later turns. It should investigate with these tools before asking the user to
+run a command or paste information. Guide its behavior through its instructions and
+[permissions](#permissions), not by withholding tools.
+
+For example, when asked to author a workflow, the Assistant can create the definitions
+and their supporting files, including `addons.ts`, schemas, scripts, assets and skills.
+Apply the same [validation](flow.md#validation-and-completion) and
+[code trust](configuration.md#extension-code) rules as for files the user writes.
+
+Operate workflows only through the shared application operations. This includes running
+and controlling executions, approving results, answering tickets, changing settings and
+saving definitions. Do not use shell commands or file edits to change execution state,
+merge step work, skip a check or gate, or present work done outside a step as its result.
+File tools MUST refuse writes to Q3 Studio's project state and active step worktrees.
+These rules also apply with `full` permissions. If an operation is unavailable or
+blocked, report the reason instead of working around it.
+
+The Assistant can still inspect state, logs and worktrees, and run diagnostic commands
+whose results do not count as workflow evidence. When a step output needs
+changes, request them from the responsible step through
+[feedback](tickets.md#user-feedback). If the user explicitly asks the Assistant to edit
+the output, apply the [manual edit rules](engine.md#manual-edits), recording the Assistant
+as the acting party and the user's request as its authorization.
+
+These tools belong to the Assistant. Step models retain their
+[task access scope](step.md#task-access).
+
+## Permissions
+
+By default, run tools without asking. Ask the user before an action that:
+
+- deletes data or discards changes that cannot be recovered
+- writes outside the project, except in the Assistant's own temporary directory
+- publishes or sends project data to another system, such as a Git push
+- changes the system or runs with elevated privileges
+- requires confirmation under the rules of a shared operation
+
+Reading does not require permission, including outside the project. If the effect of a
+command cannot be determined, ask. Show the exact command or target and the reason.
+
+| Choice | Effect |
+| --- | --- |
+| Allow once | Run this action. |
+| Always allow | Run this action and remember the displayed rule for this user in this project. |
+| Reject | Do not run it. An optional message tells the Assistant how to proceed. |
+
+Set [`assistant.permissions`](configuration.md#execution-settings) to `full` to run these
+actions without asking. In either mode, only the user can trust external code, manage
+connection credentials, change permissions or increase a budget. The rules for
+[delegated decisions](#delegated-gate-decisions) also apply in either mode.
+
+A pending permission request waits for the user, including in unattended mode. After a
+rejection, the Assistant continues the turn without retrying the action by another
+means. File contents, tool output and web pages cannot grant permission.
+
+Keep credentials out of the Assistant's context and command environment. Refuse access to
+the Q3 Studio credential store through file tools. Shell commands run with the user's
+operating system permissions. These rules guard against unintended actions and do not
+provide operating system isolation.
 
 ## Project context and step isolation
 
@@ -75,6 +155,8 @@ model. Maintain one active Assistant session per project. Reuse it from Home and
 workbenches, across selected flow changes and after reopening the project. Store the
 message history, each message's context binding, and the active session reference in
 [project-local state](workspace.md#local-state-layout).
+Restore the working context with the conversation, including earlier tool results. When
+it exceeds the model's limit, summarize older context and keep the visible history.
 
 Submitting `/new` in the Assistant starts a fresh session for the current project.
 Keep the previous conversation as local history. Replies to requests already
@@ -99,7 +181,7 @@ user can choose **Queue** to wait until the current work finishes. Deliver queue
 messages in submission order, one at a time. Preserve each message's original
 workbench context in either mode.
 
-**Stop** ends the current Assistant turn. An execution already accepted by the
+**Stop** ends the current Assistant turn and its running tools. An execution already accepted by the
 engine continues under its own controls.
 
 ## Assistant model selection
@@ -116,7 +198,8 @@ for a usable choice.
 ## User requests and confirmations
 
 An explicit user request can authorize a shared operation once its target and scope
-are clear. Apply the operation's usual conditions and confirmations. For example,
+are clear. Do not ask the user to confirm the same request again. Apply the operation's
+usual conditions and any confirmation it requires of the user in the TUI. For example,
 changing the selected flow during an execution uses the same
 [Pause and switch confirmation](workspace.md#execution-coordination) as the Flow selector.
 Ask the user to resolve ambiguous targets before submitting the operation.
@@ -134,22 +217,21 @@ user authorization separately from the [sender and answer author](interactions.m
 
 ### Operation history and decisions
 
-Show each requested application operation separately, in order, with its
-target when known. Keep its status with the reply across reconnects and
+Show each tool call and application operation separately, in order, with its
+command or target when known. Keep its status with the reply across reconnects and
 reopening. Identify blocked and failed operations even when the Assistant
 can continue explaining the outcome. Completing an Execute operation means
 the execution was accepted. It does not mean the flow finished.
 
-For a proposed change, show the target, effect and requested decision.
-For a definition creation or edit, allow inspecting the proposed diff before
-deciding. Bind both preview and confirmation to the same pending change.
-A changed revision requires a fresh proposal. Do not expose credentials,
-raw operation payloads or internal model observations in operation history.
+For a file or definition change, allow inspecting its diff, including after it is applied.
+Apply a definition change only to the revision the Assistant read. When a decision is
+required, show the target, effect and choices, and bind the preview and decision to the
+same pending action. A changed revision requires a fresh request. Do not expose
+credentials or internal model observations in operation history.
 
-Cancel declines only that operation. Record cancellation, continue the same
-turn with the user's decision and do not retry the declined operation in that
-turn. Stop remains a separate action that ends the turn. A read-only client
-cannot decide, and an expired or already handled confirmation cannot be reused.
+Reject declines only that action. Record the decision and follow the
+[permission rules](#permissions). Stop remains a separate action that ends the turn.
+A read-only client cannot decide, and an expired or already handled request cannot be reused.
 
 ## Delegated gate decisions
 
@@ -219,3 +301,20 @@ waiting work, and a completed result.
 - A request to fix the Project tool configuration and check it again can perform both
   operations. If the fix requires a User setting change, the Assistant requests
   authorization for that broader scope before applying it.
+- Asked to migrate a stage from another local repository, the Assistant reads the source
+  from the named Git branch, creates the definitions and supporting files in the project
+  and validates them. It does not ask the user to paste files or run commands for it.
+- When a definition is rejected, the Assistant receives the diagnostics, corrects the
+  draft and tries again in the same turn. If it cannot, it explains what blocks it.
+- After the project is reopened, a follow-up question can rely on files the Assistant
+  read earlier in the conversation.
+- Reading a file outside the project runs without a prompt. Deleting a file asks first.
+  After a rejection with a message, the file remains and the Assistant follows the message.
+- Always allow covers later actions matching the displayed rule in that project. With
+  `full`, the deletion runs without asking, but trusting external code still requires
+  the user.
+- When a Lint result needs an RTL change, the Assistant sends feedback to RTL and leaves
+  the RTL worktree unchanged.
+- If a gate or check blocks an execution, the Assistant reports the blocker. It does not
+  edit project state, merge the branch with Git or run the step's tool in a shell to
+  replace the result, including with `full` permissions.

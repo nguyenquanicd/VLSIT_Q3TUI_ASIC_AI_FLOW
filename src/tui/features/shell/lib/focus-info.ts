@@ -24,6 +24,8 @@ export function controlFocus(
       case 'inspect-tabs':
       case 'step-inspect':
         return executionFocus.inspect(label, parent.id === 'inspect-tabs')
+      case 'assistant-rejection-message':
+        return assistantFocus.rejectionMessage
       case 'assistant-prompt':
         return assistantFocus.prompt(pathname === '/')
       case 'BottomPanel':

@@ -14,6 +14,7 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
+import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { ActivityList } from '@tui/features/execution/components/activity-list'
 import { FlowTree } from '@tui/features/execution/components/flow-tree'
 import {
@@ -91,7 +92,7 @@ export default function FlowExecutionPage() {
               >
                 <TabsList>
                   <TabsTrigger value="Flow Tree">Flow Tree</TabsTrigger>
-                  <TabsTrigger value="Assistant">Assistant</TabsTrigger>
+                  <AssistantTab />
                 </TabsList>
                 <Button
                   variant="ghost"

@@ -12,6 +12,8 @@ import {
   type ModelSend,
 } from '../../src/server/runtime/models/types'
 import { initializeProject } from '../../src/server/workspace/project'
+import { replyingAgent } from '../fixtures/agent'
+import { restoreUserHome } from '../fixtures/home'
 
 async function until(check: () => boolean) {
   for (let n = 0; n < 300; n++) {
@@ -32,6 +34,8 @@ async function fixture(send: ModelSend = async () => reply) {
   const state = ProjectState.open(root)
   const socket = join(root, 's')
   let idle = 0
+  // Chat runs on the agent. The same replies serve it and other model requests.
+  const agent = replyingAgent(send)
   const start = () =>
     serveProject(
       socket,
@@ -42,6 +46,7 @@ async function fixture(send: ModelSend = async () => reply) {
       },
       100,
       send,
+      agent,
     )
   let server = start()
   const clients: Awaited<ReturnType<typeof connectProject>>[] = []
@@ -66,8 +71,7 @@ async function fixture(send: ModelSend = async () => reply) {
       await Promise.allSettled(clients.map((c) => c.close()))
       await server.stop(true)
       state.close()
-      if (old === undefined) delete process.env.Q3STUDIO_HOME
-      else process.env.Q3STUDIO_HOME = old
+      restoreUserHome(old)
       await rm(root, { recursive: true, force: true })
     },
   }
