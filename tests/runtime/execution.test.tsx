@@ -1317,6 +1317,128 @@ pass:
   },
 )
 
+linux(
+  'Step Inspect opens the tool invocation chosen as a model successor',
+  async () => {
+    const log = 'Successor lint command ran'
+    const report = 'Successor lint report is ready.'
+    const project = await setup(
+      `/bin/sh -c 'echo "${log}"; echo "${report}" > report.md'`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Choose and run a Lint successor.
+display_name: Successor evidence
+gate: manual
+outputs:
+  report: {paths: [report.md], view: {kind: document}}
+tasks:
+  - assess: {type: llm, output_format: text}
+  - lint: {type: tool, tool: lint, write: [report]}
+run:
+  - assess: {next: [lint]}
+  - lint
+pass:
+  - {kind: tool, call: lint, select: $.exit_code, operator: eq, value: 0}
+---
+<!-- assess -->
+Choose the next declared task for the lint report.
+<!-- /assess -->
+`,
+      false,
+      '',
+      async () => ({
+        text: '{"response":"Run the configured lint task.","next":"lint"}',
+        tokens: {},
+      }),
+    )
+    try {
+      const { c } = project
+      await c.settings.apply({
+        layer: 'user',
+        revision: (await c.settings.get('user')).revision,
+        edits: [
+          {
+            op: 'set',
+            path: ['llm', 'connections', 'demo'],
+            value: { provider: 'openai', models: { lint: {} } },
+          },
+          { op: 'set', path: ['llm', 'model'], value: 'demo/lint' },
+        ],
+      })
+      await project.trust()
+      const executionId = await project.start()
+      await until(
+        () =>
+          project.state.executions.get(executionId).state.execution.status !==
+          'running',
+      )
+      const { items: runs } = await c.execution.listStepRuns({ executionId })
+      expect(runs).toHaveLength(1)
+      const [run] = runs
+      if (!run) throw Error('Missing successor run')
+      expect(run).toMatchObject({ stepId: 'chip.chip', status: 'waiting' })
+      const { items: invocations } = await c.execution.listInvocations({
+        stepRunId: run.id,
+      })
+      expect(invocations.map(({ taskId, status }) => [taskId, status])).toEqual(
+        [
+          ['assess', 'completed'],
+          ['lint', 'completed'],
+        ],
+      )
+      const [model, lint] = invocations
+      const callId = lint?.toolCallIds[0]
+      if (!model || !lint || !callId)
+        throw Error('Missing successor invocation')
+      expect(model.toolCallIds).toEqual([])
+      expect(lint.toolCallIds).toEqual([callId])
+      expect(model.id).not.toBe(lint.id)
+      expect((await c.tools.listHistory()).items).toMatchObject([
+        {
+          id: callId,
+          taskInvocationId: lint.id,
+          executionId,
+          worktree: run.worktree,
+          tool: 'lint',
+          status: 'completed',
+        },
+      ])
+      const result = await c.review.getResult({ stepRunId: run.id })
+      expect(result).toMatchObject({
+        ref: { stepRunId: run.id },
+        canApprove: true,
+        outputs: [{ artifactId: 'report' }],
+      })
+      expect(await c.review.getChecks(result.ref)).toMatchObject([
+        { status: 'passed', evidence: [{ kind: 'tool_call', id: callId }] },
+      ])
+      const reads = spyOn(c.tools, 'readLog')
+      const s = await renderExecution(c, 58, 155)
+      try {
+        await s.click('Successor evidence')
+        await s.click('Log')
+        await s.waitFor(run.id)
+        await s.waitFor('assess - completed')
+        await s.click('lint - completed')
+        await s.waitFor(log)
+        expect([...new Set(reads.mock.calls.map(([id]) => id))]).toEqual([
+          callId,
+        ])
+        await s.click('Outputs')
+        await s.waitFor('report.md')
+        await s.waitFor(report)
+        expect(s.screen()).not.toContain(log)
+      } finally {
+        await s.close()
+      }
+    } finally {
+      await project.close()
+    }
+  },
+)
+
 linux('Enter opens the focused Overview file in Outputs', async () => {
   const s = await renderGeneration(45, 80)
   try {

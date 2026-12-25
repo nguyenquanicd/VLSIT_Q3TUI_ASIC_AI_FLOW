@@ -483,6 +483,248 @@ Inspect the lint report using the task prompt.
 }
 
 linux(
+  'scoped report inspection selects a separate declared Lint tool invocation',
+  async () => {
+    const reportPath = 'previous-lint.txt'
+    const reportBytes = 'fixture warning: reset needs review\n'
+    const privatePath = 'dv-testbench.v'
+    const privateToken = 'PRIVATE_DV_FIXTURE_SENTINEL'
+    const prompts: string[] = []
+    const select = Promise.withResolvers<void>()
+    const actions = [
+      { tool: 'list' },
+      { tool: 'search', query: 'reset needs review' },
+      { tool: 'read', path: reportPath },
+      { tool: 'search', query: privateToken },
+      { tool: 'read', path: privatePath },
+      { tool: 'read', path: 'absent.v' },
+    ]
+    const definition = `---
+schema_version: 1
+version: "1.0.0"
+description: Choose a scoped lint pass
+gate: manual
+model: team/vendor/model
+inputs: [previous_lint, rtl, rules, dv]
+outputs:
+  lint_report: {paths: [new-lint.txt]}
+tasks:
+  - inspect: {type: llm, output_format: text, read: [previous_lint]}
+  - lint:
+      type: tool
+      tool: lint
+      read: [rtl, rules]
+      write: [lint_report]
+      with:
+        rtl: {artifact: rtl}
+        rules: {artifact: rules}
+        report: {artifact: lint_report}
+  - alternate: {type: tool, tool: alternate}
+run:
+  - inspect: {next: [run_lint, run_alternate]}
+  - alternate: {as: run_alternate}
+  - lint: {as: run_lint}
+pass:
+  - {kind: tool, call: run_lint, select: $.exit_code, operator: eq, value: 0}
+---
+<!-- inspect -->
+Read the existing lint report, then choose a successor.
+<!-- /inspect -->
+`
+    const t = await start(
+      async ({ prompt, signal }) => {
+        const turn = JSON.parse(prompt)
+        prompts.push(prompt)
+        const action = actions[turn.history?.length ?? 0]
+        if (action)
+          return { ...reply, text: `Q3_TOOL ${JSON.stringify(action)}` }
+        if (prompts.length !== actions.length + 1)
+          throw Error('Unexpected analysis dispatch.')
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => reject(new ModelFailure('interrupted'))
+          if (signal.aborted) return abort()
+          signal.addEventListener('abort', abort, { once: true })
+          void select.promise.then(() => {
+            signal.removeEventListener('abort', abort)
+            resolve()
+          })
+        })
+        return {
+          ...reply,
+          text: JSON.stringify({
+            response: 'Recheck reset.',
+            next: 'run_lint',
+          }),
+        }
+      },
+      step,
+      '',
+      false,
+      '',
+      false,
+      async ({ c, git, root }) => {
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            `\nsources:
+  previous_lint: {paths: [${reportPath}]}
+  rtl: {paths: [design.v]}
+  rules: {paths: [lint.rules]}
+  dv: {paths: [${privatePath}]}
+---\n`,
+          ),
+        })
+        const stepKey = { ...flow, kind: 'step' } as const
+        await c.workflow.saveDefinition({
+          key: stepKey,
+          revision: (await c.workflow.getDefinition(stepKey)).revision,
+          content: definition,
+        })
+        for (const [path, bytes] of [
+          [reportPath, reportBytes],
+          ['design.v', 'module design; endmodule\n'],
+          ['lint.rules', 'check reset\n'],
+          [privatePath, `${privateToken}\n`],
+        ] as const)
+          writeFileSync(join(root, path), bytes)
+        git('add', reportPath, 'design.v', 'lint.rules', privatePath)
+        git('commit', '-qm', 'fixture lint and DV inputs')
+        const command = `/bin/sh -c 'set -e; printf "<%s>\\n" "$1" "$2" "$3"; cat "$1" "$2"; printf "reset checked\\n" > "$3"' fixture {rtl} {rules} {report}`
+        writeFileSync(
+          join(root, '.q3studio', 'config.yaml'),
+          `tools:\n  lint:\n    cmd: ${JSON.stringify(command)}\n  alternate:\n    cmd: /bin/echo alternate\n`,
+        )
+        const checks = await c.tools.check()
+        expect(checks).toHaveLength(2)
+        for (const check of checks) {
+          if (check.status !== 'untrusted')
+            throw Error('Missing binding trust.')
+          await c.workspace.trustExternalSource(check.source, check.revision)
+        }
+      },
+    )
+    try {
+      const { observer, run } = t
+      await until(() => prompts.length === actions.length + 1)
+      expect(readFileSync(join(run.worktree, privatePath), 'utf8')).toBe(
+        `${privateToken}\n`,
+      )
+      const invocations = () =>
+        observer.execution.listInvocations({ stepRunId: run.id })
+      const [analysis] = (await invocations()).items
+      if (!analysis) throw Error('Missing active analysis invocation.')
+      expect((await invocations()).items).toMatchObject([
+        {
+          id: analysis.id,
+          taskId: 'inspect',
+          type: 'llm',
+          status: 'running',
+          toolCallIds: [],
+        },
+      ])
+      expect(await observer.tools.listCalls()).toEqual([])
+      expect((await observer.tools.listHistory()).items).toEqual([])
+      const [initial] = prompts
+      expect(JSON.parse(initial ?? '')).toMatchObject({
+        access: { read: ['previous_lint'], write: [] },
+        assignment: {
+          next: ['run_lint', 'run_alternate'],
+          invocation_id: analysis.id,
+          inputs: [
+            {
+              artifact_id: 'previous_lint',
+              files: [{ path: reportPath, content: reportBytes }],
+            },
+          ],
+        },
+      })
+      expect(initial).not.toContain(privatePath)
+      expect(initial).not.toContain(privateToken)
+      const denied = { error: 'Invalid or unauthorized tool request.' }
+      const feedback = [
+        { result: [reportPath] },
+        {
+          result: [{ path: reportPath, line: 1, text: reportBytes.trimEnd() }],
+        },
+        { result: reportBytes },
+        { result: [] },
+        denied,
+        denied,
+      ]
+      const checkpoint = JSON.parse(prompts.at(-1) ?? '{}')
+      expect(checkpoint.history).toEqual(
+        actions.map((action, index) => ({
+          text: `Q3_TOOL ${JSON.stringify(action)}`,
+          feedback: feedback[index],
+        })),
+      )
+      select.resolve()
+      expect(await t.settled()).toMatchObject({ status: 'waiting' })
+      expect(prompts).toHaveLength(actions.length + 1)
+      const { items } = await invocations()
+      const tool = items[1]
+      const callId = tool?.toolCallIds[0]
+      if (!tool || !callId) throw Error('Missing selected Lint tool call.')
+      expect(tool.id).not.toBe(analysis.id)
+      expect(items).toMatchObject([
+        { id: analysis.id, status: 'completed', toolCallIds: [] },
+        {
+          stepRunId: run.id,
+          declarationId: 'run_lint',
+          taskId: 'lint',
+          type: 'tool',
+          status: 'completed',
+          toolCallIds: [callId],
+        },
+      ])
+      expect(
+        (await observer.tools.listHistory()).items.map(({ id }) => id),
+      ).toEqual([callId])
+      expect(await observer.tools.getCall(callId)).toMatchObject({
+        executionId: t.id,
+        stepId: run.stepId,
+        worktree: run.worktree,
+        taskInvocationId: tool.id,
+        tool: 'lint',
+        status: 'completed',
+        exitCode: 0,
+      })
+      expect((await observer.tools.readLog(callId)).text).toBe(
+        `<${join(run.worktree, 'design.v')}>\n<${join(run.worktree, 'lint.rules')}>\n<${join(run.worktree, 'new-lint.txt')}>\nmodule design; endmodule\ncheck reset\n`,
+      )
+      const result = await observer.review.getResult({ stepRunId: run.id })
+      expect(result.canApprove).toBe(true)
+      expect(await observer.review.getChecks(result.ref)).toMatchObject([
+        {
+          check: { kind: 'tool', call: 'run_lint' },
+          status: 'passed',
+          evidence: [{ kind: 'tool_call', id: callId }],
+        },
+      ])
+      const [output] = result.outputs
+      if (!output) throw Error('Missing Lint output.')
+      expect(output.artifactId).toBe('lint_report')
+      expect(
+        (
+          await observer.artifacts.getFileContent({
+            ...output,
+            path: 'new-lint.txt',
+          })
+        ).content,
+      ).toBe('reset checked\n')
+    } finally {
+      select.resolve()
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'model dispatch records a streamed turn, preserves slash IDs and passes its response through the ordinary gate',
   async () => {
     const calls: string[] = []
