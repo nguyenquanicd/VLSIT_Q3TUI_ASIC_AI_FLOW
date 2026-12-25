@@ -66,7 +66,7 @@ def run(engine, **kw):
 
 
 def test_builtin_flows_are_valid():
-    assert set(flows.list_flows()) == {"spec", "spec_v2", "example", "fpga", "asic", "project", "rtl", "sanity", "dv", "eco"}
+    assert set(flows.list_flows()) == {"spec", "spec_v2", "example", "fpga", "asic", "project", "rtl", "sanity", "dv", "eco", "ppa"}
     assert flows.validate(flows.load_flow("spec_v2")) == []
     example = flows.load_flow("example")
     assert flows.validate(example) == [] and [s.id for s in example.steps] == ["spec", "parse"]
