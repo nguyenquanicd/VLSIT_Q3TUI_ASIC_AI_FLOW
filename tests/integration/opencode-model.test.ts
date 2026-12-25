@@ -446,6 +446,49 @@ if (!process.env.Q3_OFFLINE_MODEL) {
     expect(body.tools).toBeUndefined()
     expect(body.instructions).toBeUndefined()
   }, 45000)
+  test('inference selects each connection price for identical model usage', async () => {
+    mode = 'normal'
+    const previous = calls.length
+    const modelId = 'gpt-5.4'
+    const prices = [
+      { currency: 'USD', input: 1, output: 4, reasoning: 2, cache_read: 0.5 },
+      { currency: 'USD', input: 2, output: 7, reasoning: 3, cache_read: 1 },
+    ]
+    const replies = []
+    for (const [index, pricing] of prices.entries()) {
+      replies.push(
+        await runtime.send(
+          host,
+          { provider: 'openai', models: { [modelId]: { pricing } } },
+          {
+            connectionId: `pricing-${index}`,
+            modelId,
+            prompt: 'Review the fixture.',
+            signal: AbortSignal.timeout(15000),
+            onText: () => {},
+          },
+        ),
+      )
+    }
+    expect(calls.length).toBe(previous + 2)
+    expect(calls.slice(previous).map((body) => JSON.parse(body).model)).toEqual(
+      [modelId, modelId],
+    )
+    expect(replies.map(({ rates }) => rates)).toEqual(prices)
+    expect(replies.map(({ tokens, charge }) => ({ tokens, charge }))).toEqual(
+      Array.from({ length: 2 }, () => ({
+        tokens: {
+          input: 6,
+          output: 3,
+          reasoning: 2,
+          cacheRead: 4,
+          cacheWrite: 0,
+          inputIncludesCache: false,
+        },
+        charge: undefined,
+      })),
+    )
+  }, 45000)
   test('only Assistant chat can request one native Q3 action without an SDK follow-up', async () => {
     const chunks: string[] = []
     const send = (assistantActions: boolean) =>

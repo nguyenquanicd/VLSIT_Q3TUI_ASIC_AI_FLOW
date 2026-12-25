@@ -5164,13 +5164,16 @@ Assess the fixture.
       const s = await renderExecution(c, 52, 285)
       try {
         await s.waitFor('Activities')
-        await s.waitFor(message)
-        expect(
+        const activityRow = () =>
           s
             .screen()
             .split('\n')
-            .find((row) => row.includes(message)),
-        ).toContain('Analyze evidence')
+            .find((row) => row.includes(message))
+        // The message can fit before the measured STEP column expands.
+        await s.waitFor(function retryRowHasFullStepLabel() {
+          return activityRow()?.includes('Analyze evidence') === true
+        })
+        expect(activityRow()).toContain('Analyze evidence')
         await s.click('Analyze evidence', false, false, true)
         await s.waitFor(`assess / ${invocation.id}`)
         await s.waitFor(`Scheduled retry: ${retryAt}`)

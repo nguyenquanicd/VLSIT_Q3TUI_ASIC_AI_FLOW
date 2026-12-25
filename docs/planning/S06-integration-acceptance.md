@@ -103,7 +103,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G24 | - | DEV_BE, DEV_UI | LLM budget attribution and model identity | Verify [LLM lines 218–221](../../spec/llm.md#L218): each STEP or Assistant call in the same ticket contributes to only its own budget, and two STEPs in one flow use distinct configured connections and model IDs. Verify configured setup-library use under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md). | Delivered; scoped coverage recorded |
 | S06-G25 | - | DEV_BE, DEV_UI | LLM connection holds and model precedence | Verify [LLM lines 224–232](../../spec/llm.md#L224): independent connections, targeted recovery, override precedence, nested model IDs and missing-override blocking. | Scoped delivery; [lines 233–234](../../spec/llm.md#L233) verify local settings only, not credential routing, so the group stays Partial. [Lines 222–223](../../spec/llm.md#L222) remain Live and run last |
 | S06-G26 | - | DEV_BE, DEV_UI | STEP session continuity and Resume freshness | Verify [LLM lines 238–241](../../spec/llm.md#L238): preserve STEP session identity and authorized prior evidence when a later run uses another provider, mark paused runs stale when their effective model changes, and retain the recorded connection and model on eligible Resume. | Delivered; scoped coverage recorded |
-| S06-G27 | - | DEV_BE, DEV_UI | Model retry, holds and recovery | Audit and verify [LLM lines 242–262](../../spec/llm.md#L242): scheduled and authorized retries, connection and quota holds, and recovery that preserves request identity and recorded edits. | Audit underway; verification and QC pending |
+| S06-G27 | - | DEV_BE, DEV_UI | Model retry, holds and recovery | Verify [LLM lines 242–262](../../spec/llm.md#L242): scheduled and authorized retries, connection and quota holds, and recovery that preserves request identity and recorded edits. | Delivered; scoped coverage recorded |
+| S06-G28 | - | DEV_BE, DEV_UI | Model costs and rate attribution | Audit and verify [LLM lines 263–269](../../spec/llm.md#L263): capture each connection's rates at dispatch, prefer reported charges, and distinguish subscription estimates from unknown costs. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -139,12 +140,12 @@ G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
 of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G27 verification is pending.
+unresolved mention requiring worktree choice. G28 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 57 Covered,
-22 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 58 Covered,
+21 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,

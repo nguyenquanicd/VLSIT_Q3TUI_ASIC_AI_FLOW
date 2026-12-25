@@ -8,7 +8,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import type { ConnectionInfo, SettingPath } from '../../src/api/settings'
+import type {
+  ConnectionConfig,
+  ConnectionInfo,
+  SettingPath,
+} from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -952,6 +956,284 @@ linux(
     }
   },
   120000,
+)
+
+linux(
+  'connection estimates keep their dispatch rates after a pricing edit',
+  async () => {
+    const modelId = 'vendor/shared/model'
+    const tokens = { input: 10000, output: 2000 }
+    const low = { currency: 'USD', input: 1, output: 4 }
+    const high = { currency: 'USD', input: 3, output: 5 }
+    const revised = { currency: 'USD', input: 2, output: 6 }
+    const config = (pricing: typeof low): ConnectionConfig => ({
+      provider: 'openai',
+      models: { [modelId]: { pricing } },
+    })
+    let userSettings: Awaited<ReturnType<typeof setup>>['observer']['settings']
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution: {max_parallel_worktrees: 2}\n',
+      step.replace('team/vendor/model', `primary/${modelId}`),
+      step
+        .replace('team/vendor/model', `alternate/${modelId}`)
+        .replaceAll('report', 'independent'),
+      '',
+      async ({ connectionId, modelId: requested }) => {
+        if (requested !== modelId) throw Error('Unexpected model ID.')
+        const settings = await userSettings.get('user')
+        if (settings.layer !== 'user') throw Error('Missing user settings.')
+        const rates =
+          settings.connections[connectionId]?.models?.[requested]?.pricing
+        if (!rates) throw Error('Missing fixture price.')
+        return { text: `# ${connectionId}\n`, tokens, rates }
+      },
+    )
+    try {
+      const { c, observer } = t
+      userSettings = observer.settings
+      const saveRates = async (connections: Record<string, typeof low>) => {
+        await c.settings.apply({
+          layer: 'user',
+          revision: (await c.settings.get('user')).revision,
+          edits: Object.entries(connections).map(([id, rates]) => ({
+            op: 'set',
+            path: ['llm', 'connections', id],
+            value: config(rates),
+          })),
+        })
+      }
+      await saveRates({ primary: low, alternate: high })
+      const first = await t.start()
+      const wait = (id: string) =>
+        until(
+          () => t.state.executions.get(id).state.execution.status !== 'running',
+        )
+      await wait(first)
+      const list = async (executionId: string) =>
+        (await observer.usage.listCalls({ scope: 'project', executionId }))
+          .items
+      const before = await list(first)
+      const expected = [
+        {
+          connectionId: 'primary',
+          stepId: 'chip.chip',
+          rates: low,
+          amount: 0.018,
+        },
+        {
+          connectionId: 'alternate',
+          stepId: 'verify.verify',
+          rates: high,
+          amount: 0.04,
+        },
+      ]
+      const estimate = (rates: typeof low, amount: number) => ({
+        kind: 'estimated' as const,
+        basis: 'connection' as const,
+        source: 'Connection model prices',
+        rates,
+        amount,
+      })
+      expect(before).toHaveLength(2)
+      expect(new Set(before.map(({ id }) => id)).size).toBe(2)
+      expect(new Set(before.map(({ requestId }) => requestId)).size).toBe(2)
+      for (const { connectionId, stepId, rates, amount } of expected) {
+        const call = before.find((item) => item.connectionId === connectionId)
+        if (call?.owner !== 'step') throw Error('Missing STEP cost.')
+        expect(call).toMatchObject({
+          executionId: first,
+          stepId,
+          modelId,
+          tokens,
+        })
+        expect(call.cost).toEqual(estimate(rates, amount))
+        expect(
+          await observer.execution.getStepRun(call.stepRunId),
+        ).toMatchObject({
+          executionId: first,
+          stepId,
+        })
+        const { items } = await observer.execution.listInvocations({
+          stepRunId: call.stepRunId,
+        })
+        expect(items).toMatchObject([
+          { id: call.taskInvocationId, type: 'llm' },
+        ])
+        const result = await observer.review.getResult({
+          stepRunId: call.stepRunId,
+        })
+        await c.review.approve(result.ref)
+      }
+      await saveRates({ primary: revised })
+      const settings = await userSettings.get('user')
+      if (settings.layer !== 'user') throw Error('Missing updated settings.')
+      expect(settings.connections).toEqual({
+        primary: config(revised),
+        alternate: config(high),
+      })
+      expect(await list(first)).toEqual(before)
+      const preview = await c.execution.preview({
+        flow,
+        force: true,
+        scope: { type: 'to', to: 'chip.chip' },
+      })
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      await wait(executionId)
+      const updated = await list(executionId)
+      const [fresh] = updated
+      const previous = before.find(
+        ({ connectionId }) => connectionId === 'primary',
+      )
+      if (!fresh || !previous) throw Error('Missing new and historical costs.')
+      expect(fresh.id).not.toBe(previous.id)
+      expect(fresh.requestId).not.toBe(previous.requestId)
+      expect(updated).toMatchObject([
+        {
+          owner: 'step',
+          executionId,
+          stepId: 'chip.chip',
+          connectionId: 'primary',
+          modelId,
+          tokens,
+        },
+      ])
+      expect(fresh.cost).toEqual(estimate(revised, 0.032))
+      expect(await list(first)).toEqual(before)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'recorded costs distinguish gateway charges, subscription estimates and missing prices',
+  async () => {
+    const modelId = 'vendor/shared/model'
+    const tokens = { input: 10000, output: 2000 }
+    const rates = { currency: 'USD', input: 1, output: 4 }
+    const charge = { currency: 'EUR', amount: 0.07 }
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\nexecution: {llm_budget: {amount: 1, currency: USD}}\n',
+      step.replace(/^model: .+\n/m, ''),
+      false,
+      '',
+      async ({ connectionId, modelId: requested }) => {
+        if (requested !== modelId) throw Error('Unexpected model ID.')
+        const response = { text: `# ${connectionId}\n`, tokens }
+        switch (connectionId) {
+          case 'gateway':
+            return { ...response, rates, charge }
+          case 'priced_subscription':
+            return { ...response, rates, subscription: true }
+          case 'unpriced_subscription':
+            return { ...response, subscription: true }
+          default:
+            throw Error('Unexpected fixture connection.')
+        }
+      },
+    )
+    try {
+      const { c, observer, root } = t
+      const home = join(root, 'user')
+      mkdirSync(home, { recursive: true })
+      writeFileSync(
+        join(home, 'config.yaml'),
+        `llm:
+  connections:
+    gateway: {provider: openai-compatible, base_url: "https://fixture.example.invalid/v1/"}
+    priced_subscription: {provider: chatgpt}
+    unpriced_subscription: {provider: chatgpt}
+`,
+      )
+      const run = async (connectionId: string) => {
+        await c.settings.apply({
+          layer: 'session',
+          revision: (await c.settings.get('session')).revision,
+          edits: [
+            {
+              op: 'set',
+              path: ['llm', 'model'],
+              value: `${connectionId}/${modelId}`,
+            },
+          ],
+        })
+        const preview = await c.execution.preview({ flow, force: true })
+        const { executionId } = await c.execution.execute({
+          previewId: preview.id,
+        })
+        await until(
+          () =>
+            t.state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        const { items } = await observer.usage.listCalls({
+          scope: 'project',
+          executionId,
+        })
+        expect(items).toMatchObject([
+          {
+            owner: 'step',
+            executionId,
+            stepId: 'chip.chip',
+            connectionId,
+            modelId,
+            tokens,
+          },
+        ])
+        const [call] = items
+        if (call?.owner !== 'step') throw Error('Missing cost record.')
+        const result = await observer.review.getResult({
+          stepRunId: call.stepRunId,
+        })
+        await c.review.approve(result.ref)
+        return call
+      }
+      expect((await run('gateway')).cost).toEqual({ kind: 'reported', charge })
+      expect((await run('priced_subscription')).cost).toEqual({
+        kind: 'estimated',
+        amount: 0.018,
+        basis: 'subscription_api',
+        source: 'Reference API prices',
+        rates,
+      })
+      const unpriced = await run('unpriced_subscription')
+      expect(unpriced.cost).toEqual({ kind: 'unknown' })
+      expect(
+        await observer.usage.getBudget({
+          owner: 'execution',
+          executionId: unpriced.executionId,
+        }),
+      ).toMatchObject({ spent: 0, incomplete: true, held: false })
+      const totals = {
+        byCurrency: [
+          { ...charge, estimated: false, includesSubscriptionEstimate: false },
+          {
+            currency: 'USD',
+            amount: 0.018,
+            estimated: true,
+            includesSubscriptionEstimate: true,
+          },
+        ],
+        unknownCalls: 1,
+      }
+      const summary = await observer.usage.getSummary()
+      for (const scope of [summary.session, summary.project])
+        expect({
+          ...scope,
+          byCurrency: scope.byCurrency.toSorted((a, b) =>
+            a.currency.localeCompare(b.currency),
+          ),
+        }).toEqual(totals)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
 )
 
 linux(
