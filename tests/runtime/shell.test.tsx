@@ -6533,27 +6533,91 @@ test('Task Manager keeps call identity when sorting and loads history on demand'
   }
 })
 
+test('Task Manager shows license wait time and distinguishes unavailable from zero I/O', async () => {
+  await using project = await openLiveToolProject()
+  const client = project.c
+  const [running] = await client.tools.listCalls()
+  if (!running) throw Error('Expected a running simulation')
+  const base = await client.tools.getCall(running.id)
+  // Inject reported values via the client contract, not the host sampler.
+  const waiting = {
+    ...base,
+    id: 'license-wait-call',
+    worktree: '/work/waiting',
+    waitReason: 'License wait',
+    statusAt: '2026-12-25T10:11:12.000Z',
+    lastLogAt: '2026-12-25T09:08:07.000Z',
+    readBytesPerSecond: null,
+    writeBytesPerSecond: 0,
+  }
+  const c: ProjectClient = {
+    ...client,
+    tools: {
+      ...client.tools,
+      listCalls: async () => [running, waiting],
+      getCall: async (id) =>
+        id === waiting.id ? waiting : client.tools.getCall(id),
+      readLog: async (id, ...args) =>
+        id === waiting.id
+          ? { text: '', previous: null, next: '0' }
+          : client.tools.readLog(id, ...args),
+    },
+  }
+  const s = await renderShell(projectManifest(c), 146, 56)
+  try {
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.waitFor('License wait')
+    const table = s.screen().split('\n')
+    expect(table.find((row) => row.includes('Log time'))).toMatch(
+      /\bRead\s+Write\s+Status\s+Updated\s+Log time\s*$/,
+    )
+    expect(table.find((row) => row.includes('waiting'))).toMatch(
+      /\bwaiting\b.*\sN\/A\s+0B\/s\s+License wait\s+10:11:12\s+09:08:07\s*$/,
+    )
+    await s.click('waiting')
+    await s.click('Details')
+    await s.waitFor('Wait reason')
+    const details = s.screen()
+    expect(details).toMatch(/^\s*Call +license-wait-call *$/m)
+    expect(details).toMatch(/^\s*Wait reason +License wait *$/m)
+    expect(details).toMatch(/^ *Status at +2026-12-25T10:11:12\.000Z *$/m)
+    expect(details).toMatch(/^ *Last log +2026-12-25T09:08:07\.000Z *$/m)
+    expect(details).toMatch(/^ *Read +N\/A *$/m)
+    expect(details).toMatch(/^ *Write +0B\/s *$/m)
+  } finally {
+    s.close()
+    await client.close()
+  }
+})
+
 test('Task Manager confirms an interrupt and opens the new call after Retry', async () => {
   await using project = await openLiveToolProject()
   const client = project.c
   const [call] = await client.tools.listCalls()
   if (!call) throw Error('Expected a running simulation')
+  const interrupt = spyOn(client.tools, 'interrupt')
+  const retry = spyOn(client.tools, 'retry')
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
     await s.click('View')
     await s.click('Task Manager')
     await s.frame()
     await s.click(call.stepId)
+    await s.waitFor(call.id)
     await s.waitFor('UART loopback frame 640')
     await s.click('Interrupt')
     expect(s.screen()).toContain('Cancel')
     await s.key('RETURN')
+    expect(interrupt).not.toHaveBeenCalled()
     expect((await client.tools.getCall(call.id)).status).toBe('running')
     await s.click('Interrupt')
     await s.key('TAB')
     await s.key('RETURN')
     await s.waitFor('Retry')
+    expect(interrupt.mock.calls).toEqual([[call.id]])
     expect((await client.tools.getCall(call.id)).status).toBe('interrupted')
+    expect(retry).not.toHaveBeenCalled()
     await s.click('Retry')
     await act(async () => {
       await until(() =>
@@ -6566,10 +6630,20 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
     if (!next) throw Error('Missing retry')
     await s.waitFor(next.id)
     await s.waitFor('Tool calls')
+    expect(retry.mock.calls).toEqual([[call.id]])
+    expect(next.id).not.toBe(call.id)
+    expect(next).toMatchObject({
+      retryOf: call.id,
+      executionId: call.executionId,
+      taskInvocationId: call.taskInvocationId,
+      tool: call.tool,
+      worktree: call.worktree,
+    })
     expect(s.screen()).not.toContain('UART loopback frame 640')
     await s.click('History')
     await s.waitFor(call.stepId)
     await s.click(call.stepId)
+    await s.waitFor(call.id)
     await s.waitFor('UART loopback frame 640')
   } finally {
     s.close()

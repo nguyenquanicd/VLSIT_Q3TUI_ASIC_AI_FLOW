@@ -2037,6 +2037,172 @@ linux(
   45000,
 )
 linux(
+  'interrupting Lint leaves the original place-and-route call running while Lint awaits Retry',
+  async () => {
+    const firstLog = 'lint entry\npartial ready\n'
+    const t = await setup(
+      `/bin/sh -c 'if test -f partial.txt; then echo "lint entry"; grep -qx partial partial.txt || exit 7; echo "retained partial verified"; echo complete > report.txt; else echo partial > partial.txt; echo "${firstLog.trim()}"; exec /bin/sleep infinity; fi'`,
+      `    cwd: .
+  route:
+    cmd: ${JSON.stringify(`/bin/sh -c 'echo "route entry"; while ! test -f release; do sleep 0.05; done; echo "route completed"; echo routed > route.txt'`)}
+    cwd: .
+execution:
+  max_parallel_worktrees: 2
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Lint
+gate: manual
+outputs: {report: {paths: [report.txt]}}
+tasks:
+  - lint: {type: tool, tool: lint, write: [report]}
+---
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Place and route
+gate: manual
+outputs: {layout: {paths: [route.txt]}}
+tasks:
+  - route: {type: tool, tool: route, write: [layout]}
+---
+`,
+    )
+    try {
+      const { c, observer, state } = t
+      for (const row of await c.tools.check()) {
+        if (row.status !== 'untrusted') throw Error('Missing fixture trust.')
+        await c.workspace.trustExternalSource(row.source, row.revision)
+      }
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId).state
+      const findLive = (tool: string) =>
+        state.tools.live().find((call) => call.tool === tool)
+      // Wait for both process entry logs, then use the public call records.
+      await until(
+        () => !!findLive('lint')?.lastLogAt && !!findLive('route')?.lastLogAt,
+      )
+      const calls = await observer.tools.listCalls()
+      const lint = calls.find(({ tool }) => tool === 'lint')
+      const peer = calls.find(({ tool }) => tool === 'route')
+      if (!lint || !peer) throw Error('Missing parallel calls.')
+      const { items: runs } = await observer.execution.listStepRuns({
+        executionId,
+      })
+      const lintRun = runs.find(({ stepId }) => stepId === lint.stepId)
+      const peerRun = runs.find(({ stepId }) => stepId === peer.stepId)
+      if (!lintRun || !peerRun) throw Error('Missing parallel runs.')
+      expect(lintRun.stepId).toBe('chip.chip')
+      expect(peerRun.stepId).toBe('verify.verify')
+      expect(lintRun.workId).not.toBe(peerRun.workId)
+      expect(lint.worktree).toBe(lintRun.worktree)
+      expect(peer.worktree).toBe(peerRun.worktree)
+      expect(lint.worktree).not.toBe(peer.worktree)
+      const log = async (id: string) => (await observer.tools.readLog(id)).text
+      expect(await log(peer.id)).toBe('route entry\n')
+      await expect(observer.tools.interrupt(lint.id)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      expect((await observer.tools.getCall(lint.id)).status).toBe('running')
+      expect(await c.tools.interrupt(lint.id)).toMatchObject({
+        id: lint.id,
+        status: 'interrupted',
+        actions: ['retry'],
+      })
+      expect(await observer.tools.getCall(peer.id)).toMatchObject({
+        status: 'running',
+        retryOf: null,
+      })
+      expect(await log(peer.id)).toBe('route entry\n')
+
+      writeFileSync(join(peer.worktree, 'release'), '')
+      await until(() => current().steps[peer.stepId]?.status === 'waiting')
+      const history = async () =>
+        (await observer.tools.listHistory()).items.filter(
+          (call) => call.executionId === executionId,
+        )
+      expect((await history()).map(({ id }) => id).sort()).toEqual(
+        [lint.id, peer.id].sort(),
+      )
+      expect(await observer.tools.getCall(peer.id)).toMatchObject({
+        id: peer.id,
+        taskInvocationId: peer.taskInvocationId,
+        status: 'completed',
+        retryOf: null,
+        exitCode: 0,
+      })
+      expect(await log(peer.id)).toBe('route entry\nroute completed\n')
+      expect(readFileSync(join(peer.worktree, 'route.txt'), 'utf8')).toBe(
+        'routed\n',
+      )
+      expect(await log(lint.id)).toBe(firstLog)
+      const partial = join(lint.worktree, 'partial.txt')
+      expect(readFileSync(partial, 'utf8')).toBe('partial\n')
+      expect(existsSync(join(lint.worktree, 'report.txt'))).toBe(false)
+      expect(
+        (await observer.execution.getState(executionId)).steps[lint.stepId],
+      ).toMatchObject({ status: 'waiting', currentRunId: lintRun.id })
+      const invocations = async () =>
+        (await observer.execution.listInvocations({ stepRunId: lintRun.id }))
+          .items
+      expect(await invocations()).toMatchObject([
+        {
+          id: lint.taskInvocationId,
+          status: 'interrupted',
+          toolCallIds: [lint.id],
+        },
+      ])
+      await expect(observer.tools.retry(lint.id)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      const retry = await c.tools.retry(lint.id)
+      expect(retry.id).not.toBe(lint.id)
+      expect(retry).toMatchObject({
+        executionId,
+        stepId: lint.stepId,
+        taskInvocationId: lint.taskInvocationId,
+        worktree: lint.worktree,
+        retryOf: lint.id,
+      })
+      await until(
+        () =>
+          state.tools.call(retry.id).status === 'completed' &&
+          current().steps[lint.stepId]?.status === 'waiting',
+      )
+      expect(await observer.execution.getStepRun(lintRun.id)).toMatchObject({
+        id: lintRun.id,
+        workId: lintRun.workId,
+        revision: lintRun.revision,
+        worktree: lintRun.worktree,
+      })
+      expect(await invocations()).toMatchObject([
+        {
+          id: lint.taskInvocationId,
+          status: 'completed',
+          toolCallIds: [lint.id, retry.id],
+        },
+      ])
+      expect(await log(retry.id)).toBe(
+        'lint entry\nretained partial verified\n',
+      )
+      expect(await log(lint.id)).toBe(firstLog)
+      expect(readFileSync(partial, 'utf8')).toBe('partial\n')
+      expect(readFileSync(join(lint.worktree, 'report.txt'), 'utf8')).toBe(
+        'complete\n',
+      )
+      expect((await history()).map(({ id }) => id).sort()).toEqual(
+        [lint.id, peer.id, retry.id].sort(),
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'interrupt is sticky across pause, retry links a new call, and a paused call restarts on resume',
   async () => {
     const t = await setup("/bin/sh -c 'echo begin; sleep 60'", '    cwd: .\n')
@@ -2906,6 +3072,11 @@ tasks:
           })
         ).content,
       ).toBe('partial-lint\n')
+      await expect(c.tools.retry(call.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
+        message: 'Retry unavailable.',
+      })
+      expect((await observer.tools.listHistory()).items).toEqual(calls)
     } finally {
       await t.close()
     }

@@ -96,7 +96,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G18 | - | DEV_BE, DEV_UI | Ticket limits, requeue and history | Verify [Tickets lines 258–265](../../spec/tickets.md#L258): escalation at either limit, preservation of counters and worktree when selecting a prior commit and resuming, independent progress, and original-thread verification or rejection followed by another handling pass. | Delivered; scoped coverage recorded |
 | S06-G19 | - | DEV_BE, DEV_UI | Pre-execution tool checks and worktree isolation | Verify [Tools lines 254–266](../../spec/tools.md#L254): missing and unchecked bindings before Execute, success or failure of setup checks without dispatch, environment precedence, per-call directories with explicit output mapping, and refusal of paths outside the assigned worktree. | Delivered; scoped coverage recorded |
 | S06-G20 | - | DEV_BE, DEV_UI | Failed tool evidence and lint checks | Verify [Tools lines 276–283](../../spec/tools.md#L276): inspect unusable failed partials without dispatching dependents, distinguish successful findings from failure, check STEP-local parser output versus absence, and evaluate JSON independently. | Scoped delivery; grouped coverage remains Partial |
-| S06-G20b | S06-G20 | DEV_BE | Scoped STEP model evidence | Verify [Tools lines 284–286](../../spec/tools.md#L284): supply the call reference, exit code, available counts and authorized report and log references; allow detailed log reads only within scope. | Audit underway; verification and QC pending |
+| S06-G20b | S06-G20 | DEV_BE, DEV_UI | Scoped STEP model evidence | Verify [Tools lines 284–286](../../spec/tools.md#L284): supply the call reference, exit code, available counts and authorized report and log references; allow detailed log reads only within scope. | Delivered; combined Tools coverage recorded |
+| S06-G21 | - | DEV_BE, DEV_UI | Tool interruption, retry and measurements | Audit and verify [Tools lines 287–291](../../spec/tools.md#L287): interrupt one worktree while another progresses, retain its log and partials until explicit Retry creates a linked call in the same checkout, and show wait reason and time with unavailable versus measured-zero I/O. | Audit underway; verification and QC pending |
 
 ## Exit criteria
 
@@ -132,12 +133,12 @@ G10a covers scoped same-work commits and handbacks, not publication after
 refreshing the stale G10 netlist evidence. The G10 group remains Partial.
 G11 covers publication of an already-dispatched dependent, not dispatch
 of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G20b verification is pending.
+unresolved mention requiring worktree choice. G21 verification is pending.
 [Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
 remain open separately from G6; the synthesis retry fixture does not close
 all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 50 Covered,
-29 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+and [conformance entries](../verification/conformance.md): 51 Covered,
+28 Partial and 1 Live numbered, plus the separate Partial File menu entry.
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
