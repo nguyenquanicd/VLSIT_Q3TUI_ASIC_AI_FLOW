@@ -118,7 +118,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G39 | - | DEV_UI | Home and workbench routing | Verify [TUI lines 608–614](../../spec/tui.md#L608): Home before execution, route transitions after accepted messages and execution, reopen after completion, and Flow Manager, Settings and empty Task Manager before execution. | Delivered at `20b9528`; [scoped coverage recorded](../verification/reviews/S06.md#home-and-workbench-routing) |
 | S06-G40 | - | DEV_UI | Step Inspect and result review | Verify [TUI lines 615–625](../../spec/tui.md#L615): inspection across panel switches and execution updates, source-range discussion and Request Changes, pending item navigation and gate separation, output viewers and exact revision approval. | Delivered at `dbafdae`; [scoped coverage recorded](../verification/reviews/S06.md#step-inspect-and-result-review) |
 | S06-G41 | - | DEV_UI | Tool logs, blocker clearing and addon trust | Verify [TUI lines 626–630](../../spec/tui.md#L626): open the exact failed-call log from Activities, retain earlier events when a later check clears a blocker, and show the required addon trust blocker again after a revision change. | Delivered at `7300cd1`; [scoped coverage recorded](../verification/reviews/S06.md#tool-logs-blocker-clearing-and-addon-trust) |
-| S06-G42 | - | DEV_UI | Flow Manager diagrams and source diagnostics | Verify [TUI lines 631–635](../../spec/tui.md#L631): selecting a step in Dependencies updates Details without closing `FLOW.md`, `run_after` identifies its prerequisite, Task Flow shows the return edge, and selecting a frontmatter error opens `STEP.md` at the reported location when available. | Pending verification |
+| S06-G42 | - | DEV_UI | Flow Manager diagrams and source diagnostics | Verify [TUI lines 631–635](../../spec/tui.md#L631): selecting a step in Dependencies updates Details without closing `FLOW.md`, `run_after` identifies its prerequisite, Task Flow shows the return edge, and selecting a frontmatter error opens `STEP.md` at the reported location when available. | Delivered at `f7a4325`; [scoped coverage recorded](../verification/reviews/S06.md#flow-manager-diagrams-and-source-diagnostics) |
+| S06-G43 | - | DEV_UI | Group Chat ticket and reply routing | Verify [TUI lines 636–641](../../spec/tui.md#L636): creating a ticket opens the selected worktree and revision in the STEP's thread, a plain User mention does not queue a reply, and an awaiting-answer ticket opens its original thread. Replying to one question and adding a second shows both references before submission. | Pending verification |
 
 ## Exit criteria
 
@@ -153,8 +154,8 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. G42 TUI: verify Flow Manager diagrams and source diagnostics in
-   [TUI lines 631–635](../../spec/tui.md#L631).
+1. G43 TUI: verify Group Chat ticket and reply routing in
+   [TUI lines 636–641](../../spec/tui.md#L636).
 2. Remaining TUI and Workspace journeys: use the split suites and record
    platform and packaged evidence separately. The Group Chat chooser is
    verified with a missing default injected; a supported public path to that
@@ -162,7 +163,7 @@ G6–G8 cover the scoped fork, handback, continuation and queue journeys
 3. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has
-72 Covered, 10 Partial and 2 Live numbered entries, plus the separate
+73 Covered, 9 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and

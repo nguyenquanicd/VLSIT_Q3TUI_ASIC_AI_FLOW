@@ -161,41 +161,76 @@ test('Group Chat retains the opening message if management access changes before
 })
 
 test('Group Chat uses the chosen worktree when a step ran more than once', async () => {
-  await using project = await openTicketProject('Recheck parity')
-  const { client, ticketId } = project
-  const original = await client.tickets.getTicket(ticketId)
-  await client.tickets.decideFeedback({
-    ticketId,
-    context: original.context,
-    outcome: 'repair',
-    reason: 'Recheck parity',
+  await using project = await openUartRepairProject()
+  const { client, original, replacement: repairRun } = project
+  const existing = await client.tickets.createFeedback({
+    context: {
+      stepRunId: original.id,
+      workId: original.workId,
+      revision: original.revision,
+    },
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content: 'Review the original checkout',
   })
-  const plan = await client.review.previewRepair(ticketId)
-  const repaired = await client.review.confirmRepair({ previewId: plan.id })
-  const repairRun = await client.execution.getStepRun(repaired.stepRunId)
-  const worktree = repairRun.worktree.split('/').at(-1)
-  if (!worktree) throw Error('Expected repair worktree')
+  const worktreePrefix = (run: StepRun) => {
+    const basename = run.worktree.split('/').at(-1)
+    if (!basename) throw Error('Expected a worktree basename')
+    return basename.slice(0, 8)
+  }
+  const originalPrefix = worktreePrefix(original)
+  const repairPrefix = worktreePrefix(repairRun)
+  expect(repairPrefix).not.toBe(originalPrefix)
+  expect(repairRun.workId).not.toBe(original.workId)
+  expect(repairRun.id).not.toBe(original.id)
+  expect(repairRun.revision).not.toBe(original.revision)
+  const opening = 'Recheck reset on the repair checkout'
   const s = await renderShell(projectManifest(client), 135, 36)
   try {
     await s.click('View')
     await s.click('Group Chat')
     await s.frame()
-    await s.click('Open ticket')
-    await s.waitFor('Discuss')
+    await s.click('  Review the original checkout', 3)
+    await s.waitFor(`User → rtl.spec · ${existing.context.revision}`)
     await s.click('New')
-    await s.frame()
-    await s.waitFor('Step  rtl.spec')
+    await s.waitFor(/Step {2}(?:Select step|rtl\.spec)/)
+    if (s.screen().includes('Select step')) {
+      const triggerY = s
+        .screen()
+        .split('\n')
+        .findIndex((row) => row.includes('Step  Select step'))
+      await s.click('Select step')
+      const focus = () => s.ui.renderer.currentFocusedRenderable
+      if (focus()?.screenY === triggerY) await s.key('ARROW_DOWN')
+      await s.waitFor(() => !!focus() && focus()?.screenY !== triggerY)
+      const focusedStep = () => {
+        const node = focus()
+        if (!node) return false
+        const row = s.screen().split('\n')[node.screenY] ?? ''
+        return [...row.matchAll(/rtl\.spec/g)].some(({ index }) => {
+          const x = Bun.stringWidth(row.slice(0, index))
+          return x >= node.screenX && x < node.screenX + node.width
+        })
+      }
+      for (let row = 0; row < 8 && !focusedStep(); row++)
+        await s.key('ARROW_DOWN')
+      expect(focusedStep()).toBe(true)
+      await s.key('RETURN')
+    }
+    await s.waitFor(`Step  rtl.spec ${cod.chevron_down}`)
     await s.click('Select worktree')
-    await s.click(worktree.slice(0, 8))
+    await s.waitFor(originalPrefix)
+    await s.click(repairPrefix)
+    await s.waitFor(`Revision ${repairRun.revision}`)
     await s.click('Describe the issue')
-    for (const k of 'reset') await s.key(k)
+    for (const k of opening) await s.key(k)
     await s.click('Create ticket')
     await s.waitFor('Create ticket', false)
     const snapshot = await client.getSnapshot()
     const flow = snapshot.selectedFlow?.flow.key
     if (!flow) throw Error('Missing selected flow')
     const ticket = (await client.tickets.listTickets({ flow })).items.find(
-      (t) => t.title === 'reset',
+      (t) => t.title === opening,
     )
     if (!ticket) throw Error('Expected a new ticket')
     const record = await client.tickets.getTicket(ticket.id)
@@ -205,6 +240,23 @@ test('Group Chat uses the chosen worktree when a step ran more than once', async
     expect(record.context.revision).toBe(run.revision)
     expect(record.context.workId).toBe(run.workId)
     expect(record.blocking).toBe(false)
+    expect(record.recipient).toEqual({ type: 'step', stepId: 'rtl.spec' })
+    const panel = s.ui.renderer.root.findDescendantById('MainPanel')
+    if (!panel) throw Error('Missing Group Chat main panel')
+    await s.waitFor((frame) => {
+      const main = frame
+        .split('\n')
+        .slice(panel.screenY, panel.screenY + panel.height)
+        .map((row) => row.split('│').slice(1).join('│'))
+        .join('\n')
+      return (
+        main.includes(`User → rtl.spec · ${repairRun.revision}`) &&
+        main.split(opening).length >= 3
+      )
+    })
+    expect(
+      (await client.tickets.listMessages({ ticketId: ticket.id })).items,
+    ).toContainEqual(expect.objectContaining({ content: opening }))
   } finally {
     s.close()
     await client.close()
@@ -613,6 +665,8 @@ test('Group Chat queues a direct question, not a plain User mention, and shows t
   )
   const { client, ticketId } = project
   const s = await renderShell(projectManifest(client), 150, 44)
+  const title = 'Review parity routing'
+  const ticketRow = new RegExp(`^[^│\\n]* {2}${title}[^│\\n]*│`, 'm')
   try {
     await s.click('View')
     await s.click('Group Chat')
@@ -624,22 +678,40 @@ test('Group Chat queues a direct question, not a plain User mention, and shows t
       await s.key('RETURN')
       if (message === 'consult') {
         await s.waitFor(notice, true, 5000)
-        expect(
-          (await client.tickets.getTicket(ticketId)).openQuestions,
-        ).toEqual([])
+        expect(await client.tickets.getTicket(ticketId)).toMatchObject({
+          needsUserReply: false,
+          openQuestions: [],
+        })
         expect(s.screen()).not.toMatch(queued)
+        await s.click('Needs your reply')
+        await s.waitFor('No tickets need your reply.')
+        expect(s.screen()).not.toMatch(ticketRow)
       }
     }
     await s.waitFor(question, true, 5000)
     await s.waitFor(queued)
-    const [open] = (await client.tickets.getTicket(ticketId)).openQuestions
+    const originalThread = await client.tickets.getTicket(ticketId)
+    expect(originalThread.needsUserReply).toBe(true)
+    const [open] = originalThread.openQuestions
     if (!open) throw Error('Missing queued question')
     questionId = open
     const current = () => client.tickets.getQuestion(open)
-    expect(await current()).toMatchObject({
+    const pending = await current()
+    expect(pending).toMatchObject({
+      ticketId,
       status: 'open',
+      content: question,
       asker: { type: 'step', stepId: 'rtl.spec' },
     })
+    await s.click('All messages')
+    await s.waitFor(ticketRow)
+    await s.click(`  ${title}`, 3)
+    await s.waitFor(`User → rtl.spec · ${originalThread.context.revision}`)
+    await s.waitFor(notice)
+    await s.waitFor(question)
+    expect(
+      (await client.tickets.listMessages({ ticketId })).items,
+    ).toContainEqual(expect.objectContaining({ id: pending.messageId }))
     await s.key('F7')
     await s.click('Ask Assistant')
     for (const key of 'Answer the parity question') await s.key(key)
@@ -1454,6 +1526,22 @@ test('Group Chat reviews a settled cross-worktree selection before recording the
     await s.waitFor('Answering 2 questions')
     expect(s.screen()).toContain(`Worktree ${original.workId}`)
     expect(s.screen()).toContain(`Revision ${original.revision}`)
+    const references = s
+      .screen()
+      .split('Answering 2 questions')[1]
+      ?.split('Your answer')[0]
+    if (!references) throw Error('Missing the two-question composer')
+    for (const q of [intended, settled]) {
+      const rows = references.split('\n')
+      const first = rows.findIndex((row) =>
+        row.includes(`rtl.spec · ${q.content}`),
+      )
+      expect(first).toBeGreaterThanOrEqual(0)
+      expect(rows[first + 1]).toContain(`Worktree ${q.context.workId}`)
+      expect(rows[first + 2]).toContain(`Revision ${q.context.revision}`)
+    }
+    expect(submitAnswer).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
     await s.click('Your answer')
     await act(async () => {
       s.ui.renderer.currentFocusedEditor?.insertText(draft)
