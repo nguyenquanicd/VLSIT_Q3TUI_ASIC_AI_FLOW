@@ -2710,24 +2710,65 @@ linux(
     const { c: client } = project
     let s: Awaited<ReturnType<typeof renderExecution>> | undefined
     try {
-      await Bun.write(
-        join(project.root, '.q3studio/steps/chip/addons.ts'),
-        `
+      const addon = join(project.root, '.q3studio/steps/chip/addons.ts')
+      const marker = (version: string) =>
+        Bun.file(join(project.root, `loaded-${version}`))
+      const writeAddon = (version: string, warning: string) =>
+        Bun.write(
+          addon,
+          `
+await Bun.write(${JSON.stringify(marker(version).name)}, 'loaded')
 export default {
   parsers: {
     async 'lint-log'({ diagnostic }) {
-      diagnostic({ severity: 'warning', message: 'Unused signal tx_debug' })
+      diagnostic({ severity: 'warning', message: ${JSON.stringify(warning)} })
     }
   }
 }
 `,
-      )
+        )
+      const warning = 'Unused signal tx_debug'
+      await writeAddon('v1', 'Old lint warning')
+      const clean = { ...chipFlow, id: 'clean' }
+      for (const [kind, content] of [
+        ['step', 'inputs: []'],
+        ['stage', 'steps: [clean]'],
+        ['flow', 'display_name: Clean flow\nstages: [clean]'],
+      ] as const)
+        await client.workflow.createDefinition({
+          key: { ...clean, kind },
+          content: definition(content),
+        })
+      await client.workflow.selectFlow(clean)
       s = await renderExecution(client, 58, 160)
+      await s.waitFor(`${cod.type_hierarchy} Clean flow`)
+      expect((await client.problems.list({ flow: clean })).items).toEqual([])
+      await s.key('F6')
+      await s.click('chip · project/chip')
+      await s.waitFor('Manage Flows', false)
+      await s.waitFor(`${cod.type_hierarchy} chip`)
+      expect((await client.getSnapshot()).selectedFlow?.flow.key).toMatchObject(
+        chipFlow,
+      )
       await s.click('Problems')
-      expect(s.screen()).not.toContain('Unused signal tx_debug')
-      const [check] = await client.tools.check()
-      if (check?.status !== 'untrusted')
-        throw Error('Expected a readiness diagnostic')
+      expect(s.screen()).not.toContain(warning)
+      const problems = async () =>
+        (await client.problems.list({ flow: chipFlow })).items
+      const addonBlocker = async () => {
+        const problem = (await problems()).find(
+          ({ target }) => target.kind === 'source' && target.source === addon,
+        )
+        if (problem?.target.kind !== 'source')
+          throw Error('Expected a required addon trust blocker')
+        expect(problem).toMatchObject({
+          severity: 'error',
+          code: 'SOURCE_UNTRUSTED',
+          scope: { flow: chipFlow, stepIds: ['chip.chip'] },
+          target: { source: addon, stepIds: ['chip.chip'] },
+        })
+        return problem.target
+      }
+      const check = await addonBlocker()
       // The list can elide the basename under a longer temporary root.
       const sourceRow = `${cod.error} ${join(project.root, '.q3studio')}/`
       await s.click(sourceRow)
@@ -2741,21 +2782,65 @@ export default {
       await s.waitFor(check.revision)
       await s.click('Trust  ')
       await s.waitFor(check.revision, false)
+      expect((await problems()).map(({ target }) => target)).not.toContainEqual(
+        check,
+      )
+      expect(await marker('v1').exists()).toBe(false)
+      await act(async () => {
+        await writeAddon('v2', warning)
+        await client.getSnapshot()
+      })
+      const updated = await addonBlocker()
+      expect(updated.revision).not.toBe(check.revision)
+      await expect(
+        client.workspace.trustExternalSource(check.source, check.revision),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      await s.click(sourceRow)
+      await s.waitFor(updated.revision)
+      expect(s.screen()).toContain('addons.ts')
+      expect(s.screen()).toContain('chip.chip')
+      await s.key('ESCAPE')
+
+      const preview = await client.execution.preview({
+        flow: chipFlow,
+        force: true,
+      })
+      expect(preview.force).toBe(true)
+      const blocked = await client.execution.execute({ previewId: preview.id })
+      expect(blocked.outcome).toBe('started')
+      await s.waitFor(/Blocked \d\/\d/)
+      expect(
+        await client.execution.getState(blocked.executionId),
+      ).toMatchObject({
+        execution: { status: 'blocked' },
+        steps: {
+          'chip.chip': {
+            status: 'blocked',
+            reason: `Trust required for ${addon}`,
+          },
+        },
+      })
+      expect(await client.tools.listCalls()).toEqual([])
+      expect((await client.tools.listHistory()).items).toEqual([])
+      expect(await marker('v2').exists()).toBe(false)
+      await client.execution.pause(blocked.executionId)
+      await s.click(sourceRow)
+      await s.waitFor(updated.revision)
+      await s.click('Trust  ')
+      await s.waitFor(updated.revision, false)
       await act(async () => {
         for (let i = 0; i < 4; i++) {
-          const item = (await client.tools.check()).find(
-            (check) => check.status === 'untrusted',
+          const issue = (await problems()).find(
+            ({ target }) => target.kind === 'source',
           )
-          if (!item) break
-          await client.workspace.trustExternalSource(item.source, item.revision)
+          if (issue?.target.kind !== 'source') break
+          const { source, revision } = issue.target
+          if (source === addon) throw Error('Addon trust was not applied')
+          await client.workspace.trustExternalSource(source, revision)
         }
-        const id = await project.start()
-        await until(
-          () =>
-            project.state.executions.get(id).state.execution.status !==
-            'running',
-        )
       })
+      expect(await marker('v2').exists()).toBe(false)
+      const id = await project.start()
       await s.waitFor('No problems to display.')
       expect((await client.getSnapshot()).problems.warnings).toBe(0)
       await s.click('Activities')
@@ -2763,10 +2848,13 @@ export default {
       await s.click('lint completed')
       const [call] = (await client.tools.listHistory()).items
       if (!call) throw Error('Missing lint call')
+      expect(call).toMatchObject({ executionId: id, status: 'completed' })
+      expect(await marker('v1').exists()).toBe(false)
+      expect(await marker('v2').text()).toBe('loaded')
       expect((await client.tools.getCall(call.id)).diagnostics).toEqual([
         expect.objectContaining({
           severity: 'warning',
-          message: 'Unused signal tx_debug',
+          message: warning,
         }),
       ])
     } finally {
@@ -2774,7 +2862,7 @@ export default {
       await project.close()
     }
   },
-  12000,
+  20000,
 )
 for (const role of ['manager', 'read_only'] as const) {
   linux(
@@ -2972,6 +3060,114 @@ tasks:
         expect(await Bun.file(join(failedProject.root, path)).exists()).toBe(
           false,
         )
+
+        const configure = async (
+          edits: Extract<
+            Parameters<typeof client.settings.apply>[0],
+            { layer: 'project' | 'session' }
+          >['edits'],
+        ) =>
+          client.settings.apply({
+            layer: 'project',
+            revision: (await client.settings.get('project')).revision,
+            edits,
+          })
+        const problems = async () =>
+          (await client.problems.list({ flow: chipFlow })).items
+        await act(async () => {
+          await configure([{ op: 'remove', path: ['tools', 'lint', 'cmd'] }])
+        })
+        await s.click('Problems')
+        const configurationError = 'No command configured for tool lint'
+        await s.waitFor(configurationError)
+        const issue = (await problems()).find(
+          ({ code, target }) =>
+            code === 'TOOL_BLOCKED' &&
+            target.kind === 'tool' &&
+            target.tool === 'lint',
+        )
+        if (!issue) throw Error('Missing lint configuration blocker')
+        expect(issue).toMatchObject({
+          code: 'TOOL_BLOCKED',
+          severity: 'error',
+          message: configurationError,
+          scope: { flow: chipFlow, stepIds: ['chip.chip'] },
+        })
+        const setupMarker = Bun.file(join(failedProject.root, 'checked-lint'))
+        await act(async () => {
+          await Bun.write(
+            failedProject.script,
+            `: > ${JSON.stringify(setupMarker.name)}\n`,
+          )
+          await configure([
+            { op: 'set', path: ['tools', 'lint', 'cmd'], value: '/bin/true' },
+            {
+              op: 'set',
+              path: ['tools', 'lint', 'setup_script'],
+              value: 'env.sh',
+            },
+          ])
+          for (let i = 0; i < 4; i++) {
+            const trust = (await client.problems.list({ flow: chipFlow })).items
+              .map(({ target }) => target)
+              .find(({ kind }) => kind === 'source')
+            if (trust?.kind !== 'source') break
+            await client.workspace.trustExternalSource(
+              trust.source,
+              trust.revision,
+            )
+          }
+        })
+        const unchecked = {
+          code: 'TOOL_UNCHECKED',
+          severity: 'info',
+          message:
+            'Executable check requires the prepared environment or worktree.',
+          scope: { flow: chipFlow, stepIds: ['chip.chip'] },
+          target: { kind: 'tool', tool: 'lint' },
+        }
+        const expectNoBlocker = async () => {
+          await s.waitFor(configurationError, false)
+          await s.waitFor(`${cod.error} 0 ${cod.warning} 0`)
+          await expect(client.problems.get(issue.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+          })
+          expect((await client.getSnapshot()).problems).toMatchObject({
+            errors: 0,
+            warnings: 0,
+          })
+        }
+        await expectNoBlocker()
+        await s.waitFor(unchecked.message)
+        expect(await problems()).toMatchObject([unchecked])
+        expect(await setupMarker.exists()).toBe(false)
+        await s.key('F6')
+        await s.click('Check tools')
+        const ready = /lint[^\n]*Ready[^\n]*chip\.chip/
+        await s.waitFor(ready)
+        expect(await setupMarker.exists()).toBe(true)
+        await s.key('ESCAPE')
+        await s.waitFor(ready, false)
+        await expectNoBlocker()
+        // Passive Problems inspection can still report the unchecked environment.
+        const remaining = await problems()
+        if (remaining.length) {
+          expect(remaining).toMatchObject([unchecked])
+          await s.waitFor(unchecked.message)
+        } else {
+          await s.waitFor('No problems to display.')
+        }
+
+        await s.click('Activities')
+        await s.waitFor(activity.message)
+        expect(
+          (await client.execution.listActivities({ executionId: id })).items,
+        ).toEqual(expect.arrayContaining(items))
+        expect((await client.tools.listHistory()).items).toEqual(calls.items)
+        expect(await client.tools.listCalls()).toEqual([])
+        expect(
+          (await client.execution.listExecutions({ flow: chipFlow })).items,
+        ).toMatchObject([{ id, status: 'failed' }])
       } finally {
         await s.close()
       }
@@ -3039,6 +3235,7 @@ tasks:
       await s.close()
     }
   },
+  20000,
 )
 linux(
   'Activities shows only the selected flow source and ignores superseded details',
