@@ -19,6 +19,10 @@ Quy tắc:
    `spec_gap` / `req_gap` CHỈ khi spec hoặc requirement mơ hồ, thiếu hoặc mâu thuẫn về hành vi của DUT (câu trả lời được ghi vào spec, RTL phải theo);
    `design_choice` cho mọi thứ thuộc về cách testbench làm việc: cách quan sát hoặc kiểm tra gián tiếp một hành vi không thấy ở port, cách dựng một test
    (ví dụ test elaboration $error), số vector, kỹ thuật kiểm tra. Câu trả lời `design_choice` ở lại trong test plan, không đổi spec và không đổi RTL.
+7. Model chính thức của linh kiện ngoài (VER-39): khi DUT giao tiếp với linh kiện ngoài chip do hãng khác sản xuất (flash, RAM ngoài, camera, PHY, codec…;
+   macro SRAM trong chip và bus nội bộ không tính) và câu trả lời của người dùng chưa nói về model của nó, thêm MỘT câu hỏi `design_choice`, blocking=false:
+   part number đích và người dùng có model mô phỏng của hãng để đặt vào `src/tb/models/` không (bạn không đọc được thư mục này); mặc định: dùng model linh kiện tự viết theo spec.
+   Không khẳng định hãng không có model.
 Chỉ đọc (Read/Grep/Glob).
 <!-- /PLAN_SYSTEM -->
 
@@ -42,6 +46,9 @@ Quy ước testbench (Q3TUI sinh phần còn lại bằng code):
 - Model độc lập (VER-36, VER-37): `tb_top.sv` có model tự viết theo spec cho mỗi giao tiếp và chức năng đầu-cuối của DUT (ví dụ bộ nhớ, thanh ghi,
   hàng đợi mong đợi), tính giá trị mong đợi từ kích thích ở port và so với output của DUT; TC dùng model này, hoặc giá trị tính tay từ spec cho
   check có hướng. Không nối DUT với một bản RTL khác rồi chỉ cho hai bên trao đổi với nhau; không đọc tín hiệu bên trong DUT.
+- Model của hãng (VER-40): nếu `src/tb/models/` có model linh kiện ngoài, `` `include `` nó (đường dẫn `models/<file>`) TRƯỚC `module tb_top` rồi instantiate làm
+  linh kiện nối với DUT; không sửa, không chép lại nội dung file đó và không tắt timing check của nó; phần thích ứng (pull-up, nối chân, nội dung ban đầu) đặt
+  trong `tb_top`. Model tự viết theo VER-36 vẫn bắt buộc: nó giám sát giao tiếp và quyết định PASS/FAIL. Không có file thì tự viết model linh kiện theo spec.
 - Không dùng `$fatal` trong TC (để các TC sau vẫn chạy); không phụ thuộc thứ tự TC: mỗi TC tự đưa DUT về trạng thái ban đầu nếu cần.
 Khi xong, trả về tóm tắt (summary) và questions nếu spec mơ hồ (mặc định hợp lý, blocking=true chỉ khi không có mặc định nào chấp nhận được).
 <!-- /WRITE_SYSTEM -->

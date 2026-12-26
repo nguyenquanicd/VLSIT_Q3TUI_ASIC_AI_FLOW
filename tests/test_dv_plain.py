@@ -697,6 +697,21 @@ def test_the_plan_prompt_tells_a_testbench_choice_from_a_spec_gap():
     assert "`design_choice`" in s and "spec_gap" in s and "không đổi spec và không đổi RTL" in s  # (how the testbench checks something stays in the plan)
 
 
+def test_official_device_models_are_asked_for_included_and_part_of_the_build(tmp_path):
+    """VER-39, VER-40: the plan asks for the manufacturer's model, tb_top includes it unmodified, and a changed model file is a new build."""
+    from q3tui.flows.dv.plain import gen, task
+
+    assert "VER-39" in task.PLAN_SYSTEM and "src/tb/models/" in task.PLAN_SYSTEM
+    assert "VER-40" in task.WRITE_SYSTEM and "`include `` nó" in task.WRITE_SYSTEM and "VER-36 vẫn bắt buộc" in task.WRITE_SYSTEM
+    models, rtl = tmp_path / "src/tb/models", tmp_path / "src/rtl"
+    models.mkdir(parents=True)
+    rtl.mkdir(parents=True)
+    (models / "flash.v").write_text("module flash; endmodule\n")
+    before = gen.sources_hash(tmp_path, tmp_path / "src/tb", rtl)
+    (models / "flash.v").write_text("module flash; wire x; endmodule\n")
+    assert gen.sources_hash(tmp_path, tmp_path / "src/tb", rtl) != before
+
+
 def test_no_stage_is_denied_a_file_it_must_write(tmp_path, tools_dir, llm):
     """The fake LLM does not enforce the file guard, a real run does: a stage whose write_files / write_dirs sit inside its deny_dirs is blocked
     ("is not accessible to this stage"): the testbench folder was denied to the stages that write it."""

@@ -1,4 +1,4 @@
-# VLSIT simulation verification rules for the dv flow (from VLSIT Verification Rule v3, VER-26 to VER-38)
+# VLSIT simulation verification rules for the dv flow (from VLSIT Verification Rule v3, VER-26 to VER-41)
 
 > **Purpose:** the simulation part of the VLSIT verification rules, as the dv flow applies them to both testbenches (plain and UVM).
 > The formal rules (VER-21 to VER-25) are not part of this flow. The UVM backend also follows `tb/rules/vlsit_dut_dv_rule.md`.
@@ -53,6 +53,22 @@
   clarifying the specification, and chooses.
   *In Q3TUI:* the triage verdicts `spec_issue` and `unsure` (a question with options). An unattended run takes the default of the question: that
   answer is not an engineer's decision: the plain testbench's `reports/dv_test_results.md` lists it as not confirmed until you answer it yourself.
+
+### Official model of an external device
+
+- **VER-39** Before a model of an external device that the DUT connects to (flash, RAM, camera sensor, PHY, codec) is written, the simulation model of its
+  manufacturer, or of the body that owns the standard, is searched: part number, sources, dates and result are recorded. A self-written device model is
+  used only when no official model is found or usable, with the reason.
+  *In Q3TUI:* you search: no stage has network access. The `testplan` step asks for the part and its official model (a `design_choice` question); without an
+  answer the testbench uses a self-written device model, and that default is not a finding that no official model exists.
+- **VER-40** A usable official model is the device the DUT talks to: unmodified, its timing checks enabled, the speed grade and configuration of the target
+  part. It does not replace the self-written model of VER-36, which still judges the DUT. A deviation of the official model from a clear datasheet is reported to
+  you, never edited away; when the datasheet is not clear, VER-38 applies.
+  *In Q3TUI:* plain: put the files in `src/tb/models/` before the `tb` step; `tb_top.sv` includes and instantiates them (WRITE_SYSTEM), and the stages may write
+  only their own files. A model added later needs a `[tb:top]` change request. Verilator ignores timing checks (`specify`): use a simulator that has them. UVM: not implemented.
+- **VER-41** No third-party model is downloaded, and none is put into a repository or a delivery, without your agreement and a license that allows it. Source, version,
+  license and redistribution status are recorded.
+  *In Q3TUI:* nothing is downloaded. You record the license; when it does not allow redistribution, add `src/tb/models/` to the project's `.gitignore`.
 
 ## 5. Honesty
 
