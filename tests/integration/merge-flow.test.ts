@@ -9,6 +9,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { Question } from '../../src/api/tickets'
+import { fingerprint } from '../../src/server/artifacts/evidence'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { flow, setup, until } from './runtime-fixture'
@@ -384,9 +385,18 @@ linux(
   30000,
 )
 
-linux(
-  'an approved disjoint netlist stays pending when the captured target has newer RTL',
-  async () => {
+linux.each([
+  [
+    'an approved disjoint netlist stays pending when the captured target has newer RTL',
+    false,
+  ],
+  [
+    'refreshed disjoint netlist publishes to the captured target after a fresh Execute',
+    true,
+  ],
+] as const)(
+  '%s',
+  async (_title, refresh) => {
     const oldRTL = 'module old_rtl; endmodule\n'
     const newRTL = 'module new_rtl; endmodule\n'
     const netlist = `// synthesized from\n${oldRTL}`
@@ -586,6 +596,140 @@ sources:
         '{"errors":["Test failure"]}',
       )
       expect(gitText('ls-tree', 'main', '--', 'dv.json')).toBe('')
+      if (!refresh) return
+
+      // The replacement is a new execution, not a retry of the retained fork.
+      const scratchIndex = gitText('ls-files', '--stage')
+      await c.execution.pause(executionId)
+      expect(
+        (await observer.execution.getState(executionId)).execution.status,
+      ).toBe('paused')
+      git('switch', 'main')
+      expect(gitText('rev-parse', 'HEAD')).toBe(advanced)
+      const rtl = (
+        await observer.execution.getResolvedFlow(executionId)
+      ).artifacts.find(({ id }) => id === 'rtl')
+      if (!rtl) throw Error('Missing captured RTL declaration.')
+      const advancedInputs = fingerprint(root, rtl)
+      expect(advancedInputs).not.toBe(rtlFingerprint)
+      const preview = await c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: [owner] },
+      })
+      expect(preview.steps).toMatchObject([
+        { stepId: owner, action: 'run', gate: 'manual', approval: false },
+      ])
+      const replacement = await c.execution.execute({ previewId: preview.id })
+      expect(replacement.outcome).toBe('started')
+      const refreshedId = replacement.executionId
+      expect(refreshedId).not.toBe(executionId)
+      git('switch', 'scratch')
+      const expectScratch = async () => {
+        expect(gitText('branch', '--show-current')).toBe('scratch')
+        expect(gitText('rev-parse', 'HEAD')).toBe(base)
+        expect(gitText('ls-files', '--stage')).toBe(scratchIndex)
+        expect(git('show', ':netlist.sv').toString()).toBe(
+          'staged user netlist\n',
+        )
+        expect(await Bun.file(draft).text()).toBe('unstaged user netlist\n')
+        expect(await Bun.file(join(root, 'rtl.sv')).text()).toBe(oldRTL)
+      }
+      await expectScratch()
+      const refreshed = () => state.executions.get(refreshedId)
+      await until(() => refreshed().state.steps[owner]?.status === 'waiting')
+      expect(refreshed().target).toEqual({ branch: 'main', commit: advanced })
+      const runs = (
+        await observer.execution.listStepRuns({
+          executionId: refreshedId,
+        })
+      ).items
+      expect(runs).toHaveLength(1)
+      const [rerun] = runs
+      if (!rerun) throw Error('Missing replacement netlist producer.')
+      expect(rerun).toMatchObject({
+        executionId: refreshedId,
+        stepId: owner,
+        revision: advanced,
+        status: 'waiting',
+      })
+      expect(rerun.id).not.toBe(run.id)
+      expect(rerun.workId).not.toBe(run.workId)
+      expect(rerun.worktree).not.toBe(run.worktree)
+      expect(
+        (await observer.execution.getState(executionId)).execution.status,
+      ).toBe('superseded')
+      const refreshedNetlist = `// synthesized from\n${newRTL}`
+      expect(await Bun.file(join(rerun.worktree, 'rtl.sv')).text()).toBe(newRTL)
+      expect(fingerprint(rerun.worktree, rtl)).toBe(advancedInputs)
+      expect(state.results.get(rerun.id).inputs.rtl).toBe(advancedInputs)
+      expect(await Bun.file(join(rerun.worktree, 'netlist.sv')).text()).toBe(
+        refreshedNetlist,
+      )
+      const ready = await observer.review.getResult({ stepRunId: rerun.id })
+      expect(ready).toMatchObject({
+        gate: 'manual',
+        canApprove: true,
+        approval: null,
+      })
+      expect(ready.ref).not.toEqual(original.ref)
+      const [output] = ready.outputs
+      if (!output) throw Error('Missing replacement netlist evidence.')
+      expect(output.artifactId).toBe('netlist')
+      await expect(
+        observer.artifacts.getFileContent({
+          ...output,
+          path: 'netlist.sv',
+        }),
+      ).resolves.toMatchObject({ encoding: 'utf8', content: refreshedNetlist })
+      await expect(c.review.approve(original.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+        message: 'Result is no longer awaiting review.',
+      })
+      expect(gitText('rev-parse', 'main')).toBe(advanced)
+      expect(gitText('ls-tree', 'main', '--', 'netlist.sv')).toBe('')
+      const accepted = await c.review.approve(ready.ref)
+      expect(accepted).toMatchObject({
+        result: ready.ref,
+        actor: 'user',
+        authorization: null,
+      })
+      const published = gitText('rev-parse', 'main')
+      expect(gitText('rev-list', '--parents', '-n1', published)).toBe(
+        `${published} ${advanced}`,
+      )
+      expect(gitText('diff', '--name-only', advanced, published)).toBe(
+        'netlist.sv',
+      )
+      expect(gitText('show', '-s', '--format=%B', published)).toContain(
+        `Execution: ${refreshedId}\nWork: ${rerun.workId}\nStep-Run: ${rerun.id}`,
+      )
+      expect(git('show', `${published}:rtl.sv`).toString()).toBe(newRTL)
+      expect(git('show', `${published}:netlist.sv`).toString()).toBe(
+        refreshedNetlist,
+      )
+      expect(state.results.get(rerun.id)).toMatchObject({
+        commit: published,
+        inputs: { rtl: advancedInputs },
+      })
+      expect(
+        (await observer.review.getResult({ stepRunId: rerun.id })).approval,
+      ).toEqual(accepted)
+      expect(
+        (await observer.execution.getState(refreshedId)).execution.status,
+      ).toBe('completed')
+      await expectScratch()
+      expect(stored()).toMatchObject({
+        mergeState: 'pending',
+        inputs: { rtl: rtlFingerprint },
+        result: { approval },
+      })
+      expect(stored().commit).toBeUndefined()
+      expect(current().forks?.[run.id]?.revision).toBe(candidate)
+      expect(gitText('rev-parse', retained)).toBe(candidate)
+      expect(git('show', `${retained}:netlist.sv`).toString()).toBe(netlist)
+      expect(await Bun.file(join(failed.worktree, 'dv.json')).text()).toBe(
+        '{"errors":["Test failure"]}',
+      )
     } finally {
       release.dv.resolve()
       release.lint.resolve()

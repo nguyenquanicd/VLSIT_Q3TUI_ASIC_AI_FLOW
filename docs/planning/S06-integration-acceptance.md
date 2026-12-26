@@ -110,7 +110,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G31 | - | DEV_BE, DEV_UI | Failure recovery and acceptance records | Verify [failed attempts](../../spec/artifacts.md#failed-attempts-and-retries): fresh Execute after execution failure, reuse of valid results on the applicable revision, retained failed evidence and an approved unpublished prefix. Retry is only for an interrupted active tool invocation. Reconcile G30 and split test references. | Delivered at `d459894`; [scoped coverage recorded](../verification/reviews/S06.md#failed-attempts-and-fresh-execute) |
 | S06-G32 | - | DEV_BE, DEV_UI | Real-launcher File menu | Drive [New Project and Open Project](../../spec/tui.md#file-menu) in the headless shell through the real launcher and local IPC. Verify canonical and exact-directory behavior, managed-worktree rejection and preservation of the current attachment on failure. | Delivered at `878d34e`; [scoped coverage recorded](../verification/reviews/S06.md#file-menu-with-the-real-launcher) |
 | S06-G33 | - | DEV_BE, DEV_UI | Unresolved STEP mention worktree choice | Verify the chooser and exact target in the original thread without starting repair when the participant response has no default. Audit production reachability separately for [Interactions lines 94–102](../../spec/interactions.md#L94) and [116–120](../../spec/interactions.md#L116). | Delivered at `fcd56a9`; [headless contract coverage recorded](../verification/reviews/S06.md#unresolved-step-mention-worktree-choice), public reachability remains Partial |
-| S06-G34 | S06-G9 | DEV_BE, DEV_UI | Nested read-only STEP inspection | Verify [Engine lines 426–434](../../spec/engine.md#L426): while an ordinary STEP invocation waits, its ticket investigation invokes a narrower read-only inspection. Verify that returning restores the investigation scope, and that resuming the ordinary invocation restores its narrower access and authorized history without exposing evidence or derived content outside that scope. | Owner-approved scope; verification and QC pending |
+| S06-G34 | S06-G9 | DEV_BE, DEV_UI | Nested read-only STEP inspection | Verify [Engine lines 426–434](../../spec/engine.md#L426): while an ordinary STEP invocation waits, its ticket investigation invokes a narrower read-only inspection. Verify that returning restores the investigation scope, and that resuming the ordinary invocation restores its narrower access and authorized history without exposing evidence or derived content outside that scope. | Delivered at `f2f1404`; [scoped coverage recorded](../verification/reviews/S06.md#nested-read-only-step-inspection) |
 
 ## Exit criteria
 
@@ -139,22 +139,23 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-Work through the remaining gaps in order:
+G35 verification is pending. Work through the remaining gaps in order:
 
-1. G34 Engine: verify the combined narrowed-session sequence left open
-   by G9. G6–G8 cover the scoped fork, handback, continuation and queue
-   journeys ([lines 411–425](../../spec/engine.md#L411)).
-2. Other Engine and Group Chat gaps: G10 still needs publication after
+G34 covers the combined narrowed-session sequence left open by G9.
+G6–G8 cover the scoped fork, handback, continuation and queue journeys
+([lines 411–425](../../spec/engine.md#L411)).
+
+1. Engine and Group Chat gaps: G10 still needs publication after
    refreshing stale netlist evidence. G11 still needs dispatch of new
    dependent work after publication. The Group Chat chooser is verified
    with a missing default injected; a supported public path to that
    state remains unverified.
-3. TUI and Workspace: close the remaining compound journeys using the split
+2. TUI and Workspace: close the remaining compound journeys using the split
    suites, then record platform and packaged evidence separately.
-4. Live connections and credential routing last.
+3. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has
-64 Covered, 18 Partial and 2 Live numbered entries, plus the separate
+65 Covered, 17 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
