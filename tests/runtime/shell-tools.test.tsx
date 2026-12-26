@@ -4,13 +4,14 @@ import { join } from 'node:path'
 import { act } from 'react'
 import type { ProjectClient } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
+import type { ToolCall } from '../../src/api/tools'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { openTestProject } from '../fixtures/project'
 import { openSettingsProject } from '../fixtures/settings'
 import { definition } from '../fixtures/workflow'
-import { until } from '../integration/runtime-fixture'
+import { setup } from '../integration/runtime-fixture'
 import { disposeShell, projectManifest, renderShell } from './shell-fixture'
 
 afterEach(disposeShell)
@@ -594,20 +595,84 @@ test('Task Manager shows license wait time and distinguishes unavailable from ze
 })
 
 test('Task Manager confirms an interrupt and opens the new call after Retry', async () => {
-  await using project = await openLiveToolProject()
+  const step = definition('tasks:\n  - verify: {type: tool, tool: lint}')
+  const project = await setup(
+    `/bin/sh -c 'checkout=$(basename "$PWD"); if test -e started; then echo "Retry log: $checkout"; else touch started; echo "Initial log: $checkout"; fi; exec /bin/sleep 60'`,
+    '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+    step,
+    step,
+  )
+  await using _cleanup = { [Symbol.asyncDispose]: project.close }
   const client = project.c
-  const [call] = await client.tools.listCalls()
-  if (!call) throw Error('Expected a running simulation')
+  await project.trust()
+  const executionId = await project.start()
+  const worktree = (call: ToolCall) => call.worktree.split('/').at(-1) ?? ''
+  const log = (call: ToolCall, attempt: 'Initial' | 'Retry') =>
+    `${attempt} log: ${worktree(call)}`
+  async function live(retryOf?: string) {
+    const signal = AbortSignal.timeout(8000)
+    while (true) {
+      const calls = await client.tools.listCalls({ signal }).catch((error) => {
+        if (!signal.aborted) throw error
+        return null
+      })
+      if (!calls || signal.aborted) break
+      const ready = calls.filter(
+        (call) =>
+          call.executionId === executionId &&
+          call.status === 'running' &&
+          call.lastLogAt,
+      )
+      if (
+        retryOf ? ready.some((c) => c.retryOf === retryOf) : ready.length === 2
+      )
+        return ready
+      await Bun.sleep(25)
+    }
+    const state = await client.execution
+      .getState(executionId, { signal: AbortSignal.timeout(1000) })
+      .catch(() => undefined)
+    const statuses = Object.entries(state?.steps ?? {}).map(
+      ([step, { status, reason }]) => ({ step, status, reason }),
+    )
+    throw Error(
+      `Timed out waiting for live calls and logs: ${state ? JSON.stringify(statuses) : 'execution state unavailable'}`,
+    )
+  }
+  const calls = await live()
+  const call = calls.find((c) => c.stepId === 'chip.chip')
+  const peer = calls.find((c) => c.stepId === 'verify.verify')
+  if (!call || !peer) throw Error('Missing the two independent lint calls')
+  expect(peer.tool).toBe(call.tool)
+  expect(peer.id).not.toBe(call.id)
+  expect(worktree(peer)).not.toBe(worktree(call))
+  const before = await client.tools.readLog(call.id)
+  expect(before.text).toBe(`${log(call, 'Initial')}\n`)
+  expect((await client.tools.readLog(peer.id)).text).toBe(
+    `${log(peer, 'Initial')}\n`,
+  )
   const interrupt = spyOn(client.tools, 'interrupt')
   const retry = spyOn(client.tools, 'retry')
-  const s = await renderShell(projectManifest(client), 135, 36)
+  const s = await renderShell(projectManifest(client), 170, 40)
+  const row = (call: ToolCall, status: string) =>
+    new RegExp(
+      `^ *${call.stepId.replace('.', '\\.')} +${call.tool} +${worktree(call).slice(0, 8)}[^\\n]*\\b${status}\\b`,
+      'm',
+    )
+  async function open(call: ToolCall, status: string, text: string) {
+    await s.waitFor(row(call, status))
+    await s.click(worktree(call).slice(0, 8))
+    await s.waitFor(call.id)
+    await s.waitFor(text)
+  }
   try {
     await s.click('View')
     await s.click('Task Manager')
-    await s.frame()
-    await s.click(call.stepId)
-    await s.waitFor(call.id)
-    await s.waitFor('UART loopback frame 640')
+    await s.waitFor(row(call, 'running'))
+    await open(peer, 'running', log(peer, 'Initial'))
+    expect(s.screen()).not.toContain(log(call, 'Initial'))
+    await open(call, 'running', log(call, 'Initial'))
+    expect(s.screen()).not.toContain(log(peer, 'Initial'))
     await s.click('Interrupt')
     expect(s.screen()).toContain('Cancel')
     await s.key('RETURN')
@@ -620,15 +685,23 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
     expect(interrupt.mock.calls).toEqual([[call.id]])
     expect((await client.tools.getCall(call.id)).status).toBe('interrupted')
     expect(retry).not.toHaveBeenCalled()
-    await s.click('Retry')
-    await act(async () => {
-      await until(() =>
-        project.state.tools.calls().some((row) => row.retryOf === call.id),
-      )
-    })
-    const next = (await client.tools.listCalls()).find(
-      (c) => c.retryOf === call.id,
+    expect(['running', 'waiting', 'blocked']).toContain(
+      (await client.execution.getState(executionId)).execution.status,
     )
+    const expectPeerRunning = async () =>
+      expect(await client.tools.getCall(peer.id)).toMatchObject({
+        id: peer.id,
+        status: 'running',
+        retryOf: null,
+        taskInvocationId: peer.taskInvocationId,
+        worktree: peer.worktree,
+      })
+    await expectPeerRunning()
+    expect((await client.tools.listCalls()).map(({ id }) => id).sort()).toEqual(
+      [call.id, peer.id].sort(),
+    )
+    await s.click('Retry')
+    const next = (await live(call.id)).find((c) => c.retryOf === call.id)
     if (!next) throw Error('Missing retry')
     await s.waitFor(next.id)
     await s.waitFor('Tool calls')
@@ -641,17 +714,30 @@ test('Task Manager confirms an interrupt and opens the new call after Retry', as
       tool: call.tool,
       worktree: call.worktree,
     })
-    expect(s.screen()).not.toContain('UART loopback frame 640')
+    await s.waitFor(row(next, 'running'))
+    await s.waitFor(row(peer, 'running'))
+    await s.waitFor(row(call, 'interrupted'), false)
+    await s.waitFor(log(next, 'Retry'))
+    expect(s.screen()).not.toContain(log(call, 'Initial'))
+    expect(s.screen()).not.toContain(log(peer, 'Initial'))
+    expect((await client.tools.readLog(next.id)).text).toBe(
+      `${log(next, 'Retry')}\n`,
+    )
+    await expectPeerRunning()
     await s.click('History')
-    await s.waitFor(call.stepId)
-    await s.click(call.stepId)
-    await s.waitFor(call.id)
-    await s.waitFor('UART loopback frame 640')
+    await open(call, 'interrupted', log(call, 'Initial'))
+    expect((await client.tools.readLog(call.id)).text).toBe(before.text)
+    expect(s.screen()).not.toContain(log(next, 'Retry'))
+    await s.click('Active')
+    await open(next, 'running', log(next, 'Retry'))
+    await s.waitFor(row(peer, 'running'))
+    expect(s.screen()).not.toContain(log(call, 'Initial'))
+    await expectPeerRunning()
   } finally {
     s.close()
     await client.close()
   }
-})
+}, 20000)
 
 test('Task Manager revokes History Retry after an external retry without changing the selected log', async () => {
   await using project = await openLiveToolProject()
