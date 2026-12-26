@@ -1,5 +1,12 @@
 import { expect, spyOn, test } from 'bun:test'
-import { basename, join } from 'node:path'
+import {
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, isAbsolute, join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { RGBA, TextAttributes } from '@opentui/core'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
@@ -13,7 +20,7 @@ import type {
 } from '../../src/api/execution'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
-import type { LogChunk, LogRead } from '../../src/api/tools'
+import type { LogChunk, LogRead, ToolCall } from '../../src/api/tools'
 import { ModelFailure } from '../../src/server/runtime/models/types'
 import { executionDetails } from '../../src/tui/features/execution/lib/step-status'
 import {
@@ -2953,6 +2960,325 @@ for (const role of ['manager', 'read_only'] as const) {
     },
   )
 }
+linux(
+  'Step Inspect identifies an unresolved tool call and its worktree',
+  async () => {
+    const marker = `G48-${crypto.randomUUID()}`
+    const releaseName = `.${marker}-release`
+    // No descendants or command-template braces; the worker has a hard deadline.
+    const workerCode = [
+      'const fs = require("node:fs");',
+      `const release = "${releaseName}";`,
+      `console.log("${marker} " + process.pid);`,
+      'const deadline = Date.now() + 20000;',
+      'const poll = () => fs.existsSync(release) ? fs.unlinkSync(release)',
+      ': Date.now() >= deadline ? process.exit(1) : setTimeout(poll, 25);',
+      'poll();',
+    ].join(' ')
+    const step = (name: string) =>
+      definition(`display_name: ${name}
+gate: manual
+tasks:
+  - verify: {type: tool, tool: lint}`)
+    const project = await setup(
+      `${JSON.stringify(process.execPath)} -e '${workerCode}'`,
+      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      step('Held worker'),
+      step('Independent worker'),
+    )
+    const client = project.c
+    const released = new Set<string>()
+    function proc(pid: number) {
+      try {
+        const text = readFileSync(`/proc/${pid}/stat`, 'utf8')
+        const [state, parent, ...fields] = text
+          .slice(text.lastIndexOf(')') + 2)
+          .trimEnd()
+          .split(' ')
+        const ticks = fields[17]
+        if (!state || !parent || !ticks || !/^\d+$/.test(ticks))
+          throw Error('Invalid fixture process status')
+        return { pid, state, parent: Number(parent), ticks }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        throw error
+      }
+    }
+    const validPid = (pid: unknown): pid is number =>
+      typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1
+    const live = (process: ReturnType<typeof proc>) =>
+      !!process && !['Z', 'X', 'x'].includes(process.state)
+    const argv = (pid: number) =>
+      readFileSync(`/proc/${pid}/cmdline`, 'utf8').slice(0, -1).split('\0')
+    const supervisorPath = fileURLToPath(
+      new URL('../../src/server/runtime/tools/supervisor.ts', import.meta.url),
+    )
+    function owned(call: ToolCall, log: string) {
+      const path = relative(realpathSync(project.root), call.worktree)
+      if (
+        !path ||
+        isAbsolute(path) ||
+        path === '..' ||
+        path.startsWith('../') ||
+        realpathSync(call.worktree) !== call.worktree ||
+        !/^[\w-]+$/.test(call.executionId) ||
+        !/^[\w-]+$/.test(call.id)
+      )
+        throw Error('Invalid disposable call location')
+      const directory = join(
+        project.root,
+        '.q3studio',
+        'state',
+        'executions',
+        call.executionId,
+        'tools',
+        call.id,
+      )
+      const record = JSON.parse(
+        readFileSync(join(directory, 'supervisor.json'), 'utf8'),
+      )
+      const workerPid = Number(log.slice(marker.length + 1).trim())
+      if (
+        record.directory !== directory ||
+        record.executionId !== call.executionId ||
+        record.callId !== call.id ||
+        record.worktree !== call.worktree ||
+        !validPid(record.pid) ||
+        !validPid(workerPid) ||
+        log !== `${marker} ${workerPid}\n`
+      )
+        throw Error('Fixture supervisor does not own the observed call')
+      const supervisor = proc(record.pid)
+      const worker = proc(workerPid)
+      const bootId = readFileSync(
+        '/proc/sys/kernel/random/boot_id',
+        'utf8',
+      ).trim()
+      if (
+        !supervisor ||
+        !live(supervisor) ||
+        supervisor.parent !== process.pid ||
+        record.start !== `${bootId}/${supervisor.ticks}` ||
+        JSON.stringify(argv(supervisor.pid)) !==
+          JSON.stringify([process.execPath, supervisorPath]) ||
+        !worker ||
+        !live(worker) ||
+        worker.parent !== supervisor.pid ||
+        JSON.stringify(argv(worker.pid)) !==
+          JSON.stringify([process.execPath, '-e', workerCode]) ||
+        readlinkSync(`/proc/${worker.pid}/cwd`) !== call.worktree
+      )
+        throw Error('Cannot verify live fixture supervisor and worker identity')
+      return { supervisor, worker, worktree: call.worktree }
+    }
+    function release(worktree: string) {
+      if (released.has(worktree)) return
+      writeFileSync(join(worktree, releaseName), '', { flag: 'wx' })
+      released.add(worktree)
+    }
+    async function observe<T>(
+      description: string,
+      read: (signal: AbortSignal) => Promise<T | undefined>,
+    ) {
+      const signal = AbortSignal.timeout(5000)
+      while (!signal.aborted) {
+        const value = await read(signal).catch((error) => {
+          if (!signal.aborted) throw error
+          return undefined
+        })
+        if (value !== undefined) return value
+        await Bun.sleep(25)
+      }
+      throw Error(`Timed out waiting for ${description}`)
+    }
+    async function describeCalls(id: string) {
+      const signal = AbortSignal.timeout(1000)
+      const [snapshot, active, history] = await Promise.all([
+        client.getSnapshot({ signal }).catch(() => undefined),
+        client.tools.listCalls({ signal }).catch(() => []),
+        client.tools
+          .listHistory({ limit: 4 }, { signal })
+          .catch(() => undefined),
+      ])
+      const steps = Object.entries(snapshot?.execution?.steps ?? {}).map(
+        ([step, { status, reason }]) => ({
+          step,
+          status,
+          reason: reason?.slice(0, 200),
+        }),
+      )
+      const calls = new Map(
+        [...active, ...(history?.items ?? [])]
+          .filter((call) => call.executionId === id)
+          .map((call) => [call.id, call]),
+      )
+      const excerpts = await Promise.all(
+        [...calls.values()].map(async ({ id, stepId, status }) => ({
+          stepId,
+          status,
+          log: await client.tools
+            .readLog(id, { tail: 160 }, { signal })
+            .then(({ text }) => text.slice(-160))
+            .catch(() => '(unavailable)'),
+        })),
+      )
+      return JSON.stringify({ steps, calls: excerpts })
+    }
+    const workers: ReturnType<typeof owned>[] = []
+    async function releaseAndWait() {
+      const releases = await Promise.allSettled(
+        workers.map(async ({ worktree }) => release(worktree)),
+      )
+      await until(() =>
+        workers.every(({ worker, supervisor }) =>
+          [worker, supervisor].every((identity) => {
+            const current = proc(identity.pid)
+            return !live(current) || current?.ticks !== identity.ticks
+          }),
+        ),
+      )
+      for (const result of releases)
+        if (result.status === 'rejected') throw result.reason
+    }
+    try {
+      await project.trust()
+      const [check, ...unexpected] = await client.tools.check()
+      expect(unexpected).toEqual([])
+      if (check?.status === 'untrusted') {
+        const revision = Bun.CryptoHasher.hash(
+          'sha256',
+          readFileSync(process.execPath),
+          'hex',
+        )
+        expect(check).toMatchObject({
+          tool: 'lint',
+          source: process.execPath,
+          revision,
+        })
+        await client.workspace.trustExternalSource(process.execPath, revision)
+      }
+      expect(await client.tools.check()).toMatchObject([
+        {
+          tool: 'lint',
+          status: 'ready',
+          stepIds: expect.arrayContaining(['chip.chip', 'verify.verify']),
+        },
+      ])
+      const id = await project.start()
+      const active = await observe(
+        'both logged fixture calls',
+        async (signal) => {
+          const calls = (await client.tools.listCalls({ signal })).filter(
+            (call) =>
+              call.executionId === id &&
+              call.status === 'running' &&
+              call.lastLogAt,
+          )
+          const held = calls.find((call) => call.stepId === 'chip.chip')
+          const peer = calls.find((call) => call.stepId === 'verify.verify')
+          return held && peer ? { held, peer } : undefined
+        },
+      ).catch(async (cause) => {
+        throw Error(`Expected both fixture calls: ${await describeCalls(id)}`, {
+          cause,
+        })
+      })
+      const { held, peer } = active
+      expect(peer.worktree).not.toBe(held.worktree)
+      const heldLog = (await client.tools.readLog(held.id)).text
+      const peerLog = (await client.tools.readLog(peer.id)).text
+      expect(heldLog).not.toBe(peerLog)
+      workers.push(owned(peer, peerLog))
+      // No async boundary between the final ownership checks and this signal.
+      const target = owned(held, heldLog)
+      workers.push(target)
+      const current = proc(target.supervisor.pid)
+      if (
+        !live(current) ||
+        current?.parent !== process.pid ||
+        current.ticks !== target.supervisor.ticks
+      )
+        throw Error('Fixture supervisor changed before fault injection')
+      process.kill(target.supervisor.pid, 'SIGKILL')
+      const reason = `Cannot confirm termination of tool call ${held.id} in ${held.worktree}. Writes are blocked.`
+      const heldRunId = await observe(
+        'the real unresolved hold',
+        async (signal) => {
+          const call = await client.tools.getCall(held.id, { signal })
+          const { steps } = await client.execution.getState(id, { signal })
+          const step = steps[held.stepId]
+          return call.status === 'unresolved' && step?.reason === reason
+            ? (step.currentRunId ?? undefined)
+            : undefined
+        },
+      )
+      const s = await renderExecution(client, 42, 420)
+      const logs = spyOn(client.tools, 'readLog')
+      try {
+        await s.click('Held worker', false, false, true)
+        await s.waitFor('Overview')
+        await s.waitFor(reason)
+        await s.click('Log')
+        await s.waitFor('Task invocations')
+        await s.click('verify - blocked')
+        await s.waitFor(heldLog.trimEnd())
+        expect(s.screen()).not.toContain(peerLog.trimEnd())
+        expect([...new Set(logs.mock.calls.map(([call]) => call))]).toEqual([
+          held.id,
+        ])
+        expect((await client.tools.getCall(peer.id)).status).toBe('running')
+        await act(async () => {
+          release(peer.worktree)
+          await observe('the independent manual gate', async (signal) => {
+            const { steps } = await client.execution.getState(id, { signal })
+            const peerStep = steps[peer.stepId]
+            return peerStep?.status === 'waiting'
+              ? (peerStep.currentRunId ?? undefined)
+              : undefined
+          })
+        })
+        expect(await client.tools.getCall(held.id)).toMatchObject({
+          id: held.id,
+          executionId: id,
+          taskInvocationId: held.taskInvocationId,
+          worktree: held.worktree,
+          status: 'unresolved',
+          waitReason: reason,
+          actions: [],
+        })
+        expect(await client.tools.getCall(peer.id)).toMatchObject({
+          id: peer.id,
+          worktree: peer.worktree,
+          status: 'completed',
+        })
+        const invocations = await client.execution.listInvocations({
+          stepRunId: heldRunId,
+        })
+        expect(invocations.items).toMatchObject([
+          { id: held.taskInvocationId, toolCallIds: [held.id] },
+        ])
+        const [active, history] = await Promise.all([
+          client.tools.listCalls(),
+          client.tools.listHistory(),
+        ])
+        const calls = [...active, ...history.items].filter(
+          (call) => call.executionId === id,
+        )
+        expect(calls.filter((call) => call.retryOf === held.id)).toEqual([])
+      } finally {
+        logs.mockRestore()
+        await s.close()
+      }
+    } finally {
+      try {
+        await releaseAndWait()
+      } finally {
+        await project.close()
+      }
+    }
+  },
+  40000,
+)
 linux(
   'Activities opens the exact failed call and records approval without losing history',
   async () => {

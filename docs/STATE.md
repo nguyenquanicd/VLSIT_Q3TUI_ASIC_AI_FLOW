@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `d3ff290` (S06-G46).
+Updated 2026-12-26. Tracked checkpoint: `34583e7` (S06-G47).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G46 work. The S06-G46 Linux
-staged hook passed 5 verification tests and 1,856 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G47 work. The S06-G47 Linux
+staged hook passed 5 verification tests and 1,858 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 77 Covered,
-5 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 78 Covered,
+4 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -60,9 +60,10 @@ G43 covers [Group Chat ticket and reply routing](verification/reviews/S06.md#gro
 G44 covers [Task Manager calls, retry and history](verification/reviews/S06.md#task-manager-calls-retry-and-history).
 G45 covers [Settings precedence and validation](verification/reviews/S06.md#settings-precedence-and-validation).
 G46 covers [Workspace resolution and site restoration](verification/reviews/S06.md#workspace-resolution-and-site-restoration).
-G47 verification is pending for [Workspace lines 323–329](../spec/workspace.md#L323):
-invalid selection and confirmed switching, separate results and approvals for
-same-ID steps sharing an input, and history across versions of the same flow source.
+G47 covers [flow selection, switching and execution history](verification/reviews/S06.md#flow-selection-switching-and-execution-history).
+G48 tool recovery and Step Inspect verification is pending for
+[Workspace lines 330–333](../spec/workspace.md#L330), followed by G49
+publication recovery and cleanup for [Workspace lines 334–337](../spec/workspace.md#L334).
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 

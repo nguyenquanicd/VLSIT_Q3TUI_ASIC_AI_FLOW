@@ -950,9 +950,16 @@ tasks:
       )
       const [first, second] = t.state.tools.live()
       if (!first || !second) throw Error('Missing parallel calls.')
-      await t.c.tools.interrupt(first.id)
-      await t.c.execution.pause(id)
-      const call = t.state.tools.call(first.id)
+      const { c, observer } = t
+      const { execution, tools } = observer
+      const { steps } = await execution.getState(id)
+      const runId = steps[first.stepId]?.currentRunId
+      if (!runId) throw Error('Missing affected STEP run.')
+      expect(second.stepId).not.toBe(first.stepId)
+      expect(second.worktree).not.toBe(first.worktree)
+      await c.tools.interrupt(first.id)
+      await c.execution.pause(id)
+      const call = await tools.getCall(first.id)
       const dir = join(
         t.root,
         '.q3studio',
@@ -964,27 +971,108 @@ tasks:
       )
       const file = join(dir, 'stopped.json')
       const receipt = readFileSync(file)
-      writeFileSync(file, readFileSync(join(dir, 'supervisor.json')))
-      t.state.tools.putCall({
-        ...call,
-        status: 'unresolved',
-        endedAt: null,
-        actions: [],
+      const expectNoReplacement = async () => {
+        const { items } = await execution.listInvocations({ stepRunId: runId })
+        expect(items).toMatchObject([
+          { id: first.taskInvocationId, toolCallIds: [first.id] },
+        ])
+        const active = await tools.listCalls()
+        const { items: history } = await tools.listHistory()
+        expect(
+          [...active, ...history].some((row) => row.retryOf === first.id),
+        ).toBe(false)
+      }
+      async function waitForReplacement(originalId: string) {
+        const signal = AbortSignal.timeout(8000)
+        while (true) {
+          const peer = (await tools.listCalls({ signal })).find(
+            (row) => row.retryOf === originalId && row.status === 'running',
+          )
+          if (peer) return peer
+          await Bun.sleep(25)
+        }
+      }
+      const peer = await (async () => {
+        // The original process was stopped. Simulate missing proof without
+        // killing a supervisor or leaving a live writer in the checkout.
+        try {
+          writeFileSync(file, readFileSync(join(dir, 'supervisor.json')))
+          t.state.tools.putCall({
+            ...call,
+            status: 'unresolved',
+            endedAt: null,
+            actions: [],
+          })
+          await c.execution.resume(id)
+          const peer = await waitForReplacement(second.id)
+          expect(peer).toMatchObject({
+            executionId: id,
+            taskInvocationId: second.taskInvocationId,
+            stepId: second.stepId,
+            worktree: second.worktree,
+          })
+          expect(peer.id).not.toBe(second.id)
+          const message = `Cannot confirm termination of tool call ${first.id} in ${first.worktree}. Writes are blocked.`
+          expect(await tools.getCall(first.id)).toMatchObject({
+            id: first.id,
+            executionId: id,
+            taskInvocationId: first.taskInvocationId,
+            stepId: first.stepId,
+            worktree: first.worktree,
+            status: 'unresolved',
+            waitReason: message,
+            actions: [],
+          })
+          expect(await execution.getStepRun(runId)).toMatchObject({
+            id: runId,
+            executionId: id,
+            stepId: first.stepId,
+            worktree: first.worktree,
+          })
+          const state = await execution.getState(id)
+          expect(state.steps[first.stepId]).toMatchObject({
+            currentRunId: runId,
+            reason: message,
+          })
+          const { items: activities } = await execution.listActivities({
+            executionId: id,
+          })
+          expect(
+            activities.filter((row) => row.message === message),
+          ).toMatchObject([
+            {
+              executionId: id,
+              stepId: first.stepId,
+              stepRunId: runId,
+              toolCallId: first.id,
+              level: 'warning',
+            },
+          ])
+          await expectNoReplacement()
+          await expect(c.tools.retry(first.id)).rejects.toMatchObject({
+            code: 'BLOCKED',
+          })
+          await expectNoReplacement()
+          return peer
+        } finally {
+          writeFileSync(file, receipt)
+        }
+      })()
+      await expectNoReplacement()
+      const retry = await c.tools.retry(first.id)
+      expect(retry.id).not.toBe(first.id)
+      expect(retry).toMatchObject({
+        executionId: id,
+        retryOf: first.id,
+        taskInvocationId: first.taskInvocationId,
+        stepId: first.stepId,
+        worktree: first.worktree,
       })
-      await t.c.execution.resume(id)
-      await until(() =>
-        t.state.tools.live().some((c) => c.retryOf === second.id),
-      )
-      expect(t.state.tools.call(first.id).status).toBe('unresolved')
-      await expect(t.c.tools.retry(first.id)).rejects.toMatchObject({
-        code: 'BLOCKED',
+      expect((await waitForReplacement(first.id)).id).toBe(retry.id)
+      expect(await tools.getCall(peer.id)).toMatchObject({
+        retryOf: second.id,
+        status: 'running',
       })
-      writeFileSync(file, receipt)
-      const retry = await t.c.tools.retry(first.id)
-      expect(retry.retryOf).toBe(first.id)
-      expect(t.state.tools.live().some((c) => c.retryOf === second.id)).toBe(
-        true,
-      )
     } finally {
       await t.close()
     }
