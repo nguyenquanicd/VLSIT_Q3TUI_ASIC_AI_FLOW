@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `8a7dc6c` (S06-G48).
+Updated 2026-12-26. Tracked checkpoint: `99a7917` (S06-G49).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G48 work. The S06-G48 Linux
-staged hook passed 5 verification tests and 1,859 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G49 work. The S06-G49 Linux
+staged hook passed 5 verification tests and 1,861 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 78 Covered,
-4 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 79 Covered,
+3 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -62,8 +62,10 @@ G45 covers [Settings precedence and validation](verification/reviews/S06.md#sett
 G46 covers [Workspace resolution and site restoration](verification/reviews/S06.md#workspace-resolution-and-site-restoration).
 G47 covers [flow selection, switching and execution history](verification/reviews/S06.md#flow-selection-switching-and-execution-history).
 G48 covers [tool recovery and Step Inspect](verification/reviews/S06.md#tool-recovery-and-step-inspect).
-G49 publication recovery and cleanup verification is pending for
-[Workspace lines 334–337](../spec/workspace.md#L334).
+G49 covers [publication recovery and cleanup](verification/reviews/S06.md#publication-recovery-and-cleanup).
+The [G50 read-only audit](verification/reviews/S06.md#public-reachability-of-a-missing-default)
+found no supported path to the G33 missing-default state. The finding awaits
+independent review; public reachability remains Partial.
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
