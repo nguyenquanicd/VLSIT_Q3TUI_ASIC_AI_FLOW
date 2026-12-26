@@ -137,7 +137,12 @@ Run `bun run check:release` on glibc Linux or WSL 2. To isolate a check after
 building, run `bash scripts/check-release.sh` or `bun scripts/check-server.ts`.
 Both check `dist/q3studio`.
 The [shell check](../../scripts/check-release.sh) uses util-linux `script` and a
-temporary project outside the checkout. It verifies help, bounded missing-project
+temporary project outside the checkout. Set `TMPDIR` to an existing, private,
+absolute directory on a local filesystem, especially if `/tmp` is network-mounted.
+The harness resolves this parent to its canonical path (default `/tmp`), creates
+an isolated sandbox, and leaves it before removing it. The launcher still uses
+its fixed per-user lock directory under `/tmp`; the harness checks the lock for
+the canonical sandbox project. It verifies help, bounded missing-project
 failure, manager and observer discovery of the enclosing project, and Ctrl+C.
 After both clients exit, explicit `init .` in `rtl/` creates the nested project
 without changing the parent's ignore rules or chip definitions.
@@ -147,6 +152,12 @@ including section review, Git publication and a reuse preview.
 It verifies manager handoff, kills only its own standalone server, then reconnects
 and checks the session, draft and overrides. End Session must notify both clients,
 clear session overrides and preserve the draft. The idle server must exit cleanly.
+
+For G51, the [pre-freeze diagnostics](reviews/S06.md#linux-offline-standalone-verification)
+passed the source fixture and full packaged check on a disposable Linux
+snapshot with local `TMPDIR`. The two original clean-base attempts stopped
+during cleanup before reaching the server check. Frozen verification and
+independent review of the revised harness remain pending.
 
 Run `bun test tests/integration` on Linux for the real server, including
 Problems snapshots, event delivery, reconnect and idle shutdown. The first

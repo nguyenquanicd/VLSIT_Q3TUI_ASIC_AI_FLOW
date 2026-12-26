@@ -126,7 +126,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G47 | - | DEV_UI, DEV_BE | Flow selection, switching and execution history | Verify [Workspace lines 323–329](../../spec/workspace.md#L323): an invalid flow is listed and its selection persists without dispatch; canceling a switch keeps the original flow running, while confirmation pauses it and selects the new flow for explicit Execute. Two flows reading the same input keep separate results and approvals for same-ID steps, and versions from the same flow source share one execution history. | Delivered at `34583e7`; [scoped coverage recorded](../verification/reviews/S06.md#flow-selection-switching-and-execution-history) |
 | S06-G48 | - | DEV_UI, DEV_BE | Tool recovery and Step Inspect | Verify [Workspace lines 330–333](../../spec/workspace.md#L330): reuse saved results, replace incomplete calls only after confirmed termination, and identify the held call and worktree in Step Inspect while independent work can continue. | Delivered at `8a7dc6c`; [scoped coverage recorded](../verification/reviews/S06.md#tool-recovery-and-step-inspect) |
 | S06-G49 | - | DEV_BE | Publication recovery and cleanup | Verify [Workspace lines 334–337](../../spec/workspace.md#L334): reconcile publication once, resume pending merges only on request, and preserve history after checkout removal while follow-on work uses a new checkout. | Delivered at `99a7917`; [scoped coverage recorded](../verification/reviews/S06.md#publication-recovery-and-cleanup) |
-| S06-G50 | S06-G33 | DEV_BE | Public reachability of a missing default | Audit whether supported public operations can reach the unresolved STEP mention state for [Interactions lines 99–101](../../spec/interactions.md#L99) and [116–120](../../spec/interactions.md#L116), without injecting a missing default into the participant response. | [Read-only findings](../verification/reviews/S06.md#public-reachability-of-a-missing-default) pending independent review; public reachability remains Partial |
+| S06-G50 | S06-G33 | DEV_BE | Public reachability of a missing default | Audit whether supported public operations can reach the unresolved STEP mention state for [Interactions lines 99–101](../../spec/interactions.md#L99) and [116–120](../../spec/interactions.md#L116), without injecting a missing default into the participant response. | Delivered at `e4c35d6`; [accepted read-only findings](../verification/reviews/S06.md#public-reachability-of-a-missing-default); public reachability remains Partial |
+| S06-G51 | S06-G50 | DEV_BE, LEAD | Linux offline standalone verification | Record the isolated source fixture separately. Recheck the packaged CLI, automated PTY and server worker using a local temporary directory. | [Pre-freeze diagnostics passed](../verification/reviews/S06.md#linux-offline-standalone-verification); frozen verification and independent review pending |
 
 ## Exit criteria
 
@@ -161,10 +162,11 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. Independently review the [G50 read-only findings](../verification/reviews/S06.md#public-reachability-of-a-missing-default).
-   If the owner wants a public path to the chooser with no default, decide
-   when the original assignment should become ineligible before changing behavior.
-2. Record platform and packaged evidence separately.
+1. Run frozen [G51 Linux offline standalone verification](../verification/reviews/S06.md#linux-offline-standalone-verification)
+   and review the resulting evidence independently.
+2. Record remaining platform evidence separately. If the owner wants a public
+   path to the chooser with no default, decide when the original assignment
+   should become ineligible before changing behavior.
 3. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has

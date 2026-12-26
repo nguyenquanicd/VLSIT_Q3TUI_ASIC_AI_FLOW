@@ -3,22 +3,29 @@
 set -euo pipefail
 exe=$(realpath dist/q3studio)
 fixture=$(realpath tests/fixtures/flows/chip)
-sandbox=$(mktemp -d /tmp/q3-release-XXXXXXXX)
+temp_root=${TMPDIR:-/tmp}
+if [[ "$temp_root" != /* ]]; then
+  echo 'TMPDIR must be an absolute directory for the standalone check.' >&2
+  exit 1
+fi
+temp_root=$(realpath -e -- "$temp_root")
+sandbox=$(mktemp -d -- "${temp_root%/}/q3-release-XXXXXXXX")
 cleanup() {
   if [[ -n "$first" ]]; then kill "$first" 2>/dev/null || true; fi
   if [[ -n "$second" ]]; then kill "$second" 2>/dev/null || true; fi
   wait || true
+  cd /
   rm -rf -- "$sandbox"
 }
 first='' second=''
 trap cleanup EXIT
 isolated() {
-  env -i HOME="$sandbox" Q3STUDIO_HOME="$sandbox/home" PATH=/usr/bin:/bin \
+  env -i HOME="$sandbox" Q3STUDIO_HOME="$sandbox/home" TMPDIR="$sandbox" PATH=/usr/bin:/bin \
     LANG=C.UTF-8 TERM=xterm-256color Q3_TEST_EXE="$exe" "$@"
 }
 cp "$exe" "$sandbox/q3studio"
 exe="$sandbox/q3studio"
-cd "$sandbox"
+cd -P -- "$sandbox"
 isolated "$exe" >help
 grep -q -- '--open-tui' help
 missing_status=0
@@ -42,6 +49,7 @@ cmp expected .gitignore
 for kind in flows stages steps; do
   diff -r "$fixture/$kind" ".q3studio/$kind"
 done
+# Match the launcher's fixed lock directory and canonical project path.
 lock="/tmp/q3studio-$(id -u)/$(printf %s "$PWD" | sha256sum | cut -c1-32).lock"
 mkdir rtl
 cd rtl
@@ -54,7 +62,7 @@ wait_for() {
   return 1
 }
 run_ui() {
-  exec timeout 55 env -i HOME="$sandbox" Q3STUDIO_HOME="$sandbox/home" PATH=/usr/bin:/bin \
+  exec timeout 55 env -i HOME="$sandbox" Q3STUDIO_HOME="$sandbox/home" TMPDIR="$sandbox" PATH=/usr/bin:/bin \
     LANG=C.UTF-8 TERM=xterm-256color Q3_TEST_EXE="$exe" \
     script -qefc 'stty rows 35 cols 130; exec "$Q3_TEST_EXE" --open-tui' "$1" >/dev/null
 }
