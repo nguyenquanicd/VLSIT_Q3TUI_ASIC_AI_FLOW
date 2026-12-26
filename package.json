@@ -15,7 +15,7 @@
     "test": "tcn typegen && bun test",
     "check:docs": "bun scripts/check-docs.ts",
     "verify": "bun scripts/verification/verify.ts",
-    "check": "bun run check:docs && tcn typegen && tsc --noEmit && biome check . && bun test",
+    "check": "bun run check:docs && tcn typegen && tsc --noEmit && biome check . && bun test --parallel=4 --path-ignore-patterns='**/tests/runtime/shell.test.tsx' --path-ignore-patterns='**/tests/integration/agent-worker.test.ts' && bun test ./tests/runtime/shell.test.tsx ./tests/integration/agent-worker.test.ts",
     "check:release": "bun run build && bash scripts/check-release.sh && bun scripts/check-server.ts"
   },
   "dependencies": {
