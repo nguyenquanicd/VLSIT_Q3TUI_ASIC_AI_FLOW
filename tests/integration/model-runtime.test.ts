@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -4950,6 +4951,7 @@ linux.each([
   'Lint first',
   'merge now with competing verifier held',
   'merge now with target draft',
+  'merge now dispatches a new dependent after publication',
   'Lint continuation',
   'independent progress',
   'narrowed STEP session during repair',
@@ -4975,8 +4977,12 @@ linux.each([
     const independent = firstReview === 'independent progress'
     const nested = firstReview === 'narrowed STEP session during repair'
     const draft = firstReview === 'merge now with target draft'
+    const postPublication =
+      firstReview === 'merge now dispatches a new dependent after publication'
     const mergeNow =
-      draft || firstReview === 'merge now with competing verifier held'
+      draft ||
+      postPublication ||
+      firstReview === 'merge now with competing verifier held'
     const comparesPending = lintFirst || firstReview === 'DV first' || mergeNow
     const rtl = 'chip.chip'
     const lanes = ['dv', 'lint'] as const
@@ -4988,6 +4994,9 @@ linux.each([
     const reportDV = Promise.withResolvers<void>()
     const reportLint = Promise.withResolvers<void>()
     const control = 'control.control'
+    const consumer = 'consume.consume'
+    const consume = Promise.withResolvers<void>()
+    const consumerCalls: { prompt: string; head: string }[] = []
     const controlBarriers = {
       prepare: Promise.withResolvers<void>(),
       inspect: Promise.withResolvers<void>(),
@@ -5074,6 +5083,11 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
       '',
       async ({ prompt }) => {
         const request = JSON.parse(prompt)
+        if (postPublication && request.step === consumer) {
+          consumerCalls.push({ prompt, head: targetHead() })
+          await consume.promise
+          return { ...reply, text: 'Accepted published DV proof.\n' }
+        }
         if (discussionRouting && request.discussion?.application)
           return {
             ...reply,
@@ -5319,12 +5333,32 @@ Work only on the independent control output.
 `,
         })
       }
+      if (postPublication) {
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'consume' },
+          content: step
+            .replace('outputs:', 'inputs: [dv_proof]\noutputs:')
+            .replaceAll('report:', 'audit:')
+            .replaceAll('report.md', 'audit.md')
+            .replace('      write:', '      read: [dv_proof]\n      write:')
+            .replace('artifact: report', 'artifact: audit'),
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'consume' },
+          content: `${header}steps: [consume]
+---
+<!-- SYSTEM PROMPT -->
+Read only the published DV proof.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
       const key = { ...flow, kind: 'flow' } as const
       const doc = await c.workflow.getDefinition(key)
       await c.workflow.saveDefinition({
         key,
         revision: doc.revision,
-        content: `${header}stages: [chip, dv, lint${independent ? ', control' : ''}]
+        content: `${header}stages: [chip, dv, lint${independent ? ', control' : ''}${postPublication ? ', consume' : ''}]
 ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
 `,
       })
@@ -5351,6 +5385,28 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
             await c.workspace.trustExternalSource(check.source, check.revision)
       const executionId = await t.start()
       const current = () => state.executions.get(executionId)
+      const consumerRuns = async () =>
+        (
+          await observer.execution.listStepRuns({
+            executionId,
+            stepId: consumer,
+          })
+        ).items
+      const expectConsumerPending = async () => {
+        const snapshot = await observer.execution.getState(executionId)
+        expect(snapshot.steps[consumer]).toMatchObject({
+          status: 'pending',
+          currentRunId: null,
+        })
+        expect(
+          snapshot.delegation.find(({ stepId }) => stepId === consumer),
+        ).toMatchObject({
+          gate: 'manual',
+          approval: false,
+        })
+        expect(await consumerRuns()).toEqual([])
+        expect(consumerCalls).toEqual([])
+      }
       const target = `refs/heads/${current().target.branch}`
       targetHead = () => gitText('rev-parse', target)
       const base = targetHead()
@@ -6249,6 +6305,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
           })
         }
         const targetPath = join(root, 'report.md')
+        if (postPublication) await expectConsumerPending()
         if (draft) {
           writeFileSync(targetPath, 'Staged target draft.\n')
           git('add', 'report.md')
@@ -6297,6 +6354,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
             expect(await c.review.approve(incomingResult.ref)).toEqual(approval)
           }
           await until(() => !!state.results.get(incoming.stepRunId).commit)
+          if (postPublication) await expectConsumerPending()
           expect(git('show', `${target}:report.md`).toString()).toBe(
             bytesFor(incomingLane),
           )
@@ -6355,6 +6413,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
               },
             ]),
           )
+          if (postPublication) await expectConsumerPending()
           await c.tickets.submitAnswer({
             questions: [
               {
@@ -6380,6 +6439,141 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
           expect(state.results.get(winningReporter.id).result.approval).toEqual(
             goalApproval,
           )
+          if (postPublication) {
+            const proofCommit = state.results.get(winningReporter.id).commit
+            if (!proofCommit) throw Error('Missing published DV proof.')
+            expect(targetHead()).toBe(proofCommit)
+            expect(gitText('rev-parse', `${proofCommit}^`)).toBe(winnerHead)
+            expect(
+              gitText('diff', '--name-only', winnerHead, proofCommit),
+            ).toBe('dv.txt')
+            const proofBytes = git('show', `${proofCommit}:dv.txt`).toString()
+            const [proof] = goal.outputs
+            if (proof?.artifactId !== 'dv_proof')
+              throw Error('Missing reviewed DV proof output.')
+            await until(() => consumerCalls.length > 0)
+            expect(consumerCalls).toHaveLength(1)
+            expect(consumerCalls[0]?.head).toBe(proofCommit)
+            const runs = await consumerRuns()
+            expect(runs).toHaveLength(1)
+            const [run] = runs
+            if (!run) throw Error('Missing new consumer run.')
+            expect(run).toMatchObject({
+              executionId,
+              stepId: consumer,
+              revision: proofCommit,
+              status: 'running',
+            })
+            const priorRuns = [
+              ...reporters,
+              producer,
+              state.executions.run(incoming.stepRunId),
+              state.executions.run(other.stepRunId),
+            ]
+            expect(priorRuns.map((item) => item.workId)).not.toContain(
+              run.workId,
+            )
+            expect(priorRuns.map((item) => item.id)).not.toContain(run.id)
+            expect(
+              (await observer.execution.getState(executionId)).steps[consumer]
+                ?.currentRunId,
+            ).toBe(run.id)
+            const invocations = async () =>
+              (await observer.execution.listInvocations({ stepRunId: run.id }))
+                .items
+            const active = await invocations()
+            expect(active).toHaveLength(1)
+            const [invocation] = active
+            if (!invocation) throw Error('Missing consumer invocation.')
+            expect(invocation.status).toBe('running')
+            const prompt = consumerCalls[0]?.prompt ?? ''
+            const proofDigest = createHash('sha256')
+              .update(proofBytes)
+              .digest('hex')
+            const proofFingerprint = createHash('sha256')
+              .update(JSON.stringify([['dv.txt', proofDigest]]))
+              .digest('hex')
+            expect(JSON.parse(prompt)).toMatchObject({
+              kind: 'invocation',
+              step: consumer,
+              flow_execution_id: executionId,
+              work_id: run.workId,
+              workspace: {
+                head_revision: proofCommit,
+                input_fingerprints: { dv_proof: proofFingerprint },
+              },
+              access: {
+                read: ['dv_proof'],
+                write: [{ artifact_id: 'audit', paths: ['audit.md'] }],
+              },
+              assignment: {
+                step_run_id: run.id,
+                invocation_id: invocation.id,
+                inputs: [
+                  {
+                    artifact_id: 'dv_proof',
+                    files: [{ path: 'dv.txt', content: proofBytes }],
+                  },
+                ],
+              },
+            })
+            expect(state.executions.get(executionId).inputs?.[run.id]).toEqual({
+              dv_proof: proof.revision,
+            })
+            for (const marker of [
+              bytesFor('lint'),
+              'lint.txt',
+              'lint_proof',
+              'report.md',
+            ])
+              expect(prompt).not.toContain(marker.trimEnd())
+            consume.resolve()
+            await until(
+              () => current().state.steps[consumer]?.status === 'waiting',
+            )
+            const result = await observer.review.getResult({
+              stepRunId: run.id,
+            })
+            expect(result).toMatchObject({
+              gate: 'manual',
+              approval: null,
+              canApprove: true,
+            })
+            expect(await observer.review.getChecks(result.ref)).toMatchObject([
+              { status: 'passed' },
+            ])
+            expect(targetHead()).toBe(proofCommit)
+            expect(gitText('ls-tree', target, '--', 'audit.md')).toBe('')
+            const accepted = await c.review.approve(result.ref)
+            expect(accepted).toMatchObject({
+              actor: 'user',
+              result: result.ref,
+            })
+            const published = targetHead()
+            expect(gitText('rev-list', '--parents', '-n1', published)).toBe(
+              `${published} ${proofCommit}`,
+            )
+            expect(gitText('diff', '--name-only', proofCommit, published)).toBe(
+              'audit.md',
+            )
+            expect(git('show', `${target}:audit.md`).toString()).toBe(
+              'Accepted published DV proof.\n',
+            )
+            expect(
+              (await observer.review.getResult(result.ref)).approval,
+            ).toEqual(accepted)
+            expect(await invocations()).toMatchObject([
+              { id: invocation.id, status: 'completed' },
+            ])
+            expect(consumerCalls).toHaveLength(1)
+            expect(state.results.get(winningReporter.id)).toMatchObject({
+              commit: proofCommit,
+              result: { approval: goalApproval },
+            })
+            expect(state.results.get(other.stepRunId).commit).toBeUndefined()
+            expect(thread(otherLane)?.ticket.status).toBe('resolved')
+            expect(gitText('ls-tree', target, '--', 'lint.txt')).toBe('')
+          }
           return
         }
         // The public answer awaits the pending-merge pass while the verifier
@@ -6595,6 +6789,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
       controlBarriers.inspect.resolve()
       finish.dv.resolve()
       finish.lint.resolve()
+      consume.resolve()
       await t.close()
       runtime.mockRestore()
     }

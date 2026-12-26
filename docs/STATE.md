@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `f2f1404` (S06-G34 R3).
+Updated 2026-12-26. Tracked checkpoint: `9ae8a6b` (S06-G35).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G34 work. The S06-G34 R3 Linux
-staged hook passed 5 verification tests and 1,852 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G35 work. The S06-G35 Linux
+staged hook passed 5 verification tests and 1,853 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 65 Covered,
-17 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 66 Covered,
+16 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -47,7 +47,9 @@ G33 verified the worktree chooser with an injected missing default.
 Public reachability remains Partial. G34 covers read-only nested
 inspection during a STEP ticket investigation while the ordinary
 invocation waits, including restoration of its scope and authorized
-history. G35 verification is pending. Follow the
+history. G35 covers publication to the captured target after a fresh
+selected Execute and explicit approval. G36 verification is pending.
+Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [credential routing clause](../spec/llm.md#L233) remains
