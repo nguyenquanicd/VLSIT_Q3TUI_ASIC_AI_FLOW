@@ -3,13 +3,13 @@ import { act, type PropsWithChildren } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
-import type { ExecutionId } from '../../src/api/common'
 import { ApiError } from '../../src/api/error'
 import type { ClientEvent } from '../../src/api/sync'
 import { AppShell } from '../../src/tui/features/shell/components/app-shell'
+import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
 import { openTestProject } from '../fixtures/project'
-import { setup } from '../integration/runtime-fixture'
+import { setup, until } from '../integration/runtime-fixture'
 import { renderTui } from './render-tui'
 
 async function render(client: ProjectClient, width = 94) {
@@ -107,43 +107,96 @@ test('End Session confirms the exact execution, supports cancellation and keeps 
   try {
     await project.trust()
     const id = await project.start()
-    await exerciseEndSession(project.c, id)
+    const { c: client, observer } = project
+    const sessionId = client.project.session.id
+    const endRequest = { sessionId, pauseExecutionId: id }
+    const [run] = project.state.executions.get(id).runs
+    if (!run) throw Error('Missing reserved STEP run.')
+    const runId = run.id
+    const end = spyOn(client.project, 'endSession')
+    const s = await render(client)
+    try {
+      const viewer = await render(observer, 110)
+      try {
+        await viewer.waitFor('Another client manages')
+        await viewer.click('Dismiss')
+        expect(viewer.screen()).not.toContain('Another client manages')
+        await viewer.click('View')
+        await viewer.click('Flow execution')
+        await viewer.click(`${cod.play_circle} chip`)
+        await viewer.waitFor('chip / chip')
+        await viewer.waitFor(`worktrees/${run.workId.slice(0, 8)}`)
+        await viewer.waitFor('Read only')
+        expect(viewer.screen()).toContain(`${cod.play_circle} Running`)
+        for (const command of ['execute', 'pause', 'resume', 'end session']) {
+          await viewer.frame(() =>
+            viewer.ui.mockInput.pressKey('p', { ctrl: true }),
+          )
+          await viewer.waitFor('Search commands')
+          for (const key of command)
+            await viewer.frame(() => viewer.ui.mockInput.pressKey(key))
+          await viewer.waitFor('No matching commands')
+          await viewer.frame(() => viewer.ui.mockInput.pressKey('ESCAPE'))
+        }
+
+        const expectStillRunning = async () => {
+          expect(s.ui.renderer.isDestroyed).toBe(false)
+          expect(viewer.ui.renderer.isDestroyed).toBe(false)
+          for (const [client, access] of [
+            [project.c, 'manager'],
+            [observer, 'read_only'],
+          ] as const) {
+            expect(await client.getSnapshot()).toMatchObject({
+              session: { id: sessionId },
+              access,
+              execution: {
+                execution: { id, status: 'running' },
+                steps: { 'chip.chip': { currentRunId: runId } },
+              },
+            })
+          }
+        }
+        await s.click('File')
+        await s.click('End Session')
+        await s.waitFor('Pause and Exit')
+        expect(s.screen().replace(/\s/g, '')).toContain(id)
+        await s.click('Cancel')
+        expect(end).not.toHaveBeenCalled()
+        await expectStillRunning()
+        await s.frame(() => s.ui.mockInput.pressKey('p', { ctrl: true }))
+        await s.click('End Session')
+        end.mockRejectedValueOnce(new ApiError('CONFLICT', 'Execution changed'))
+        await s.click('Pause and Exit')
+        expect(end.mock.calls).toEqual([[endRequest]])
+        await s.waitFor('Execution changed')
+        await expectStillRunning()
+        await s.click('Close')
+        await s.click('File')
+        await s.click('End Session')
+        await s.click('Pause and Exit')
+        expect(end.mock.calls).toEqual([[endRequest], [endRequest]])
+        await s.waitFor('Project session ended')
+        await viewer.waitFor('Project session ended')
+        await act(async () =>
+          until(
+            () => s.ui.renderer.isDestroyed && viewer.ui.renderer.isDestroyed,
+          ),
+        )
+        expect(project.state.executions.get(id).state).toMatchObject({
+          execution: { id, status: 'paused' },
+          steps: { 'chip.chip': { currentRunId: runId } },
+        })
+      } finally {
+        await viewer.close()
+      }
+    } finally {
+      await s.close()
+      end.mockRestore()
+    }
   } finally {
     await project.close()
   }
-})
-
-async function exerciseEndSession(client: ProjectClient, id: ExecutionId) {
-  const end = spyOn(client.project, 'endSession')
-  const s = await render(client)
-  try {
-    await s.click('File')
-    await s.click('End Session')
-    await s.waitFor('Pause and Exit')
-    expect(s.screen().replace(/\s/g, '')).toContain(id)
-    await s.click('Cancel')
-    expect(end).not.toHaveBeenCalled()
-    expect((await client.getSnapshot()).execution?.execution.status).toBe(
-      'running',
-    )
-    await s.frame(() => s.ui.mockInput.pressKey('p', { ctrl: true }))
-    await s.click('End Session')
-    end.mockRejectedValueOnce(new ApiError('CONFLICT', 'Execution changed'))
-    await s.click('Pause and Exit')
-    expect(end).toHaveBeenCalledWith({
-      sessionId: client.project.session.id,
-      pauseExecutionId: id,
-    })
-    expect(s.screen()).toContain('Execution changed')
-    await s.click('Close')
-    await s.click('File')
-    await s.click('End Session')
-    await s.click('Pause and Exit')
-    await s.waitFor('Project session ended')
-  } finally {
-    await s.close()
-  }
-}
+}, 20000)
 
 test('End Session discards old preflight and pause results across reconnects', async () => {
   const project = await setup('/bin/sleep 60')

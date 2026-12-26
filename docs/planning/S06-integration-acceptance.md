@@ -112,6 +112,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G33 | - | DEV_BE, DEV_UI | Unresolved STEP mention worktree choice | Verify the chooser and exact target in the original thread without starting repair when the participant response has no default. Audit production reachability separately for [Interactions lines 94–102](../../spec/interactions.md#L94) and [116–120](../../spec/interactions.md#L116). | Delivered at `fcd56a9`; [headless contract coverage recorded](../verification/reviews/S06.md#unresolved-step-mention-worktree-choice), public reachability remains Partial |
 | S06-G34 | S06-G9 | DEV_BE, DEV_UI | Nested read-only STEP inspection | Verify [Engine lines 426–434](../../spec/engine.md#L426): while an ordinary STEP invocation waits, its ticket investigation invokes a narrower read-only inspection. Verify that returning restores the investigation scope, and that resuming the ordinary invocation restores its narrower access and authorized history without exposing evidence or derived content outside that scope. | Delivered at `f2f1404`; [scoped coverage recorded](../verification/reviews/S06.md#nested-read-only-step-inspection) |
 | S06-G35 | S06-G10, S06-G10a | DEV_BE, DEV_UI | Refreshed netlist publication | Verify [Engine lines 435–439](../../spec/engine.md#L435): a fresh selected Execute captures the advanced target and publishes refreshed netlist evidence only after explicit approval, preserving the scratch index, draft and old history. | Delivered at `9ae8a6b`; [scoped coverage recorded](../verification/reviews/S06.md#refreshed-netlist-publication) |
+| S06-G36 | S06-G11 | DEV_BE, DEV_UI | Dependent dispatch after a competing merge | Verify [Engine lines 440–448](../../spec/engine.md#L440): the new dependent dispatches only after the winning proof publishes, reads that exact evidence and requires its own manual approval. Keep the existing wait, draft and reader controls. | Delivered at `11053ee`; [scoped coverage recorded](../verification/reviews/S06.md#dependent-dispatch-after-a-competing-merge) |
+| S06-G37 | - | DEV_UI | TUI session exit and read-only access | Verify [TUI lines 589–592](../../spec/tui.md#L589): canceling Pause and Exit leaves work running, a failed Pause keeps the TUI open, End Session exits both clients, and a second TUI permits inspection without editing or execution after the read-only popup is dismissed. | Pending verification |
 
 ## Exit criteria
 
@@ -140,23 +142,22 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G36 verification is pending. Work through the remaining gaps in order:
+Work through the remaining gaps in order:
 
 G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. Engine and Group Chat gaps: G35 covers publication after a fresh
-   selected Execute, not an in-place refresh. G11 still needs dispatch of
-   new dependent work after publication. The Group Chat chooser is verified
-   with a missing default injected; a supported public path to that
+1. G37 TUI: verify the session exit and read-only journeys in
+   [TUI lines 589–592](../../spec/tui.md#L589).
+2. Remaining TUI and Workspace journeys: use the split suites and record
+   platform and packaged evidence separately. The Group Chat chooser is
+   verified with a missing default injected; a supported public path to that
    state remains unverified.
-2. TUI and Workspace: close the remaining compound journeys using the split
-   suites, then record platform and packaged evidence separately.
 3. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has
-66 Covered, 16 Partial and 2 Live numbered entries, plus the separate
+67 Covered, 15 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
