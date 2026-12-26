@@ -101,7 +101,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G22 | - | DEV_BE, DEV_UI | STEP invocation, diagnostics and check evidence | Verify [STEP lines 465–476](../../spec/step.md#L465): alias evidence without replacing task identity, enforce scoped argument mapping and overrides, resolve only active declarations, distinguish empty JSON evidence from missing fields, and retain earlier invocations when the newest check evidence becomes stale. | Delivered; scoped coverage recorded |
 | S06-G23 | - | DEV_BE, DEV_UI | STEP scoped access and declared successor | Verify built-in list, search and read access, authorized Lint inputs, and a separate invocation and result for a declared Lint successor. | Scoped delivery; current [STEP lines 477–482](../../spec/step.md#L477) are Covered under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md), not by sandbox proof |
 | S06-G24 | - | DEV_BE, DEV_UI | LLM budget attribution and model identity | Verify [LLM lines 218–221](../../spec/llm.md#L218): each STEP or Assistant call in the same ticket contributes to only its own budget, and two STEPs in one flow use distinct configured connections and model IDs. Verify configured setup-library use under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md). | Delivered; scoped coverage recorded |
-| S06-G25 | - | DEV_BE, DEV_UI | LLM connection holds and model precedence | Verify [LLM lines 224–232](../../spec/llm.md#L224): independent connections, targeted recovery, override precedence, nested model IDs and missing-override blocking. | Scoped delivery; [lines 233–234](../../spec/llm.md#L233) verify local settings only, not credential routing, so the group stays Partial. [Lines 222–223](../../spec/llm.md#L222) remain Live and run last |
+| S06-G25 | - | DEV_BE, DEV_UI | LLM connection holds and model precedence | Verify [LLM lines 224–232](../../spec/llm.md#L224): independent connections, targeted recovery, override precedence, nested model IDs and missing-override blocking. | Scoped delivery; G25 verified local settings only for [lines 233–234](../../spec/llm.md#L233), then G53 verified offline credential routing. [Lines 222–223](../../spec/llm.md#L222) remain Live and run last |
 | S06-G26 | - | DEV_BE, DEV_UI | STEP session continuity and Resume freshness | Verify [LLM lines 238–241](../../spec/llm.md#L238): preserve STEP session identity and authorized prior evidence when a later run uses another provider, mark paused runs stale when their effective model changes, and retain the recorded connection and model on eligible Resume. | Delivered; scoped coverage recorded |
 | S06-G27 | - | DEV_BE, DEV_UI | Model retry, holds and recovery | Verify [LLM lines 242–262](../../spec/llm.md#L242): scheduled and authorized retries, connection and quota holds, and recovery that preserves request identity and recorded edits. | Delivered; scoped coverage recorded |
 | S06-G28 | - | DEV_BE, DEV_UI | Model costs and rate attribution | Verify [LLM lines 263–269](../../spec/llm.md#L263): capture each connection's rates at dispatch, prefer reported charges, and distinguish subscription estimates from unknown costs. | Delivered; scoped coverage recorded |
@@ -129,7 +129,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G50 | S06-G33 | DEV_BE | Public reachability of a missing default | Audit whether supported public operations can reach the unresolved STEP mention state for [Interactions lines 99–101](../../spec/interactions.md#L99) and [116–120](../../spec/interactions.md#L116), without injecting a missing default into the participant response. | Delivered at `e4c35d6`; [accepted read-only findings](../verification/reviews/S06.md#public-reachability-of-a-missing-default); public reachability remains Partial |
 | S06-G51 | S06-G50 | DEV_BE, LEAD | Linux offline standalone verification | Record the isolated source fixture separately. Recheck the packaged CLI, automated PTY and server worker using a local temporary directory. | Delivered at `d70588b`; [accepted Linux evidence](../verification/reviews/S06.md#linux-offline-standalone-verification) |
 | S06-G52 | S06-G51 | DEV_BE, LEAD | Platform handoff | Record G51 acceptance and the Linux-first verification order; document a supplementary WSL 2 rerun. | Delivered at `7cfafbc`; [WSL 2 rerun remains optional and unverified](../verification/backend.md#wsl-2-handoff) |
-| S06-G53 | S06-G25, S06-G52 | DEV_BE | Shared STEP credential routing | Verify [LLM lines 233–234](../../spec/llm.md#L233) through the default STEP worker, with two isolated homes and one loopback gateway using synthetic credentials. | [Focused diagnostic passed](../verification/reviews/S06.md#shared-step-credential-routing); frozen verification and independent review pending |
+| S06-G53 | S06-G25, S06-G52 | DEV_BE | Shared STEP credential routing | Verify [LLM lines 233–234](../../spec/llm.md#L233) through the default STEP worker, with two sequential isolated homes and one loopback gateway using synthetic credentials. | Delivered at `3b9e103`; [accepted offline evidence](../verification/reviews/S06.md#shared-step-credential-routing) completes the G25 row |
+| S06-G54 | S06-G53 | DEV_BE, DEV_UI | Conformance reconciliation and live trial procedure | Record G53 acceptance, reconcile the open S06 cases, and document the [Linux live AI trial](../verification/backend.md#live-ai-trial) without running it. | Documentation pending review; no live trial run |
 
 ## Exit criteria
 
@@ -164,17 +165,20 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. Finish the remaining Linux offline checks, including G53. If the owner wants a public
-   path to the chooser with no default, decide when the original assignment
-   should become ineligible before changing behavior.
-2. Run live connection checks last on Linux. Follow the
-   [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks):
-   use only isolated tester-supplied accounts through the Q3 backend, with an
-   Assistant request and a STEP task for the API key, ChatGPT subscription and
-   Claude subscription paths. Keep credentials out of evidence.
+1. Run applicable Linux offline checks on the candidate. The unresolved
+   public STEP mention remains Partial; the audit found no supported
+   missing-default journey. If the owner wants one, decide when the original
+   assignment should become ineligible before changing behavior.
+2. Run the [live AI trial](../verification/backend.md#live-ai-trial) last on
+   Linux. The Assistant blocker report ([lines 316–318](../../spec/assistant.md#L316))
+   remains Partial pending a live report; full stage migration
+   ([line 304](../../spec/assistant.md#L304)) and the API key, ChatGPT subscription
+   and Claude subscription cases ([LLM line 222](../../spec/llm.md#L222)) remain
+   Live. Use only isolated tester-supplied accounts through the Q3 backend with
+   no credentials in evidence.
 
 The current [conformance inventory](../verification/conformance.md) has
-79 Covered, 3 Partial and 2 Live numbered entries, plus the separate
+80 Covered, 2 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. A later

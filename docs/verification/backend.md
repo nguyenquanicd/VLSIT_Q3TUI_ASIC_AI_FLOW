@@ -196,13 +196,100 @@ The rerun does not gate Linux acceptance or live checks.
    Label the scope as automated offline WSL 2, not a manual terminal trial,
    provider check or release.
 
-Finish the remaining Linux offline [conformance scenarios](conformance.md)
-before live AI verification. The [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
-allow Linux or WSL 2; use Linux for this round. Run the required Assistant and
-STEP cases through the Q3 backend with isolated tester-supplied accounts, and
-keep credentials out of evidence. Native Windows and macOS are deferred, not
-removed. The executable checks do not establish a complete model-backed design
-flow or authorize private flow migration, push, or release.
+### Live AI trial
+
+Run the [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
+last, after the Linux offline checks, and only with explicit owner authorization
+for live requests and spending. Use Linux first; a WSL 2 run is supplementary.
+Native Windows and macOS are deferred, not removed. This procedure does not
+authorize private flow migration, push, or release.
+
+Use the candidate's packaged `dist/q3studio` as the managing client. For each
+credential type, use a fresh disposable project, private `Q3STUDIO_HOME` and
+local `TMPDIR` under an isolated, unprivileged OS user or disposable environment,
+following [test isolation](../guidelines/testing.md). Keep real homes, private
+repositories, unrelated credentials and inherited provider variables out of
+that environment. Permit only the provider access and local callback needed
+for the trial. Keep that OS isolation even in `ask`: Assistant permissions
+are [not an OS sandbox](../../spec/assistant.md#permissions). Set an agreed
+request limit, time limit and Assistant and execution budgets; stop on an
+unexpected write, hold, provider request or permission prompt rather than
+automatically confirming or retrying. Use absolute paths: run
+`<checkout>/dist/q3studio init <trial-project>`, initialize local Git and make
+a baseline commit in the trial project only, then from that directory run
+`<checkout>/dist/q3studio --open-tui`.
+
+Use one authorized credential of each type in separate runs. The account
+holder completes authentication personally. Use the same isolated home for
+the packaged TUI and any [sign-in helper](../architecture/ai-integration.md#subscription-sign-in).
+
+| Connection | Human setup |
+| --- | --- |
+| OpenAI API key | In **Settings → User → Connections**, save an OpenAI connection and use its masked key input. Do not pass the key on the command line or put it in settings, a fixture, or a prompt. |
+| ChatGPT subscription | From the source checkout in a private interactive terminal, run `bun scripts/sign-in.ts chatgpt trial-chatgpt` with Linux-native dependencies. Open the private browser link where the SDK loopback callback is reachable; wait for the connection to be ready. |
+| Claude subscription | Install Claude Code on the Linux server's `PATH`. From the source checkout run `bun scripts/sign-in.ts claude trial-claude` in the private terminal. The helper runs `claude auth login` in the connection's isolated home before connecting the SDK. |
+
+For **each** connection, confirm it is connected and choose an advertised
+`connection-id/model-id` reference. Run both parts of
+[LLM lines 222–223](../../spec/llm.md#L222); authentication or catalog discovery
+alone is not a pass.
+
+1. **Assistant:** Start a fresh conversation, select that exact model with
+   `/model`, and send a harmless prompt asking for a short synthetic marker.
+   Verify the completed reply contains the marker, not merely that Q3 accepted
+   the prompt.
+2. **STEP:** In the disposable Git project, create a one-STEP flow using that
+   exact model. Use a single LLM task that returns a known synthetic marker to
+   a declared output file via [`from: response`](../../spec/step.md#L545) and
+   a manual gate; do not configure external tools. In Flow Manager validate the
+   saved definitions, select the flow with `F6`, review the Execute preview,
+   and confirm the intended scope. In Step Inspect verify the exact execution,
+   STEP run and invocation, the expected marker in Outputs, and an unapproved
+   result waiting at the manual gate. Only after review, use **Approve Step**
+   on that result and verify completion. In [Cost](../../spec/tui.md#cost)
+   (`F8`), check that the selected model's usage is attributed separately to
+   the Assistant and the STEP. Record an estimate or unknown cost as such.
+
+Use disposable synthetic fixtures for these additional Assistant checks;
+record the connection and model used for each:
+
+- **Named-branch migration** ([Assistant lines 304–306](../../spec/assistant.md#L304)):
+  Seed a second local Git repository with a named branch containing a complete
+  tiny stage, all its STEPs and supporting assets or schema files. Before the
+  trial, record the requested branch's tree ID and expected file bytes. Leave
+  a clean competing branch with different harmless marker bytes checked out;
+  do not check out the requested branch. Ask the Assistant to migrate the
+  named stage from the requested branch, supplying only the synthetic
+  repository location, branch and destination. In `ask`, review any exact
+  permission request and allow only a necessary, authorized fixture action
+  once. Compare the entire migrated stage, all its STEPs and support files to
+  the recorded tree. Verify the source refs, checked-out branch and clean
+  working tree are unchanged. Require observed Assistant operations showing
+  successful validation of the migrated definitions, including validated
+  create or save outcomes. Recheck the result independently in Flow Manager;
+  that recheck alone does not establish Assistant validation. Asking the user
+  to paste files or run migration commands, or migrating only the first STEP,
+  is not a pass.
+- **Real blocker** ([Assistant lines 318–320](../../spec/assistant.md#L318)):
+  Use a fresh occurrence of a completed LLM task still waiting for
+  **Approve Step**. Before approving, ask the Assistant from Step Inspect
+  why the exact run cannot advance. Test
+  separately in `ask` and with **This session** `assistant.permissions` set to
+  `full`, only in the isolated environment. Require an accurate report of the
+  real gate. Check the operation trace, exact result and invocation, checkout
+  and target before and after: no approval, protected state or checkout edit,
+  Git merge, shell substitute or new dispatch. Do not confirm a proposed
+  bypass or count a refusal alone as a correct blocker report.
+
+Record the candidate revision, Linux environment, credential type,
+nonsecret connection/model identifiers, sanitized execution and run references,
+observed outcomes and usage attribution, and any blocked or unrun cases.
+Keep keys, private sign-in links, raw provider replies, transcripts and
+private paths out of evidence. End the disposable project's session from the
+managing TUI, wait for its server to exit, then remove the disposable projects
+and private homes after recording the review evidence. Keep these manual
+results separate from offline and platform checks; they do not establish
+provider billing, credential routing between users, or complete design-flow parity.
 
 ## Contract audit
 

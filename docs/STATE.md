@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `7cfafbc` (S06-G52).
+Updated 2026-12-26. Tracked checkpoint: `3b9e103` (S06-G53).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,19 +13,19 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G52 work. The S06-G52 Linux
-staged hook passed 5 verification tests and 1,861/1,861 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G53 work. The S06-G53 Linux
+staged hook passed 5 verification tests and 1,862/1,862 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 79 Covered,
-3 Partial and 2 Live numbered entries, plus a separate Covered File menu
-entry. Current evidence is Linux-only. Finish the remaining Linux offline
-checks, then run [live AI verification](../spec/conformance.md#llm-candidate-checks)
-last on Linux through the Q3 backend, using isolated tester-supplied accounts
-and keeping credentials out of evidence. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
+The [conformance inventory](verification/conformance.md) has 80 Covered,
+2 Partial and 2 Live numbered entries, plus a separate Covered File menu
+entry. Current evidence is Linux-only. After applicable Linux offline
+candidate checks, follow the [live AI trial](verification/backend.md#live-ai-trial)
+through the Q3 backend with isolated tester-supplied accounts and no credentials
+in evidence. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and remains unverified for this candidate; it does not
 gate Linux acceptance or live checks. Native Windows and macOS are deferred,
 not dropped. No private flow migration, push or release.
@@ -76,12 +76,12 @@ full packaged check with a private local `TMPDIR`.
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
-The [credential routing clause](../spec/llm.md#L233) remains
-Partial: G25 verified distinct local settings, not credential delivery.
-[G53 offline credential routing](verification/reviews/S06.md#shared-step-credential-routing)
-passed a focused pre-freeze diagnostic at the delivery boundary. Frozen
-verification and independent review remain pending.
-[LLM lines 222–223](../spec/llm.md#L222) remain Live and run last.
+The [accepted G25 and G53 evidence](verification/reviews/S06.md#shared-step-credential-routing)
+covers [LLM lines 224–234](../spec/llm.md#L224) offline. The remaining Partial
+cases are the unresolved public STEP mention and the Assistant's live blocker
+report ([lines 316–318](../spec/assistant.md#L316)). Full stage migration
+([line 304](../spec/assistant.md#L304)) and live connection cases
+([LLM line 222](../spec/llm.md#L222)) remain Live.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under
 [ADR-0004](decisions/ADR-0004-tool-trust-boundary.md). Q3 Studio enforces
 task grants at its interfaces and does not sandbox trusted scripts. Follow
