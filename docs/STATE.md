@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `18b547d` (S08).
+Updated 2026-12-26. Tracked checkpoint: `93424ef` (after S08).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,30 +13,35 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G29 work. The S06-G29 Linux
-staged regression passed 1044/1044 across 82 files. See the
+QC accepted S06-DOCS, S06-WF and scoped G6–G30 work. The S06-G30 Linux
+staged regression passed 1045/1045 across 82 files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 62 Covered,
-20 Partial and 2 Live numbered entries, plus a separate Partial File menu
+The [conformance inventory](verification/conformance.md) has 63 Covered,
+19 Partial and 2 Live numbered entries, plus a separate Partial File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
 
 ## Next checkpoint
 
-[S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered locally
+[S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
 regression. See the [S07 review](verification/reviews/S07.md) for the evidence
-and limits. S07 was not pushed or released.
+and limits: the packaged Linux trial migrated the first STEP and its assets,
+not the full stage.
 
-S08 selective execution was delivered locally at `18b547d` after independent
+S08 selective execution was delivered at `18b547d` after independent
 acceptance and staged regression. See the [S08 review](verification/reviews/S08.md)
-for scoped Linux evidence and limitations. No push or release. Confirm the next
-work item with the owner; remaining [S06 gaps](planning/S06-integration-acceptance.md)
-stay open.
+for scoped Linux evidence and limitations. Both deliveries are in
+`origin/dev/v2.0.0`; neither is a release.
+
+G31 verifies the approved recovery rule: fresh Execute after terminal
+failure; Retry only for an interrupted active tool invocation. The
+artifact entry remains Partial pending verification and QC. Follow the
+[ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [credential routing clause](../spec/llm.md#L233) remains
 Partial: G25 verified distinct local settings, not credential delivery.

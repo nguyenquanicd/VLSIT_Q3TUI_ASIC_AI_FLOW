@@ -37,15 +37,15 @@ handback to a step before `from`, can extend the execution beyond its requested 
 Execute schedules steps that have no usable result, including steps with
 [stale input fingerprints](artifacts.md#revision-and-input-freshness). Reuse a result when its
 inputs are current, its required outputs are available, and its applicable checks and approvals
-remain valid for the [effective definition](artifacts.md#affected-step-definitions) and
-configuration. A new Execute uses the current definition even when the user selected
+remain valid for the [effective definition](artifacts.md#affected-step-definitions) and configuration
+on the applicable revision. A new Execute uses the current definition even after
 [Later](workspace.md#definition-updates) for a definition change.
 Execute can explicitly force step runs in the requested scope even when their results are usable.
 Forced execution and ordinary execution both reuse the step's LLM session when applicable.
 
 If the preceding execution is paused or [stale](#stale-executions), a new Execute supersedes
-its request. Keep the previous execution's history, worktree state, and unmerged work available
-for inspection.
+its request. Preserve its history, worktree state and unmerged work for inspection. After an execution
+ends in failure, a fresh Execute neither resumes tool checkpoints nor guarantees transfer of unpublished commits.
 
 ### Selective execution
 

@@ -3352,13 +3352,15 @@ tasks:
   45000,
 )
 
-linux(
-  'synthesis without a report retains failed evidence; a fresh Execute releases only validated netlist bytes',
-  async () => {
+linux.each(['selective', 'nonselective'] as const)(
+  'synthesis without a report retains failed evidence; a fresh Execute releases only validated netlist bytes (%s)',
+  async (scopeKind) => {
+    const selective = scopeKind === 'selective'
     const header =
       '---\nschema_version: 1\nversion: "1.0.0"\ndescription: Test\n'
     const synthesis = [
       'set -e',
+      'grep -qx seed seed.txt',
       'if grep -qx complete synthesis-mode.txt; then ' +
         'echo "module recovered; endmodule" > netlist.sv; ' +
         '(printf "netlist: "; cat netlist.sv) > report.txt; ' +
@@ -3367,12 +3369,12 @@ linux(
         'else echo "module partial; endmodule" > netlist.sv; fi',
       'echo synthesis-finished',
     ].join('; ')
-    const step = (withMode: boolean) => `${header}gate: manual
-${withMode ? 'inputs: [mode]\n' : ''}outputs:
+    const step = (withInputs: boolean) => `${header}gate: manual
+${withInputs ? 'inputs: [mode, seed]\n' : ''}outputs:
   netlist: {paths: [netlist.sv]}
   report: {paths: [report.txt]}
 tasks:
-  - synthesize: {type: tool, tool: lint, ${withMode ? 'read: [mode], ' : ''}write: [netlist, report]}
+  - synthesize: {type: tool, tool: lint, ${withInputs ? 'read: [mode, seed], ' : ''}write: [netlist, report]}
 run: [synthesize]
 pass:
   - {kind: exists, artifact: netlist}
@@ -3383,6 +3385,9 @@ pass:
     const t = await setup(
       `/bin/sh -c '${synthesis}'`,
       `    cwd: .
+  prepare:
+    cmd: /bin/sh -c 'echo seed > seed.txt'
+    cwd: .
   read:
     cmd: /bin/cat netlist.sv
     cwd: .
@@ -3396,11 +3401,18 @@ tasks:
 `,
     )
     const { c, git, root, state } = t
+    const prepare = 'chip.prepare'
     const synthesize = 'chip.chip'
     const inspect = 'verify.verify'
+    const unchecked = 'verify.unchecked'
+    const blocked = 'verify.blocked'
     const partial = 'module partial; endmodule\n'
     const recovered = 'module recovered; endmodule\n'
     const head = () => git('rev-parse', 'HEAD').toString().trim()
+    const parentOf = (commit: string) =>
+      git('rev-parse', `${commit}^`).toString().trim()
+    const committed = (commit: string, path: string) =>
+      git('show', `${commit}:${path}`).toString()
     function commitMode(mode: 'partial' | 'complete') {
       writeFileSync(join(root, 'synthesis-mode.txt'), `${mode}\n`)
       git('add', 'synthesis-mode.txt')
@@ -3423,6 +3435,26 @@ tasks:
       const { items } = await c.tools.listHistory()
       return items.filter((call) => call.executionId === executionId)
     }
+    const previewRecovery = () =>
+      c.execution.preview({
+        flow,
+        scope: selective
+          ? {
+              type: 'selected',
+              stepIds: [prepare, synthesize, inspect, blocked],
+            }
+          : { type: 'to', to: inspect },
+      })
+    async function approvePrefix(id: string) {
+      const run = await runAt(id, prepare, 'waiting')
+      const result = await c.review.getResult({ stepRunId: run.id })
+      const seed = result.outputs.find(
+        ({ artifactId }) => artifactId === 'seed',
+      )
+      if (!seed) throw Error('Missing seed evidence.')
+      await c.review.approve(result.ref)
+      return { run, seed }
+    }
     async function expectReaderWithheld(id: string, target: string) {
       const { steps } = await c.execution.getState(id)
       expect(steps[inspect]?.currentRunId).toBeNull()
@@ -3431,8 +3463,9 @@ tasks:
         stepId: inspect,
       })
       expect(items).toEqual([])
-      expect((await callsFor(id)).map(({ stepId }) => stepId)).toEqual([
+      expect((await callsFor(id)).map(({ stepId }) => stepId).sort()).toEqual([
         synthesize,
+        prepare,
       ])
       expect(head()).toBe(target)
       expect(existsSync(join(root, 'netlist.sv'))).toBe(false)
@@ -3451,6 +3484,49 @@ tasks:
         ),
       })
       const stepKey = { ...flow, kind: 'step' } as const
+      await c.workflow.createDefinition({
+        key: { ...stepKey, id: 'prepare' },
+        content: `${header}gate: manual
+outputs: {seed: {paths: [seed.txt]}}
+tasks:
+  - prepare: {type: tool, tool: prepare, write: [seed]}
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...stepKey, id: 'unchecked' },
+        content: `${header}gate: manual
+inputs: [netlist]
+outputs: {note: {paths: [note.txt]}}
+tasks:
+  - inspect: {type: tool, tool: read, read: [netlist], write: [note]}
+---
+`,
+      })
+      await c.workflow.createDefinition({
+        key: { ...stepKey, id: 'blocked' },
+        content: `${header}gate: manual
+inputs: [note]
+tasks:
+  - inspect: {type: tool, tool: read, read: [note]}
+---
+`,
+      })
+      for (const [id, steps] of [
+        ['chip', '[prepare, chip]'],
+        ['verify', '[verify, unchecked, blocked]'],
+      ] as const) {
+        const key = { ...flow, kind: 'stage', id } as const
+        const stage = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: stage.revision,
+          content: stage.content.replace(
+            /steps:[\s\S]*?\n---/,
+            `steps: ${steps}\n---`,
+          ),
+        })
+      }
       const { revision } = await c.workflow.getDefinition(stepKey)
       await c.workflow.saveDefinition({
         key: stepKey,
@@ -3475,7 +3551,15 @@ tasks:
           await c.workspace.trustExternalSource(check.source, check.revision)
 
       const failedId = await t.start()
+      const { run: prefix } = await approvePrefix(failedId)
       const failed = await runAt(failedId, synthesize, 'failed')
+      const prefixCommit = failed.revision
+      expect(failed.workId).toBe(prefix.workId)
+      expect(failed.worktree).toBe(prefix.worktree)
+      expect(prefixCommit).not.toBe(initial)
+      expect(committed(prefixCommit, 'seed.txt')).toBe('seed\n')
+      expect(parentOf(prefixCommit)).toBe(initial)
+      expect(existsSync(join(root, 'seed.txt'))).toBe(false)
       const failedState = await c.execution.getState(failedId)
       expect(failedState.execution.status).toBe('failed')
       expect(failedState.steps[synthesize]).toMatchObject({
@@ -3483,12 +3567,18 @@ tasks:
         reason: 'Missing output: report',
         currentRunId: failed.id,
       })
-      const [failedCall] = await callsFor(failedId)
+      const failedCall = (await callsFor(failedId)).find(
+        ({ stepId }) => stepId === synthesize,
+      )
       if (!failedCall) throw Error('Missing failed attempt tool call.')
       expect(await c.tools.getCall(failedCall.id)).toMatchObject({
         exitCode: 0,
         status: 'completed',
         worktree: failed.worktree,
+        actions: [],
+      })
+      await expect(c.tools.retry(failedCall.id)).rejects.toMatchObject({
+        code: 'BLOCKED',
       })
       expect((await c.tools.readLog(failedCall.id)).text).toBe(
         'synthesis-finished\n',
@@ -3525,10 +3615,40 @@ tasks:
 
       // Recover with a new Execute from a new input commit, not a tool retry.
       const fixed = commitMode('complete')
-      const nextId = await t.start()
+      const preview = await previewRecovery()
+      if (selective)
+        expect(
+          preview.selection?.map(({ stepId, action }) => [stepId, action]),
+        ).toEqual([
+          [prepare, 'run'],
+          [synthesize, 'run'],
+          [inspect, 'run'],
+          [unchecked, 'skipped'],
+          [blocked, 'blocked'],
+        ])
+      const { executionId: nextId } = await c.execution.execute({
+        previewId: preview.id,
+      })
       expect(nextId).not.toBe(failedId)
+      const { run: newPrefix, seed } = await approvePrefix(nextId)
+      expect(newPrefix.id).not.toBe(prefix.id)
+      expect(newPrefix.revision).toBe(fixed)
+      const prefixTarget = head()
       const next = await runAt(nextId, synthesize, 'waiting')
-      expect(next.revision).toBe(fixed)
+      if (selective) {
+        expect(next.workId).not.toBe(newPrefix.workId)
+        expect(next.worktree).not.toBe(newPrefix.worktree)
+        expect(next.revision).toBe(prefixTarget)
+        expect(committed(prefixTarget, 'seed.txt')).toBe('seed\n')
+      } else {
+        expect(prefixTarget).toBe(fixed)
+        expect(next.workId).toBe(newPrefix.workId)
+        expect(next.worktree).toBe(newPrefix.worktree)
+        expect(existsSync(join(root, 'seed.txt'))).toBe(false)
+      }
+      expect(next.revision).not.toBe(prefixCommit)
+      expect(parentOf(next.revision)).toBe(fixed)
+      expect(committed(next.revision, 'seed.txt')).toBe('seed\n')
       expect(next.id).not.toBe(failed.id)
       expect(next.workId).not.toBe(failed.workId)
       expect(next.worktree).not.toBe(failed.worktree)
@@ -3543,9 +3663,16 @@ tasks:
       )
       if (!netlist) throw Error('Missing recovered netlist evidence.')
       expect(netlist.revision).not.toBe(failedOutput.revision)
-      const [nextCall] = await callsFor(nextId)
+      const nextCall = (await callsFor(nextId)).find(
+        ({ stepId }) => stepId === synthesize,
+      )
       if (!nextCall) throw Error('Missing fresh synthesis call.')
       expect(nextCall.retryOf).toBeNull()
+      expect((await c.tools.getCall(nextCall.id)).inputRevisions).toMatchObject(
+        {
+          seed: seed.revision,
+        },
+      )
       expect((await c.tools.readLog(nextCall.id)).text).toBe(
         'report-matches-netlist\nsynthesis-finished\n',
       )
@@ -3565,13 +3692,22 @@ tasks:
       expect(readFileSync(join(next.worktree, 'report.txt'), 'utf8')).toBe(
         report,
       )
-      await expectReaderWithheld(nextId, fixed)
+      await expectReaderWithheld(nextId, prefixTarget)
       expect((await c.review.approve(result.ref)).actor).toBe('user')
 
       const reader = await runAt(nextId, inspect, 'waiting')
-      expect(head()).toBe(fixed)
-      expect(reader.revision).not.toBe(fixed)
-      expect(reader.workId).toBe(next.workId)
+      expect(parentOf(reader.revision)).toBe(next.revision)
+      if (selective) {
+        expect(reader.revision).toBe(head())
+        expect(reader.workId).not.toBe(next.workId)
+        expect(reader.worktree).not.toBe(next.worktree)
+        expect(committed(reader.revision, 'netlist.sv')).toBe(recovered)
+        expect(committed(reader.revision, 'report.txt')).toBe(report)
+      } else {
+        expect(head()).toBe(fixed)
+        expect(reader.workId).toBe(next.workId)
+        expect(reader.worktree).toBe(next.worktree)
+      }
       expect(readFileSync(join(reader.worktree, 'netlist.sv'), 'utf8')).toBe(
         recovered,
       )
@@ -3593,6 +3729,38 @@ tasks:
       )
       expect(readFileSync(join(root, 'netlist.sv'), 'utf8')).toBe(recovered)
       expect(readFileSync(join(root, 'report.txt'), 'utf8')).toBe(report)
+      expect(
+        (await c.execution.listStepRuns({ executionId: nextId })).items
+          .map(({ stepId }) => stepId)
+          .sort(),
+      ).toEqual([synthesize, prepare, inspect])
+      expect(
+        (await callsFor(nextId)).map(({ stepId }) => stepId).sort(),
+      ).toEqual([synthesize, prepare, inspect])
+
+      // The same approved outputs are reusable once available on the target.
+      if (selective) {
+        const available = await previewRecovery()
+        expect(
+          available.selection?.map(({ stepId, action }) => [stepId, action]),
+        ).toEqual([
+          [prepare, 'reuse'],
+          [synthesize, 'reuse'],
+          [inspect, 'reuse'],
+          [unchecked, 'skipped'],
+          [blocked, 'blocked'],
+        ])
+        const { executionId: reusedId } = await c.execution.execute({
+          previewId: available.id,
+        })
+        expect(
+          (await c.execution.getState(reusedId)).steps[prepare],
+        ).toMatchObject({
+          reused: true,
+          currentRunId: newPrefix.id,
+        })
+        expect(await callsFor(reusedId)).toEqual([])
+      }
 
       expect(await c.execution.getStepRun(failed.id)).toMatchObject({
         status: 'failed',
@@ -3604,6 +3772,9 @@ tasks:
         }),
       ).toEqual(failedRevision)
       expect((await failedBytes()).content).toBe(partial)
+      expect(
+        git('-C', failed.worktree, 'rev-parse', 'HEAD').toString().trim(),
+      ).toBe(prefixCommit)
       expect((await c.tools.readLog(failedCall.id)).text).toBe(
         'synthesis-finished\n',
       )

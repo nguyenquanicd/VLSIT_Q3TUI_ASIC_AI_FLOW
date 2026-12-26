@@ -74,11 +74,11 @@ written outputs and logs in its worktree for inspection. Mark the step failed an
 dependent steps.
 The failed attempt's files do not establish a usable result.
 
-On retry, the step may overwrite files within its declared write permissions. Before releasing
-the result to dependent steps, validate the outputs and apply the step's required checks and gate.
-A file left by an earlier attempt can serve as evidence only if it satisfies the requirements of
-the new attempt. For example, a flow that requires a report to describe the current netlist must
-check that relationship.
+After the execution ends in failure, start a fresh [Execute](engine.md#execute-and-scope).
+[Tool retry](tools.md#interrupt-and-retry-a-tool-call) continues an interrupted invocation in the
+same worktree and may overwrite files within its write permissions. Before releasing results,
+validate outputs and apply the required checks and gate. Earlier-attempt files count as evidence
+only if they satisfy the new attempt's requirements, including any check that a report describes the current netlist.
 
 ## Affected step definitions
 
@@ -105,8 +105,8 @@ When the affected step reruns, evaluate its consumers by their own input fingerp
 - Report two explicit write claims for one path during resolution. Report a newly generated
   overlapping file before its output can be accepted.
 - If synthesis writes a netlist then fails to produce its required report, the partial files
-  remain available for inspection and dependent steps stay blocked. A retry can overwrite the
-  failed files and release a validated result.
+  remain available for inspection and dependent steps stay blocked. A fresh Execute can
+  release a new result only after validation, required checks, and approval under its gate.
 - A missing required input blocks the consumer and leaves the producer's historical run
   available for inspection.
 - Changing one step's effective parameter without changing its version prompts for that step.

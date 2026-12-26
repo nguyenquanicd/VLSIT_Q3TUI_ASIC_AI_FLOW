@@ -74,20 +74,20 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G5 | - | DEV_BE | Site-specific add-ons | Resolve matching names by site and trust each revision independently. | Delivered |
 | S06-G5a | S06-G5 | DEV_BE | Add-on evidence | Link the scoped site resolution and trust result in the inventory. | Delivered |
 | S06-DOCS | - | DEV_UI, DEV_BE, LEAD | Portable sprint records and checker | Maintain linked state, roadmap, plans and reviews; verify the sprint checker and obtain independent review. | Delivered |
-| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine acceptance](../../spec/engine.md#acceptance), lines 380–384: parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | Delivered for lines 380–384 |
+| S06-G6 | - | DEV_BE | Parallel handbacks and shared STEP session | Verify [Engine lines 411–415](../../spec/engine.md#L411): parallel checks fork from unpublished RTL, handbacks operate on their own repaired revisions, and distinct RTL runs serialize turns in one STEP session with the exact worktree and evidence. | Delivered |
 | S06-G6a | - | DEV_BE | Unpublished RTL fork | Under normal gates and limits, eligible siblings fork in distinct worktrees from retained RTL commit `R` before publication. Publish the parent before child approval, and check failure, disjoint target advance and durable restart controls. | Delivered |
 | S06-G6b | S06-G6a | DEV_BE | Authorized handbacks in separate worktrees | Route DV and Lint handbacks to the same RTL step in their respective worktrees. Verify distinct RTL run identities, each lane's repaired bytes and input fingerprint, and run-specific approval isolation. | Delivered |
 | S06-G6c | S06-G6b | DEV_BE | Shared logical RTL STEP session | Verify durable identity by project, full flow key and resolved STEP, independent of provider attempts. Serialize turns and scope history to the active work context with authorized provenance across turns and worktrees. Exclude derived content whose provenance cannot be established under a narrower scope. | Delivered |
-| S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 385–388](../../spec/engine.md#L385): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | Delivered |
-| S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 389–394](../../spec/engine.md#L389) with separate evidence for independent progress and ticket ordering. | Delivered |
+| S06-G7 | S06-G6 | DEV_BE | Lint assignment and continuation after DV | Verify [Engine lines 416–419](../../spec/engine.md#L416): distinguish the original report revision from Lint's current input fingerprint. Bind resumed repair to the authorized answer, saved checkpoint and reusable completed tool results in its work context, excluding stale or foreign results. | Delivered |
+| S06-G8 | S06-G7 | DEV_BE | Serialized ticket handling and independent progress | Verify [Engine lines 420–425](../../spec/engine.md#L420) with separate evidence for independent progress and ticket ordering. | Delivered |
 | S06-G8a | - | DEV_BE | Independent progress during handbacks | Verify that independent work completes a task and starts another during each RTL handback without publishing unapproved output. | Delivered |
 | S06-G8b | - | DEV_BE | Ticket ordering at tool and answer boundaries | Admit two tickets during a real tool invocation; verify they wait for completion and run FIFO before the next ordinary task, and that an earlier ticket waiting for an answer yields to later eligible work. | Delivered |
 | S06-WF | - | DEV_BE, DEV_UI, LEAD | Lean development workflow and verifier | Bundle related work and allow scoped corrections before READY. Bound preflight and diagnostics, keep feature coverage in the verification manifest, and record evidence timing without changing freeze, independent review or staged regression. Preserve compact local handoffs and portable evidence. | Delivered |
-| S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 395–403](../../spec/engine.md#L395) in separate journeys: a waiting task resumes under its narrower grants after a wider ticket pass; a downstream repair coordinator invokes a narrower task and regains its own grants on return. | Scoped delivery; grouped coverage remains Partial |
-| S06-G10 | - | DEV_BE | Scoped commit and integration target | Verify [Engine lines 404–408](../../spec/engine.md#L404) for a single managed netlist commit, retained failed partials and a captured target where stale-netlist integration stays pending despite disjoint changes. | Scoped delivery; grouped coverage remains Partial |
+| S06-G9 | S06-G8 | DEV_BE | Narrowed STEP session | Verify [Engine lines 426–434](../../spec/engine.md#L426) in separate journeys: a waiting task resumes under its narrower grants after a wider ticket pass; a downstream repair coordinator invokes a narrower task and regains its own grants on return. | Scoped delivery; grouped coverage remains Partial |
+| S06-G10 | - | DEV_BE | Scoped commit and integration target | Verify [Engine lines 435–439](../../spec/engine.md#L435) for a single managed netlist commit, retained failed partials and a captured target where stale-netlist integration stays pending despite disjoint changes. | Scoped delivery; grouped coverage remains Partial |
 | S06-G10a | S06-G10 | DEV_BE, DEV_UI | Same-work cross-stage commits and handbacks | Retain Work ID and checkout, commit accepted STEP deltas locally, and publish only after the Work goal and applicable checks and gates. Exercise durable recovery, failure and checkout protections, authorized handbacks and feedback stop/keep. | Scoped delivery; grouped coverage remains Partial |
-| S06-G11 | - | DEV_BE | Competing work, reader freshness and merge gates | Verify [Engine lines 409–417](../../spec/engine.md#L409): merge-current and wait decisions, later publication of an already-dispatched dependent, changed-reader rerun, unchanged-reader reuse, and manual gates that preserve conflicting target edits. | Scoped delivery; grouped coverage remains Partial |
-| S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 425–427](../../spec/engine.md#L425): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Delivered; scoped coverage recorded |
+| S06-G11 | - | DEV_BE | Competing work, reader freshness and merge gates | Verify [Engine lines 440–448](../../spec/engine.md#L440): merge-current and wait decisions, later publication of an already-dispatched dependent, changed-reader rerun, unchanged-reader reuse, and manual gates that preserve conflicting target edits. | Scoped delivery; grouped coverage remains Partial |
+| S06-G12 | - | DEV_BE | After-execution feedback repair | Verify [Engine lines 456–458](../../spec/engine.md#L456): an agreed repair starts after the original execution ends and a slot is free. Exercise stopping affected runs with checkpoints preserved or letting them finish, while independent work progresses in both cases. | Delivered; scoped coverage recorded |
 | S06-G13 | - | DEV_BE, DEV_UI | Group Chat interaction journeys | Verify [Interactions lines 106–110](../../spec/interactions.md#L106) and [116–120](../../spec/interactions.md#L116): mentions versus queued questions, original-ticket replies, assigned worktree and explicit override, and authorized Assistant answers. | Scoped delivery; lines 116–120 remain Partial |
 | S06-G14 | - | DEV_BE, DEV_UI | Item confirmation and gate approval | Verify [Interactions lines 111–115](../../spec/interactions.md#L111) and [121–123](../../spec/interactions.md#L121): filtered bulk approval across artifacts, accepting a blocking explanation without approving the gate, and retained confirmations and revised-item status under manual and auto gates. | Delivered; scoped coverage recorded |
 | S06-G15 | - | DEV_BE, DEV_UI | Ticket limits, feedback anchors and continuation | Verify [Tickets lines 226–238](../../spec/tickets.md#L226): unattended turn limits and open questions, nonblocking selected-line feedback without repair, blocking table-row discussion through repair and verification, and an unplanned STEP question that resumes the active assignment. | Delivered; scoped coverage recorded |
@@ -106,7 +106,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G27 | - | DEV_BE, DEV_UI | Model retry, holds and recovery | Verify [LLM lines 242–262](../../spec/llm.md#L242): scheduled and authorized retries, connection and quota holds, and recovery that preserves request identity and recorded edits. | Delivered; scoped coverage recorded |
 | S06-G28 | - | DEV_BE, DEV_UI | Model costs and rate attribution | Verify [LLM lines 263–269](../../spec/llm.md#L263): capture each connection's rates at dispatch, prefer reported charges, and distinguish subscription estimates from unknown costs. | Delivered; scoped coverage recorded |
 | S06-G29 | - | DEV_BE, DEV_UI | Model budgets and manual fallback | Verify [LLM lines 270–278](../../spec/llm.md#L270): record completed charges, hold later covered calls without stopping eligible tool work, count subscription estimates against budgets, retain project-session spend across `/new`, and allow the user to handle a delegated decision at the Assistant limit. | Delivered; scoped coverage recorded |
-| S06-G30 | - | DEV_BE, DEV_UI | Workflow source validation and diagnostics | Audit and verify [Scope lines 53–55](../../spec/scope.md#L53): apply the same validation across sources and identify an offending third-party declaration before any of its steps execute. | Audit underway; verification and QC pending |
+| S06-G30 | - | DEV_BE, DEV_UI | Workflow source validation and diagnostics | Verify [Scope lines 53–55](../../spec/scope.md#L53): apply the same validation across sources and identify an offending third-party declaration before any of its steps execute. | Delivered; scoped coverage recorded |
+| S06-G31 | - | DEV_BE, DEV_UI | Failure recovery and acceptance records | Verify the owner-approved recovery rule for [failed attempts](../../spec/artifacts.md#failed-attempts-and-retries): after terminal failure, start a fresh Execute. Reuse valid results by default for applicable inputs and revision. Exercise a successfully committed prefix before failure without merging it. Preserve inspection history; do not promise transfer of unpublished commits, terminal tool Retry or automatic tool checkpoint resume. Retry is for an interrupted active tool invocation. Reconcile G30 and split test references. | Verification and QC pending |
 
 ## Exit criteria
 
@@ -135,19 +136,26 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G6–G8 establish the scoped fork, handback, continuation and queue journeys
-for Engine lines 380–394. G9's separate journeys do not establish the
-exact combined sequence, so `ENGINE-NARROWED-STEP-SESSION` remains Partial.
-G10a covers scoped same-work commits and handbacks, not publication after
-refreshing the stale G10 netlist evidence. The G10 group remains Partial.
-G11 covers publication of an already-dispatched dependent, not dispatch
-of new dependent work after publication. G13 did not demonstrate an
-unresolved mention requiring worktree choice. G30 verification is pending.
-[Failed-attempt and artifact retry semantics](../../spec/artifacts.md#failed-attempts-and-retries)
-remain open separately from G6; the synthesis retry fixture does not close
-all retry behavior. See the remaining [release checks](../verification/backend.md)
-and [conformance entries](../verification/conformance.md): 60 Covered,
-19 Partial and 1 Live numbered, plus the separate Partial File menu entry.
+G31 failure recovery remains Partial pending verification and independent
+review. After G31, work through these gaps in order:
+
+1. File menu: verify New and Open with the real launcher, including a
+   managed-worktree rejection that preserves the current attachment. Keep
+   any packaged terminal check separate from the headless journey.
+2. Group Chat: resolve an ambiguous mention that requires the user to choose
+   a worktree; G13 did not demonstrate that path.
+3. Engine: G6–G8 cover the scoped fork, handback, continuation and queue
+   journeys ([lines 411–425](../../spec/engine.md#L411)). G9 still needs the
+   combined narrowed-session sequence. G10 still needs publication after
+   refreshing stale netlist evidence. G11 still needs dispatch of new
+   dependent work after publication.
+4. TUI and Workspace: close the remaining compound journeys using the split
+   suites, then record platform and packaged evidence separately.
+5. Live connections and credential routing last.
+
+The current [conformance inventory](../verification/conformance.md) has
+63 Covered, 19 Partial and 2 Live numbered entries, plus the separate
+Partial File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
 macOS are deferred, not dropped. Run live AI verification last: API key,
@@ -167,4 +175,4 @@ independently accepted G6a slice at `dc5c513` passed Linux staged regression:
 Separate source/headless results from
 native terminal observations and live provider evidence. See the
 [server tests](../../tests/integration/server.test.ts) and
-[Shell tests](../../tests/runtime/shell.test.tsx).
+[Shell suite mapping](../../scripts/verification/features.yaml).

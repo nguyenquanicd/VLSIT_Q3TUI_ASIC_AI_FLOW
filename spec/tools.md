@@ -221,8 +221,8 @@ the task invocation and creating a new tool call record linked to the interrupte
 Reuse earlier results under the usual [freshness rules](engine.md#freshness-and-execution-outcomes).
 When the new call produces a result, return it to the runner so the workflow can continue
 from the same task invocation. Keep the retry requirement across
-[Pause and Resume](engine.md#pause-and-resume) and recovery. A retry starts only while the
-execution is active.
+[Pause and Resume](engine.md#pause-and-resume) and recovery. Retry requires an active execution
+with an interrupted invocation. If the execution ends in failure, use a fresh Execute, not tool retry.
 
 ## Tool process view
 

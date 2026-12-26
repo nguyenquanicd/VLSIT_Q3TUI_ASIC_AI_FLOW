@@ -434,8 +434,8 @@ Fetch history on demand. Refresh call details and actions after process changes.
 
 Interrupt returns the recorded outcome if the call already ended. Report unresolved
 termination in the status and withhold retry until the process tree has stopped.
-Only an active execution can retry an explicitly interrupted call. Otherwise reject
-with BLOCKED. Preserve the invocation and worktree and link the new ID via `retryOf`.
+Retry of an interrupted call requires an active execution. If the execution ends in failure, use a
+fresh Execute; `tools.retry` returns BLOCKED. Retry retains the invocation and worktree and links `retryOf`.
 
 Open a log at the last 200 lines by default. Bound every response and scope cursors
 to one call. Use `next` after a log notice or reconnect. Reading older text with
