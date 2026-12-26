@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `d70588b` (S06-G51).
+Updated 2026-12-26. Tracked checkpoint: `7cfafbc` (S06-G52).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,7 +13,7 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G51 work. The S06-G51 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G52 work. The S06-G52 Linux
 staged hook passed 5 verification tests and 1,861/1,861 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
@@ -78,6 +78,9 @@ Follow the
 
 The [credential routing clause](../spec/llm.md#L233) remains
 Partial: G25 verified distinct local settings, not credential delivery.
+[G53 offline credential routing](verification/reviews/S06.md#shared-step-credential-routing)
+passed a focused pre-freeze diagnostic at the delivery boundary. Frozen
+verification and independent review remain pending.
 [LLM lines 222–223](../spec/llm.md#L222) remain Live and run last.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under
 [ADR-0004](decisions/ADR-0004-tool-trust-boundary.md). Q3 Studio enforces

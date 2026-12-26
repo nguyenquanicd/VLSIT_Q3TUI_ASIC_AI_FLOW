@@ -128,7 +128,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G49 | - | DEV_BE | Publication recovery and cleanup | Verify [Workspace lines 334–337](../../spec/workspace.md#L334): reconcile publication once, resume pending merges only on request, and preserve history after checkout removal while follow-on work uses a new checkout. | Delivered at `99a7917`; [scoped coverage recorded](../verification/reviews/S06.md#publication-recovery-and-cleanup) |
 | S06-G50 | S06-G33 | DEV_BE | Public reachability of a missing default | Audit whether supported public operations can reach the unresolved STEP mention state for [Interactions lines 99–101](../../spec/interactions.md#L99) and [116–120](../../spec/interactions.md#L116), without injecting a missing default into the participant response. | Delivered at `e4c35d6`; [accepted read-only findings](../verification/reviews/S06.md#public-reachability-of-a-missing-default); public reachability remains Partial |
 | S06-G51 | S06-G50 | DEV_BE, LEAD | Linux offline standalone verification | Record the isolated source fixture separately. Recheck the packaged CLI, automated PTY and server worker using a local temporary directory. | Delivered at `d70588b`; [accepted Linux evidence](../verification/reviews/S06.md#linux-offline-standalone-verification) |
-| S06-G52 | S06-G51 | DEV_BE, LEAD | Platform handoff | Record G51 acceptance and the Linux-first verification order; document a supplementary WSL 2 rerun. | [Optional WSL 2 runbook](../verification/backend.md#wsl-2-handoff); current candidate unverified on WSL 2 |
+| S06-G52 | S06-G51 | DEV_BE, LEAD | Platform handoff | Record G51 acceptance and the Linux-first verification order; document a supplementary WSL 2 rerun. | Delivered at `7cfafbc`; [WSL 2 rerun remains optional and unverified](../verification/backend.md#wsl-2-handoff) |
+| S06-G53 | S06-G25, S06-G52 | DEV_BE | Shared STEP credential routing | Verify [LLM lines 233–234](../../spec/llm.md#L233) through the default STEP worker, with two isolated homes and one loopback gateway using synthetic credentials. | [Focused diagnostic passed](../verification/reviews/S06.md#shared-step-credential-routing); frozen verification and independent review pending |
 
 ## Exit criteria
 
@@ -163,10 +164,10 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. Finish the remaining Linux offline checks. If the owner wants a public
+1. Finish the remaining Linux offline checks, including G53. If the owner wants a public
    path to the chooser with no default, decide when the original assignment
    should become ineligible before changing behavior.
-2. Run live connections and credential routing last on Linux. Follow the
+2. Run live connection checks last on Linux. Follow the
    [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks):
    use only isolated tester-supplied accounts through the Q3 backend, with an
    Assistant request and a STEP task for the API key, ChatGPT subscription and

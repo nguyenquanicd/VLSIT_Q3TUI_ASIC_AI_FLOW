@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -26,6 +26,7 @@ import { modelSender } from '../../src/server/runtime/opencode/model'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { settings } from '../../src/server/workspace/settings'
 import { q3, replyingAgent } from '../fixtures/agent'
+import { restoreUserHome } from '../fixtures/home'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -1814,6 +1815,152 @@ linux(
     expect(second.definitions).toEqual(first.definitions)
     expect(second.home).not.toBe(first.home)
     expect(second.executionId).not.toBe(first.executionId)
+  },
+  45000,
+)
+
+linux(
+  'shared STEP delivers each isolated user credential to the same loopback gateway',
+  async () => {
+    const users = [
+      { id: 'first', key: randomUUID(), input: 8 },
+      { id: 'second', key: randomUUID(), input: 13 },
+    ] as const
+    const credentialEnv = 'Q3_TEST_SHARED_STEP_KEY'
+    const previousKey = process.env[credentialEnv]
+    const previousHome = process.env.Q3STUDIO_HOME
+    const model = 'model-x'
+    const report = (id: string) => `# Result from ${id}\n`
+    const requests: { user: string; route: boolean; model: boolean }[] = []
+    const gateway = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        const user = users.find(
+          ({ key }) => request.headers.get('authorization') === `Bearer ${key}`,
+        )
+        const route =
+          request.method === 'POST' &&
+          new URL(request.url).pathname === '/v1/chat/completions'
+        const body = route ? await request.json().catch(() => null) : null
+        const selected = body?.model === model
+        // Keep only safe identifiers and booleans, even for a failed assertion.
+        requests.push({ user: user?.id ?? 'unknown', route, model: selected })
+        if (!user) return new Response(null, { status: 401 })
+        if (!route || !selected) return new Response(null, { status: 400 })
+        const frames = [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { role: 'assistant', content: report(user.id) },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: {
+              prompt_tokens: user.input,
+              completion_tokens: 3,
+              total_tokens: user.input + 3,
+            },
+          },
+        ]
+        return new Response(
+          frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') +
+            'data: [DONE]\n\n',
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+      },
+    })
+    const config = `llm:
+  connections:
+    team_gateway:
+      provider: openai-compatible
+      base_url: http://127.0.0.1:${gateway.port}/v1/
+      credential_env: ${credentialEnv}
+      stream_usage: true
+      models: {model-x: {}}
+`
+    async function runUser(user: (typeof users)[number]) {
+      process.env[credentialEnv] = user.key
+      // No injected model sender: IPC dispatches through the default worker.
+      const t = await setup(
+        '/bin/true',
+        '',
+        step.replace('team/vendor/model', `team_gateway/${model}`),
+      )
+      const home = join(t.root, 'user')
+      try {
+        mkdirSync(home, { recursive: true })
+        writeFileSync(join(home, 'config.yaml'), config)
+        const definitions = await Promise.all(
+          (['flow', 'stage', 'step'] as const).map(async (kind) => {
+            const doc = await t.observer.workflow.getDefinition({
+              ...flow,
+              kind,
+            })
+            return doc.content
+          }),
+        )
+        const before = requests.length
+        const executionId = await t.start()
+        await until(
+          () =>
+            t.state.executions.get(executionId).state.execution.status !==
+            'running',
+        )
+        expect(requests.slice(before)).toEqual([
+          { user: user.id, route: true, model: true },
+        ])
+        const { items } = await t.observer.execution.listStepRuns({
+          executionId,
+        })
+        expect(items).toMatchObject([
+          { stepId: 'chip.chip', status: 'waiting' },
+        ])
+        const [work] = items
+        if (!work) throw Error('Missing shared STEP run.')
+        const result = await t.observer.review.getResult({ stepRunId: work.id })
+        const [output] = result.outputs
+        if (!output) throw Error('Missing shared STEP output.')
+        expect(
+          await t.observer.artifacts.getFileContent({
+            ...output,
+            path: 'report.md',
+          }),
+        ).toMatchObject({ content: report(user.id) })
+        const usage = await t.observer.usage.listCalls({ scope: 'project' })
+        expect(usage.items).toMatchObject([
+          {
+            owner: 'step',
+            executionId,
+            stepRunId: work.id,
+            connectionId: 'team_gateway',
+            modelId: model,
+            tokens: { input: user.input, output: 3 },
+          },
+        ])
+        return { home, definitions, executionId }
+      } finally {
+        await t.close()
+        expect(existsSync(t.root)).toBe(false)
+      }
+    }
+    try {
+      const first = await runUser(users[0])
+      const second = await runUser(users[1])
+      expect(second.definitions).toEqual(first.definitions)
+      expect(second.home).not.toBe(first.home)
+      expect(second.executionId).not.toBe(first.executionId)
+      expect(requests).toHaveLength(2)
+    } finally {
+      gateway.stop(true)
+      restoreUserHome(previousHome)
+      if (previousKey === undefined) delete process.env[credentialEnv]
+      else process.env[credentialEnv] = previousKey
+    }
   },
   45000,
 )
