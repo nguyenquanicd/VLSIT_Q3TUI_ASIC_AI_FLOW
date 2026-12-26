@@ -1084,7 +1084,57 @@ test('Flow Manager opens Assistant with the unsaved definition and restores Expl
 test('Flow Manager selects diagram nodes independently of the open definition', async () => {
   await using project = await openUartAuthoringProject()
   const { client } = project
-  const s = await renderShell(projectManifest(client), 160, 40)
+  const stepKey = {
+    kind: 'step',
+    id: 'generate',
+    source: { kind: 'project' },
+  } as const
+  const stageKey = { ...stepKey, kind: 'stage', id: 'rtl' } as const
+  const stage = await client.workflow.getDefinition(stageKey)
+  await client.workflow.saveDefinition({
+    key: stageKey,
+    revision: stage.revision,
+    content: `${stage.content.trimEnd()}\n\n<!-- SYSTEM PROMPT -->\nReview the UART design.\n<!-- /SYSTEM PROMPT -->\n`,
+  })
+  const step = await client.workflow.getDefinition(stepKey)
+  const taskFlow = step.content.replace(
+    '\npass:',
+    `
+  - route: {type: llm, output_format: text}
+  - verify: {type: tool, tool: generate}
+run:
+  - generate
+  - route: {next: [revise, finish]}
+  - verify: {as: revise, next: generate}
+  - verify: {as: finish}
+pass:`,
+  )
+  await client.workflow.saveDefinition({
+    key: stepKey,
+    revision: step.revision,
+    content: `${taskFlow}\n<!-- route -->\nChoose whether to revise or finish.\n<!-- /route -->\n`,
+  })
+  const { resolved } = await client.workflow.previewStep({ step: stepKey })
+  expect(resolved?.taskFlow).toMatchObject({
+    runner: 'builtin',
+    invocations: [
+      { id: 'generate', next: 'route' },
+      { id: 'route', next: ['revise', 'finish'] },
+      { id: 'revise', next: 'generate' },
+      { id: 'finish', next: null },
+    ],
+  })
+  const flow = await client.workflow.previewFlow({
+    flow: { id: 'uart', source: stepKey.source },
+  })
+  expect(
+    flow.diagnostics.filter(({ severity }) => severity === 'error'),
+  ).toEqual([])
+  expect(flow.resolved?.stages[0]?.steps.map(({ id }) => id)).toEqual([
+    'rtl.spec',
+    'rtl.generate',
+  ])
+  const s = await renderShell(projectManifest(client), 160, 50)
   try {
     await s.click('View')
     await s.click('Flow Manager')
@@ -1135,6 +1185,17 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
     await s.click(' generate ')
     expect(s.screen()).toMatch(/Invocation +generate/)
     expect(s.screen()).toMatch(/Type +Task.*\n.*Name +generate/)
+    await s.click('revise (verify)')
+    expect(s.screen()).toMatch(/Invocation +revise\b/)
+    const returnEdge = /Name +revise → generate/
+    for (let edge = 0; edge < 2 && !returnEdge.test(s.screen()); edge++)
+      await s.key('e')
+    await s.waitFor(returnEdge)
+    expect(s.screen()).toMatch(/Type +Transition/)
+    expect(s.screen()).toMatch(/From +revise\b/)
+    expect(s.screen()).toMatch(/To +generate\b/)
+    expect(s.screen()).toMatch(/Reason +Next\b/)
+    expect(s.screen()).toContain('generate/STEP.md')
   } finally {
     s.close()
   }
@@ -1181,6 +1242,28 @@ test('Invalid flow keeps its source and ignores a late preview', async () => {
 test('Dependencies preserves the step and inspects separate constraints on one pair', async () => {
   await using project = await openUartAuthoringProject()
   const { client } = project
+  const flow = {
+    kind: 'flow',
+    id: 'uart',
+    source: { kind: 'project' },
+  } as const
+  const original = await client.workflow.getDefinition(flow)
+  await client.workflow.saveDefinition({
+    key: flow,
+    revision: original.revision,
+    content: original.content.replace(
+      'stages: [rtl, dv, impl]',
+      'stages: [rtl, {dv: {overrides: {sim: {run_after: [lint]}}}}, impl]',
+    ),
+  })
+  const { resolved } = await client.workflow.previewFlow({ flow })
+  const pair = { from: 'dv.lint', to: 'dv.sim' }
+  expect(resolved?.dependencies).toEqual(
+    expect.arrayContaining([
+      { ...pair, reason: 'run_after' },
+      { ...pair, reason: 'artifact', artifactId: 'lint' },
+    ]),
+  )
   const s = await renderShell(projectManifest(client), 170, 57)
   try {
     await s.click('View')
@@ -1267,6 +1350,18 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     expect(s.screen()).toContain('Lint (dv.lint)')
     expect(s.screen()).toContain('Artifact: lint')
     expect(s.screen()).toContain('Reasons')
+    const detailsPanel = s.ui.renderer.root.findDescendantById('BottomPanel')
+    if (!detailsPanel) throw Error('Missing dependency Details panel')
+    const details = s
+      .screen()
+      .split('\n')
+      .slice(detailsPanel.screenY)
+      .join('\n')
+    expect(details).toMatch(/Name +dv\.lint → dv\.sim/)
+    expect(details).toMatch(/From +Lint \(dv\.lint\)/)
+    expect(details).toMatch(/To +Simulation \(dv\.sim\)/)
+    expect(details).toContain('run_after')
+    expect(s.screen()).toContain('uart/FLOW.md')
     await s.click(cod.screen_full)
     expect(s.screen()).toContain('Artifact: lint')
     await s.key('ESCAPE')
