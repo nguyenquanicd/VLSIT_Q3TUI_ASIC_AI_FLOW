@@ -5,7 +5,9 @@ import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
 import type { ExecutionSummary } from '../../src/api/execution'
+import { connectProject } from '../../src/api/transport/project-client'
 import { Input } from '../../src/tui/components/ui/input'
+import { createProjectSwitch } from '../../src/tui/features/project/lib/project-switch'
 import { clipboard } from '../../src/tui/features/shell/lib/clipboard'
 import { useOverlayFocus } from '../../src/tui/hooks/use-focus-info'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
@@ -16,7 +18,13 @@ import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openTestProject } from '../fixtures/project'
 import { definition } from '../fixtures/workflow'
 import { flow as chipFlow, setup, until } from '../integration/runtime-fixture'
-import { disposeShell, projectManifest, renderShell } from './shell-fixture'
+import {
+  disposeShell,
+  fixtureLauncher,
+  projectManifest,
+  renderProjectSwitch,
+  renderShell,
+} from './shell-fixture'
 
 afterEach(disposeShell)
 
@@ -532,53 +540,152 @@ test.skipIf(process.platform !== 'linux')(
     const client = project.c
     try {
       await project.trust()
-      const id = await project.start()
-      await until(
-        () =>
-          project.state.executions.get(id).state.execution.status === 'waiting',
-      )
-      const [run] = project.state.executions.get(id).runs
-      if (!run) throw Error('No run to approve')
-      const result = await client.review.getResult({ stepRunId: run.id })
-      await client.review.approve(result.ref)
-      await until(
-        () =>
-          project.state.executions.get(id).state.execution.status ===
-          'completed',
-      )
       const other = { source: { kind: 'project' }, id: 'other' } as const
       await client.workflow.createDefinition({
         key: { ...other, kind: 'flow' },
-        content: definition('stages: [chip]'),
+        content: definition('display_name: Other flow\nstages: [chip]'),
       })
-      const manifest = projectRoutes(client)
-      const s = await renderShell(manifest)
-      try {
-        await s.waitFor('Completed 1/1')
-        await s.click('View')
-        await s.click('Flow Manager')
-        expect(s.screen().split('\n')[29]).toContain('Completed 1/1')
-        await act(async () => {
-          await client.workflow.selectFlow(other)
-        })
-        await s.waitFor('● Ready')
-        await act(async () => {
-          await client.workflow.selectFlow(chipFlow)
-        })
-        await s.waitFor('Completed 1/1')
-      } finally {
-        s.close()
+      const owner = createProjectSwitch(client, fixtureLauncher({}))
+      const s = await renderProjectSwitch(owner, 130)
+      const pathname = () => owner.getView().store.getState().pathname
+      const goHome = async () => {
+        await s.key('p', true)
+        await s.click('Home')
+        await s.waitFor('Ask Assistant…')
+        expect(pathname()).toBe('/')
       }
-      const reopened = await renderShell(manifest)
+      const completed = await (async () => {
+        try {
+          await s.waitFor('Ask Assistant…')
+          expect(owner.getView().store.getState().entries).toEqual(['/'])
+          expect(await client.getSnapshot()).toMatchObject({
+            hasExecutionHistory: false,
+            execution: null,
+          })
+          for (const [label, key] of [
+            ['Other flow', other],
+            ['chip', chipFlow],
+          ] as const) {
+            await s.key('F6')
+            const row = `${label} · project/${key.id}`
+            await s.waitFor(row)
+            await s.click(row)
+            await s.waitFor('Manage Flows', false)
+            await s.waitFor(
+              (frame) =>
+                frame
+                  .split('\n')[0]
+                  ?.includes(`${cod.type_hierarchy} ${label} `) ?? false,
+            )
+            expect(pathname()).toBe('/')
+            expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual(
+              { ...key, kind: 'flow' },
+            )
+          }
+
+          await s.click('View')
+          await s.click('Flow Manager')
+          await s.waitFor('chip/FLOW.md')
+          expect(pathname()).toBe('/flow-manager')
+          await goHome()
+          await s.click('Edit')
+          await s.click('Settings')
+          await s.waitFor('Execution')
+          expect(pathname()).toBe('/settings')
+          await goHome()
+          await s.click('View')
+          await s.click('Task Manager')
+          await s.waitFor('No active calls.')
+          expect(pathname()).toBe('/task-manager')
+          expect(await client.tools.listCalls()).toEqual([])
+          await goHome()
+
+          await s.key('p', true)
+          await s.click('Execute')
+          const confirm = () =>
+            s.ui.renderer.root.findDescendantById('execute-confirm')
+          await s.waitFor(() => confirm()?.focusable === true)
+          expect(pathname()).toBe('/')
+          expect(
+            (await client.execution.listExecutions({ flow: chipFlow })).items,
+          ).toEqual([])
+          const button = confirm()
+          if (!button) throw Error('Missing Execute confirmation')
+          await act(async () => {
+            await s.ui.mockMouse.click(button.screenX + 1, button.screenY)
+          })
+          await s.waitFor(() => pathname() === '/execution')
+          await s.waitFor('By Flow')
+          const { execution, hasExecutionHistory } = await client.getSnapshot()
+          const id = execution?.execution.id
+          if (!id) throw Error('Missing first execution')
+          expect(hasExecutionHistory).toBe(true)
+          expect(
+            (await client.execution.listExecutions({ flow: chipFlow })).items,
+          ).toMatchObject([{ id }])
+          await until(
+            () =>
+              project.state.executions.get(id).state.execution.status ===
+              'waiting',
+          )
+          const runId = (await client.execution.getState(id)).steps['chip.chip']
+            ?.currentRunId
+          if (!runId) throw Error('Missing first STEP run')
+          const result = await client.review.getResult({ stepRunId: runId })
+          await client.review.approve(result.ref)
+          await s.waitFor('Completed 1/1')
+          await s.click('View')
+          await s.click('Flow Manager')
+          expect(s.screen().trimEnd().split('\n').at(-1)).toContain(
+            'Completed 1/1',
+          )
+          await act(async () => {
+            await client.workflow.selectFlow(other)
+          })
+          await s.waitFor('● Ready')
+          await act(async () => {
+            await client.workflow.selectFlow(chipFlow)
+          })
+          await s.waitFor('Completed 1/1')
+          return { id, runId }
+        } finally {
+          await s.close()
+        }
+      })()
+      expect(client.connectionState).toBe('disconnected')
+      const attached = await connectProject(join(project.root, 'test.sock'))
       try {
-        await reopened.waitFor('Completed 1/1')
+        expect(attached.info.access).toBe('manager')
+        expect(attached.info.id).not.toBe(client.info.id)
+        expect(attached.project.session.id).toBe(client.project.session.id)
+        const next = createProjectSwitch(attached, fixtureLauncher({}))
+        const reopened = await renderProjectSwitch(next, 130)
+        try {
+          expect(next.getView().store.getState().entries).toEqual([
+            '/execution',
+          ])
+          await reopened.waitFor('By Flow')
+          await reopened.waitFor('Completed 1/1')
+          expect(await attached.execution.getState(completed.id)).toMatchObject(
+            {
+              execution: { id: completed.id, status: 'completed' },
+              steps: { 'chip.chip': { currentRunId: completed.runId } },
+            },
+          )
+          expect(
+            (await attached.execution.listExecutions({ flow: chipFlow })).items,
+          ).toMatchObject([{ id: completed.id, status: 'completed' }])
+        } finally {
+          await reopened.close()
+        }
       } finally {
-        reopened.close()
+        await attached.close()
       }
     } finally {
       await project.close()
     }
   },
+  20000,
 )
 
 test('Status bar only shows history for the selected flow source while lookups settle', async () => {
