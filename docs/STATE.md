@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `e4c35d6` (S06-G50).
+Updated 2026-12-26. Tracked checkpoint: `d70588b` (S06-G51).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,8 +13,8 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G50 work. The S06-G50 Linux
-staged hook passed 5 verification tests and 1,861 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G51 work. The S06-G51 Linux
+staged hook passed 5 verification tests and 1,861/1,861 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
@@ -22,9 +22,13 @@ not release acceptance; integration and release checks remain open.
 
 The [conformance inventory](verification/conformance.md) has 79 Covered,
 3 Partial and 2 Live numbered entries, plus a separate Covered File menu
-entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
-and macOS are deferred, not dropped. Run live AI verification last, after
-offline and platform work. No private flow migration, push or release.
+entry. Current evidence is Linux-only. Finish the remaining Linux offline
+checks, then run [live AI verification](../spec/conformance.md#llm-candidate-checks)
+last on Linux through the Q3 backend, using isolated tester-supplied accounts
+and keeping credentials out of evidence. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
+is supplementary and remains unverified for this candidate; it does not
+gate Linux acceptance or live checks. Native Windows and macOS are deferred,
+not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
 
@@ -67,9 +71,8 @@ The accepted [G50 read-only audit](verification/reviews/S06.md#public-reachabili
 found no supported path to the G33 missing-default state. Public reachability
 remains Partial; no eligibility rule changed.
 [G51 Linux offline standalone verification](verification/reviews/S06.md#linux-offline-standalone-verification)
-passed its pre-freeze diagnostics on the revised harness, including the
-separate source fixture and the full packaged check. Frozen verification and
-independent review remain pending.
+was accepted at `d70588b`, including the separate source fixture and the
+full packaged check with a private local `TMPDIR`.
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 

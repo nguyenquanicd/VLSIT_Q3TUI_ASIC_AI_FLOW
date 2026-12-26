@@ -120,7 +120,7 @@ filesystem, rendering, validation and persistence boundaries.
 
 ## Standalone and release checks
 
-Release acceptance remains open as of 2026-12-24. The [S06 review](reviews/S06.md)
+Release acceptance remains open. The [S06 review](reviews/S06.md)
 records the accepted Linux evidence for specific candidates. Automated PTYs show
 the standalone launcher, manager and read-only observer working from `rtl/`.
 Separate terminal observations cover the scoped chip workflow; headless tests
@@ -153,11 +153,10 @@ It verifies manager handoff, kills only its own standalone server, then reconnec
 and checks the session, draft and overrides. End Session must notify both clients,
 clear session overrides and preserve the draft. The idle server must exit cleanly.
 
-For G51, the [pre-freeze diagnostics](reviews/S06.md#linux-offline-standalone-verification)
-passed the source fixture and full packaged check on a disposable Linux
-snapshot with local `TMPDIR`. The two original clean-base attempts stopped
-during cleanup before reaching the server check. Frozen verification and
-independent review of the revised harness remain pending.
+The [accepted G51 Linux evidence](reviews/S06.md#linux-offline-standalone-verification)
+at `d70588b` covers a separate source fixture and the full packaged check
+with a private local `TMPDIR`. It does not establish that the revised
+harness passes with the default temporary directory or on NFS.
 
 Run `bun test tests/integration` on Linux for the real server, including
 Problems snapshots, event delivery, reconnect and idle shutdown. The first
@@ -166,12 +165,44 @@ revision. Active jobs and scheduled retries keep the daemon alive after Quit.
 Run `bun test tests/runtime` for headless navigation with fixtures and real local
 IPC cases.
 
-Current-candidate WSL 2 verification and the remaining scenarios in the
-[conformance inventory](conformance.md) are pending. Native Windows and macOS
-are deferred, not removed. Verify live sign-in and live Assistant and STEP
-requests last, including applicable provider and subscription paths. The
-executable checks do not establish a complete model-backed design flow. No
-private flow migration or release is implied by the scoped offline results.
+### WSL 2 handoff
+
+The current candidate is unverified on WSL 2; G51 is Linux evidence only.
+Use these supplementary steps when the owner provides a WSL 2 environment.
+The rerun does not gate Linux acceptance or live checks.
+
+1. Confirm the test distro is running under WSL 2 (for example, check its
+   version with `wsl --list --verbose` on the Windows host). Use a disposable
+   checkout on the distro's Linux filesystem and confirm with `git status --short`
+   and `git rev-parse HEAD` that it is clean and at
+   `d70588b326431ec899bd968f502a549ff2df519b`. Use Linux-native dependencies
+   and tools, not Windows installations.
+2. From the checkout root, use an isolated test account or disposable distro
+   without real project data, provider credentials or inherited provider
+   variables. Set and export `TMPDIR` to a fresh private absolute directory
+   on the distro's local Linux filesystem, outside the checkout; avoid Windows
+   mounts and network shares. Use the committed chip fixture only.
+3. Run `bash -n scripts/check-release.sh`,
+   `bun run test tests/integration/fixture-flow.test.ts`, and
+   `bun run check:release`. Record the source test separately from the packaged
+   CLI, automated PTY and worker/server checks. Confirm the packaged sandbox is
+   gone after exit, and in a separate negative check confirm that
+   `TMPDIR=relative bash scripts/check-release.sh` rejects the path after the
+   binary has been built. Report failures rather than treating partial output
+   as a pass.
+4. Report the exact revision, WSL version, distro, architecture, glibc and Bun
+   versions, temporary filesystem type, commands, exit codes, counts and
+   cleanup results. Keep credentials and private paths or data out of evidence.
+   Label the scope as automated offline WSL 2, not a manual terminal trial,
+   provider check or release.
+
+Finish the remaining Linux offline [conformance scenarios](conformance.md)
+before live AI verification. The [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
+allow Linux or WSL 2; use Linux for this round. Run the required Assistant and
+STEP cases through the Q3 backend with isolated tester-supplied accounts, and
+keep credentials out of evidence. Native Windows and macOS are deferred, not
+removed. The executable checks do not establish a complete model-backed design
+flow or authorize private flow migration, push, or release.
 
 ## Contract audit
 

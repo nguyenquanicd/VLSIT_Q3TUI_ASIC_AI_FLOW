@@ -1,6 +1,6 @@
 # Q3 Studio v2.0.0 verification inventory
 
-Target Linux and WSL 2. This review covers the [acceptance clauses](../../spec/conformance.md)
+Use Linux for the current acceptance work. This review covers the [acceptance clauses](../../spec/conformance.md)
 and identifies the related tests. A clause can require several independent
 assertions. Links point to the first and last bullet in each group. Read the
 intervening bullets too. The specification is authoritative for exact behavior.
@@ -77,7 +77,7 @@ See [Artifacts acceptance](../../spec/artifacts.md#acceptance).
 
 | Clauses | Expected outcome | Related checks | Review |
 | --- | --- | --- | --- |
-| [L18](../../spec/cli.md#L18), [L20](../../spec/cli.md#L20) | The standalone binary shows help with no arguments and reports a missing project with exit status 1 within the timeout. In isolated, automated Linux PTYs, `--open-tui` from `rtl/` discovers the enclosing project without creating a local marker. Then `init .` initializes `rtl/` itself, preserves its `.gitignore` sentinel, adds the required ignore entries, and leaves the parent's `.gitignore` and chip definitions unchanged. | [help and missing project](../../scripts/check-release.sh#L29), [enclosing discovery](../../scripts/check-release.sh#L53), [nested initialization](../../scripts/check-release.sh#L88); [G51 diagnostics passed; frozen recheck pending](reviews/S06.md#linux-offline-standalone-verification) | Covered |
+| [L18](../../spec/cli.md#L18), [L20](../../spec/cli.md#L20) | The standalone binary shows help with no arguments and reports a missing project with exit status 1 within the timeout. In isolated, automated Linux PTYs, `--open-tui` from `rtl/` discovers the enclosing project without creating a local marker. Then `init .` initializes `rtl/` itself, preserves its `.gitignore` sentinel, adds the required ignore entries, and leaves the parent's `.gitignore` and chip definitions unchanged. | [help and missing project](../../scripts/check-release.sh#L29), [enclosing discovery](../../scripts/check-release.sh#L53), [nested initialization](../../scripts/check-release.sh#L88); [accepted G51 Linux evidence](reviews/S06.md#linux-offline-standalone-verification) | Covered |
 
 ### [Configuration](../../spec/configuration.md#acceptance)
 
@@ -211,4 +211,9 @@ change. Before release, split compound clauses into their individual positive,
 rejection and recovery cases. Confirm the normative requirements outside the
 Acceptance sections too. A passing suite or a link to a test is insufficient
 to mark every clause accepted. Live verification and any partial rows remain
-open. The platform rollout beyond Linux and WSL 2 is tracked separately.
+open. Run the [live LLM cases](../../spec/conformance.md#llm-candidate-checks)
+last after the remaining Linux offline checks. Linux or WSL 2 is permitted for
+those cases; the current plan uses Linux. The
+[WSL 2 rerun](backend.md#wsl-2-handoff) is supplementary and unverified for the
+current candidate, not a gate for Linux acceptance or live checks. Native
+Windows and macOS remain deferred.
