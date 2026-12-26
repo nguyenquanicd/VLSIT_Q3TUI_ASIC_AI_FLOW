@@ -328,32 +328,113 @@ test('Compact Settings validates edits and keeps the saved values on error', asy
   await using project = await openTestProject()
   const c = project.client
   const s = await renderShell(projectRoutes(c), 65, 24)
+  const scopes = ['user', 'project', 'session'] as const
+  const field = 'Maximum parallel worktrees'
+  const saved = () => Promise.all(scopes.map((scope) => c.settings.get(scope)))
+  const parallel = (view: Awaited<ReturnType<typeof c.settings.get>>) =>
+    view.fields.find(
+      ({ path }) =>
+        path[0] === 'execution' && path[1] === 'max_parallel_worktrees',
+    )
+  let selected = 'User'
+  async function chooseLayer(name: string) {
+    if (selected !== name) {
+      await s.click(`${cod.chevron_down} ${selected}`)
+      await s.click(`${cod.chevron_right} ${name}`)
+      const row = s
+        .screen()
+        .split('\n')
+        .findIndex((line) => line.includes(`${cod.chevron_down} ${name}`))
+      if (row < 0) throw Error(`Missing expanded ${name} settings`)
+      await s.click(`${cod.play} Execution`, 1, row + 1)
+      selected = name
+    }
+    await s.waitFor(`${name} / Execution`)
+    await s.waitFor(field)
+  }
+  const fieldRow = () =>
+    s
+      .screen()
+      .split('\n')
+      .findIndex((line) => line.includes(field))
+  async function edit(value: number, next: string) {
+    const row = fieldRow()
+    if (row < 0) throw Error('Missing parallel-worktree field')
+    await s.click(`  ${value}  `, 2, row + 1)
+    await s.key('HOME')
+    await s.key('DELETE')
+    await s.key(next)
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(next)
+  }
+  const expectLayers = async (
+    values: (number | undefined)[],
+    source: 'project' | 'session',
+    value: number,
+  ) => {
+    const fields = (await saved()).map(parallel)
+    expect(fields.map((entry) => entry?.value)).toEqual(values)
+    expect(fields.map((entry) => entry?.effective)).toEqual(
+      scopes.map(() => ({ source, value })),
+    )
+  }
   try {
     await s.click('Edit')
     await s.click('Settings')
-    await s.frame()
 
-    await s.click('This session')
-    act(() => s.ui.mockInput.pressArrow('right'))
-    await s.frame()
-    expect(s.screen()).toContain('This session / Execution')
-    await s.waitFor('  2  ')
-    await s.click('  2  ', 2)
-    await s.key('0')
+    for (const [name, scope, inherited, value] of [
+      ['User', 'user', 2, 2],
+      ['Project', 'project', 2, 1],
+      ['This session', 'session', 1, 4],
+    ] as const) {
+      await chooseLayer(name)
+      await edit(inherited, String(value))
+      await s.waitFor(`${field} *`)
+      await s.click('Apply')
+      await s.waitFor(`${field} *`, false)
+      await s.waitFor(field)
+      expect(parallel(await c.settings.get(scope))?.value).toBe(value)
+    }
+    await expectLayers([2, 1, 4], 'session', 4)
+    for (const [name, value] of [
+      ['User', 2],
+      ['Project', 1],
+    ] as const) {
+      await chooseLayer(name)
+      await s.waitFor('Overridden by This session · 4')
+      await s.waitFor(`  ${value}  `)
+    }
+    await chooseLayer('This session')
+    const beforeInvalid = await saved()
+    await edit(4, '0')
     await s.click('Apply')
     await s.waitFor('must be >= 1')
-    expect(
-      (await c.settings.get('session')).fields.find(
-        (f) => f.path[1] === 'max_parallel_worktrees',
-      )?.value,
-    ).toBeUndefined()
+    expect(s.screen()).toContain(`${field} *`)
+    expect(await saved()).toEqual(beforeInvalid)
     await s.click('Discard')
+    await s.waitFor('must be >= 1', false)
+    await s.waitFor('  4  ')
+
+    const row = fieldRow()
+    if (row < 0) throw Error('Missing session override control')
+    await s.click('Use inherited value', 1, row)
+    await s.click('Apply')
+    await s.waitFor('Inherited from Project')
+    await s.waitFor(`${field} *`, false)
+    await s.waitFor('  1  ')
+    await expectLayers([2, 1, undefined], 'project', 1)
+    await chooseLayer('User')
+    await s.waitFor('Overridden by Project · 1')
+    await s.waitFor('  2  ')
+    await chooseLayer('Project')
+    await s.waitFor('  1  ')
+    expect(s.screen()).not.toContain('Overridden by This session')
+    await chooseLayer('This session')
     await s.click('Models')
     await s.waitFor('Default model')
   } finally {
     await s.close()
   }
-})
+}, 15000)
 test('Settings protects a draft when another project updates User', async () => {
   await using project = await openTestProject()
   await using sibling = await openTestProject({ home: project.home })
