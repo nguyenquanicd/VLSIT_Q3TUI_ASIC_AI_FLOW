@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `11053ee` (S06-G36).
+Updated 2026-12-26. Tracked checkpoint: `d44244b` (S06-G37).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G36 work. The S06-G36 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G37 work. The S06-G37 Linux
 staged hook passed 5 verification tests and 1,854 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 67 Covered,
-15 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 68 Covered,
+14 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -50,7 +50,9 @@ invocation waits, including restoration of its scope and authorized
 history. G35 covers publication to the captured target after a fresh
 selected Execute and explicit approval. G36 covers [new dependent dispatch
 after a competing merge](verification/reviews/S06.md#dependent-dispatch-after-a-competing-merge).
-G37 verification is pending for [TUI lines 589–592](../spec/tui.md#L589).
+G37 covers [session exit and observer inspection](verification/reviews/S06.md#tui-session-exit-and-read-only-access)
+in Linux headless IPC. G38 verification is pending for
+[TUI lines 599–607](../spec/tui.md#L599).
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 

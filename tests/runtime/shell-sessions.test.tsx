@@ -10,6 +10,7 @@ import { createProjectSwitch } from '../../src/tui/features/project/lib/project-
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { projectRoutes } from '../../src/tui/start'
+import { replyingAgent } from '../fixtures/agent'
 import {
   openUartDetachProject,
   uartDetach,
@@ -50,8 +51,20 @@ test.skipIf(process.platform !== 'linux')(
   async () => {
     let dispatches = 0
     const charge = { amount: 1.25, currency: 'USD' }
+    const assistantCharge = { amount: 0.75, currency: 'USD' }
+    const assistantReply = 'Fixture Assistant reviewed the session.'
+    let assistantDispatches = 0
     await using project = await openTestProject({
       restartAfterEnd: true,
+      agent: replyingAgent(async () => {
+        if (++assistantDispatches !== 1)
+          throw Error('Unexpected offline Assistant dispatch')
+        return {
+          text: assistantReply,
+          tokens: { input: 12, output: 4 },
+          charge: assistantCharge,
+        }
+      }),
       send: async () => {
         if (++dispatches !== 1) throw Error('Unexpected offline dispatch')
         return {
@@ -154,6 +167,42 @@ pass:
       })
     }
     await firstClient.workflow.selectFlow(flow)
+    const { assistantSessionId } = await firstClient.getSnapshot()
+    const draft = 'Review this session'
+    const prompt = `${draft}.`
+    await firstClient.assistant.saveDraft(draft)
+    const home = await renderShell(projectManifest(firstClient), 145, 32)
+    try {
+      await home.waitFor(
+        (frame) =>
+          frame.includes(draft) &&
+          home.ui.renderer.currentFocusedEditor?.id === 'assistant-prompt' &&
+          home.ui.renderer.currentFocusedEditor.plainText === draft,
+      )
+      expect(home.store.getState().pathname).toBe('/')
+      await home.key('END')
+      await home.key('.')
+      await home.waitFor(prompt)
+      expect(home.ui.renderer.currentFocusedEditor?.plainText).toBe(prompt)
+      expect(await firstClient.assistant.getDraft()).toBe(prompt)
+      await home.key('RETURN')
+      await home.waitFor(assistantReply)
+      expect(assistantDispatches).toBe(1)
+      expect(await firstClient.getSnapshot()).toMatchObject({
+        assistantSessionId,
+        hasExecutionHistory: false,
+      })
+      expect(
+        (await firstClient.assistant.listMessages(assistantSessionId)).items,
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ role: 'user', text: prompt }),
+        ]),
+      )
+      expect(await firstClient.assistant.getDraft()).toBe('')
+    } finally {
+      await home.close()
+    }
     const preview = await firstClient.execution.preview({ flow })
     const started = await firstClient.execution.execute({
       previewId: preview.id,
@@ -197,8 +246,17 @@ pass:
         sessionId: session.id,
         cost: { kind: 'reported', charge },
       },
+      {
+        owner: 'assistant',
+        sessionId: session.id,
+        cost: { kind: 'reported', charge: assistantCharge },
+      },
     ])
     expect(originalUsage.session).toEqual(originalUsage.project)
+    expect(originalUsage.session).toMatchObject({
+      byCurrency: [{ amount: 2, currency: 'USD' }],
+      unknownCalls: 0,
+    })
 
     const mount = (client: ProjectClient) =>
       renderProjectSwitch(
@@ -212,7 +270,7 @@ pass:
           frame
             .split('\n')[0]
             ?.endsWith(
-              `${md.clock_outline} ${amount}  ${cod.folder} USD 1.25 `,
+              `${md.clock_outline} ${amount}  ${cod.folder} USD 2.00 `,
             ),
         ),
       )
@@ -229,7 +287,7 @@ pass:
 
     const first = await mount(firstClient)
     try {
-      await waitForCost(first, 'USD 1.25')
+      await waitForCost(first, 'USD 2.00')
       await checkSetting(first, 'Overridden by This session · 3')
       await first.click('File')
       await first.click('Quit')
@@ -269,7 +327,21 @@ pass:
         expect(
           (await manager.usage.listCalls({ scope: 'session' })).items,
         ).toEqual(calls)
-        await waitForCost(reopened, 'USD 1.25')
+        await waitForCost(reopened, 'USD 2.00')
+        await reopened.key('F8')
+        await reopened.waitFor((frame) => {
+          const rows = frame.split('\n')
+          const amountBelow = (label: string, amount: string) =>
+            rows.some(
+              (row, i) => row.includes(label) && rows[i + 1]?.includes(amount),
+            )
+          return (
+            amountBelow('Session total', 'USD 2.00') &&
+            amountBelow('Assistant', 'USD 0.75') &&
+            amountBelow('review.lint · uart-session (project)', 'USD 1.25')
+          )
+        })
+        await reopened.key('ESCAPE')
         await checkSetting(reopened, 'Overridden by This session · 3')
 
         async function confirmation() {
@@ -345,6 +417,7 @@ pass:
       await checkSetting(last, 'Overridden by Project · 7')
       expect(last.screen()).not.toContain('Overridden by This session')
       expect(dispatches).toBe(1)
+      expect(assistantDispatches).toBe(1)
     } finally {
       await last.close()
     }

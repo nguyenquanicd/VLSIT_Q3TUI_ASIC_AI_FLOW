@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { join } from 'node:path'
 import { act, useState } from 'react'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
@@ -8,6 +9,7 @@ import { Input } from '../../src/tui/components/ui/input'
 import { clipboard } from '../../src/tui/features/shell/lib/clipboard'
 import { useOverlayFocus } from '../../src/tui/hooks/use-focus-info'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
+import { fa } from '../../src/tui/lib/ui/nerd-fonts/sets/fa'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
@@ -32,6 +34,23 @@ test('Assistant visibility is independent across workbenches', async () => {
     await s.click('Group Chat')
     expect(s.store.getState().pathname).toBe('/group-chat')
     expect(s.screen()).not.toContain('Ask Assistant…')
+    const radioRows = [
+      `${fa.circle_o} Flow execution`,
+      `${fa.circle_o} Flow Manager`,
+      `${fa.circle_dot} Group Chat`,
+      `${fa.circle_o} Task Manager`,
+    ]
+    await s.click('View')
+    for (const row of radioRows) await s.waitFor(row)
+    expect(s.screen()).not.toContain(`${fa.check} Assistant`)
+    await s.click('Assistant')
+    await s.waitFor('Ask Assistant…')
+    expect(s.store.getState().pathname).toBe('/group-chat')
+    await s.click('View')
+    for (const row of radioRows) await s.waitFor(row)
+    await s.waitFor(`${fa.check} Assistant`)
+    await s.click(`${fa.check} Assistant`)
+    await s.waitFor('Ask Assistant…', false)
     await s.click('Edit')
     await s.click('Settings')
     expect(s.store.getState().pathname).toBe('/settings')
@@ -437,7 +456,7 @@ test('Home resizes Problems and remembers the split after closing the panel', as
 
 test('compact Home preserves a draft across navigation and shows reported problems', async () => {
   await using project = await openTestProject()
-  const { client } = project
+  const { client, root } = project
   const s = await renderShell(projectManifest(client), 65, 24)
   try {
     await act(async () => {
@@ -453,6 +472,10 @@ test('compact Home preserves a draft across navigation and shows reported proble
     expect(s.store.getState().pathname).toBe('/')
     expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('x')
     await act(async () => {
+      await Bun.write(
+        join(root, '.q3studio', 'config.yaml'),
+        'execution:\n  unknown_option: 1\n',
+      )
       const source = { kind: 'project' } as const
       for (let i = 1; i <= 10; i++) {
         await client.workflow.createDefinition({
@@ -474,8 +497,22 @@ test('compact Home preserves a draft across navigation and shows reported proble
       })
       await client.workflow.selectFlow({ source, id: 'chip' })
     })
-    await s.waitFor(`${cod.error} 11`)
+    const counts = `${cod.error} 11 ${cod.warning} 1`
+    await s.waitFor(
+      (frame) =>
+        frame.split('\n')[23]?.startsWith(` ● Ready  ${counts}`) ?? false,
+    )
+    const summary = (await client.getSnapshot()).problems
+    expect(summary).toMatchObject({ errors: 11, warnings: 1 })
+    const { items } = await client.problems.list({})
+    expect(items.filter(({ severity }) => severity === 'error')).toHaveLength(
+      summary.errors,
+    )
+    expect(items.filter(({ severity }) => severity === 'warning')).toEqual([
+      expect.objectContaining({ affected: 'execution.unknown_option' }),
+    ])
     await s.click(cod.error)
+    await s.waitFor(`${cod.warning} execution.unknown_option`)
     await s.waitFor('synth-1')
     await act(async () => {
       for (let i = 0; i < 12; i++) await s.ui.mockMouse.scroll(12, 19, 'down')
