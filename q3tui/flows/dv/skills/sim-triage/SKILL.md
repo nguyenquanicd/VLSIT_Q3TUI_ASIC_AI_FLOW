@@ -20,6 +20,7 @@ summary, `VLSIT_DUT_TB_RESULT`).
      something else → **prepare bug**: say what is wrong in which file (an instruction used against the ISA / the spec, e.g. a SEW the instruction does not
      write the way the program assumes; a wrong address or layout; a wrong golden value) and what it must do. The RTL that follows the spec is not changed to fit a program.
    - The spec is silent or contradicts itself on this point → **spec issue**: a question for the user; change nothing. Give the ways to settle it as `options` (2–4, your recommendation first), each a complete decision the user can pick as is (e.g. "Revise B16 to …", "Allow changing the generated block in place: …"), with its impact, and the `decision` it waits for (the spec's id for it, e.g. DEC-012: the failures that wait for the same one become one question).
+   - The testbench's model and the RTL differ and the spec allows both readings → **spec issue** too: keep both sides unchanged and give the argument for each side (VER-38).
    - You cannot tell → say so with the evidence; do not guess a side.
 4. Show it on a run (when you have the debug tools `sim_probe` / `wave_*`): reading the code tells you where to look, a run tells you what happens. Dump the instances
    on the failing check's path, then follow the value back from the check: the first place where it departs from the spec is the fault, on whichever side it is (an RTL

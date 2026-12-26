@@ -214,3 +214,8 @@ There is no verification here (testbench per requirement, SVA, mutation testing,
 smoke test only says the design does its basic job at all.
 
 Hierarchy optimization runs for an initial specification or an explicitly requested hierarchy redesign. Fixes, modifications and rework retain the existing hierarchy, including when a rule-file update refreshes module snapshots.
+
+The top of a new design holds connections and instances only (HIE-02): the spec stage gives its logic an owning child module (14.2). `flows/rtl/lib/top_check.py` reads the top
+from the syntax tree at the end of the `rtl` step (default rule profile, tops with at least one instance) and lists what it finds in a warning and in `top_logic` of
+`schemas/synth_report.json`. It never fails the step and starts no fix round: a fix session changes one file and cannot create the child module; moving the logic is a change of
+the specification's hierarchy, and existing or imported RTL keeps its hierarchy.

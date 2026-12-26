@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- RTL rules: HIE-02 of the companion skills: the IP top holds connections and instances only. The spec stage gives the logic an owning child module; the `rtl` step
+  reports logic found in the top (`flows/rtl/lib/top_check.py`, `top_logic` in `synth_report.json`) as a warning, without a fix round. Existing hierarchies are kept.
+- dv flow: VER-36 to VER-38: a self-written model derived from the spec for every DUT interface and function; a model / RTL difference the spec does not
+  decide changes neither side and becomes a question with the arguments for each side.
+- Spec template: error injection for silicon tests and clock / reset monitors in the security and safety section (N/A without an ASIL target).
 - Tests: the tool reports of `tests/data/` that were never committed are back (`tests/data/README.md`): nextpnr / Yosys logs
   recorded from a small design, and Design Compiler, Formality, Vivado, Quartus and VC Static reports written by hand in the tools'
   formats. All tests pass; `tests/known_failures.txt` is empty.

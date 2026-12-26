@@ -1,4 +1,4 @@
-# VLSIT simulation verification rules for the dv flow (from VLSIT Verification Rule v3, VER-26 to VER-35)
+# VLSIT simulation verification rules for the dv flow (from VLSIT Verification Rule v3, VER-26 to VER-38)
 
 > **Purpose:** the simulation part of the VLSIT verification rules, as the dv flow applies them to both testbenches (plain and UVM).
 > The formal rules (VER-21 to VER-25) are not part of this flow. The UVM backend also follows `tb/rules/vlsit_dut_dv_rule.md`.
@@ -37,14 +37,31 @@
   follows from the spec. An AI hypothesis is labeled as such until a human confirms it.
   *In Q3TUI:* the triage verdict (TRIAGE of `md/triage.md`).
 
-## 4. Honesty
+## 4. Independent model
+
+- **VER-36** Every testbench contains at least one self-written verification model, derived from the specification or the protocol standard, that
+  computes the expected behavior and is compared with the DUT. Every DUT interface and every end-to-end function is covered by such a model. An
+  expected value calculated from the specification stays valid for a directed check, but does not replace the model of that interface or
+  function. Two RTL designs, or two instances of one design, that only exchange traffic with each other are not verification.
+  *In Q3TUI:* plain: the model in `tb_top.sv` (WRITE_SYSTEM of `plain/md/prompts.md`); UVM: the scoreboard rules of the contract. Code does not
+  check that every interface has a model: you review it.
+- **VER-37** The model shares nothing with the design: no RTL of the DUT or its peer instantiated, included, copied or translated, and no internal
+  DUT signal read to form an expected value.
+  *In Q3TUI:* met by construction for the authoring stages, which never see the RTL (`deny_dirs`).
+- **VER-38** When the model and the RTL differ and the specification does not clearly decide which side is right, both stay unchanged. The user gets
+  the first difference, the behavior of each side, the arguments for each side, and the change and impact of fixing the RTL, fixing the model or
+  clarifying the specification, and chooses.
+  *In Q3TUI:* the triage verdicts `spec_issue` and `unsure` (a question with options). An unattended run takes the default of the question: that
+  answer is not an engineer's decision: the plain testbench's `reports/dv_test_results.md` lists it as not confirmed until you answer it yourself.
+
+## 5. Honesty
 
 - **VER-34** These are integrity violations, reported, never hidden: a test that checks nothing or always passes; an expected value taken from the
   DUT output or from the RTL; a `force` / `release` / `$deposit` of a design signal to make a check pass; a check removed, weakened or masked to get
   a pass; a PASS printed without a check behind it; a log or report edited or reused from another run; a skipped, timed-out, not-run or stale test
   counted as passed; coverage numbers that do not come from the tool.
 
-## 5. Coverage report reviewed by an engineer
+## 6. Coverage report reviewed by an engineer
 
 - **VER-35** When the simulator supports code coverage, the final round produces a code-coverage report (simulator and version, command, DUT
   scope, per metric the covered and coverable counts), every uncovered item analyzed (reachable and needs a test, unreachable in the approved

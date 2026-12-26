@@ -40,6 +40,12 @@ def judge(text: str, returncode: int | None, ok_codes: list[int], tc_id: str) ->
     return "PASS", ""
 
 
+def unconfirmed(ids: list[str]) -> str:
+    """The line of the results on decisions an unattended run took by default (VER-38: not an engineer's decision)."""
+    return (f"\nNot confirmed by an engineer: {', '.join(ids)} took the default answer in an unattended run. Answer them yourself before sign-off "
+            "(VER-38).\n") if ids else ""
+
+
 def missing_inputs(text: str, root: Path, _seen: dict | None = None) -> list[str]:
     """The input files a test's log says it could not read and that exist nowhere under the project (by name: a testbench that probes a few relative
     paths for a file that is there is not missing anything). When the log has the testbench's own failure lines (TC_DETAIL), only those count: a file it
@@ -349,6 +355,7 @@ async def run(step, ctx) -> None:
             blocked.append((tc, missing))
         elif status != "PASS":
             failed.append((tc, note))
+    defaults = (engine.state.step_meta.get(step.name) or {}).get("auto_answers") or []
     lay.reports.mkdir(parents=True, exist_ok=True)
     (lay.reports / "dv_test_results.md").write_text(
         "# Test results (released RTL as the DUT)\n\nStatus is read from the simulator log of each run (`schemas/dv_evidence.json`).\n\n| Test | Name | Requirements | Status | Note |\n|---|---|---|---|---|\n"
@@ -356,7 +363,10 @@ async def run(step, ctx) -> None:
         + ("\nTIMEOUT: the run was stopped at the time limit of the `run` tool (`timeout_s` in config/tools.json); it is not judged.\n" if timed_out else "")
         + ("\nBLOCKED: the test could not run for want of input files that are not in the project (programs, images, golden exports); it is neither passed "
            "nor handed back to the testbench.\n" if blocked else "")
-        + (f"\nNOT_RUN: stopped, or not started, because {', '.join(again)} failed again after its fix; they run in the next round.\n" if not_run else ""))
+        + (f"\nNOT_RUN: stopped, or not started, because {', '.join(again)} failed again after its fix; they run in the next round.\n" if not_run else "")
+        + unconfirmed(defaults))
+    if defaults:
+        ctx.emit("warning", message="simulate: " + unconfirmed(defaults).strip())
     if blocked:
         files = sorted({f for _, m in blocked for f in m})
         ctx.emit("warning", message=f"simulate: {len(blocked)} test(s) blocked, their input files are not in the project "

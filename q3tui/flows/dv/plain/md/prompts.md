@@ -39,6 +39,9 @@ Quy ước testbench (Q3TUI sinh phần còn lại bằng code):
 - Tag `// TC-ID | REQ-ID` ở dòng đầu mỗi block kiểm tra; TC điều kiện theo tham số đọc từ final_config.
 - Trung thực (VER-34): mọi check so với giá trị mong đợi lấy từ spec, không bao giờ từ output của DUT; không TC nào luôn pass hoặc không kiểm tra
   gì; không `force` / `release` / `$deposit` tín hiệu của DUT; không nới lỏng hay bỏ check để được pass.
+- Model độc lập (VER-36, VER-37): `tb_top.sv` có model tự viết theo spec cho mỗi giao tiếp và chức năng đầu-cuối của DUT (ví dụ bộ nhớ, thanh ghi,
+  hàng đợi mong đợi), tính giá trị mong đợi từ kích thích ở port và so với output của DUT; TC dùng model này, hoặc giá trị tính tay từ spec cho
+  check có hướng. Không nối DUT với một bản RTL khác rồi chỉ cho hai bên trao đổi với nhau; không đọc tín hiệu bên trong DUT.
 - Không dùng `$fatal` trong TC (để các TC sau vẫn chạy); không phụ thuộc thứ tự TC: mỗi TC tự đưa DUT về trạng thái ban đầu nếu cần.
 Khi xong, trả về tóm tắt (summary) và questions nếu spec mơ hồ (mặc định hợp lý, blocking=true chỉ khi không có mặc định nào chấp nhận được).
 <!-- /WRITE_SYSTEM -->

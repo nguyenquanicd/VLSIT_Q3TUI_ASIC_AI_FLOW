@@ -590,3 +590,49 @@ def test_rule_checker_function_locals_are_not_module_signals():
     assert ("N-SIG", 2) in found  # the module signal
     assert ("N-SIG", 4) not in found and ("N-SIG", 5) not in found  # the function's locals
     assert ("P21", 5) in found  # `int` is still a two-state type
+
+
+TOP_WIRES = """module m_ip #(
+  parameter logic [31:0] PARA_W = 32'd8
+) (
+  input wire i_clk_core,
+  input wire [7:0] i_a,
+  output logic [7:0] o_y,
+  output logic [1:0] o_z
+);
+  localparam logic [31:0] LPARA_N = PARA_W / 2;
+  logic [7:0] w_y;
+  assign o_y = {w_y[7:4], w_y[LPARA_N-1:0]};
+  assign o_z = 2'(w_y);
+  for (genvar gen_idx = 0; gen_idx < 2; gen_idx++) begin : gen_lane
+    m_lane u_lane (.i_clk_core (i_clk_core), .i_a (i_a[gen_idx*4 +: 4]), .o_y (w_y[gen_idx*4 +: 4]), .i_tie ({4{1'b0}}));
+  end
+`ifndef VLSIT_SYNTHESIS
+  initial $display("sim only");
+`endif
+endmodule
+"""
+
+
+def test_top_check_accepts_connections_only():
+    from q3tui.flows.rtl.lib import top_check
+
+    assert top_check.top_logic(TOP_WIRES) == []
+
+
+@pytest.mark.parametrize("line, what", [
+    ("assign o_y = ~w_y;", "operator `~`"), ("assign o_y = w_y & i_a;", "operator `&`"), ("assign o_y = i_a[0] ? w_y : i_a;", "`?:`"),
+    ("assign o_y = {7'd0, i_a[w_y[2:0]]};", "run-time index"), ("always_comb begin : p_com_y\n    o_y = w_y;\n  end", "always_comb"),
+    ("and u_g (o_y[0], i_a[0], i_a[1]);", "gate primitive"), ("m_b u_b (.i_a (i_a == 8'd0));", "`.i_a` with the operator `==`")])
+def test_top_check_finds_logic_with_its_line(line, what):
+    from q3tui.flows.rtl.lib import top_check
+
+    src = TOP_WIRES.replace("assign o_y = {w_y[7:4], w_y[LPARA_N-1:0]};", line)
+    got = top_check.top_logic(src)
+    assert [(v.rule, v.line) for v in got] == [("HIE-02", 11)] and what in got[0].message
+
+
+def test_top_check_leaves_a_one_module_design_alone():
+    from q3tui.flows.rtl.lib import top_check
+
+    assert top_check.top_logic("module m_x (input wire i_a, output logic o_y);\n  assign o_y = ~i_a;\nendmodule\n") == []

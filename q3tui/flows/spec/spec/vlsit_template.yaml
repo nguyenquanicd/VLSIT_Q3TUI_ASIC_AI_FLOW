@@ -216,14 +216,14 @@ sections:
     guidance: >
       14.1 Required coding baseline: the VLSIT RTL Design Rules (REF-003, the rtl flow's rtl_rule_default.md) are the
       mandatory RTL coding authority; add no project-local RTL exceptions. State the baseline in brief: one synthesizable module per .sv file with matching name,
-      tops that follow the hierarchy in 14.2, ANSI ports with input wire / output logic, _n suffix for active-low non-reset signals, unsigned
+      the hierarchy in 14.2 with an IP top that holds connections and instances only, ANSI ports with input wire / output logic, _n suffix for active-low non-reset signals, unsigned
       4-state logic vectors with every dimension MSB first, always_comb / always_ff discipline, PARA_ parameters only for
       configuration the spec lets the integrator choose and LPARA_ localparams for fixed protocol encodings, no
       `default_nettype directive, dedicated reset-synchronizer and CDC modules, bounded zero-based generate loops, named port connections, no signed or
       two-state types, packages, interfaces, macros, initial blocks, delays, casex, latches or multiple drivers, SVA/testbench
       code outside synthesis RTL. 14.2 RTL hierarchy, a table (module m_<function>, single responsibility, parent/instance,
       clock/reset domains, interface, source: top / new / structural / reused / generated) identifying the top, state owners and where protocol adapters, decode, arithmetic and register logic sit.
-      For a new design, or a user-requested hierarchy redesign, analyze datapath, control, clock and reset domains, interfaces and reuse before drafting diagrams or module specs. The LLM must propose one initial hierarchy with the fewest modules that satisfy the design constraints. Keep non-shared logic estimated at fewer than 200 RTL code lines or fewer than 500 gates as a named function block inside its owning module, including the top when appropriate. Estimate from the design at spec time. Exclude blank and comment-only lines and use no line-counting, synthesis or gate measurement to make the decision. State why each separate module is needed. Retain required integration and technology boundaries. Put only actual modules in the hierarchy and map requirements to the owning modules. For bug fixes, modifications and rework of an existing design, preserve the existing hierarchy unless the user explicitly requests a hierarchy change. Before writing 14.4, say how many modules the IP has and how many module specifications will be written
+      For a new design, or a user-requested hierarchy redesign, analyze datapath, control, clock and reset domains, interfaces and reuse before drafting diagrams or module specs. The LLM must propose one initial hierarchy with the fewest modules that satisfy the design constraints. Keep non-shared logic estimated at fewer than 200 RTL code lines or fewer than 500 gates as a named function block inside its owning module, never in the IP top: the top holds connections only (HIE-02), so logic without another owner goes into one child module, for example `m_<ip>_core`, instead of several small ones. Estimate from the design at spec time. Exclude blank and comment-only lines and use no line-counting, synthesis or gate measurement to make the decision. State why each separate module is needed. Retain required integration and technology boundaries. Put only actual modules in the hierarchy and map requirements to the owning modules. For bug fixes, modifications and rework of an existing design, preserve the existing hierarchy unless the user explicitly requests a hierarchy change. Before writing 14.4, say how many modules the IP has and how many module specifications will be written
       (their names), and which modules get none and why (top, reused, generated such as the CSR block). 14.3 Synthesis assumptions, a table: top and
       source file list, frontend version and options, parameters/configuration, libraries/corners, memory flow, lint rule
       configuration. 14.4 Module specifications: one subsection per module whose source is new or structural (14.4.1
@@ -286,7 +286,9 @@ sections:
       A table (topic, requirement/rationale, verification method/expected behavior); mark each topic Required, N/A with a
       reason, or TBD: security boundary and threat assumptions, access control/privilege, secure clearing/zeroization,
       information leakage/side channels, ECC/parity and fault detection, safety goal/integrity level, diagnostics, fail-safe
-      state and recovery.
+      state and recovery. Two more topics, N/A unless the IP has an ASIL target: error injection for silicon tests (for each safety mechanism
+      the software-controlled, guarded injection placed before its detector, or the reason it has none) and clock / reset monitors
+      (implemented outside the IP at integration: the Assumption of Use, and what the safety result is without them).
 
   - id: traceability
     title: Requirement-to-Verification Traceability

@@ -12,7 +12,9 @@ or `unsure` (say what you would need). Be specific and short; never adapt the te
 Each verdict is a bug record (VER-32, flows/dv/rules/vlsit_verification_rule.md): the first failing check with its values, the spec clause or requirement, the
 root cause with `file:line`, and the fix that follows from the spec; it is your hypothesis until a human confirms it. Never propose removing, weakening or
 masking a check, or taking an expected value from the RTL (VER-34).
+When the testbench's model and the RTL differ and the specification does not clearly decide (VER-38), choose neither side: answer `spec_issue`, and put in `summary` the
+first difference (test, time, signal), the behavior of each side, what the specification says, and the strongest argument for each side.
 For a `spec_issue` or `unsure`, give the `options`: 2–4 ways to settle it, the one you recommend first, each label a complete decision worded as the answer
-itself (it is recorded as the user's decision and acted on), each with its design impact; and the `decision` it waits for (the id the spec gives it, e.g.
+itself (it is recorded as the user's decision and acted on), each with its design impact (for a model / RTL difference: fix the RTL, fix the model, or clarify the specification, each with what changes); and the `decision` it waits for (the id the spec gives it, e.g.
 DEC-012, the same for every failure that waits for it).
 <!-- /TRIAGE -->

@@ -23,7 +23,7 @@ from q3tui.core.project import read_json, sha256_json, write_json
 from q3tui.steps.common import (Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block,
                                     split_feedback)
 from q3tui.flows.spec.lib import artifacts
-from q3tui.flows.rtl.lib import rules_check, synth
+from q3tui.flows.rtl.lib import rules_check, synth, top_check
 from q3tui.flows.rtl.rtl import task as rtl_prompts
 from q3tui.flows.spec.lib.base import VlsitStep, rules_text
 from q3tui.flows.rtl.rtl.plan import PlanModule, RtlPlan, compile_order, dependencies, levels, plan_from_spec
@@ -504,6 +504,10 @@ class RtlGenStep(VlsitStep):
         if kept:
             ctx.emit("warning", message=f"{plan.top}: the imported top keeps its port names (the interface of the spec and your "
                                         f"tests); against the RTL rules: " + "; ".join(kept[:6]) + (" …" if len(kept) > 6 else ""))
+        if report["top_logic"]:  # (HIE-02: for you, not for the fix rounds — the child module that takes the logic is a change of the spec's hierarchy)
+            ctx.emit("warning", message=f"{plan.top}: the top holds logic (HIE-02): " + "; ".join(report["top_logic"][:4])
+                                        + (" …" if len(report["top_logic"]) > 4 else "") + ". Kept as it is; to move it, give it an owning child module in "
+                                        "the specification (14.2).")
         ctx.unchanged = not run.wrote and report.get("synthesis") != "fail"
         tags = report["req_ids_tagged"]
         ctx.emit("log", message=f"RTL: {len(order)} module(s), lint {report['lint']['status']}, synthesis {report['synthesis']}, "
@@ -623,6 +627,13 @@ class RtlGenStep(VlsitStep):
         meta["synth_hash"] = sha256_json({"files": [f.read_text() for f in files], "opt": self.options.get("synth"), "top": top})
         return report
 
+    def _top_logic(self, run: _Run) -> list[str]:
+        """HIE-02 findings of the top (default rule profile only; a project rule file decides for itself)."""
+        f = run.file(run.plan.top)
+        if run.prof.name != "default" or not f.is_file():
+            return []
+        return [str(v) for v in top_check.top_logic(f.read_text())]
+
     def _write_report(self, run: _Run, order: list[str], report: dict) -> None:
         lay, project = run.lay, run.ctx.project
         mods: dict[str, dict] = {}
@@ -649,6 +660,7 @@ class RtlGenStep(VlsitStep):
                      "warnings": design.get("warnings", sum(m["lint_warnings"] for m in mods.values())),
                      "max_warnings": int(self.options.get("lint_max_warnings", 0))},
             "modules": mods, "req_ids_tagged": total_tags, "req_ids_distinct": len(distinct),
+            "top_logic": self._top_logic(run),
             "rule_profile": run.prof.name, "generated_at": artifacts.now()})
         artifacts.write(project, "synth_report.json", report, check=False)
 

@@ -1142,3 +1142,11 @@ def test_a_prepare_bug_without_a_prepare_step_is_a_question(tmp_path, tools_dir,
     with pytest.raises(StepFailed, match="need your decision"):
         run_step(eng, "simulate")
     assert not eng.state.feedback.get("prepare") and not eng.state.feedback.get("tb")
+
+
+def test_the_results_name_the_decisions_an_unattended_run_took_by_default():
+    from q3tui.flows.dv.plain.simulate import unconfirmed
+
+    assert unconfirmed([]) == ""
+    text = unconfirmed(["SIM-Q1", "SIM-Q2"])
+    assert "Not confirmed by an engineer: SIM-Q1, SIM-Q2" in text and "VER-38" in text
