@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `d459894` (S06-G31).
+Updated 2026-12-26. Tracked checkpoint: `878d34e` (S06-G32 R2).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G31 work. The S06-G31 Linux
-staged hook passed 5 verification tests and 1,834 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G32 work. The S06-G32 R2 Linux
+staged hook passed 5 verification tests and 1,835 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
 The [conformance inventory](verification/conformance.md) has 64 Covered,
-18 Partial and 2 Live numbered entries, plus a separate Partial File menu
+18 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -41,8 +41,10 @@ for scoped Linux evidence and limitations. Both deliveries are in
 
 G31 covers [failed attempts and recovery](verification/reviews/S06.md#failed-attempts-and-fresh-execute):
 fresh Execute after the execution ends in failure; Retry only for an
-interrupted active tool invocation. G32's real-launcher File menu journey
-is pending headless IPC verification and independent review. Follow the
+interrupted active tool invocation. G32 covers the File menu with the
+real launcher in Linux headless IPC, not packaged terminal behavior.
+G33 verification is pending for unresolved STEP mentions that require
+the user to choose a worktree. Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [credential routing clause](../spec/llm.md#L233) remains

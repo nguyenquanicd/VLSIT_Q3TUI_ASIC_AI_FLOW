@@ -13,6 +13,7 @@ import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { q3 } from '../fixtures/agent'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openUartRepairProject } from '../fixtures/flows/uart/repair'
+import { until } from '../integration/runtime-fixture'
 import {
   disposeShell,
   openTicketProject,
@@ -384,6 +385,195 @@ test('Group Chat feed replies to the original message with assigned and explicit
     s.close()
   }
 }, 15000)
+
+test('Group Chat requires a worktree choice for an unresolved STEP mention', async () => {
+  const reply = 'Checked the selected Specification checkout.'
+  const dispatch = mock<ModelSend>(async () => ({
+    text: JSON.stringify({ content: reply }),
+    tokens: {},
+  }))
+  await using project = await openUartAuthoringProject(
+    'published-repair',
+    dispatch,
+  )
+  const { client, state } = project
+  const started = (await client.getSnapshot()).execution
+  const originalId = started?.steps['rtl.spec']?.currentRunId
+  if (!originalId) throw Error('Missing original Specification run.')
+  await client.review.approve(
+    (await client.review.getResult({ stepRunId: originalId })).ref,
+  )
+  const original = await client.execution.getStepRun(originalId)
+  await until(() =>
+    state.tools.live().some((call) => call.stepId === 'rtl.generate'),
+  )
+  const context = (run: StepRun) => ({
+    stepRunId: run.id,
+    workId: run.workId,
+    revision: run.revision,
+  })
+  // Create the second Specification run through the real repair workflow.
+  const seed = await client.tickets.createFeedback({
+    context: context(original),
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content: 'Recheck the Specification',
+  })
+  await client.tickets.decideFeedback({
+    ticketId: seed.id,
+    context: context(original),
+    outcome: 'repair',
+    reason: 'Verify the revised Specification',
+  })
+  const preview = await client.review.previewRepair(seed.id)
+  const repair = await client.review.confirmRepair({
+    previewId: preview.id,
+    affectedRuns: 'keep_running',
+  })
+  await until(() =>
+    state.executions
+      .get(repair.executionId)
+      .runs.some(
+        (run) => run.id === repair.stepRunId && run.status === 'waiting',
+      ),
+  )
+  const replacement = await client.execution.getStepRun(repair.stepRunId)
+  const executionId = original.executionId
+  const stepId = original.stepId
+  const runs = () => client.execution.listStepRuns({ executionId })
+  const initialRuns = (await runs()).items
+  const assigned = initialRuns.find((run) => run.stepId === 'rtl.generate')
+  if (!assigned) throw Error('Missing assigned Generation worktree.')
+  expect(replacement.executionId).toBe(executionId)
+  expect(replacement.stepId).toBe(stepId)
+  const choices = new Set([original.workId, replacement.workId])
+  expect(choices.size).toBe(2)
+  expect(choices.has(assigned.workId)).toBe(false)
+  const title = 'Compare checkouts'
+  const ticket = await client.tickets.createFeedback({
+    context: context(assigned),
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content: title,
+  })
+  const messages = () => client.tickets.listMessages({ ticketId: ticket.id })
+  const before = (await messages()).items
+  const [opening] = before
+  if (!opening) throw Error('Missing original ticket message.')
+  const actor = { type: 'step', stepId } as const
+  const send = mock(client.tickets.sendMessage)
+  const calls = () =>
+    state.usage
+      .executionCalls(executionId)
+      .filter(
+        (call) =>
+          call.owner === 'step' &&
+          call.taskInvocationId.startsWith('discussion:'),
+      )
+  const priorCalls = calls()
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      tickets: {
+        ...client.tickets,
+        sendMessage: send,
+        async listParticipants(id, options) {
+          const candidates = await client.tickets.listParticipants(id, options)
+          if (id !== ticket.id) return candidates
+          // Inject only the absence of a default in the client contract.
+          // Both alternatives and the subsequent submit are real IPC.
+          return candidates.map((candidate) =>
+            candidate.participant.type === 'step' &&
+            candidate.participant.stepId === stepId
+              ? {
+                  ...candidate,
+                  worktrees: candidate.worktrees.filter((tree) =>
+                    choices.has(tree.workId),
+                  ),
+                }
+              : candidate,
+          )
+        },
+      },
+    }),
+    150,
+    44,
+  )
+  const prefix = (run: StepRun) => run.worktree.split('/').at(-1)?.slice(0, 8)
+  const hasChoice = (frame: string, run: StepRun) =>
+    frame
+      .split('\n')
+      .some(
+        (row) =>
+          row.includes(`${prefix(run)}`) &&
+          row.includes(`· ${run.revision.slice(0, 10)}`),
+      )
+  const content = `@${stepId} compare the inputs`
+  const trigger = `@${stepId} · Select worktree`
+  try {
+    await s.click('View')
+    await s.click('Group Chat')
+    await s.click(title)
+    await s.waitFor('Discuss')
+    await s.click('Reply')
+    for (const key of content) await s.key(key)
+    await s.waitFor(trigger)
+    await s.key('RETURN')
+    await s.click('Send')
+    expect(
+      s.ui.renderer.currentFocusedEditor?.plainText ?? s.screen(),
+    ).toContain(content)
+    expect(send).not.toHaveBeenCalled()
+    expect(dispatch).not.toHaveBeenCalled()
+    expect((await messages()).items).toEqual(before)
+    expect(calls()).toEqual(priorCalls)
+    await s.click(trigger)
+    const selected = prefix(replacement)
+    if (!selected) throw Error('Missing replacement checkout name.')
+    expect(selected).not.toBe(prefix(original))
+    await s.waitFor(
+      (frame) => hasChoice(frame, original) && hasChoice(frame, replacement),
+    )
+    await s.click(selected)
+    await s.waitFor(trigger, false)
+    await s.waitFor(`@${stepId} · ${selected}`)
+    expect(send).not.toHaveBeenCalled()
+    await s.click('Send')
+    await s.waitFor('Message or @mention')
+    expect(send).toHaveBeenCalledTimes(1)
+    const expected = {
+      ticketId: ticket.id,
+      replyTo: opening.id,
+      content,
+      mentions: [{ participant: actor, workId: replacement.workId }],
+    }
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining(expected))
+    const posted = (await messages()).items.find((m) => m.content === content)
+    expect(posted).toMatchObject(expected)
+    await s.waitFor(reply)
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    expect((await messages()).items).toContainEqual(
+      expect.objectContaining({
+        ticketId: ticket.id,
+        replyTo: posted?.id,
+        sender: actor,
+        content: reply,
+        context: context(replacement),
+      }),
+    )
+    expect(
+      calls().filter((call) => !priorCalls.some(({ id }) => id === call.id)),
+    ).toMatchObject([{ owner: 'step', stepId, stepRunId: replacement.id }])
+    expect(
+      (await client.tickets.getTicket(ticket.id)).feedback?.repairRunId,
+    ).toBeUndefined()
+    expect((await runs()).items.map(({ id }) => id)).toEqual(
+      initialRuns.map(({ id }) => id),
+    )
+  } finally {
+    await s.close()
+  }
+}, 20000)
 
 test('Group Chat queues a direct question, not a plain User mention, and shows the authorized Assistant answer', async () => {
   const notice = 'FYI @User: parity is under review.'
