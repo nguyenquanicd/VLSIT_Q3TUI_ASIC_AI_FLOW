@@ -124,8 +124,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G45 | - | DEV_UI | Settings precedence and validation | Verify [TUI lines 645–648](../../spec/tui.md#L645): retain User and Project limits under a session override, restore the Project value and update the User annotation after removal, and leave saved configuration unchanged on invalid Apply. | Delivered at `e917bab`; [scoped coverage recorded](../verification/reviews/S06.md#settings-precedence-and-validation) |
 | S06-G46 | - | DEV_BE, DEV_UI | Workspace resolution and site restoration | Verify [Workspace lines 314–322](../../spec/workspace.md#L314): scoped definition lookup, site aliases and recorded versions on restore, precedence for relative assets and skills, and schemas beside symlinked definitions. | Delivered at `d3ff290`; [scoped coverage recorded](../verification/reviews/S06.md#workspace-resolution-and-site-restoration) |
 | S06-G47 | - | DEV_UI, DEV_BE | Flow selection, switching and execution history | Verify [Workspace lines 323–329](../../spec/workspace.md#L323): an invalid flow is listed and its selection persists without dispatch; canceling a switch keeps the original flow running, while confirmation pauses it and selects the new flow for explicit Execute. Two flows reading the same input keep separate results and approvals for same-ID steps, and versions from the same flow source share one execution history. | Delivered at `34583e7`; [scoped coverage recorded](../verification/reviews/S06.md#flow-selection-switching-and-execution-history) |
-| S06-G48 | - | DEV_UI, DEV_BE | Tool recovery and Step Inspect | Verify [Workspace lines 330–333](../../spec/workspace.md#L330): reuse saved results, replace incomplete calls only after confirmed termination, and identify the held call and worktree in Step Inspect while independent work can continue. | Pending verification |
-| S06-G49 | - | - | Publication recovery and cleanup | Verify [Workspace lines 334–337](../../spec/workspace.md#L334): reconcile publication once, resume pending merges only on request, and preserve history after checkout removal while follow-on work uses a new checkout. | Pending verification |
+| S06-G48 | - | DEV_UI, DEV_BE | Tool recovery and Step Inspect | Verify [Workspace lines 330–333](../../spec/workspace.md#L330): reuse saved results, replace incomplete calls only after confirmed termination, and identify the held call and worktree in Step Inspect while independent work can continue. | Delivered at `8a7dc6c`; [scoped coverage recorded](../verification/reviews/S06.md#tool-recovery-and-step-inspect) |
+| S06-G49 | - | DEV_BE | Publication recovery and cleanup | Verify [Workspace lines 334–337](../../spec/workspace.md#L334): reconcile publication once, resume pending merges only on request, and preserve history after checkout removal while follow-on work uses a new checkout. | Pending verification |
 
 ## Exit criteria
 
@@ -160,11 +160,10 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. G48 Workspace: verify tool recovery and Step Inspect in
-   [Workspace lines 330–333](../../spec/workspace.md#L330).
-2. G49 Workspace: verify publication recovery and cleanup in
+1. G49 Workspace: verify publication recovery and cleanup in
    [Workspace lines 334–337](../../spec/workspace.md#L334). Record platform
-   and packaged evidence separately. The Group Chat chooser is
+   and packaged evidence separately.
+2. The Group Chat chooser is
    verified with a missing default injected; a supported public path to that
    state remains unverified.
 3. Live connections and credential routing last.

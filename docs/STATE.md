@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `34583e7` (S06-G47).
+Updated 2026-12-26. Tracked checkpoint: `8a7dc6c` (S06-G48).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,8 +13,8 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G47 work. The S06-G47 Linux
-staged hook passed 5 verification tests and 1,858 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G48 work. The S06-G48 Linux
+staged hook passed 5 verification tests and 1,859 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
@@ -61,9 +61,9 @@ G44 covers [Task Manager calls, retry and history](verification/reviews/S06.md#t
 G45 covers [Settings precedence and validation](verification/reviews/S06.md#settings-precedence-and-validation).
 G46 covers [Workspace resolution and site restoration](verification/reviews/S06.md#workspace-resolution-and-site-restoration).
 G47 covers [flow selection, switching and execution history](verification/reviews/S06.md#flow-selection-switching-and-execution-history).
-G48 tool recovery and Step Inspect verification is pending for
-[Workspace lines 330–333](../spec/workspace.md#L330), followed by G49
-publication recovery and cleanup for [Workspace lines 334–337](../spec/workspace.md#L334).
+G48 covers [tool recovery and Step Inspect](verification/reviews/S06.md#tool-recovery-and-step-inspect).
+G49 publication recovery and cleanup verification is pending for
+[Workspace lines 334–337](../spec/workspace.md#L334).
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 

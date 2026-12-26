@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -8,10 +9,14 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import type { ProjectClient } from '../../src/api/client'
+import type { FlowKey } from '../../src/api/common'
 import type { Question } from '../../src/api/tickets'
 import { fingerprint } from '../../src/server/artifacts/evidence'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { openTestProject } from '../fixtures/project'
+import { definition } from '../fixtures/workflow'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -31,6 +36,328 @@ tasks:
       write: [${artifact}]
 ---
 `
+
+async function waitForExecution(
+  client: ProjectClient,
+  id: string,
+  status: 'waiting' | 'completed',
+) {
+  const signal = AbortSignal.timeout(8000)
+  while (true) {
+    const state = await client.execution.getState(id, { signal })
+    if (state.execution.status === status) return state
+    if (['failed', 'stale', 'superseded'].includes(state.execution.status))
+      throw Error(`Expected ${status}: ${JSON.stringify(state.execution)}`)
+    await Bun.sleep(25)
+  }
+}
+
+async function startReview(client: ProjectClient, key: FlowKey) {
+  await client.workflow.selectFlow(key)
+  const preview = await client.execution.preview({ flow: key })
+  const started = await client.execution.execute({ previewId: preview.id })
+  expect(started.outcome).toBe('started')
+  const id = started.executionId
+  await waitForExecution(client, id, 'waiting')
+  const { items } = await client.execution.listStepRuns({ executionId: id })
+  expect(items).toHaveLength(1)
+  const [run] = items
+  if (!run) throw Error('Missing review run.')
+  const result = await client.review.getResult({ stepRunId: run.id })
+  expect(result).toMatchObject({
+    gate: 'manual',
+    approval: null,
+    canApprove: true,
+  })
+  return { id, run, result }
+}
+
+async function seedPublication(
+  project: Awaited<ReturnType<typeof openTestProject>>,
+) {
+  const { client, root, home } = project
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.invalid',
+        ...args,
+      ],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' },
+      },
+    ).toString()
+  const head = (...args: string[]) => git('rev-parse', ...args).trim()
+  git('init', '-qb', 'main')
+  git('commit', '--allow-empty', '-qm', 'Fixture baseline')
+  const cmd = `/bin/sh -c 'echo published-report; echo scratch > scratch.txt; echo approved > "$1"' sh {out}`
+  writeFileSync(
+    join(root, '.q3studio', 'config.yaml'),
+    `tools:
+  lint:
+    cmd: ${JSON.stringify(cmd)}
+  read:
+    cmd: /bin/cat alpha.txt
+    cwd: .
+`,
+  )
+  await client.workflow.createDefinition({
+    key: { ...flow, kind: 'step' },
+    content: step('alpha'),
+  })
+  await client.workflow.createDefinition({
+    key: { ...flow, kind: 'stage' },
+    content: definition('steps: [chip]'),
+  })
+  await client.workflow.createDefinition({
+    key: { ...flow, kind: 'flow' },
+    content: definition('stages: [chip]'),
+  })
+  await client.workflow.selectFlow(flow)
+  const [check] = await client.tools.check()
+  if (check?.status !== 'untrusted') throw Error('Missing tool trust check.')
+  await client.workspace.trustExternalSource(check.source, check.revision)
+  return { git, head, ...(await startReview(client, flow)) }
+}
+
+linux(
+  'startup reconciles a published merge once and preserves history before fresh follow-on work',
+  async () => {
+    await using project = await openTestProject()
+    const { root, client } = project
+    const { git, head, id, run, result } = await seedPublication(project)
+    const { ref } = result
+    const [output] = result.outputs
+    if (!output) throw Error('Missing reviewed artifact.')
+    const base = head('main')
+    const title = 'Keep this report in local history'
+    const ticket = await client.tickets.createFeedback({
+      context: {
+        stepRunId: run.id,
+        workId: run.workId,
+        revision: run.revision,
+      },
+      target: { kind: 'step' },
+      intent: 'discuss',
+      content: title,
+    })
+    expect(ticket.blocking).toBe(false)
+    const { items: invocations } = await client.execution.listInvocations({
+      stepRunId: run.id,
+    })
+    const call = invocations[0]?.toolCallIds[0]
+    if (!call) throw Error('Missing report tool call.')
+    const scratch = join(
+      root,
+      '.q3studio',
+      'state',
+      'executions',
+      id,
+      'tools',
+      call,
+      'work',
+    )
+    expect(existsSync(run.worktree)).toBe(true)
+    expect(existsSync(join(scratch, 'scratch.txt'))).toBe(true)
+    const db = new Database(join(root, '.q3studio', 'state', 'project.sqlite'))
+    let published: string
+    let reserved: typeof result.approval
+    try {
+      // Fail SQLite finalization after Git has published, not the Git update.
+      db.run(`CREATE TRIGGER hold_recovery_intent BEFORE DELETE ON integration_intent
+        BEGIN SELECT RAISE(FAIL, 'interrupted publication finalization'); END`)
+      await expect(client.review.approve(ref)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      })
+      const intent = project.state.integration.pending()
+      if (!intent) throw Error('Missing durable integration intent.')
+      published = head('main')
+      expect(published).not.toBe(base)
+      expect(intent).toMatchObject({
+        executionId: id,
+        ref,
+        base,
+        next: published,
+      })
+      expect(git('show', `${published}:alpha.txt`)).toBe('approved\n')
+      const pending = project.state.results.get(run.id)
+      expect(pending.commit).toBeUndefined()
+      expect(pending.mergeState).toBe('pending')
+      reserved = (await client.review.getResult(ref)).approval
+      expect(reserved).toMatchObject({ result: ref, actor: 'user' })
+      expect(existsSync(run.worktree)).toBe(true)
+    } finally {
+      db.run('DROP TRIGGER IF EXISTS hold_recovery_intent')
+      db.close()
+    }
+
+    const inspect = async (reopened: ProjectClient) => {
+      await waitForExecution(reopened, id, 'completed')
+      await until(() => !existsSync(run.worktree) && !existsSync(scratch))
+      expect(project.state.integration.pending()).toBeNull()
+      expect(project.state.results.get(run.id)).toMatchObject({
+        commit: published,
+        mergeState: 'merged',
+      })
+      expect(head('main')).toBe(published)
+      expect(git('rev-list', 'main', `^${base}`).trim()).toBe(published)
+      expect(git('show', `${published}:alpha.txt`)).toBe('approved\n')
+      expect(await reopened.execution.getStepRun(run.id)).toMatchObject({
+        id: run.id,
+        workId: run.workId,
+        worktree: run.worktree,
+        status: 'completed',
+        freshness: 'fresh',
+      })
+      const after = await reopened.review.getResult(ref)
+      expect(after.approval).toEqual(reserved)
+      const { items } = await reopened.execution.listActivities({
+        executionId: id,
+      })
+      const approvals = items.filter(
+        (entry) => entry.message === 'Step approved.',
+      )
+      expect(approvals).toMatchObject([{ executionId: id, stepRunId: run.id }])
+      expect(await reopened.tickets.getTicket(ticket.id)).toMatchObject({
+        id: ticket.id,
+        context: ticket.context,
+      })
+      const thread = await reopened.tickets.listMessages({
+        ticketId: ticket.id,
+      })
+      expect(thread.items).toContainEqual(
+        expect.objectContaining({ content: title }),
+      )
+      expect(
+        (
+          await reopened.artifacts.getFileContent({
+            ...output,
+            path: 'alpha.txt',
+          })
+        ).content,
+      ).toBe('approved\n')
+      expect((await reopened.tools.readLog(call)).text).toBe(
+        'published-report\n',
+      )
+      return { approval: after.approval, activities: approvals, thread }
+    }
+    const first = await inspect(await project.reopen())
+    const current = await project.reopen()
+    expect(await inspect(current)).toEqual(first)
+    writeFileSync(join(root, 'later.txt'), 'current target marker\n')
+    git('add', 'later.txt')
+    git('commit', '-qm', 'Advance target before follow-on work')
+    const followBase = head('main')
+    expect(head(`${followBase}^`)).toBe(published)
+
+    const next = { ...flow, id: 'follow-on' }
+    await current.workflow.createDefinition({
+      key: { ...next, kind: 'step' },
+      content: definition(`gate: manual
+inputs: [alpha]
+tasks:
+  - inspect: {type: tool, tool: read, read: [alpha]}`),
+    })
+    await current.workflow.createDefinition({
+      key: { ...next, kind: 'stage' },
+      content: definition('steps: [follow-on]'),
+    })
+    await current.workflow.createDefinition({
+      key: { ...next, kind: 'flow' },
+      content: definition(
+        'stages: [follow-on]\nsources: {alpha: {paths: [alpha.txt]}}',
+      ),
+    })
+    await current.workflow.selectFlow(next)
+    const [check] = await current.tools.check()
+    if (check?.status !== 'untrusted')
+      throw Error('Missing follow-on trust check.')
+    await current.workspace.trustExternalSource(check.source, check.revision)
+    const following = await startReview(current, next)
+    expect(following.id).not.toBe(id)
+    expect(following.run.workId).not.toBe(run.workId)
+    expect(following.run.worktree).not.toBe(run.worktree)
+    expect(following.run.revision).toBe(followBase)
+    expect(git('-C', following.run.worktree, 'rev-parse', 'HEAD').trim()).toBe(
+      followBase,
+    )
+    const { items } = await current.execution.listInvocations({
+      stepRunId: following.run.id,
+    })
+    const followCall = items[0]?.toolCallIds[0]
+    if (!followCall) throw Error('Missing follow-on reader call.')
+    expect((await current.tools.readLog(followCall)).text).toBe('approved\n')
+    expect(existsSync(run.worktree)).toBe(false)
+    expect((await current.review.getResult(ref)).approval).toEqual(
+      first.approval,
+    )
+  },
+  30000,
+)
+
+linux(
+  'reopening keeps a pending merge idle until Resume integrates on the current target',
+  async () => {
+    await using project = await openTestProject()
+    const { root, client } = project
+    const { git, head, id, run, result } = await seedPublication(project)
+    const base = head('main')
+    await client.execution.pause(id)
+    // Seed the durable reservation left between approval and publication.
+    const approval = project.state.results.reserveApproval(result.ref, {
+      actor: 'user',
+      authorization: null,
+    })
+    const reopened = await project.reopen()
+    const expectPending = async (target: string) => {
+      expect((await reopened.execution.getState(id)).execution.status).toBe(
+        'paused',
+      )
+      expect(await reopened.review.getResult(result.ref)).toMatchObject({
+        ref: result.ref,
+        approval,
+        canApprove: false,
+      })
+      expect(project.state.results.get(run.id)).toMatchObject({
+        mergeState: 'pending',
+      })
+      expect(project.state.results.get(run.id).commit).toBeUndefined()
+      expect(head('main')).toBe(target)
+      expect(git('ls-tree', 'main', '--', 'alpha.txt')).toBe('')
+      expect(existsSync(join(root, 'alpha.txt'))).toBe(false)
+      expect(existsSync(run.worktree)).toBe(true)
+    }
+    await expectPending(base)
+    writeFileSync(join(root, 'unrelated.txt'), 'compatible target change\n')
+    git('add', 'unrelated.txt')
+    git('commit', '-qm', 'Advance target while publication is paused')
+    const advanced = head('main')
+    expect(advanced).not.toBe(base)
+    await expectPending(advanced)
+    await reopened.execution.resume(id)
+    await waitForExecution(reopened, id, 'completed')
+    const published = head('main')
+    expect(head(`${published}^`)).toBe(advanced)
+    expect(git('rev-list', 'main', `^${advanced}`).trim()).toBe(published)
+    expect(git('show', `${published}:alpha.txt`)).toBe('approved\n')
+    expect(git('show', `${published}:unrelated.txt`)).toBe(
+      'compatible target change\n',
+    )
+    expect(project.state.results.get(run.id)).toMatchObject({
+      commit: published,
+      mergeState: 'merged',
+    })
+    expect((await reopened.review.getResult(result.ref)).approval).toEqual(
+      approval,
+    )
+  },
+  25000,
+)
+
 async function prepare(base?: string, toolCheck = false) {
   const t = await setup(
     base
