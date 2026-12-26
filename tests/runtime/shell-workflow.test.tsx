@@ -1,12 +1,17 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { RGBA } from '@opentui/core'
 import { act } from 'react'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
-import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
+import {
+  openUartAuthoringProject,
+  uartFlow,
+} from '../fixtures/flows/uart/authoring'
+import { openTestProject } from '../fixtures/project'
 import { definition } from '../fixtures/workflow'
 import { disposeShell, projectManifest, renderShell } from './shell-fixture'
 
@@ -43,14 +48,122 @@ test('F6 can wrap from Manage Flows to the first flow after delayed discovery', 
 })
 
 test('F6 refreshes flows and pauses only after confirming a switch', async () => {
-  await using project = await openUartAuthoringProject(true)
+  await using project = await openUartAuthoringProject('unstarted')
   const { client } = project
+  const quick = { source: { kind: 'user' }, id: 'quick' } as const
+  const stage = { kind: 'stage', source: quick.source, id: 'checks' } as const
+  const seed = 'checks.seed'
+  const consumer = 'checks.consume'
+  const marker = 'Quick Check input only'
+  for (const [id, content] of [
+    [
+      'seed',
+      `display_name: Seed Quick Check
+gate: manual
+outputs: {seed: {paths: [seed.txt]}}
+tasks:
+  - seed: {type: tool, tool: quick-seed, write: [seed]}`,
+    ],
+    [
+      'consume',
+      `display_name: Read Quick Check
+gate: manual
+inputs: [seed]
+outputs: {checked: {paths: [checked.txt]}}
+tasks:
+  - consume: {type: tool, tool: quick-consume, read: [seed], write: [checked]}
+pass:
+  - {kind: exists, artifact: checked}`,
+    ],
+  ] as const) {
+    await client.workflow.createDefinition({
+      key: { kind: 'step', source: quick.source, id },
+      content: definition(content),
+    })
+  }
+  const checks = await client.workflow.getDefinition(stage)
+  await client.workflow.saveDefinition({
+    key: stage,
+    revision: checks.revision,
+    content: checks.content.replace(
+      'steps: [syntax]',
+      'steps: [seed, consume]',
+    ),
+  })
+  await client.settings.apply({
+    layer: 'project',
+    revision: (await client.settings.get('project')).revision,
+    edits: [
+      {
+        op: 'set',
+        path: ['tools', 'spec', 'cmd'],
+        value: `/bin/sh -c 'echo UART running; exec /bin/sleep 60'`,
+      },
+    ],
+  })
+  await client.settings.apply({
+    layer: 'user',
+    revision: (await client.settings.get('user')).revision,
+    edits: [
+      {
+        op: 'set',
+        path: ['tools', 'quick-seed', 'cmd'],
+        value: `/bin/sh -c 'echo "${marker}" > seed.txt'`,
+      },
+      { op: 'set', path: ['tools', 'quick-seed', 'cwd'], value: '.' },
+      {
+        op: 'set',
+        path: ['tools', 'quick-consume', 'cmd'],
+        value: `/bin/sh -c 'grep -Fx "${marker}" seed.txt && cp seed.txt checked.txt'`,
+      },
+      { op: 'set', path: ['tools', 'quick-consume', 'cwd'], value: '.' },
+    ],
+  })
+  for (const check of await client.tools.check()) {
+    if (check.status === 'untrusted')
+      await client.workspace.trustExternalSource(check.source, check.revision)
+  }
+  async function observe<T>(
+    label: string,
+    read: (signal: AbortSignal) => Promise<T | undefined>,
+  ) {
+    const signal = AbortSignal.timeout(5000)
+    while (!signal.aborted) {
+      const value = await read(signal)
+      if (value !== undefined) return value
+      await Bun.sleep(25)
+    }
+    throw Error(`Timed out waiting for ${label}`)
+  }
+  const planA = await client.execution.preview({ flow: uartFlow })
+  const started = await client.execution.execute({ previewId: planA.id })
+  expect(started.outcome).toBe('started')
+  const a = started.executionId
+  const activeCall = await observe(
+    'running UART Specification tool',
+    async (signal) =>
+      (await client.tools.listCalls({ signal })).find(
+        (call) =>
+          call.executionId === a &&
+          call.stepId === 'rtl.spec' &&
+          call.status === 'running' &&
+          call.lastLogAt,
+      ),
+  )
   const list = mock(client.workflow.listFlows)
   const pause = mock(client.execution.pause)
   const select = mock(client.workflow.selectFlow)
   client.workflow.listFlows = list
   client.execution.pause = pause
   client.workflow.selectFlow = select
+  const preview = spyOn(client.execution, 'preview')
+  const execute = spyOn(client.execution, 'execute')
+  async function expectNoQuickRun() {
+    expect(execute).not.toHaveBeenCalled()
+    expect(
+      (await client.execution.listExecutions({ flow: quick })).items,
+    ).toEqual([])
+  }
   const s = await renderShell(projectManifest(client), 132, 32)
   try {
     await s.waitFor(/^.*UART Design Flow/)
@@ -63,23 +176,169 @@ test('F6 refreshes flows and pauses only after confirming a switch', async () =>
     await s.click('Cancel')
     expect(pause).not.toHaveBeenCalled()
     expect(select).not.toHaveBeenCalled()
+    const stillA = await client.getSnapshot()
+    expect(stillA.selectedFlow?.flow.key).toMatchObject(uartFlow)
+    expect(stillA.execution?.execution).toMatchObject({
+      id: a,
+      status: 'running',
+    })
+    expect((await client.tools.getCall(activeCall.id)).status).toBe('running')
+    await expectNoQuickRun()
     await s.click('UART Design Flow')
     expect(list).toHaveBeenCalledTimes(2)
     await s.click('Quick Check')
     await s.click('Pause and switch')
     await s.waitFor(/^.*Quick Check/)
-    expect(pause).toHaveBeenCalledTimes(1)
-    expect(select).toHaveBeenCalledWith({
-      source: { kind: 'user' },
-      id: 'quick',
+    expect(pause.mock.calls).toEqual([[a]])
+    expect(select.mock.calls).toEqual([[quick]])
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toMatchObject(
+      quick,
+    )
+    expect((await client.execution.getState(a)).execution.status).toBe('paused')
+    expect(preview).not.toHaveBeenCalled()
+    await expectNoQuickRun()
+
+    await s.key('p', true)
+    await s.click('Execute')
+    await s.waitFor('Execute — Quick Check')
+    await s.waitFor(/Seed Quick Check +.*Run +.*Manual/)
+    await s.waitFor(/Read Quick Check +.*Run +.*Manual/)
+    const confirm = () =>
+      s.ui.renderer.root.findDescendantById('execute-confirm')
+    await s.waitFor(() => confirm()?.focusable === true)
+    expect(preview).toHaveBeenCalledWith(
+      expect.objectContaining({ flow: expect.objectContaining(quick) }),
+      expect.anything(),
+    )
+    expect((await client.execution.getState(a)).execution.status).toBe('paused')
+    await expectNoQuickRun()
+    const button = confirm()
+    if (!button) throw Error('Missing Quick Check Execute confirmation')
+    await act(async () => {
+      await s.ui.mockMouse.click(button.screenX + 1, button.screenY)
     })
-    expect((await client.getSnapshot()).execution?.execution.status).toBe(
-      'paused',
+    const b = await observe(
+      'new Quick Check execution',
+      async (signal) =>
+        (await client.execution.listExecutions({ flow: quick }, { signal }))
+          .items[0],
+    )
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(b.id).not.toBe(a)
+    expect(b.flow).toMatchObject(quick)
+    const graph = await client.execution.getResolvedFlow(b.id)
+    expect(
+      graph.stages.flatMap(({ steps }) => steps.map(({ id }) => id)),
+    ).toEqual([seed, consumer])
+    expect(graph.dependencies).toContainEqual({
+      from: seed,
+      to: consumer,
+      reason: 'artifact',
+      artifactId: 'seed',
+    })
+    async function waitingRun(stepId: typeof seed | typeof consumer) {
+      return observe(`Quick Check gate for ${stepId}`, async (signal) => {
+        const { steps } = await client.execution.getState(b.id, { signal })
+        const step = steps[stepId]
+        return step?.status === 'waiting'
+          ? (step.currentRunId ?? undefined)
+          : undefined
+      })
+    }
+    const seedRun = await waitingRun(seed)
+    expect(
+      (await client.execution.getState(b.id)).steps[consumer]?.currentRunId,
+    ).toBeNull()
+    await act(async () => {
+      const result = await client.review.getResult({ stepRunId: seedRun })
+      await client.review.approve(result.ref)
+    })
+    const consumerRun = await waitingRun(consumer)
+    const result = await client.review.getResult({ stepRunId: consumerRun })
+    expect(await client.review.getChecks(result.ref)).toContainEqual(
+      expect.objectContaining({
+        check: { kind: 'exists', artifact: 'checked', onFail: 'fail' },
+        status: 'passed',
+      }),
+    )
+    const call = (await client.tools.listHistory()).items.find(
+      (item) => item.executionId === b.id && item.stepId === consumer,
+    )
+    if (!call) throw Error('Missing Quick Check consumer call')
+    expect((await client.tools.readLog(call.id)).text).toBe(`${marker}\n`)
+    const prior = { id: a, flow: uartFlow, status: 'superseded' }
+    expect((await client.execution.getState(a)).execution).toMatchObject(prior)
+    expect(
+      (await client.execution.listExecutions({ flow: uartFlow })).items,
+    ).toContainEqual(expect.objectContaining(prior))
+    expect((await client.tools.readLog(activeCall.id)).text).toBe(
+      'UART running\n',
     )
   } finally {
     s.close()
   }
-})
+}, 25000)
+
+test('Invalid flow remains selected after reopening and cannot execute', async () => {
+  await using project = await openTestProject()
+  const flow = { source: { kind: 'project' }, id: 'bad' } as const
+  const dir = join(project.root, '.q3studio', 'flows', flow.id)
+  await mkdir(dir, { recursive: true })
+  await Bun.write(
+    join(dir, 'FLOW.md'),
+    definition('display_name: Bad\nstages: [missing-stage]'),
+  )
+  async function verify(client: ProjectClient, select: boolean) {
+    const preview = spyOn(client.execution, 'preview')
+    const execute = spyOn(client.execution, 'execute')
+    const s = await renderShell(projectManifest(client), 132, 32)
+    try {
+      if (select) {
+        await s.key('F6')
+        await s.waitFor('Bad · project/bad')
+        await s.click('Bad · project/bad')
+        await s.waitFor('Flow selection')
+        await s.waitFor('missing-stage')
+        await s.click('Close')
+      }
+      await s.waitFor(
+        (frame) =>
+          frame.split('\n')[0]?.includes(`${cod.type_hierarchy} Bad `) ?? false,
+      )
+      const snapshot = await client.getSnapshot()
+      expect(snapshot.selectedFlow?.flow.key).toMatchObject(flow)
+      const validation = snapshot.selectedFlow?.validation
+      expect(validation?.valid).toBe(false)
+      expect(validation?.diagnostics[0]?.message).toContain('missing-stage')
+      await s.key('p', true)
+      await s.waitFor('Search commands')
+      await act(async () => {
+        s.ui.renderer.currentFocusedEditor?.insertText('Execute')
+      })
+      await s.waitFor('No matching commands')
+      await s.key('RETURN')
+      expect(preview).not.toHaveBeenCalled()
+      expect(execute).not.toHaveBeenCalled()
+      expect((await client.execution.listExecutions({ flow })).items).toEqual(
+        [],
+      )
+      if (select) {
+        await expect(client.execution.preview({ flow })).rejects.toMatchObject({
+          code: 'VALIDATION_ERROR',
+          message: validation?.diagnostics[0]?.message,
+        })
+        expect(execute).not.toHaveBeenCalled()
+        expect((await client.execution.listExecutions({ flow })).items).toEqual(
+          [],
+        )
+      }
+    } finally {
+      s.close()
+    }
+  }
+  await verify(project.client, true)
+  await verify(await project.reopen(), false)
+}, 12000)
 
 test('a pause conflict leaves the original flow selected and never attempts the switch', async () => {
   await using project = await openUartAuthoringProject(true)

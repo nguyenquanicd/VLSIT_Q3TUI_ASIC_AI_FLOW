@@ -39,6 +39,199 @@ ${prompt}
 }
 
 test.skipIf(process.platform !== 'linux')(
+  'flows sharing a netlist keep separate approvals and retain history across flow versions',
+  async () => {
+    const projectFlow = { ...flow, kind: 'flow' } as const
+    const other = { ...flow, source: { kind: 'user' } } as const
+    const userFlow = { ...other, kind: 'flow' } as const
+    const stepId = 'chip.chip'
+    const netlist =
+      'module shared_netlist(input a, output y); assign y = a; endmodule\n'
+    const declaration = (version: string, label: string) => `---
+schema_version: 1
+version: "${version}"
+description: Review the shared netlist.
+display_name: ${label}
+stages: [chip]
+sources: {netlist: {paths: [netlist.v]}}
+---
+`
+    const reader = `---
+schema_version: 1
+version: "1.0.0"
+description: Inspect the committed netlist.
+gate: manual
+inputs: [netlist]
+tasks:
+  - inspect: {type: tool, tool: lint, read: [netlist]}
+pass:
+  - {kind: tool, call: inspect, select: $.exit_code, operator: eq, value: 0}
+---
+`
+    const t = await setup('/bin/cat netlist.v', '    cwd: .\n')
+    try {
+      const { c, observer, root, git } = t
+      await writeFile(join(root, 'netlist.v'), netlist)
+      git('add', 'netlist.v')
+      git('commit', '-qm', 'Commit the shared netlist')
+      expect(git('show', 'HEAD:netlist.v').toString()).toBe(netlist)
+      const initial = await c.workflow.getDefinition(projectFlow)
+      const version1 = declaration('1.0.0', 'Project review v1')
+      const saved1 = await c.workflow.saveDefinition({
+        key: projectFlow,
+        revision: initial.revision,
+        content: version1,
+      })
+      expect(saved1.content).toBe(version1)
+      const stepKey = { ...flow, kind: 'step' } as const
+      const original = await c.workflow.getDefinition(stepKey)
+      await c.workflow.saveDefinition({
+        key: stepKey,
+        revision: original.revision,
+        content: reader,
+      })
+      await c.workflow.createDefinition({
+        key: userFlow,
+        content: declaration('1.0.0', 'User review'),
+      })
+      await c.workflow.selectFlow(flow)
+      await t.trust()
+
+      const { execution, review, tools } = observer
+      async function execute(key: typeof flow | typeof other, force?: true) {
+        await c.workflow.selectFlow(key)
+        const preview = await c.execution.preview({
+          flow: key,
+          ...(force && { force }),
+        })
+        expect(preview.force).toBe(force ?? false)
+        expect(preview.steps).toMatchObject([{ stepId, action: 'run' }])
+        const start = await c.execution.execute({ previewId: preview.id })
+        expect(start.outcome).toBe('started')
+        const id = start.executionId
+        const signal = AbortSignal.timeout(6000)
+        while (true) {
+          const state = await execution.getState(id, { signal })
+          if (state.execution.status === 'waiting') {
+            expect(state.execution.flow).toEqual(key)
+            expect(state.steps[stepId]?.reused).toBe(false)
+            break
+          }
+          expect(state.execution.status).toBe('running')
+          await Bun.sleep(25)
+        }
+        const { items: runs } = await execution.listStepRuns({
+          executionId: id,
+        })
+        expect(runs).toHaveLength(1)
+        const [run] = runs
+        if (!run) throw Error('Missing netlist reader.')
+        expect(run).toMatchObject({
+          executionId: id,
+          stepId,
+          status: 'waiting',
+        })
+        const { items: invocations } = await execution.listInvocations({
+          stepRunId: run.id,
+        })
+        expect(invocations).toMatchObject([{ taskId: 'inspect' }])
+        expect(invocations[0]?.toolCallIds).toHaveLength(1)
+        const call = invocations[0]?.toolCallIds[0]
+        if (!call) throw Error('Missing netlist tool call.')
+        expect(await tools.getCall(call)).toMatchObject({
+          executionId: id,
+          stepId,
+          worktree: run.worktree,
+          status: 'completed',
+        })
+        expect((await tools.readLog(call)).text).toBe(netlist)
+        const { ref, approval, canApprove } = await review.getResult({
+          stepRunId: run.id,
+        })
+        expect(ref.stepRunId).toBe(run.id)
+        expect(approval).toBeNull()
+        expect(canApprove).toBe(true)
+        expect(await review.getChecks(ref)).toMatchObject([
+          { status: 'passed', evidence: [{ kind: 'tool_call', id: call }] },
+        ])
+        return { id, run, call, ref }
+      }
+      async function approve(attempt: Awaited<ReturnType<typeof execute>>) {
+        const approval = await c.review.approve(attempt.ref)
+        expect(approval).toMatchObject({ result: attempt.ref, actor: 'user' })
+        expect((await execution.getState(attempt.id)).execution.status).toBe(
+          'completed',
+        )
+        return approval
+      }
+      const first = await execute(flow)
+      const firstApproval = await approve(first)
+      const userAttempt = await execute(other)
+      expect(userAttempt.id).not.toBe(first.id)
+      expect(userAttempt.run.id).not.toBe(first.run.id)
+      expect(userAttempt.call).not.toBe(first.call)
+      expect(userAttempt.ref).not.toEqual(first.ref)
+      expect((await review.getResult(first.ref)).approval).toEqual(
+        firstApproval,
+      )
+      expect((await review.getResult(userAttempt.ref)).approval).toBeNull()
+      const otherApproval = await approve(userAttempt)
+      expect(otherApproval).not.toEqual(firstApproval)
+
+      const version2 = declaration('2.0.0', 'Project review v2')
+      const saved2 = await c.workflow.saveDefinition({
+        key: projectFlow,
+        revision: saved1.revision,
+        content: version2,
+      })
+      expect(saved2.revision).not.toBe(saved1.revision)
+      expect(await observer.workflow.getDefinition(projectFlow)).toMatchObject({
+        key: projectFlow,
+        revision: saved2.revision,
+        content: version2,
+      })
+      const second = await execute(flow, true)
+      expect(second.id).not.toBe(first.id)
+      expect(second.ref).not.toEqual(first.ref)
+      const secondApproval = await approve(second)
+
+      for (const [key, ids] of [
+        [flow, [second.id, first.id]],
+        [other, [userAttempt.id]],
+      ] as const) {
+        const { items } = await execution.listExecutions({ flow: key })
+        expect(
+          items.map(({ id, flow, status }) => ({ id, flow, status })),
+        ).toEqual(ids.map((id) => ({ id, flow: key, status: 'completed' })))
+      }
+      for (const [attempt, key, displayName] of [
+        [first, flow, 'Project review v1'],
+        [second, flow, 'Project review v2'],
+        [userAttempt, other, 'User review'],
+      ] as const) {
+        expect(await execution.getResolvedFlow(attempt.id)).toMatchObject({
+          key,
+          displayName,
+        })
+      }
+      expect((await review.getResult(first.ref)).approval).toEqual(
+        firstApproval,
+      )
+      expect((await review.getResult(userAttempt.ref)).approval).toEqual(
+        otherApproval,
+      )
+      expect((await review.getResult(second.ref)).approval).toEqual(
+        secondApproval,
+      )
+      expect(git('show', 'HEAD:netlist.v').toString()).toBe(netlist)
+    } finally {
+      await t.close()
+    }
+  },
+  25000,
+)
+
+test.skipIf(process.platform !== 'linux')(
   'edits to a same-named flow copy do not invalidate the paused original',
   async () => {
     const project = await setup('/bin/sleep 60')
