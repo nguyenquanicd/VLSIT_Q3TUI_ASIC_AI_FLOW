@@ -27,14 +27,14 @@ delivered at `f71d706`. This work takes priority over the remaining S06 gaps.
 
 | Task | Depends on | Owner | Scope | Acceptance criteria | Status |
 | --- | --- | --- | --- | --- | --- |
-| S07-A | - | LEAD | Specification, ADR and plan | The owner approves the role, tools, permission defaults and acceptance cases. | Approved by owner; delivery pending |
-| S07-B | S07-A | LEAD | Remaining SDK risks | Establish with a disposable probe how budget holds between calls, Steer, Stop, web tools and the packaged executable behave. Record any limit before fixing the contract. | Probe complete; delivery pending |
-| S07-C | S07-B | LEAD, DEV_BE | Client contract | Define tool activity, permission requests, saved rules and diffs in the shared API and its fixtures. | Implemented; verification pending |
-| S07-D | S07-C | DEV_BE | Agent session | Persist context across turns and reopen, stream activity, stop running tools, meter each call, hold at the budget and compact long history. Existing conversations stay readable and continue. Tests prove STEP requests remain isolated. | Implemented; verification pending |
-| S07-E | S07-D | DEV_BE | Q3 operation tools | Provide typed schemas, reasons and diagnostics for failures, all permitted project reads and authoring of supporting files. Refuse file-tool writes to project state and active step worktrees. Retire the `Q3_ACTION` protocol for Assistant chat. | Implemented; verification pending |
-| S07-F | S07-D | DEV_BE | Permissions | Apply `ask` and `full`, saved rules, user-only decisions and credential protection. Add the setting to the schema and ignore it in Project files. Cover compound commands and rejection. | Implemented; verification pending |
-| S07-G | S07-C | DEV_UI | Conversation and permission UI | Show grouped activity, output, diffs and permission requests. Manage saved rules and show when `full` is active. Cover keyboard, focus and read-only clients. | Implemented; verification pending |
-| S07-H | S07-E, S07-F, S07-G | LEAD, DEV_BE, DEV_UI | Live acceptance | Repeat the reported journey in the packaged TUI with a live Claude connection: read the legacy branch, create the first `spec` step with its supporting files, recover from a validation error and continue after reopening. | Planned |
+| S07-A | - | LEAD | Specification, ADR and plan | The owner approves the role, tools, permission defaults and acceptance cases. | Delivered |
+| S07-B | S07-A | LEAD | Remaining SDK risks | Establish with a disposable probe how budget holds between calls, Steer, Stop, web tools and the packaged executable behave. Record any limit before fixing the contract. | Complete |
+| S07-C | S07-B | LEAD, DEV_BE | Client contract | Define tool activity, permission requests, saved rules and diffs in the shared API and its fixtures. | Delivered |
+| S07-D | S07-C | DEV_BE | Agent session | Persist context across turns and reopen, stream activity, stop running tools, meter each call, hold at the budget and compact long history. Existing conversations stay readable and continue. Tests prove STEP requests remain isolated. | Delivered |
+| S07-E | S07-D | DEV_BE | Q3 operation tools | Provide typed schemas, reasons and diagnostics for failures, all permitted project reads and authoring of supporting files. Refuse file-tool writes to project state and active step worktrees. Retire the `Q3_ACTION` protocol for Assistant chat. | Delivered |
+| S07-F | S07-D | DEV_BE | Permissions | Apply `ask` and `full`, saved rules, user-only decisions and credential protection. Add the setting to the schema and ignore it in Project files. Cover compound commands and rejection. | Delivered |
+| S07-G | S07-C | DEV_UI | Conversation and permission UI | Show grouped activity, output, diffs and permission requests. Manage saved rules and show when `full` is active. Cover keyboard, focus and read-only clients. | Delivered |
+| S07-H | S07-E, S07-F, S07-G | LEAD, DEV_BE, DEV_UI | Live acceptance | Repeat the reported journey in the packaged TUI with a live Claude connection: read the legacy branch, create the first `spec` step with its supporting files, recover from a validation error and continue after reopening. | Passed on Linux |
 
 ## Exit criteria
 
@@ -60,6 +60,6 @@ Follow up after this sprint:
 
 ## Verification
 
-See the [S07 review](../verification/reviews/S07.md). The integrated
-implementation awaits feature verification and independent review. The prototype
-described in ADR-0005 informs the design and is not acceptance evidence.
+See the [S07 review](../verification/reviews/S07.md). The implementation was
+delivered locally at `3eba15a` after independent QC, live acceptance and the
+staged regression. The prototype in ADR-0005 is not acceptance evidence.

@@ -1,20 +1,19 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `f71d706` (S06-G30).
+Updated 2026-12-26. Tracked checkpoint: `18b547d` (S08).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
-Resume from this tracked checkpoint, the [roadmap](ROADMAP.md), and the active
-[S07 plan](planning/S07-assistant-agent.md). The
-[S06 plan](planning/S06-integration-acceptance.md) holds the remaining gaps.
+Resume from this tracked checkpoint, the [roadmap](ROADMAP.md), and the
+[S08 plan](planning/S08-selective-execution.md) for selective execution.
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G29 work. The latest Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G29 work. The S06-G29 Linux
 staged regression passed 1044/1044 across 82 files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
@@ -28,24 +27,16 @@ offline and platform work. No private flow migration, push or release.
 
 ## Next checkpoint
 
-The owner approved [S07 · Assistant agent](planning/S07-assistant-agent.md) and
-prioritized it over the remaining S06 gaps. S07-B to S07-G are implemented. The
-next action is feature verification of the integrated candidate, then independent
-QC and the live S07-H journey. Nothing from S07 is committed or accepted.
-S06-G30 was delivered at `f71d706`; continue with the S06 gaps after S07.
+[S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered locally
+at `3eba15a` after independent QC, the packaged live S07-H journey and staged
+regression. See the [S07 review](verification/reviews/S07.md) for the evidence
+and limits. S07 was not pushed or released.
 
-S08 is approved. The selective
-execution contract is defined and both developers have stopped writing.
-The [first S08 review](verification/reviews/S08.md) requested changes despite
-passing scoped Linux checks. Ordering, artifact handling and warning severity
-corrections passed targeted preflight. Expanded verification found two shell
-journeys waiting for old preview totals. Both now pass targeted checks for
-the selected work, gates and recovery. Re-review after 717 passing tests
-found two optional-input defects. Corrections for source-less reads and
-downstream freshness passed re-review. The inverse transition, losing eligibility
-without changing bytes, now passes targeted preflight. Repeat integrated
-verification, terminal checks and independent review before delivery. Remaining
-[S06 gaps](planning/S06-integration-acceptance.md) stay open.
+S08 selective execution was delivered locally at `18b547d` after independent
+acceptance and staged regression. See the [S08 review](verification/reviews/S08.md)
+for scoped Linux evidence and limitations. No push or release. Confirm the next
+work item with the owner; remaining [S06 gaps](planning/S06-integration-acceptance.md)
+stay open.
 
 The [credential routing clause](../spec/llm.md#L233) remains
 Partial: G25 verified distinct local settings, not credential delivery.
