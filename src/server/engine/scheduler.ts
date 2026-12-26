@@ -44,6 +44,12 @@ import {
   reserveRepair,
   verifyWorkDispatch,
 } from './repair-run'
+import {
+  admittedStep,
+  outsideSelection,
+  requireAdmittedStep,
+  verifySelectedInputs,
+} from './selective-plan'
 import { repairOwners, selectTickets } from './step-queue'
 import { changedTools, resourcesFresh } from './tool-resources'
 
@@ -222,6 +228,13 @@ function recheckReusedReaders(
       )
     )
       continue
+    if (record.preview.scope.type === 'selected') {
+      reader.reused = false
+      reader.freshness = 'stale'
+      reader.status = 'blocked'
+      reader.reason = `Reused inputs changed for ${row.stepId}. Preview a new execution.`
+      continue
+    }
     const missing = record.flow.dependencies.find(
       ({ from, to }) =>
         to === row.stepId &&
@@ -335,6 +348,7 @@ function executionRecord({
   config,
   previous,
   toolResources,
+  selectiveEvidence,
 }: Pick<
   Awaited<ReturnType<Plans['confirm']>>,
   | 'preview'
@@ -344,6 +358,7 @@ function executionRecord({
   | 'config'
   | 'previous'
   | 'toolResources'
+  | 'selectiveEvidence'
 >) {
   const captured = capture(config)
   const capacity = captured.get(
@@ -405,6 +420,7 @@ function executionRecord({
     flow,
     target,
     preview,
+    selectiveEvidence,
     ...(Object.keys(reusedPrerequisites).length ? { reusedPrerequisites } : {}),
     toolResources,
     toolFields: config.fields
@@ -600,7 +616,7 @@ export function scheduler(
         : reserve(record)
     for (const run of reserved) launch(record, run)
     for (const pass of record.ticketPasses ?? []) {
-      if (!jobs.has(`ticket:${pass.id}`))
+      if (admittedStep(record, pass.stepId) && !jobs.has(`ticket:${pass.id}`))
         launchTicket(record.state.execution.id, pass.id)
     }
     clearTimeout(wake)
@@ -696,8 +712,20 @@ export function scheduler(
     const statuses = new Map<string, StepStatus>(
       Object.entries(state.steps).map(([id, s]) => [id, s.status]),
     )
-    const queue =
+    const queued =
       project && dispatchTicket ? project.tickets.stepQueue(execution.id) : []
+    const queue = queued.filter((item) => {
+      const omitted = [item.stepId, item.actor].find(
+        (id) => id && !admittedStep(record, id),
+      )
+      if (!omitted) return true
+      if (project && !repairTicket(project.tickets.get(item.id)).escalation)
+        escalate(project, item.id, outsideSelection(omitted))
+      return false
+    })
+    record.ticketPasses = record.ticketPasses?.filter((pass) =>
+      admittedStep(record, pass.stepId),
+    )
     if (project) {
       for (const item of queue) {
         if (
@@ -718,6 +746,10 @@ export function scheduler(
           ticket.escalation
         )
           continue
+        if (!admittedStep(record, proposal.recipient)) {
+          escalate(project, item.id, outsideSelection(proposal.recipient))
+          continue
+        }
         const source = record.runs.find(
           (r) => r.id === ticket.context.stepRunId,
         )
@@ -861,7 +893,7 @@ export function scheduler(
         ),
       ]),
     ]
-      .filter(canRun)
+      .filter((id) => admittedStep(record, id) && canRun(id))
       .slice(0, Math.max(0, available))
     const reserved: StepRun[] = []
     for (const id of ready) {
@@ -972,6 +1004,7 @@ export function scheduler(
       let result: Outcome
       let trustBlock: { source: string; revision: string } | undefined
       try {
+        requireAdmittedStep(record, run.stepId)
         const path = await prepareWorktree(root, run.workId, run.revision)
         if (path !== run.worktree)
           throw new ApiError('CONFLICT', 'The worktree location changed.')
@@ -988,7 +1021,12 @@ export function scheduler(
             notify()
           }
         }
-        if (project) verifyWorkDispatch(project, record, run)
+        if (project) {
+          const current = store.get(run.executionId)
+          requireAdmittedStep(current, run.stepId)
+          verifySelectedInputs(project, current, run)
+          verifyWorkDispatch(project, current, run)
+        }
         result = await dispatch(run, record, signal)
       } catch (error) {
         if (error instanceof ApiError && error.code === 'PERMISSION_DENIED') {
@@ -1285,8 +1323,18 @@ export function scheduler(
           'BLOCKED',
           'Previous execution work is still stopping.',
         )
-      for (const step of Object.values(record.state.steps)) {
-        if (step.status === 'paused' || step.status === 'blocked')
+      for (const [id, step] of Object.entries(record.state.steps)) {
+        const staleReuse =
+          record.preview.scope.type === 'selected' &&
+          step.freshness === 'stale' &&
+          record.preview.steps.some(
+            (row) => row.stepId === id && row.action === 'reuse',
+          )
+        if (
+          admittedStep(record, id) &&
+          (step.status === 'paused' || step.status === 'blocked') &&
+          !staleReuse
+        )
           step.status = 'pending'
       }
       releaseAnswered(record)
@@ -1298,6 +1346,10 @@ export function scheduler(
         throw new ApiError('UNAVAILABLE', 'Project ticket storage is required.')
       const record = store.latest()
       if (!record) throw new ApiError('CONFLICT', 'Execution changed.')
+      if (record.preview.scope.type === 'selected') {
+        const { proposal } = repairTicket(project.tickets.get(ticketId))
+        if (proposal) requireAdmittedStep(record, proposal.recipient)
+      }
       const repair = project.tickets.atomic(() => {
         const result = reserveProposal(project, record, ticketId, true)
         store.save(record)
@@ -1310,6 +1362,9 @@ export function scheduler(
     async repair(...args: RepairRequest) {
       if (!project)
         throw new ApiError('UNAVAILABLE', 'Project ticket storage is required.')
+      const current = store.latest()
+      if (args[5] && current?.state.execution.id === args[5])
+        requireAdmittedStep(current, args[2])
       const repair = await reserveRepair(
         root,
         project,
@@ -1329,6 +1384,7 @@ export function scheduler(
             config,
             target,
             previous: undefined,
+            selectiveEvidence: undefined,
             preview: {
               id: crypto.randomUUID(),
               flow: flow.key,
@@ -1387,6 +1443,7 @@ export function scheduler(
         documents: captured.documents,
         target,
         previous: undefined,
+        selectiveEvidence: undefined,
         preview: {
           flow: flow.key,
           id: crypto.randomUUID(),
@@ -1443,6 +1500,7 @@ export function scheduler(
         config,
         previous,
         toolResources,
+        selectiveEvidence,
       } = await plans.confirm(previewId)
       if (!attached())
         throw new ApiError('PERMISSION_DENIED', 'Disconnected client.')
@@ -1466,6 +1524,7 @@ export function scheduler(
         config,
         previous,
         toolResources,
+        selectiveEvidence,
       })
       const id = record.state.execution.id
       log(record, 'Execution accepted.')

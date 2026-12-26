@@ -23,6 +23,7 @@ import { askDuringTask, submitAnswer } from '../../src/server/tickets/questions'
 import { initializeProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
 import { restoreUserHome } from '../fixtures/home'
+import { setup as runtimeSetup } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
 const source = { kind: 'project' as const }
@@ -226,6 +227,93 @@ linux(
     }
   },
   45000,
+)
+
+linux(
+  'selective dispatch waits for approved publication and excludes unchecked work after resume',
+  async () => {
+    const t = await runtimeSetup(
+      "/bin/sh -c 'test -f report.md || printf report > report.md'",
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Producer
+outputs: {report: {paths: [report.md]}}
+tasks:
+  - build: {type: tool, tool: lint, write: [report]}
+---
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Consumer
+inputs: [report]
+tasks:
+  - read: {type: tool, tool: lint, read: [report]}
+---
+`,
+    )
+    try {
+      const definitions = workflow(t.root, join(t.root, 'user'))
+      const stage = await definitions.getDefinition({
+        kind: 'stage',
+        source,
+        id: 'verify',
+      })
+      await definitions.createDefinition({
+        key: { kind: 'stage', source, id: 'omit' },
+        content: stage.content,
+      })
+      const definition = await definitions.getDefinition({
+        ...flow,
+        kind: 'flow',
+      })
+      writeFileSync(
+        definition.path,
+        definition.content.replace('\n---\n', '\n  - omit\n---\n'),
+      )
+      await t.trust()
+      const producer = 'chip.chip'
+      const consumer = 'verify.verify'
+      const plan = await t.c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: [consumer, producer] },
+        force: true,
+      })
+      expect(plan.selection?.[1]?.artifacts[0]).toMatchObject({
+        status: 'pending',
+        producer,
+      })
+      expect(plan.selection?.[2]).toMatchObject({
+        stepId: 'omit.verify',
+        action: 'skipped',
+      })
+      const { executionId } = await t.c.execution.execute({
+        previewId: plan.id,
+      })
+      const current = () => t.state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Producer was not reserved.')
+      expect(run.stepId).toBe(producer)
+      expect(current().state.steps[consumer]?.status).toBe('pending')
+      await t.c.execution.pause(executionId)
+      // Saved preferences are not authorization, including across Resume.
+      await t.c.execution.saveSelection({ flow, stepIds: [] })
+      await t.c.execution.resume(executionId)
+      expect(current().runs.map(({ stepId }) => stepId)).toEqual([producer])
+      await t.c.review.approve(t.state.results.get(run.id).result.ref)
+      await until(() => current().state.steps[consumer]?.status === 'waiting')
+      expect(current().runs.map(({ stepId }) => stepId)).toEqual([
+        consumer,
+        producer,
+      ])
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
 )
 
 linux(

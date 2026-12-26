@@ -5,10 +5,17 @@ import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
+import type {
+  ExecuteRequest,
+  ExecutionPreview,
+  ExecutionSelection,
+  SelectiveStepPlan,
+} from '../../src/api/execution'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
 import type { LogChunk, LogRead } from '../../src/api/tools'
 import { ModelFailure } from '../../src/server/runtime/models/types'
+import { executionDetails } from '../../src/tui/features/execution/lib/step-status'
 import {
   codeWindow,
   indexCode,
@@ -19,6 +26,7 @@ import {
   renderMarkdown,
 } from '../../src/tui/features/execution/utils/markdown'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
+import { fa } from '../../src/tui/lib/ui/nerd-fonts/sets/fa'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { buttonStyles, themes } from '../../src/tui/lib/ui/styles'
 import { projectRoutes } from '../../src/tui/start'
@@ -4929,77 +4937,129 @@ Assess the fixture.
   },
 )
 
+const uartSteps = [
+  'rtl.spec',
+  'rtl.generate',
+  'dv.lint',
+  'dv.sim',
+  'dv.formal',
+  'impl.synth',
+  'impl.timing',
+] as const
+
+function selectiveFixture(client: ProjectClient) {
+  let saved: ExecutionSelection | null = null
+  let sequence = 0
+  const preview = (request: ExecuteRequest): ExecutionPreview => {
+    const scope = request.scope
+    if (scope?.type !== 'selected') throw Error('Expected explicit selection')
+    return {
+      id: `plan-${++sequence}`,
+      flow: request.flow,
+      scope,
+      mode: request.mode ?? 'default',
+      force: !!request.force,
+      blockers: [],
+      steps: scope.stepIds.map((stepId) => ({
+        stepId,
+        action: 'run',
+        gate: 'manual',
+        approval: false,
+        questions: false,
+      })),
+      selection: uartSteps.map((stepId) => ({
+        stepId,
+        action: scope.stepIds.includes(stepId) ? 'run' : 'skipped',
+        artifacts: [],
+      })),
+    }
+  }
+  client.execution.getSelection = async () => saved
+  client.execution.saveSelection = async (selection) => {
+    saved = selection
+  }
+  client.execution.preview = async (request) => preview(request)
+  return { preview, saved: () => saved }
+}
+
 linux(
-  'Execution commands show the stale reason and preview All, From and To before starting',
+  'Selective execution ranges, stage tri-state and keyboard checkboxes edit exact choices',
   async () => {
-    const s = await renderStaleUart(24, 80)
+    const s = await renderStaleUart(46, 96)
     try {
+      const fixture = selectiveFixture(s.client)
+      const previews = spyOn(s.client.execution, 'preview')
       await s.waitFor('Stale')
       await s.key('p', true)
       expect(s.screen()).not.toContain('Resume')
       await s.click('Execute')
       await s.waitFor('From  All')
-      await s.waitFor('0 reused')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
       expect(s.screen()).toMatch(/Specification +.*Run +.*Manual/)
       expect(s.screen()).toContain('To  All')
       expect(s.screen()).toContain('Force rerun')
-      expect(s.screen()).toContain('0 reused')
+      await s.clickControl('execute-stage-details:rtl')
+      await s.waitFor(/Specification +.*Run/, false)
+      await s.key('RETURN')
+      await s.waitFor(/Specification +.*Run/)
+      await s.clickControl('execute-step:rtl.spec')
+      await s.waitFor('Run 6 · Reuse 0 · Skipped 1 · Blocked 0')
+      expect(s.screen()).toMatch(new RegExp(`${fa.minus} +RTL Design`))
+      await s.key(' ')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
+      expect(s.screen()).toMatch(new RegExp(`${fa.check} +RTL Design`))
+      await s.clickControl('execute-stage:rtl')
+      await s.waitFor('Run 5 · Reuse 0 · Skipped 2 · Blocked 0')
+      expect(fixture.saved()?.stepIds).toEqual(uartSteps.slice(2))
       async function choose(label: string, id: string) {
+        const triggerY = s
+          .screen()
+          .split('\n')
+          .findIndex((line) => line.includes(label))
         await s.click(label)
-        const option = `  ${id} `
-        if (
-          !s
-            .screen()
-            .split('\n')
-            .some(
-              (line) =>
-                line.includes(option) &&
-                !/From {2}|To {2}| (?:Run|Reuse) +/.test(line),
-            )
-        ) {
-          await s.key('RETURN')
-        }
-        await s.click(option, false, true)
+        if (s.focusedControl()?.screenY === triggerY) await s.key('ARROW_DOWN')
+        await s.waitFor(() => s.focusedControl()?.screenY !== triggerY)
+        const index = [
+          'All',
+          'Specification',
+          'RTL Generation',
+          'Lint',
+          'Simulation',
+          'Formal Verification',
+          'Synthesis',
+          'Timing Analysis',
+        ].indexOf(id)
+        expect(index).toBeGreaterThanOrEqual(0)
+        await s.key('HOME')
+        for (let i = 0; i < index; i++) await s.key('ARROW_DOWN')
+        await s.key('RETURN')
         await s.waitFor(`${label.split('  ')[0]}  ${id}`)
         await s.waitFor('Loading preview...', false)
       }
       await choose('From  All', 'Formal Verification')
       await choose('To  All', 'RTL Generation')
-      expect(s.screen()).toContain('Force rerun')
+      await s.waitFor('From follows To')
+      expect(s.control('execute-confirm')?.focusable).toBe(false)
       await choose('From  Formal Verification', 'All')
       await choose('To  RTL Generation', 'All')
       await choose('From  All', 'Lint')
-      expect(s.screen()).toContain('From  Lint')
-      await s.waitFor('5 steps')
-      await choose('To  All', 'Specification')
-      await s.waitFor('No reachable steps')
-      await choose('To  Specification', 'Lint')
-      expect(s.screen()).toContain('To  Lint')
-      await s.waitFor('3 steps')
-      expect(s.screen()).not.toContain('No reachable steps')
-      await choose('From  Lint', 'All')
-      expect(s.screen()).toContain('From  All')
-      const preview = s.client.execution.preview
-      let forced = false
-      s.client.execution.preview = async (request, options) => {
-        forced = !!request.force
-        return preview(request, options)
-      }
+      await s.waitFor('Run 5 · Reuse 0 · Skipped 2 · Blocked 0')
+      await choose('To  All', 'Lint')
+      await s.waitFor('Run 1 · Reuse 0 · Skipped 6 · Blocked 0')
+      expect(fixture.saved()?.stepIds).toEqual(['dv.lint'])
       await s.click('Force')
-      await act(async () => {
-        await until(() => forced)
+      expect(previews.mock.lastCall?.[0]).toMatchObject({
+        force: true,
+        scope: { type: 'selected', stepIds: ['dv.lint'] },
       })
-      expect(forced).toBe(true)
-      await s.waitFor('0 reused')
-      await s.click('  Execute  ')
-      await s.waitFor('Stale', false)
-      expect((await s.client.getSnapshot()).execution?.execution.scope).toEqual(
-        {
-          type: 'to',
-          to: 'dv.lint',
-        },
-      )
-      expect(s.screen()).not.toContain('Stale')
+      await s.clickControl('execute-deselect-all')
+      await s.waitFor('Nothing can run or be reused.')
+      expect(fixture.saved()?.stepIds).toEqual([])
+      await s.key('ESCAPE')
+      await s.key('p', true)
+      await s.click('Execute')
+      await s.waitFor('Run 0 · Reuse 0 · Skipped 7 · Blocked 0')
+      expect(s.control('execute-confirm')?.focusable).toBe(false)
     } finally {
       await s.close()
     }
@@ -5020,7 +5080,7 @@ linux(
       await s.click('Execute')
       await s.waitFor(title)
       await s.waitFor(warning)
-      await s.waitFor('1 step · 1 to run · 0 reused')
+      await s.waitFor('Run 1 · Reuse 0 · Skipped 0 · Blocked 0')
       await s.waitFor(/Simulation +.*Run +.*Manual/)
       await s.waitForEnabled('execute-confirm')
     }
@@ -5351,13 +5411,22 @@ async function renderStaleUart(
 }
 
 linux(
-  'Execution preview distinguishes reused results and delegated decisions',
+  'Selective execution diagnostics show warnings below the tree and permit direct submit',
   async () => {
-    const s = await renderStaleUart(30, 100)
+    const s = await renderStaleUart(48, 100)
     try {
-      const preview = s.client.execution.preview
-      s.client.execution.preview = async (request, options) => {
-        const result = await preview(request, options)
+      const fixture = selectiveFixture(s.client)
+      let previewId = ''
+      s.client.execution.preview = async (request) => {
+        const result = fixture.preview(request)
+        previewId = result.id
+        result.blockers = [
+          {
+            severity: 'warning',
+            code: 'TOOL_RESOURCE',
+            message: 'dv.lint: a tool resource could not be captured.',
+          },
+        ]
         result.steps = result.steps.slice(0, 3).map((step, i) =>
           i === 0
             ? { ...step, action: 'reuse', reason: 'Current result' }
@@ -5370,20 +5439,75 @@ linux(
                   questions: true,
                 },
         )
+        const details: SelectiveStepPlan[] = [
+          { stepId: 'rtl.spec', action: 'reuse', artifacts: [] },
+          {
+            stepId: 'rtl.generate',
+            action: 'run',
+            artifacts: [
+              {
+                artifactId: 'spec',
+                direction: 'input',
+                status: 'stale',
+                required: true,
+                producer: 'rtl.spec',
+              },
+            ],
+          },
+          { stepId: 'dv.lint', action: 'run', artifacts: [] },
+          {
+            stepId: 'dv.sim',
+            action: 'blocked',
+            artifacts: [
+              {
+                artifactId: 'lint',
+                direction: 'input',
+                status: 'missing',
+                required: true,
+                producer: 'dv.lint',
+              },
+            ],
+          },
+        ]
+        result.selection = [
+          ...details,
+          ...(result.selection ?? [])
+            .slice(4)
+            .map((row): SelectiveStepPlan => ({ ...row, action: 'blocked' })),
+        ]
         return result
       }
+      s.client.execution.execute = async () => ({
+        outcome: 'started',
+        executionId: 'selective-test',
+      })
+      const execute = spyOn(s.client.execution, 'execute')
       await s.key('p', true)
       await s.click('Execute')
-      await s.waitFor('Current result')
+      await s.waitFor('Run 2 · Reuse 1 · Skipped 0 · Blocked 4')
       const screen = s.screen()
       expect(screen).toContain('UART Design Flow')
-      expect(screen).toMatch(/3 steps .* 2 to run .* 1 reused/)
       expect(screen).toMatch(/Specification +.*Reuse +.*Manual/)
-      expect(screen).toMatch(/RTL Generation +.*Run +.*Auto +Approve/)
-      expect(screen).toMatch(/Lint +.*Run +.*Unattended +Approve, Reply/)
-      expect(screen).toContain('Current result')
+      expect(screen).toMatch(/RTL Generation +.*Run +.*Auto · Approve/)
+      expect(screen).toMatch(/Lint +.*Run +.*Unattended · Approve, Reply/)
+      expect(screen).toMatch(new RegExp(`${fa.check} +Simulation +.*Blocked`))
+      expect(screen).toContain('Input lint: Missing')
+      expect(screen).toContain('Input spec: Stale')
+      expect(screen).not.toContain('lint.txt')
+      expect(screen.indexOf('Timing Analysis')).toBeLessThan(
+        screen.indexOf('RTL Generation will use stale spec'),
+      )
+      expect(screen).toContain('Simulation is blocked: missing lint.')
+      expect(screen).toContain(
+        `${cod.warning} dv.lint: a tool resource could not be captured.`,
+      )
+      expect(screen.indexOf('Timing Analysis')).toBeLessThan(
+        screen.indexOf('dv.lint: a tool resource'),
+      )
       expect(screen).toContain('replaces the stale execution')
-      await s.click('Cancel')
+      await s.clickControl('execute-confirm')
+      await s.waitFor('Execute — UART Design Flow', false)
+      expect(execute.mock.calls).toEqual([[{ previewId }]])
     } finally {
       await s.close()
     }
@@ -5391,30 +5515,135 @@ linux(
 )
 
 linux(
-  'Execution preview fills the available width and scrolls inside the dialog',
+  'Selective execution diagnostics disable submit for request errors even with runnable steps',
+  async () => {
+    const s = await renderStaleUart(48, 100)
+    try {
+      const fixture = selectiveFixture(s.client)
+      const reason = 'Execution cannot use the current target.'
+      s.client.execution.preview = async (request) => ({
+        ...fixture.preview(request),
+        blockers: [
+          {
+            severity: 'warning',
+            code: 'TOOL_RESOURCE',
+            message: 'Tool resource unavailable.',
+          },
+          { severity: 'error', code: 'TARGET_CHANGED', message: reason },
+        ],
+      })
+      const execute = spyOn(s.client.execution, 'execute')
+      await s.key('p', true)
+      await s.click('Execute')
+      await s.waitFor(reason)
+      expect(s.screen()).toContain('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
+      expect(s.screen()).toContain('Tool resource unavailable.')
+      expect(s.control('execute-confirm')?.focusable).toBe(false)
+      await s.click('  Execute  ')
+      expect(s.screen()).toContain(reason)
+      expect(execute).not.toHaveBeenCalled()
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Selective execution ignores old previews and recovers from preview and save failures',
+  async () => {
+    const s = await renderStaleUart(46, 96)
+    try {
+      const fixture = selectiveFixture(s.client)
+      const saved: string[][] = []
+      const firstSave = Promise.withResolvers<void>()
+      const oldPreview = Promise.withResolvers<ExecutionPreview>()
+      let oldResult: ExecutionPreview | undefined
+      let previewFailure = false
+      await s.client.execution.saveSelection({
+        flow: (await s.client.getSnapshot()).selectedFlow?.flow.key ?? chipFlow,
+        stepIds: ['old.removed', 'rtl.spec'],
+      })
+      const persist = s.client.execution.saveSelection
+      s.client.execution.saveSelection = async (choice) => {
+        saved.push(choice.stepIds)
+        if (saved.length === 1) await firstSave.promise
+        if (saved.length === 2) throw Error('Preference storage unavailable')
+        await persist(choice)
+      }
+      s.client.execution.preview = async (request) => {
+        const result = fixture.preview(request)
+        if (!oldResult) {
+          oldResult = result
+          return oldPreview.promise
+        }
+        if (previewFailure) throw Error('Preview request failed')
+        return result
+      }
+      await s.key('p', true)
+      await s.click('Execute')
+      await s.waitFor(() => !!oldResult)
+      expect(oldResult?.scope).toEqual({
+        type: 'selected',
+        stepIds: ['rtl.spec'],
+      })
+      await s.clickControl('execute-select-all')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
+      await act(async () => {
+        if (oldResult) oldPreview.resolve(oldResult)
+      })
+      expect(s.screen()).toContain('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
+      previewFailure = true
+      await s.clickControl('execute-deselect-all')
+      await s.waitFor('Preview request failed')
+      expect(s.control('execute-confirm')?.focusable).toBe(false)
+      expect(saved).toEqual([[...uartSteps]])
+      await act(async () => firstSave.resolve())
+      await s.waitFor(
+        'Could not remember selection: Preference storage unavailable',
+      )
+      expect(saved).toEqual([[...uartSteps], []])
+      previewFailure = false
+      await s.click('Retry preview')
+      await s.waitFor('Nothing can run or be reused.')
+      await s.click('Retry saving choices')
+      await s.waitFor('Preference storage unavailable', false)
+      expect(fixture.saved()?.stepIds).toEqual([])
+      expect(s.control('execute-confirm')?.focusable).toBe(false)
+    } finally {
+      await s.close()
+    }
+  },
+)
+
+linux(
+  'Selective execution scrolls warnings and rows without moving dialog actions',
   async () => {
     const s = await renderStaleUart(24, 80)
     try {
+      selectiveFixture(s.client)
       await s.key('p', true)
       await s.click('Execute')
-      await s.waitFor('0 reused')
+      await s.waitFor(/Specification +.*Run/)
       const lines = s.screen().split('\n')
       const header = lines.findIndex(
-        (line) => line.includes('Action') && line.includes('Gate'),
+        (line) =>
+          line.includes('RTL Design') && line.includes(cod.chevron_down),
       )
-      const divider = lines[header + 1] ?? ''
-      // The preview has 73 cells before its own one-cell padding on each side.
-      expect(divider).toContain(` ${'\u2500'.repeat(71)} `)
-      expect(s.screen()).not.toMatch(/Timing Analysis +.*Run/)
+      const footer = lines.findIndex((line) => line.includes('Cancel'))
+      expect(header).toBeGreaterThan(0)
+      expect(s.screen()).not.toContain(
+        'Run 7 · Reuse 0 · Skipped 0 · Blocked 0',
+      )
       await s.scroll(25, header + 2, 'down')
-      expect(s.screen()).toMatch(/Timing Analysis +.*Run/)
+      await s.scroll(25, header + 2, 'down')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
       expect(s.screen()).toContain('Force rerun')
-      expect(s.screen()).toContain('Cancel')
-      await s.click('Timing Analysis')
-      await s.key('HOME')
-      expect(s.screen()).toMatch(/Specification +.*Run/)
-      await s.key('END')
-      expect(s.screen()).toMatch(/Timing Analysis +.*Run/)
+      expect(s.screen().split('\n')[footer]).toContain('Cancel')
+      await s.clickControl('execute-step:impl.timing')
+      await s.waitFor(/Timing Analysis +.*Skipped/)
+      expect(s.screen().split('\n')[footer]).toContain('Cancel')
+      await s.key('ESCAPE')
+      await s.waitFor('Execute — UART Design Flow', false)
     } finally {
       await s.close()
     }
@@ -5431,21 +5660,26 @@ linux(
       if (!s.screen().includes('Unattended')) await s.key('RETURN')
       await s.click('Unattended')
       await s.click(md.reload)
-      await s.waitFor('0 reused')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
       expect(s.screen()).toMatch(
-        /Specification +.*Run +.*Unattended +Approve, Reply/,
+        /Specification +.*Run +.*Unattended · Approve, Reply/,
       )
       await s.click('  Execute  ')
       await s.waitFor('Running 0/7')
       const started = (await s.client.getSnapshot()).execution
-      expect(started?.execution.mode).toBe('unattended')
+      if (!started) throw Error('Missing selective execution')
+      expect(started.execution.mode).toBe('unattended')
+      expect(started.execution.scope.type).toBe('selected')
+      expect(executionDetails('UART Design Flow', started.execution)).toContain(
+        'Scope   Selected',
+      )
       await s.click(md.pause)
       await s.waitFor('Paused 0/7')
       await s.click('Unattended')
       if (!s.screen().includes('Manual')) await s.key('RETURN')
       await s.click('Manual')
       await s.click(md.reload)
-      await s.waitFor('0 reused')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
       expect(s.screen()).toMatch(/Specification +.*Run +.*Manual/)
       await s.click('Cancel')
       await s.click(md.play)
@@ -5461,6 +5695,7 @@ linux(
       await s.close()
     }
   },
+  15000,
 )
 
 linux(

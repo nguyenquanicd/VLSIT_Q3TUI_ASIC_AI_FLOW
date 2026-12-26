@@ -197,6 +197,10 @@ const migrations = [
     seen_message_id TEXT,
     PRIMARY KEY (session_id, connection_id)
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS execution_selections (
+    flow_key TEXT PRIMARY KEY,
+    step_ids TEXT NOT NULL CHECK (json_valid(step_ids) AND json_type(step_ids) = 'array')
+  ) STRICT;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {

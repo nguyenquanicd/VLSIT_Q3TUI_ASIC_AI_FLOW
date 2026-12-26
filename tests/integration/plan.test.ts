@@ -1,10 +1,17 @@
 import { expect, test } from 'bun:test'
-import type { ExecuteRequest } from '../../src/api/execution'
+import type { ExecuteRequest, ExecutionPreview } from '../../src/api/execution'
+import type {
+  ResolvedFlow,
+  ResolvedStep,
+  StepInstanceId,
+} from '../../src/api/workflow'
 import {
+  delegation,
   linearWork,
   planExecution,
   readySteps,
 } from '../../src/server/engine/plan'
+import { selectivePlan } from '../../src/server/engine/selective-plan'
 
 const flow: Parameters<typeof planExecution>[0] = {
   key: { source: { kind: 'project' }, id: 'chip' },
@@ -36,6 +43,214 @@ const flow: Parameters<typeof planExecution>[0] = {
 function plan(input: Omit<ExecuteRequest, 'flow'> = {}, usable: string[] = []) {
   return planExecution(flow, { ...input, flow: flow.key }, new Set(usable))
 }
+
+const generate = 'prep.generate'
+const modify = 'prep.modify'
+const consume = 'check.consume'
+const independent = 'check.independent'
+function selectiveFlow(): ResolvedFlow {
+  const source = flow.key.source
+  function step(
+    id: StepInstanceId,
+    inputs: string[],
+    outputs: string[],
+    modifies: string[] = [],
+  ): ResolvedStep {
+    return {
+      id,
+      definition: { kind: 'step', source, id },
+      path: '',
+      displayName: id,
+      parameters: {},
+      inputs: inputs.map((id) => ({
+        id,
+        required: id !== 'optional',
+        invalidateOnChange: true,
+      })),
+      outputs,
+      modifies,
+      gate: 'manual',
+      model: null,
+      tasks: [],
+      checks: [],
+      taskFlow: { runner: 'builtin', invocations: [] },
+    }
+  }
+  const stages: ResolvedFlow['stages'] = [
+    {
+      id: 'prep',
+      definition: { kind: 'stage', source, id: 'prep' },
+      displayName: 'Prep',
+      parameters: {},
+      steps: [
+        step(generate, ['seed'], ['rtl']),
+        step(modify, ['rtl'], [], ['rtl']),
+      ],
+    },
+    {
+      id: 'check',
+      definition: { kind: 'stage', source, id: 'check' },
+      displayName: 'Check',
+      parameters: {},
+      steps: [
+        step(consume, ['rtl', 'optional'], []),
+        step(independent, [], []),
+      ],
+    },
+  ]
+  return {
+    key: flow.key,
+    displayName: 'Selective',
+    stages,
+    artifacts: [
+      {
+        id: 'rtl',
+        paths: ['rtl.sv'],
+        excludes: [],
+        source: { kind: 'output', stepId: generate, mode: 'create' },
+        modifiers: [modify],
+        consumers: [modify, consume],
+      },
+      {
+        id: 'seed',
+        paths: ['seed'],
+        excludes: [],
+        source: { kind: 'supplied', writable: false },
+        modifiers: [],
+        consumers: [generate],
+      },
+    ],
+    dependencies: [
+      { from: generate, to: modify, reason: 'artifact', artifactId: 'rtl' },
+      { from: modify, to: consume, reason: 'artifact', artifactId: 'rtl' },
+      { from: modify, to: consume, reason: 'stage_order' },
+      { from: generate, to: independent, reason: 'run_after' },
+    ],
+  }
+}
+
+test('selective planning propagates missing and pending inputs but never expands the selection', () => {
+  const graph = selectiveFlow()
+  const request = {
+    flow: graph.key,
+    scope: {
+      type: 'selected',
+      stepIds: [generate, modify, consume, independent],
+    },
+  } as const
+  const scope = { ...request.scope, stepIds: [...request.scope.stepIds] }
+  const blocked = selectivePlan(
+    graph,
+    { ...request, scope },
+    () => undefined,
+    () => false,
+  ).preview
+  expect(blocked.selection?.map(({ action }) => action)).toEqual([
+    'blocked',
+    'blocked',
+    'blocked',
+    'run',
+  ])
+  expect(readySteps(graph, blocked, new Map(), 4)).toEqual([independent])
+  const runnable = selectivePlan(
+    graph,
+    { ...request, scope },
+    (id) => (id === 'seed' ? { revision: 'seed' } : undefined),
+    () => false,
+  ).preview
+  expect(runnable.selection?.[2]?.artifacts).toMatchObject([
+    { artifactId: 'rtl', status: 'pending', producer: modify },
+    { artifactId: 'optional', status: 'missing', required: false },
+  ])
+  expect(readySteps(graph, runnable, new Map(), 4)).toEqual([generate])
+  expect(
+    readySteps(graph, runnable, new Map([[generate, 'completed']]), 4),
+  ).toEqual([modify, independent])
+})
+
+test('selective planning can use an earlier stale artifact and force only selected runs', () => {
+  const graph = selectiveFlow()
+  const request = {
+    flow: graph.key,
+    scope: {
+      type: 'selected' as const,
+      stepIds: [consume] as StepInstanceId[],
+    },
+    force: true,
+  }
+  const { preview } = selectivePlan(
+    graph,
+    request,
+    (id, producers) =>
+      id === 'rtl' && producers.includes(generate)
+        ? { revision: 'approved', producer: generate, stale: true }
+        : undefined,
+    () => true,
+  )
+  expect(preview.steps.map(({ stepId }) => stepId)).toEqual([consume])
+  expect(preview.selection?.map(({ action }) => action)).toEqual([
+    'skipped',
+    'skipped',
+    'run',
+    'skipped',
+  ])
+  expect(preview.selection?.[2]?.artifacts[0]).toMatchObject({
+    status: 'stale',
+    producer: generate,
+  })
+  expect(readySteps(graph, preview, new Map(), 2)).toEqual([consume])
+  expect(() =>
+    selectivePlan(
+      graph,
+      { ...request, scope: { ...request.scope, stepIds: [consume, consume] } },
+      () => undefined,
+      () => true,
+    ),
+  ).toThrow('duplicate steps')
+})
+
+test('selective stage order bridges omitted, blocked, and reused steps without serializing other lanes', () => {
+  const a = 's.first'
+  const b = 's.middle'
+  const c = 's.last'
+  const other = 's.parallel'
+  const graph: typeof flow = {
+    ...flow,
+    dependencies: [
+      { from: a, to: b, reason: 'stage_order' as const },
+      { from: b, to: c, reason: 'stage_order' as const },
+      { from: b, to: other, reason: 'run_after' as const },
+    ],
+  }
+  for (const action of ['skipped', 'blocked', 'reuse'] as const) {
+    const steps = ([a, c, other] as const).map((id) =>
+      delegation(id, 'manual', 'run'),
+    )
+    if (action === 'reuse') steps.push(delegation(b, 'manual', 'reuse'))
+    const preview: ExecutionPreview = {
+      id: 'ordering',
+      flow: flow.key,
+      scope: { type: 'selected', stepIds: [a, c, other] },
+      mode: 'default',
+      force: false,
+      blockers: [],
+      steps,
+      selection: [
+        { stepId: a, action: 'run', artifacts: [] },
+        { stepId: b, action, artifacts: [] },
+        { stepId: c, action: 'run', artifacts: [] },
+        { stepId: other, action: 'run', artifacts: [] },
+      ],
+    }
+    expect(readySteps(graph, preview, new Map([[a, 'waiting']]), 2)).toEqual([
+      other,
+    ])
+    expect(readySteps(graph, preview, new Map([[a, 'completed']]), 2)).toEqual([
+      c,
+      other,
+    ])
+  }
+})
 test('linear work spans all unique artifact successors and stops before a fork or join', () => {
   const graph = structuredClone(flow)
   graph.dependencies = [

@@ -8133,7 +8133,9 @@ test.skipIf(process.platform !== 'linux')(
         await first.waitFor('Simulation')
         await first.key('p', true)
         await first.click('Execute')
-        await first.waitFor('2 steps · 2 to run · 0 reused')
+        await first.waitFor('Run 2 · Reuse 0 · Skipped 0 · Blocked 0')
+        for (const name of ['Simulation', 'Lint'])
+          await first.waitFor(new RegExp(`${name} +[^\\n]*Run +[^\\n]*Manual`))
         const confirm = () =>
           first.ui.renderer.root.findDescendantById('execute-confirm')
         await first.waitFor(() => confirm()?.focusable === true)
@@ -8162,8 +8164,20 @@ test.skipIf(process.platform !== 'linux')(
         const lintRunId = execution?.steps[lint]?.currentRunId
         const [call] = tools
         const [pending] = pendingTickets
-        if (!executionId || !dvRunId || !lintRunId || !call || !pending)
+        if (
+          !execution ||
+          !executionId ||
+          !dvRunId ||
+          !lintRunId ||
+          !call ||
+          !pending
+        )
           throw Error('Missing concurrent UART identities')
+        expect(execution.execution.scope).toEqual({
+          type: 'selected',
+          stepIds: [dv, lint],
+        })
+        expect(Object.keys(execution.steps).sort()).toEqual([dv, lint].sort())
         const ticket = await client.tickets.getTicket(pending.id)
         const [questionId] = ticket.openQuestions
         if (!questionId) throw Error('No open Lint question')
@@ -10082,6 +10096,10 @@ test.skipIf(process.platform !== 'linux')(
   async () => {
     const flow = { id: 'uart', source: { kind: 'project' } } as const
     const scope = { type: 'to', to: 'dv.lint' } as const
+    const selected = {
+      type: 'selected',
+      stepIds: ['rtl.spec', 'rtl.generate', 'dv.lint'],
+    } as const
     const request = 'Execute to Lint using the default gates.'
     const reply = 'Execution accepted.'
     const action = q3('q3_execute_flow', {
@@ -10103,7 +10121,11 @@ test.skipIf(process.platform !== 'linux')(
     const observed = spyOn(client.execution, 'preview').mockImplementation(
       async (request, options) => {
         const result = await preview(request, options)
-        if (result.scope.type === 'to' && result.scope.to === scope.to)
+        if (
+          result.scope.type === 'selected' &&
+          result.scope.stepIds.length === selected.stepIds.length &&
+          result.scope.stepIds.every((id, i) => id === selected.stepIds[i])
+        )
           dialogPlan = result
         return result
       },
@@ -10127,33 +10149,47 @@ test.skipIf(process.platform !== 'linux')(
       await s.key('RETURN')
       const title = 'Execute — UART Design Flow · Default'
       await s.waitFor(title)
-      await s.waitFor('7 steps · 7 to run · 0 reused')
+      await s.waitFor('Run 7 · Reuse 0 · Skipped 0 · Blocked 0')
+      const triggerY = s
+        .screen()
+        .split('\n')
+        .findIndex((line) => line.includes('To  All'))
       await s.click('To  All')
+      if (s.ui.renderer.currentFocusedRenderable?.screenY === triggerY)
+        await s.key('ARROW_DOWN')
+      await s.waitFor(
+        () => s.ui.renderer.currentFocusedRenderable?.screenY !== triggerY,
+      )
       await s.key('l')
       await s.key('RETURN')
       await s.waitFor('To  Lint')
-      await s.waitFor('3 steps · 3 to run · 0 reused')
+      await s.waitFor('Run 3 · Reuse 0 · Skipped 4 · Blocked 0')
       for (const name of ['Specification', 'RTL Generation', 'Lint'])
         await s.waitFor(new RegExp(`${name} +[^\\n]*Run +[^\\n]*Manual`))
+      for (const name of [
+        'Simulation',
+        'Formal Verification',
+        'Synthesis',
+        'Timing Analysis',
+      ])
+        await s.waitFor(new RegExp(`${name} +[^\\n]*Skipped`))
       const plan = dialogPlan
-      if (!plan) throw Error('Missing the actual To Lint preview response')
+      if (!plan) throw Error('Missing the selected preview for To Lint')
       expect(plan).toMatchObject({
         flow,
-        scope,
+        scope: selected,
         mode: 'default',
         force: false,
         blockers: [],
       })
       expect(plan.steps.map(({ stepId }) => stepId)).toEqual([
-        'rtl.spec',
-        'rtl.generate',
-        'dv.lint',
+        ...selected.stepIds,
       ])
       expect(plan.steps.every((step) => step.action === 'run')).toBe(true)
-      expect(observed).toHaveBeenCalledWith(
+      expect(observed.mock.calls.map(([request]) => request)).toContainEqual(
         expect.objectContaining({
           flow: { ...flow, kind: 'flow' },
-          scope,
+          scope: selected,
           mode: 'default',
           force: false,
         }),

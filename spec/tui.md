@@ -297,6 +297,24 @@ step selection in Step Inspect.
 
 Before accepting Execute, show the effective gates and the
 [decision scope delegated to the Assistant](engine.md#gate-delegation) for that execution.
+
+Use a single Execute Flow dialog with a scrollable keyboard- and mouse-accessible
+tree. Each stage has a tri-state checkbox that toggles its children. Expand or
+collapse stages and step details independently. Show logical artifact names and
+statuses, never filenames or paths. Expand problem details by default. Provide
+Select All, Deselect All and From/To range shortcuts in displayed order, then
+allow individual changes.
+
+Initially check all active steps. Remember choices per project and exact flow,
+including an empty selection. Restore surviving choices only; leave new steps
+unchecked when restoring saved choices. Refresh the server preview on edits,
+ignore outdated replies and keep blocked choices checked. Below the list show
+Run, Reuse, Skipped and Blocked counts and actionable warnings naming affected
+steps and artifacts. Execute directly with stale usable inputs and omit blocked
+work, without a second dialog or consent control. Disable Execute without a
+valid current preview or any runnable or reusable work. Display local tool
+warnings without disabling eligible work. Request-wide errors prevent submission.
+
 For a [stale execution](engine.md#stale-executions), show **Stale** and the reason.
 Offer **Execute** under the usual availability rules and disable **Resume** for that execution.
 

@@ -9,6 +9,10 @@ import type {
   ResolvedInvocation,
   ResolvedTask,
 } from '../../../api/workflow'
+import {
+  isOmittedInput,
+  projectedArtifact,
+} from '../../artifacts/selective-inputs'
 
 export { splitCommand }
 
@@ -205,7 +209,7 @@ export async function toolArgv(
       (grant) => grant.artifactId === id && grant.from === 'direct',
     )
     if (!read && !write) throw new Error()
-    const artifact = flow.artifacts.find((item) => item.id === id)
+    const artifact = projectedArtifact(flow, id)
     if (
       !artifact ||
       (write &&
@@ -213,6 +217,7 @@ export async function toolArgv(
         !artifact.source.writable)
     )
       throw new Error()
+    if (read && !write && isOmittedInput(artifact)) return []
     return files(await realpath(worktree), artifact, read, write)
   }
   for (const [name, value] of Object.entries(args)) {

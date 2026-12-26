@@ -12,7 +12,13 @@ import type {
   WorkId,
 } from './common'
 import type { HeldModelRequest } from './settings'
-import type { Diagnostic, Gate, ResolvedFlow, StepInstanceId } from './workflow'
+import type {
+  ArtifactId,
+  Diagnostic,
+  Gate,
+  ResolvedFlow,
+  StepInstanceId,
+} from './workflow'
 
 export type ExecutionStatus =
   | 'running'
@@ -44,6 +50,7 @@ export type ExecutionScope =
   | { type: 'from'; from: StepInstanceId }
   | { type: 'to'; to: StepInstanceId }
   | { type: 'from-to'; from: StepInstanceId; to: StepInstanceId }
+  | { type: 'selected'; stepIds: StepInstanceId[] }
 
 export type ExecutionMode = 'default' | Gate
 
@@ -88,6 +95,30 @@ export type StepExecutionPlan = StepDelegation & {
   reason?: string
 }
 
+export interface ExecutionSelection {
+  flow: FlowKey
+  stepIds: StepInstanceId[]
+}
+
+export type SelectiveArtifactStatus =
+  'available' | 'pending' | 'stale' | 'missing'
+
+export interface SelectiveArtifactPlan {
+  artifactId: ArtifactId
+  direction: 'input' | 'output'
+  status: SelectiveArtifactStatus
+  required: boolean
+  producer?: StepInstanceId
+  reason?: string
+}
+
+export interface SelectiveStepPlan {
+  stepId: StepInstanceId
+  action: 'run' | 'reuse' | 'skipped' | 'blocked'
+  artifacts: SelectiveArtifactPlan[]
+  reason?: string
+}
+
 export interface ExecutionPreview {
   mode: ExecutionMode
   id: PreviewId
@@ -96,6 +127,8 @@ export interface ExecutionPreview {
   force: boolean
   steps: StepExecutionPlan[]
   blockers: Diagnostic[]
+  /** All active steps in flow order for a selected scope. */
+  selection?: SelectiveStepPlan[]
 }
 
 export interface ConfirmExecutionRequest {
@@ -209,6 +242,12 @@ export interface ListActivitiesRequest extends PageRequest {
 }
 
 export interface ExecutionApi {
+  /** Null means no saved preference; an empty selection is intentional. */
+  getSelection(
+    flow: FlowKey,
+    options?: RequestOptions,
+  ): Promise<ExecutionSelection | null>
+  saveSelection(selection: ExecutionSelection): Promise<void>
   preview(
     request: ExecuteRequest,
     options?: RequestOptions,

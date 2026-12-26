@@ -54,6 +54,8 @@ export function planExecution(
   update?: DefinitionUpdate,
 ) {
   const { scope = { type: 'all' }, mode = 'default', force = false } = request
+  if (scope.type === 'selected')
+    invalid('Selected execution requires artifact evidence.')
   const steps = flow.stages.flatMap((stage) => stage.steps)
   const incoming = new Map<StepInstanceId, Set<StepInstanceId>>()
   const outgoing = new Map<StepInstanceId, Set<StepInstanceId>>()
@@ -140,12 +142,47 @@ export function readySteps(
   const blocked = new Set(
     flow.dependencies
       .filter(
-        ({ from }) =>
+        ({ from, reason }) =>
           !satisfied.has(from) &&
-          (planned.has(from) || !reusedPrerequisites.has(from)),
+          (plan.scope.type === 'selected'
+            ? reason !== 'artifact' && planned.has(from)
+            : planned.has(from) || !reusedPrerequisites.has(from)),
       )
       .map((edge) => edge.to),
   )
+  if (plan.scope.type === 'selected') {
+    // Contract a lane's stage-order edges across omitted or reused steps.
+    // Do not infer edges from display order: seeded lanes can run in parallel.
+    const after = Map.groupBy(
+      flow.dependencies.filter(({ reason }) => reason === 'stage_order'),
+      ({ from }) => from,
+    )
+    const runners = new Set(
+      plan.steps
+        .filter(({ action }) => action === 'run')
+        .map(({ stepId }) => stepId),
+    )
+    for (const start of runners) {
+      if (satisfied.has(start)) continue
+      const next = new Set([start])
+      for (const id of next)
+        for (const { to } of after.get(id) ?? []) {
+          if (runners.has(to)) blocked.add(to)
+          else next.add(to)
+        }
+    }
+    for (const row of plan.selection ?? [])
+      if (
+        row.artifacts.some(
+          ({ direction, status, producer }) =>
+            direction === 'input' &&
+            status === 'pending' &&
+            producer !== undefined &&
+            !satisfied.has(producer),
+        )
+      )
+        blocked.add(row.stepId)
+  }
   return plan.steps
     .filter(
       (s) =>
@@ -171,6 +208,7 @@ export function linearWork(
   preview: ExecutionPreview,
   first: StepInstanceId,
 ): StepInstanceId[] {
+  if (preview.scope.type === 'selected') return [first]
   const planned = new Map(preview.steps.map((row) => [row.stepId, row.action]))
   const steps = [first]
   for (const producer of steps) {
@@ -202,7 +240,12 @@ export function forkReaders(
   slots: number,
   eligible: (reader: StepInstanceId) => boolean = () => true,
 ) {
-  if (slots < 2 || states.get(producer) !== 'waiting') return []
+  if (
+    plan.scope.type === 'selected' ||
+    slots < 2 ||
+    states.get(producer) !== 'waiting'
+  )
+    return []
   const projected = new Map(states)
   projected.set(producer, 'completed')
   const readers = readySteps(flow, plan, projected, plan.steps.length)

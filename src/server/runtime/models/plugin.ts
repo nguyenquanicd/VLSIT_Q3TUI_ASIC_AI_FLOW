@@ -15,6 +15,10 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { ApiError } from '../../../api/error'
 import type { ResolvedArtifact } from '../../../api/workflow'
 import { matchingPaths } from '../../artifacts/evidence'
+import {
+  isOmittedInput,
+  projectedArtifact,
+} from '../../artifacts/selective-inputs'
 import { type ModelContext, ModelFailure } from './types'
 
 export interface TaskPlugin {
@@ -148,7 +152,7 @@ export function grant(
   mode: 'read' | 'direct' | 'response',
 ) {
   active(ctx)
-  const artifact = ctx.record.flow.artifacts.find((a) => a.id === id)
+  const artifact = projectedArtifact(ctx.record.flow, id)
   if (!artifact) deny()
   const { step, task } = ctx
   const output =
@@ -284,7 +288,12 @@ export function createTaskPlugin(ctx: ModelContext): TaskPlugin {
   function read(path: string) {
     active(ctx)
     const name = concrete(path)
-    if (!ctx.task.read.some((id) => selects(grant(ctx, id, 'read'), name)))
+    if (
+      !ctx.task.read.some((id) => {
+        const artifact = grant(ctx, id, 'read')
+        return !isOmittedInput(artifact) && selects(artifact, name)
+      })
+    )
       deny()
     return readText(ctx.run.worktree, name)
   }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { usePathname, useRouter } from 'tcn-router/navigation'
 import { createStrictContext } from '@tui/lib/ui/create-context'
 import type { ProjectClient } from '../../../../api/client'
@@ -41,6 +41,7 @@ export function useExecutionControls(client: ProjectClient) {
   const [update, setUpdate] = useState<DefinitionUpdate>()
   const [rerun, setRerun] = useState<ExecutionPreview>()
   const [busy, setBusy] = useState(false)
+  const submitting = useRef(false)
   const [error, setError] = useState('')
   useEffect(() => {
     let generation = 0
@@ -142,14 +143,15 @@ export function useExecutionControls(client: ProjectClient) {
     current && ['running', 'waiting', 'blocked'].includes(current.status)
   const commands: ExecutionCommand[] = []
   function close() {
-    if (!busy) {
+    if (!submitting.current) {
       setError('')
       setTarget(undefined)
       setRerun(undefined)
     }
   }
   async function resolveUpdate(action: 'later' | 'rerun') {
-    if (!update || !snapshot || busy) return
+    if (!update || !snapshot || submitting.current) return
+    submitting.current = true
     setBusy(true)
     try {
       const preview = await client.execution.resolveDefinitionUpdate({
@@ -171,6 +173,7 @@ export function useExecutionControls(client: ProjectClient) {
         e instanceof Error ? e.message : 'Unable to resolve definition update.',
       )
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
@@ -178,7 +181,8 @@ export function useExecutionControls(client: ProjectClient) {
     action: 'pause' | 'resume' | 'execute',
     plan?: ExecutionPreview,
   ) {
-    if (busy) return
+    if (submitting.current) return
+    submitting.current = true
     setBusy(true)
     setError('')
     try {
@@ -205,6 +209,7 @@ export function useExecutionControls(client: ProjectClient) {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Execution command failed.')
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }

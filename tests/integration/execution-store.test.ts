@@ -115,6 +115,34 @@ function record(id: string, key = flow): ExecutionRecord {
   }
 }
 
+test('selective choices persist exact order and distinguish empty from unset by full flow key', () => {
+  const first = open()
+  const other: FlowKey = {
+    id: flow.id,
+    source: { kind: 'site', siteId: 'project/lib' },
+  }
+  const otherSite: FlowKey = {
+    id: flow.id,
+    source: { kind: 'site', siteId: 'user/lib' },
+  }
+  expect(first.executions.selection(flow)).toBeNull()
+  first.executions.saveSelection({ flow, stepIds: ['dv.sim', 'rtl.build'] })
+  first.executions.saveSelection({ flow: other, stepIds: [] })
+  const reopened = open()
+  expect(reopened.executions.selection(flow)).toEqual({
+    flow,
+    stepIds: ['dv.sim', 'rtl.build'],
+  })
+  expect(reopened.executions.selection(other)).toEqual({
+    flow: other,
+    stepIds: [],
+  })
+  expect(reopened.executions.selection(otherSite)).toBeNull()
+  expect(reopened.executions.latest()).toBeNull()
+  reopened.executions.saveSelection({ flow, stepIds: [] })
+  expect(first.executions.selection(flow)?.stepIds).toEqual([])
+})
+
 test('reopen preserves captures and status across sessions without advancing IPC revisions', () => {
   const first = ProjectState.open(root)
   const a = record('a')

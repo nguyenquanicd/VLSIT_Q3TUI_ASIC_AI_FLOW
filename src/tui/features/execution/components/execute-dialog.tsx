@@ -1,5 +1,5 @@
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
   Dialog,
@@ -23,31 +23,214 @@ import {
   TableHeader,
   TableRow,
 } from '@tui/components/ui/table'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@tui/components/ui/tooltip'
 import { useProject } from '@tui/features/project/lib/client'
 import { useOverlayFocus } from '@tui/hooks/use-focus-info'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
-import type {
-  ExecutionPreview,
-  ExecutionScope,
-} from '../../../../api/execution'
+import type { FlowKey } from '../../../../api/common'
 import type { StepInstanceId } from '../../../../api/workflow'
 import type { useExecutionControls } from '../hooks/use-execution-controls'
+import { useExecutionSelection } from '../hooks/use-execution-selection'
 import { executionFocus } from '../lib/focus-info'
 import { modes } from '../lib/modes'
 import { stepStatus } from '../lib/step-status'
+import { ExecuteTree, stepLabels } from './execute-tree'
+import { ExecuteWarnings, hasPreviewErrors } from './execute-warnings'
 
-export function ExecuteDialog({
+type Controls = ReturnType<typeof useExecutionControls>
+
+export function ExecuteDialog({ controls }: { controls: Controls }) {
+  const flow = controls.target?.selectedFlow?.flow
+  return !controls.rerun && flow ? (
+    <SelectiveDialog
+      key={JSON.stringify(flow.key)}
+      controls={controls}
+      flow={flow.key}
+      name={flow.displayName}
+    />
+  ) : (
+    <RerunDialog controls={controls} />
+  )
+}
+
+function SelectiveDialog({
   controls,
+  flow,
+  name,
 }: {
-  controls: ReturnType<typeof useExecutionControls>
+  controls: Controls
+  flow: FlowKey
+  name: string
 }) {
-  const { target, close, busy, error, execute, mode, rerun } = controls
+  const { target, close, busy, error, execute, mode } = controls
+  const previous = target?.execution?.execution
+  const client = useProject()
+  const theme = useTheme()
+  const { height, width } = useTerminalDimensions()
+  useOverlayFocus(executionFocus.execute)
+  const selection = useExecutionSelection(client, flow, mode)
+  const { resolved, preview } = selection
+  const labels = useMemo(() => stepLabels(resolved), [resolved])
+  const replace = previous?.status === 'stale' || previous?.status === 'paused'
+  const dialogWidth = Math.max(1, Math.min(94, width - 4))
+  const disabled = busy || !!error || !selection.order?.length
+  const canExecute =
+    !disabled &&
+    !!preview?.selection &&
+    !!preview.steps.length &&
+    !hasPreviewErrors(preview)
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) close()
+      }}
+    >
+      <DialogContent width={dialogWidth} paddingY={1} gap={1}>
+        <DialogTitle>{`Execute — ${name} · ${modes.find((m) => m.value === mode)?.label}`}</DialogTitle>
+        <box flexDirection="column" flexShrink={0} gap={1}>
+          <box flexDirection="row" gap={1} flexShrink={0}>
+            <Button
+              id="execute-select-all"
+              variant="ghost"
+              paddingX={1}
+              disabled={disabled}
+              onPress={selection.selectAll}
+            >
+              Select All
+            </Button>
+            <Button
+              id="execute-deselect-all"
+              variant="ghost"
+              paddingX={1}
+              disabled={disabled}
+              onPress={selection.deselectAll}
+            >
+              Deselect All
+            </Button>
+            <Switch
+              checked={selection.force}
+              disabled={disabled}
+              label="Force rerun"
+              onCheckedChange={selection.setForce}
+            />
+          </box>
+          <box flexDirection="row" gap={1} flexShrink={0}>
+            {(['From', 'To'] as const).map((label) => {
+              const value = label === 'From' ? selection.from : selection.to
+              return (
+                <box key={label} flexGrow={1} flexBasis={0} minWidth={0}>
+                  <Select
+                    value={value ?? '*'}
+                    disabled={disabled}
+                    onValueChange={(next) =>
+                      selection.range(
+                        label,
+                        selection.order?.find((id) => id === next),
+                      )
+                    }
+                  >
+                    <SelectTrigger label={label}>
+                      <text truncate wrapMode="none">
+                        {`${label}  ${value ? labels.get(value) : 'All'} ${cod.chevron_down}`}
+                      </text>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="*">All</SelectItem>
+                      {Array.from(labels, ([id, label]) => (
+                        <SelectItem key={id} value={id}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </box>
+              )
+            })}
+          </box>
+        </box>
+        <ScrollArea
+          label="Execution steps and warnings"
+          height={Math.max(2, Math.min(32, height - (replace ? 14 : 12)))}
+          focusRing={false}
+        >
+          <box paddingX={1} flexDirection="column" gap={1}>
+            {resolved && selection.order?.length ? (
+              <ExecuteTree
+                flow={resolved}
+                labels={labels}
+                selected={selection.selected}
+                preview={preview}
+                disabled={disabled}
+                narrow={dialogWidth < 76}
+                onToggle={selection.toggle}
+              />
+            ) : resolved ? (
+              <text>No active steps.</text>
+            ) : null}
+            <box flexDirection="column">
+              {selection.reversed && (
+                <text fg={stepStatus.waiting.color}>
+                  From follows To. Choose a range in displayed order or check
+                  steps individually.
+                </text>
+              )}
+              {selection.error ? (
+                <>
+                  <text fg={theme.destructive}>{selection.error}</text>
+                  <Button variant="ghost" onPress={selection.retry}>
+                    Retry preview
+                  </Button>
+                </>
+              ) : preview ? (
+                <ExecuteWarnings preview={preview} labels={labels} />
+              ) : (
+                <text fg={theme.mutedForeground}>
+                  {resolved
+                    ? 'Loading preview...'
+                    : 'Loading flow and saved selection...'}
+                </text>
+              )}
+              {selection.saveError && (
+                <>
+                  <text fg={theme.destructive}>
+                    {`Could not remember selection: ${selection.saveError}`}
+                  </text>
+                  <Button variant="ghost" onPress={selection.retrySave}>
+                    Retry saving choices
+                  </Button>
+                </>
+              )}
+            </box>
+          </box>
+        </ScrollArea>
+        {replace && (
+          <text fg={stepStatus.waiting.color}>
+            {`${cod.warning} This replaces the ${previous.status} execution. Its history is preserved.`}
+          </text>
+        )}
+        {error && <text fg={theme.destructive}>{error}</text>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={busy} onPress={close}>
+            {error ? 'Close' : 'Cancel'}
+          </Button>
+          <Button
+            id="execute-confirm"
+            disabled={!canExecute}
+            onPress={() => {
+              if (canExecute && preview) void execute(preview)
+            }}
+          >
+            Execute
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function RerunDialog({ controls }: { controls: Controls }) {
+  const { target, close, busy, error, execute, rerun: plan } = controls
   const flow = target?.selectedFlow?.flow
   const previous = target?.execution?.execution
   const client = useProject()
@@ -55,68 +238,17 @@ export function ExecuteDialog({
   const { height, width } = useTerminalDimensions()
   useOverlayFocus(flow ? executionFocus.execute : executionFocus.commandError)
   const [steps, setSteps] = useState(new Map<StepInstanceId, string>())
-  const [from, setFrom] = useState<StepInstanceId>()
-  const [to, setTo] = useState<StepInstanceId>()
-  const [force, setForce] = useState(false)
-  const [normalPlan, setPlan] = useState<ExecutionPreview>()
-  const plan = rerun ?? normalPlan
-  const [failure, setFailure] = useState('')
   useEffect(() => {
     if (!flow) return
-    let alive = true
+    const controller = new AbortController()
     client.workflow
-      .resolveFlow(flow.key)
+      .resolveFlow(flow.key, { signal: controller.signal })
       .then((resolved) => {
-        if (alive) {
-          const all = resolved.stages.flatMap((stage) => stage.steps)
-          const names = new Map<string, number>()
-          for (const step of all)
-            names.set(step.displayName, (names.get(step.displayName) ?? 0) + 1)
-          if (!all.length) setFailure('No steps available.')
-          setSteps(
-            new Map(
-              all.map(({ id, displayName }) => [
-                id,
-                names.get(displayName) === 1
-                  ? displayName
-                  : `${displayName} (${id})`,
-              ]),
-            ),
-          )
-        }
+        if (!controller.signal.aborted) setSteps(stepLabels(resolved))
       })
-      .catch(() => {
-        if (alive) setFailure('Unable to resolve the selected flow.')
-      })
-    return () => {
-      alive = false
-    }
+      .catch(() => {})
+    return () => controller.abort()
   }, [client, flow])
-  useEffect(() => {
-    if (rerun || !flow || !steps.size) return
-    let alive = true
-    setPlan(undefined)
-    setFailure('')
-    const scope: ExecutionScope = from
-      ? to
-        ? { type: 'from-to', from, to }
-        : { type: 'from', from }
-      : to
-        ? { type: 'to', to }
-        : { type: 'all' }
-    client.execution
-      .preview({ flow: flow.key, scope, force, mode })
-      .then((result) => {
-        if (alive) setPlan(result)
-      })
-      .catch((e) => {
-        if (alive)
-          setFailure(e instanceof Error ? e.message : 'Preview unavailable.')
-      })
-    return () => {
-      alive = false
-    }
-  }, [client, flow, steps, from, to, force, mode, rerun])
   const total = plan?.steps.length ?? 0
   const runCount =
     plan?.steps.filter((step) => step.action === 'run').length ?? 0
@@ -136,62 +268,10 @@ export function ExecuteDialog({
     >
       <DialogContent width={dialogWidth} paddingY={1} gap={1}>
         <DialogTitle>
-          {flow
-            ? rerun
-              ? `Rerun - ${flow.displayName}`
-              : `Execute — ${flow.displayName} · ${modes.find((m) => m.value === mode)?.label}`
-            : 'Execution command failed'}
+          {flow ? `Rerun - ${flow.displayName}` : 'Execution command failed'}
         </DialogTitle>
         {flow && (
           <>
-            {!rerun && (
-              <box flexDirection="row" gap={1} flexShrink={0}>
-                {(['From', 'To'] as const).map((label) => {
-                  const value = label === 'From' ? from : to
-                  return (
-                    <Select
-                      key={label}
-                      value={value ?? '*'}
-                      disabled={busy || !!error}
-                      onValueChange={(v) =>
-                        (label === 'From' ? setFrom : setTo)(
-                          Array.from(steps.keys()).find((id) => id === v),
-                        )
-                      }
-                    >
-                      <SelectTrigger
-                        label={label}
-                      >{`${label}  ${value ? steps.get(value) : 'All'} ${cod.chevron_down}`}</SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="*">All</SelectItem>
-                        {Array.from(steps, ([id, name]) => (
-                          <SelectItem key={id} value={id}>
-                            {name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )
-                })}
-                <box flexDirection="row" gap={1} flexShrink={0}>
-                  <Switch
-                    checked={force}
-                    disabled={busy || !!error}
-                    label="Force rerun"
-                    onCheckedChange={setForce}
-                  />
-                  <Tooltip>
-                    <TooltipTrigger label="About force rerun" focusRing={false}>
-                      {cod.info}
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom" width={38}>
-                      Run every step in the selected range, even if its result
-                      is still valid.
-                    </TooltipContent>
-                  </Tooltip>
-                </box>
-              </box>
-            )}
             <box flexShrink={0} gap={1}>
               {plan && (
                 <text>
@@ -205,9 +285,7 @@ export function ExecuteDialog({
                 orientation={narrow ? 'both' : 'vertical'}
                 focusRing={false}
               >
-                {failure ? (
-                  <text fg={theme.destructive}>{failure}</text>
-                ) : !plan ? (
+                {!plan ? (
                   <text>Loading preview...</text>
                 ) : (
                   <box

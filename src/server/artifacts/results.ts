@@ -23,10 +23,15 @@ import {
   readBlob,
 } from './evidence'
 import { selectionEvidence } from './manual'
+import {
+  isOmittedInput,
+  projectedArtifact,
+  projectSelectiveInputs,
+} from './selective-inputs'
 import { buildView } from './views'
 
 export function artifact(flow: ResolvedFlow, id: string) {
-  const found = flow.artifacts.find((a) => a.id === id)
+  const found = projectedArtifact(flow, id)
   if (!found) throw new ApiError('NOT_FOUND', 'Unknown artifact.')
   return found
 }
@@ -80,17 +85,17 @@ export function recordInputs(
   step: ResolvedStep,
 ) {
   const inputs: Record<string, string> = Object.create(null)
+  const { flow } = projectSelectiveInputs(record, step.id)
   const supplied = protectedSuppliedOutputs(record, run.id, step)
   for (const id of step.modifies) {
     inputs[id] = capture(root, run.worktree, artifact(record.flow, id)).revision
   }
   for (const input of step.inputs) {
-    if (
-      !input.required &&
-      !record.flow.artifacts.some((a) => a.id === input.id)
-    )
+    if (!input.required && !flow.artifacts.some((a) => a.id === input.id))
       continue
-    const data = capture(root, run.worktree, artifact(record.flow, input.id))
+    const declaration = artifact(flow, input.id)
+    if (isOmittedInput(declaration)) continue
+    const data = capture(root, run.worktree, declaration)
     if (input.required && !data.files.length)
       throw new ApiError('BLOCKED', `Required input is missing: ${input.id}`)
     inputs[input.id] = data.revision
@@ -184,7 +189,7 @@ export function finishResult(
   root: string,
   state: ProjectState,
   run: StepRun,
-  record: ExecutionRecord,
+  storedRecord: ExecutionRecord,
   step: ResolvedStep,
   inputs: Record<string, string>,
   failure?: string,
@@ -192,6 +197,7 @@ export function finishResult(
   unselected: string[] = [],
   extensions?: Map<number, ExtensionEvidence>,
 ) {
+  const record = projectSelectiveInputs(storedRecord, step.id)
   const flow = record.flow.key
   const gate =
     record.preview.steps.find((row) => row.stepId === step.id)?.gate ??
@@ -275,7 +281,10 @@ export function finishResult(
           for (const ref of evidence) {
             if (
               ref.kind === 'artifact' &&
-              ref.revision !== (writes.get(ref.id)?.revision ?? inputs[ref.id])
+              ref.revision !==
+                (writes.get(ref.id)?.revision ??
+                  inputs[ref.id] ??
+                  omittedRevision(ref.id))
             )
               throw new ApiError(
                 'CONFLICT',
@@ -313,6 +322,11 @@ export function finishResult(
       error instanceof ApiError
         ? error.message
         : 'Could not validate step outputs.'
+  }
+  function omittedRevision(id: string) {
+    const declaration = projectedArtifact(record.flow, id)
+    if (declaration && isOmittedInput(declaration))
+      return fingerprint(run.worktree, declaration)
   }
   const deleted = baseline.filter(
     (path) => !currentPaths.has(path) && !protectedPaths.has(path),

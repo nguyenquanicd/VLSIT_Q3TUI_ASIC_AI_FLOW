@@ -55,7 +55,9 @@ export function executionDetails(name: string, summary: ExecutionSummary) {
           ? `To ${scope.to}`
           : scope.type === 'from-to'
             ? `${scope.from} → ${scope.to}`
-            : 'Definition update'
+            : scope.type === 'selected'
+              ? 'Selected'
+              : 'Definition update'
   const { total, ...counts } = progress
   return [
     name,

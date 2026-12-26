@@ -245,6 +245,10 @@ const times = {
   finishedAt: (value: unknown) => value === null || timestamp(value),
 }
 const activeStatus = oneOf('running', 'waiting', 'blocked')
+const selectedIds = (value: unknown): value is string[] =>
+  Array.isArray(value) &&
+  value.every(stepId) &&
+  new Set(value).size === value.length
 const executeResult: Check = (value) =>
   record(value) &&
   nonempty(value.executionId) &&
@@ -266,6 +270,8 @@ function plannedScope(value: unknown) {
         stepId(value.from) &&
         stepId(value.to)
       )
+    case 'selected':
+      return Object.keys(value).length === 2 && selectedIds(value.stepIds)
     case 'update':
       return nonempty(value.revision) && list(stepId)(value.affectedSteps)
     default:
@@ -1285,6 +1291,8 @@ function executionPreview(
   const type = scope.type
   const from = 'from' in scope ? scope.from : undefined
   const to = 'to' in scope ? scope.to : undefined
+  const selected =
+    scope.type === 'selected' ? new Set<string>(scope.stepIds) : undefined
 
   return (value) => {
     if (
@@ -1295,7 +1303,7 @@ function executionPreview(
       value.force !== force ||
       !diagnostics(value.blockers) ||
       !Array.isArray(value.steps) ||
-      value.steps.length === 0
+      (!selected && value.steps.length === 0)
     )
       return false
     if (!sameFlow(value.flow)) return false
@@ -1317,7 +1325,50 @@ function executionPreview(
       if (!plannedStep(step) || seen.has(step.stepId)) return false
       seen.add(step.stepId)
     }
+    if (selected) {
+      if (
+        !selectedIds(range.stepIds) ||
+        range.stepIds.length !== selected.size ||
+        !range.stepIds.every((id) => selected.has(id)) ||
+        !Array.isArray(value.selection)
+      )
+        return false
+      const selection = new Set<string>()
+      const plans = new Map<string, string>(
+        value.steps.map((row: StepExecutionPlan) => [row.stepId, row.action]),
+      )
+      for (const row of value.selection) {
+        if (
+          !record(row) ||
+          !stepId(row.stepId) ||
+          selection.has(row.stepId) ||
+          !oneOf('run', 'reuse', 'skipped', 'blocked')(row.action) ||
+          (row.action === 'skipped') === selected.has(row.stepId) ||
+          (row.action === 'run' || row.action === 'reuse'
+            ? plans.get(row.stepId) !== row.action
+            : plans.has(row.stepId)) ||
+          !optional(string)(row.reason) ||
+          !list(
+            shape({
+              artifactId: nonempty,
+              direction: oneOf('input', 'output'),
+              status: oneOf('available', 'pending', 'stale', 'missing'),
+              required: boolean,
+              producer: optional(stepId),
+              reason: optional(string),
+            }),
+          )(row.artifacts)
+        )
+          return false
+        selection.add(row.stepId)
+      }
+      return (
+        [...selected].every((id) => selection.has(id)) &&
+        [...seen].every((id) => selection.has(id))
+      )
+    }
     return (
+      value.selection === undefined &&
       (from === undefined || seen.has(from)) &&
       (to === undefined || seen.has(to))
     )
@@ -2566,6 +2617,20 @@ export async function connectProject(socket: string): Promise<Client> {
         ),
     },
     execution: {
+      getSelection: (input, options) =>
+        call(
+          'execution/getSelection',
+          'GET',
+          input,
+          (value) =>
+            value === null ||
+            (record(value) &&
+              matchesFlow(input)(value.flow) &&
+              selectedIds(value.stepIds)),
+          options,
+        ),
+      saveSelection: (input) =>
+        call('execution/saveSelection', 'POST', input, null),
       getDefinitionUpdate: (input, options) =>
         call(
           'execution/getDefinitionUpdate',

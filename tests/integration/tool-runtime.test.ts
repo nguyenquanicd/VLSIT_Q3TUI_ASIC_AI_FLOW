@@ -27,6 +27,156 @@ import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
 
+linux(
+  'selective tool dispatch omits unsourced and unapproved optional argv and preserves valid and legacy inputs',
+  async () => {
+    const t = await setup(
+      `/bin/sh -c 'if [ "$1" = produce ]; then printf approved > optional.txt; else shift; for f in "$@"; do cat "$f"; done; fi' fixture {mode} {optional} {valid}`,
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Producer
+outputs: {draft: {paths: [optional.txt]}}
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      write: [draft]
+      with: {mode: produce, optional: [], valid: []}
+---
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Reader
+inputs: [{draft: {required: false}}]
+tasks:
+  - lint:
+      type: tool
+      tool: lint
+      read: [draft]
+      with: {mode: read, optional: {artifact: draft}, valid: []}
+---
+`,
+    )
+    try {
+      const flowDoc = await t.c.workflow.getDefinition({
+        ...flow,
+        kind: 'flow',
+      })
+      writeFileSync(
+        flowDoc.path,
+        flowDoc.content.replace(
+          '\n---\n',
+          '\nsources: {valid: {paths: [valid.txt]}}\n---\n',
+        ),
+      )
+      const stepDoc = await t.c.workflow.getDefinition({
+        ...flow,
+        kind: 'step',
+        id: 'verify',
+      })
+      writeFileSync(
+        stepDoc.path,
+        stepDoc.content
+          .replace(
+            'inputs: [{draft: {required: false}}]',
+            'inputs: [{draft: {required: false}}, {valid: {required: false}}]',
+          )
+          .replace('read: [draft]', 'read: [draft, valid]')
+          .replace('valid: []', 'valid: {artifact: valid}'),
+      )
+      writeFileSync(join(t.root, 'optional.txt'), 'unapproved')
+      writeFileSync(join(t.root, 'valid.txt'), 'valid')
+      t.git('add', 'optional.txt', 'valid.txt')
+      t.git('commit', '-qm', 'fixture inputs')
+      await t.trust()
+      const reader = 'verify.verify'
+      const plan = await t.c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: [reader] },
+      })
+      expect(plan.selection?.[1]?.artifacts).toMatchObject([
+        { artifactId: 'draft', required: false, status: 'missing' },
+        { artifactId: 'valid', required: false, status: 'available' },
+      ])
+      const { executionId } = await t.c.execution.execute({
+        previewId: plan.id,
+      })
+      const selected = () => t.state.executions.get(executionId)
+      const checkReader = async (
+        record: ReturnType<typeof selected>,
+        text: string,
+      ) => {
+        const run = record.runs.find(({ stepId }) => stepId === reader)
+        const call =
+          run && t.state.tools.invocations(run.id).at(-1)?.toolCallIds.at(-1)
+        if (!run || !call) throw Error('Missing reader invocation.')
+        expect((await t.c.tools.readLog(call)).text).toBe(text)
+        return t.state.results.get(run.id)
+      }
+      await until(() => selected().state.steps[reader]?.status === 'waiting')
+      const result = await checkReader(selected(), 'valid')
+      expect(result.inputs).not.toHaveProperty('draft')
+      expect(t.git('show', 'HEAD:optional.txt').toString()).toBe('unapproved')
+      expect(
+        selected().flow.artifacts.find(({ id }) => id === 'draft')?.paths,
+      ).toEqual(['optional.txt'])
+      await t.c.review.approve(result.result.ref)
+      const legacy = await t.start()
+      const current = () => t.state.executions.get(legacy)
+      await until(() => current().state.execution.status === 'waiting')
+      const producer = current().runs.find(
+        ({ stepId }) => stepId === 'chip.chip',
+      )
+      if (!producer) throw Error('Missing legacy producer.')
+      await t.c.review.approve(t.state.results.get(producer.id).result.ref)
+      await until(() => current().state.steps[reader]?.status === 'waiting')
+      const approved = await checkReader(current(), 'approvedvalid')
+      expect(approved.inputs).toHaveProperty('draft')
+
+      // Add a declared optional read with no source after the legacy control:
+      // no legacy contract change, and no fabricated artifact in the capture.
+      await t.c.review.approve(approved.result.ref)
+      writeFileSync(
+        stepDoc.path,
+        readFileSync(stepDoc.path, 'utf8')
+          .replace(
+            '{valid: {required: false}}]',
+            '{valid: {required: false}}, {unsourced: {required: false}}]',
+          )
+          .replace('read: [draft, valid]', 'read: [draft, valid, unsourced]')
+          .replace(
+            'optional: {artifact: draft}',
+            'optional: {artifact: unsourced}',
+          ),
+      )
+      await t.trust()
+      const noSource = await t.c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: [reader] },
+        force: true,
+      })
+      expect(noSource.selection?.[1]?.artifacts).toContainEqual(
+        expect.objectContaining({ artifactId: 'unsourced', status: 'missing' }),
+      )
+      const retry = await t.c.execution.execute({ previewId: noSource.id })
+      const after = () => t.state.executions.get(retry.executionId)
+      await until(() => after().state.execution.status !== 'running')
+      expect(after().state.steps[reader]).toMatchObject({ status: 'waiting' })
+      const missing = await checkReader(after(), 'valid')
+      expect(missing.inputs).not.toHaveProperty('unsourced')
+      expect(after().flow.artifacts.some(({ id }) => id === 'unsourced')).toBe(
+        false,
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
 // These cases need a true join: its independent prerequisite preserves the
 // target as the convergence point instead of continuing a linear work item.
 async function defineConvergence(t: Awaited<ReturnType<typeof setup>>) {

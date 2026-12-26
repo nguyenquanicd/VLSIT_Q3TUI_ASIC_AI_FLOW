@@ -31,6 +31,84 @@ pass:
 `
 const linux = test.skipIf(process.platform !== 'linux')
 
+linux(
+  'selective extension runner and check see unsourced and unapproved optional inputs as absent',
+  async () => {
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Producer
+outputs: {draft: {paths: [optional.txt]}}
+tasks:
+  - lint: {type: tool, tool: lint, write: [draft]}
+---
+`,
+      `---
+schema_version: 1
+version: "1.0.0"
+description: SDK reader
+runner: extension
+inputs: [{draft: {required: false}}, {unsourced: {required: false}}]
+outputs: {report: {paths: [report.txt]}}
+tasks:
+  - lint: {type: tool, tool: lint}
+pass:
+  - {kind: extension, check: clean}
+---
+`,
+    )
+    try {
+      writeFileSync(
+        join(t.root, '.q3studio', 'steps', 'verify', 'addons.ts'),
+        `
+export default {
+  async runner(ctx) {
+    if ((await ctx.artifacts.files('draft')).length) throw Error('unexpected files')
+    if ((await ctx.artifacts.files('unsourced')).length) throw Error('unexpected source')
+    await ctx.artifacts.write('report', 'report.txt', 'safe')
+  },
+  checks: {async clean(ctx) {
+    const files = await ctx.artifacts.files('draft')
+    const unsourced = await ctx.artifacts.files('unsourced')
+    const own = await ctx.artifacts.text('report')
+    return {passed: files.length === 0 && unsourced.length === 0 && own === 'safe'}
+  }},
+}`,
+      )
+      writeFileSync(join(t.root, 'optional.txt'), 'unapproved')
+      t.git('add', 'optional.txt')
+      t.git('commit', '-qm', 'fixture input')
+      await trust(t)
+      const plan = await t.c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: ['verify.verify'] },
+      })
+      const { executionId } = await t.c.execution.execute({
+        previewId: plan.id,
+      })
+      const current = () => t.state.executions.get(executionId)
+      await until(() => current().state.execution.status !== 'running')
+      expect(current().state.execution.status).toBe('waiting')
+      const [run] = current().runs
+      if (!run) throw Error('Expected extension run.')
+      const stored = t.state.results.get(run.id)
+      expect(stored.checks[0]?.status).toBe('passed')
+      expect(stored.inputs).not.toHaveProperty('draft')
+      expect(stored.inputs).not.toHaveProperty('unsourced')
+      expect(readFileSync(join(run.worktree, 'optional.txt'), 'utf8')).toBe(
+        'unapproved',
+      )
+      await t.c.review.approve(stored.result.ref)
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
 for (const parsed of [true, false]) {
   linux(
     `shared lint binding checks JSON independently of STEP-local parser output (${parsed ? 'parsed' : 'absent'})`,

@@ -5,6 +5,7 @@ import type {
   Activity,
   ExecuteResult,
   ExecutionPreview,
+  ExecutionSelection,
   ExecutionState,
   ExecutionSummary,
   StepRun,
@@ -17,6 +18,7 @@ import type {
   ResolvedFlow,
   StepInstanceId,
 } from '../../api/workflow'
+import type { SelectiveEvidence } from '../engine/selective-plan'
 import type { Source } from '../runtime/tools/source'
 import type { ProjectState } from './project-state'
 import { type AnswerApplication, repairTicket } from './ticket-store'
@@ -87,6 +89,8 @@ export type ExecutionRecord = {
   flow: ResolvedFlow
   target: { branch: string; commit: string }
   preview: ExecutionPreview
+  /** Exact artifact fingerprints or publication dependencies accepted on submit. */
+  selectiveEvidence?: SelectiveEvidence
   /** Confirmed reusable parents omitted from executable rows in a scoped plan. */
   reusedPrerequisites?: Record<string, string>
   toolFields?: SettingField[]
@@ -390,6 +394,23 @@ export class ExecutionStore {
     this.db.run(
       'INSERT OR REPLACE INTO deferred_updates (flow_key, revision) VALUES (?, ?)',
       [flowKey(flow), revision],
+    )
+  }
+
+  selection(flow: FlowKey): ExecutionSelection | null {
+    const row = this.db
+      .query<{ step_ids: string }, [string]>(
+        'SELECT step_ids FROM execution_selections WHERE flow_key = ?',
+      )
+      .get(flowKey(flow))
+    return row ? { flow, stepIds: JSON.parse(row.step_ids) } : null
+  }
+
+  saveSelection({ flow, stepIds }: ExecutionSelection) {
+    this.db.run(
+      `INSERT INTO execution_selections (flow_key, step_ids) VALUES (?, ?)
+       ON CONFLICT(flow_key) DO UPDATE SET step_ids = excluded.step_ids`,
+      [flowKey(flow), JSON.stringify(stepIds)],
     )
   }
 

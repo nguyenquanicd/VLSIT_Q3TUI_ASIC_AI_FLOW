@@ -10,6 +10,7 @@ import {
   protectedSuppliedOutputs,
   recordInputs,
 } from '../../artifacts/results'
+import { projectSelectiveInputs } from '../../artifacts/selective-inputs'
 import { allowLoop } from '../../engine/loop-limit'
 import type { Dispatch, scheduler } from '../../engine/scheduler'
 import { recordTools } from '../../engine/tool-resources'
@@ -230,7 +231,8 @@ export function tools(
         .map(recoverCall),
     )
   }
-  const dispatch: Dispatch = async (run, record, signal) => {
+  const dispatch: Dispatch = async (run, storedRecord, signal) => {
+    const record = projectSelectiveInputs(storedRecord, run.stepId)
     const original = record.flow.stages
       .flatMap((s) => s.steps)
       .find((s) => s.id === run.stepId)

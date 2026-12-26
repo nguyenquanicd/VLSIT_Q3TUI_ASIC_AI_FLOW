@@ -47,6 +47,37 @@ If the preceding execution is paused or [stale](#stale-executions), a new Execut
 its request. Keep the previous execution's history, worktree state, and unmerged work available
 for inspection.
 
+### Selective execution
+
+An explicit `selected` scope lists active step instance IDs. Preview every active
+step in flow order: Run, Reuse, Skipped (unchecked) or Blocked (checked but
+unable to run). Only Run and Reuse enter the accepted execution. Never expand
+this scope to dispatch unchecked or blocked work, including on Force, handback
+or resume. Report a blocker when additional work would require another execution.
+Legacy nonselective scopes keep their existing expansion rules.
+
+Evaluate required inputs transitively across stages. Show each logical artifact
+as Available, Pending from an eligible selected producer, Stale but usable, or
+Missing. An unchecked or blocked producer cannot promise future output, but an
+existing usable version can satisfy a dependency even when its producer is not
+running. Consider intermediate versions. Missing required inputs block the
+consumer; missing optional inputs do not. If an optional input has no usable
+version, treat it as absent in Q3 Studio's input records, tool arguments,
+model context and artifact read grants even if unapproved files exist. Do not
+remove those files or change the [trusted tool boundary](../docs/decisions/ADR-0004-tool-trust-boundary.md).
+A declared optional input without a source also yields an empty read. Apply
+`invalidate_on_change` to the usable input version, treating ineligible evidence
+as absent. A transition in either direction affects both reuse and downstream
+freshness, even when the files themselves have not changed.
+Warn about stale usable inputs without
+requiring confirmation. This does not make a stale step result reusable, waive
+validation, checks or approvals, or admit missing outputs or failed attempts.
+
+Apply stage order and `run_after` among selected runners only. Preserve data
+dependencies. Force prevents reuse only within the selection. Revalidate the
+plan and evidence at submission and require a refreshed preview if they changed.
+Do not start with no Run or Reuse steps. Preserve gates, history and pause/resume.
+
 ### Gate delegation
 
 Resolve the step, stage and flow gates before applying the [selected mode](tui.md#execution-mode).

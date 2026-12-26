@@ -23,6 +23,7 @@ import type {
 import type { Page, PageRequest } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { ResolvedArtifact } from '../../api/workflow'
+import { isOmittedInput } from './selective-inputs'
 
 export interface Evidence {
   revision: string
@@ -103,6 +104,7 @@ function selector(value: string) {
 }
 
 function paths(worktree: string, artifact: ResolvedArtifact) {
+  if (isOmittedInput(artifact)) return []
   if (!artifact.paths.length) invalid()
   const includes = artifact.paths.map(selector)
   const excludes = artifact.excludes.map(selector)

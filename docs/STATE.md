@@ -34,6 +34,19 @@ next action is feature verification of the integrated candidate, then independen
 QC and the live S07-H journey. Nothing from S07 is committed or accepted.
 S06-G30 was delivered at `f71d706`; continue with the S06 gaps after S07.
 
+S08 is approved. The selective
+execution contract is defined and both developers have stopped writing.
+The [first S08 review](verification/reviews/S08.md) requested changes despite
+passing scoped Linux checks. Ordering, artifact handling and warning severity
+corrections passed targeted preflight. Expanded verification found two shell
+journeys waiting for old preview totals. Both now pass targeted checks for
+the selected work, gates and recovery. Re-review after 717 passing tests
+found two optional-input defects. Corrections for source-less reads and
+downstream freshness passed re-review. The inverse transition, losing eligibility
+without changing bytes, now passes targeted preflight. Repeat integrated
+verification, terminal checks and independent review before delivery. Remaining
+[S06 gaps](planning/S06-integration-acceptance.md) stay open.
+
 The [credential routing clause](../spec/llm.md#L233) remains
 Partial: G25 verified distinct local settings, not credential delivery.
 [LLM lines 222–223](../spec/llm.md#L222) remain Live and run last.

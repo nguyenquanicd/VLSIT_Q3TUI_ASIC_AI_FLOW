@@ -12,6 +12,7 @@ import type { StepRun } from '../../../api/execution'
 import type { ResolvedFlow, ResolvedStep } from '../../../api/workflow'
 import { matchingPaths } from '../../artifacts/evidence'
 import { matchesArtifact } from '../../artifacts/manual'
+import { projectedArtifact } from '../../artifacts/selective-inputs'
 import { readText } from '../models/plugin'
 
 function deny(): never {
@@ -74,7 +75,8 @@ export async function artifactOperation(
   writable: boolean,
 ): Promise<unknown> {
   const [id, name, content] = args
-  const artifact = flow.artifacts.find((a) => a.id === id)
+  const artifact =
+    typeof id === 'string' ? projectedArtifact(flow, id) : undefined
   if (!artifact || typeof id !== 'string' || run.stepId !== step.id) deny()
   const owner =
     step.outputs.includes(id) &&

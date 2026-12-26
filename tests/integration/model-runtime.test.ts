@@ -59,6 +59,121 @@ const reply = {
   tokens: { input: 20, output: 3 },
   charge: { amount: 1, currency: 'USD' },
 }
+linux(
+  'selective model input excludes unsourced and unapproved optional bytes from managed reads',
+  async () => {
+    const requests: string[] = []
+    const send: ModelSend = async ({ prompt }) => {
+      requests.push(prompt)
+      const tool = [
+        { tool: 'list' },
+        { tool: 'read', path: 'optional.txt' },
+        { tool: 'read', path: 'valid.txt' },
+      ][requests.length - 1]
+      return tool
+        ? { text: `Q3_TOOL ${JSON.stringify(tool)}`, tokens: {} }
+        : reply
+    }
+    const t = await setup(
+      '/bin/true',
+      '    cwd: .\n',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Producer
+outputs: {draft: {paths: [optional.txt]}}
+tasks:
+  - lint: {type: tool, tool: lint, write: [draft]}
+---
+`,
+      step
+        .replace('tasks:', 'inputs: [{draft: {required: false}}]\ntasks:')
+        .replace('      type: llm', '      type: llm\n      read: [draft]'),
+      '',
+      send,
+    )
+    try {
+      const flowDoc = await t.c.workflow.getDefinition({
+        ...flow,
+        kind: 'flow',
+      })
+      writeFileSync(
+        flowDoc.path,
+        flowDoc.content.replace(
+          '\n---\n',
+          '\nsources: {valid: {paths: [valid.txt]}}\n---\n',
+        ),
+      )
+      const consumer = await t.c.workflow.getDefinition({
+        ...flow,
+        kind: 'step',
+        id: 'verify',
+      })
+      writeFileSync(
+        consumer.path,
+        consumer.content
+          .replace(
+            '[{draft: {required: false}}]',
+            '[{draft: {required: false}}, {valid: {required: false}}, {unsourced: {required: false}}]',
+          )
+          .replace('read: [draft]', 'read: [draft, valid, unsourced]'),
+      )
+      writeFileSync(join(t.root, 'optional.txt'), 'unapproved test marker')
+      writeFileSync(join(t.root, 'valid.txt'), 'valid test marker')
+      t.git('add', 'optional.txt', 'valid.txt')
+      t.git('commit', '-qm', 'fixture inputs')
+      mkdirSync(join(t.root, 'user'), { recursive: true })
+      writeFileSync(
+        join(t.root, 'user', 'config.yaml'),
+        `llm:
+  model: team/vendor/model
+  connections:
+    team:
+      provider: openai
+      models:
+        vendor/model: {}
+`,
+      )
+      const plan = await t.c.execution.preview({
+        flow,
+        scope: { type: 'selected', stepIds: ['verify.verify'] },
+      })
+      const { executionId } = await t.c.execution.execute({
+        previewId: plan.id,
+      })
+      await until(
+        () =>
+          t.state.executions.get(executionId).state.execution.status !==
+          'running',
+      )
+      expect(t.state.executions.get(executionId).state.execution.status).toBe(
+        'waiting',
+      )
+      expect(requests).toHaveLength(4)
+      expect(requests.join('\n')).not.toContain('unapproved test marker')
+      const last = JSON.parse(requests[3] ?? '{}')
+      expect(last.assignment?.inputs).toEqual([
+        { artifact_id: 'draft', files: [] },
+        {
+          artifact_id: 'valid',
+          files: [{ path: 'valid.txt', content: 'valid test marker' }],
+        },
+        { artifact_id: 'unsourced', files: [] },
+      ])
+      expect(
+        last.history.map(({ feedback }: { feedback: unknown }) => feedback),
+      ).toMatchObject([
+        { result: ['valid.txt'] },
+        { error: 'Invalid or unauthorized tool request.' },
+        { result: 'valid test marker' },
+      ])
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
 async function start(
   send: ModelSend,
   definition = step,

@@ -46,6 +46,7 @@ import { definitionUpdate } from '../engine/definition-update'
 import { executionPreviews } from '../engine/previews'
 import { verifyTicketEdit } from '../engine/repair-run'
 import { ownsSlot, scheduler } from '../engine/scheduler'
+import { validateSelection } from '../engine/selective-plan'
 import type { ProjectState } from '../persistence/project-state'
 import type { ModelSend } from '../runtime/models/types'
 import { agentRuntime } from '../runtime/opencode/agent'
@@ -113,6 +114,11 @@ function flowKey(v: unknown): FlowKey {
 function stepId(v: unknown): v is StepInstanceId {
   return typeof v === 'string' && /^[^.\s]+\.[^.\s]+$/.test(v)
 }
+function selectedStepIds(v: unknown): StepInstanceId[] {
+  if (!Array.isArray(v) || !v.every(stepId) || new Set(v).size !== v.length)
+    return invalid()
+  return v
+}
 function executionScope(v: unknown): ExecutionScope {
   if (v === undefined) return { type: 'all' }
   if (!record(v)) return invalid()
@@ -123,6 +129,8 @@ function executionScope(v: unknown): ExecutionScope {
   if (type === 'to' && stepId(to) && keys === 2) return { type, to }
   if (type === 'from-to' && stepId(from) && stepId(to) && keys === 3)
     return { type, from, to }
+  if (type === 'selected' && keys === 2)
+    return { type, stepIds: selectedStepIds(v.stepIds) }
   return invalid()
 }
 function executionRequest(v: Record<string, unknown>): ExecuteRequest {
@@ -311,6 +319,7 @@ export function createOperations(
       reusable(root, state, flow, docs, settings, request, resources),
     (flow, documents, revision) => requireUpdate({ flow, documents }, revision),
     home,
+    state,
   )
   const recovered = recoverIntegration(root, state)
   const accounting = usage(state, config)
@@ -812,6 +821,8 @@ export function createOperations(
       }
       case 'GET /execution/getState':
         return { value: results.executionState(identifier(input)) }
+      case 'GET /execution/getSelection':
+        return { value: store.selection(flowKey(input)) }
       case 'GET /execution/getResolvedFlow':
         return { value: store.get(identifier(input)).flow }
       case 'GET /execution/getStepRun':
@@ -904,6 +915,20 @@ export function createOperations(
       const value = await assistantRequest(route, input, chat.api)
       if (route.endsWith('/setModel')) delegated?.retryFailed()
       return { value, changed: ['assistant'] }
+    }
+    if (route === 'POST /execution/saveSelection') {
+      if (Object.keys(obj).length !== 2) return invalid()
+      const key = flowKey(obj.flow)
+      const stepIds = selectedStepIds(obj.stepIds)
+      const { flow } = definitions.captureFlow(key)
+      validateSelection(
+        stepIds,
+        new Set(flow.stages.flatMap(({ steps }) => steps.map(({ id }) => id))),
+      )
+      if (!stillAttached())
+        throw new ApiError('PERMISSION_DENIED', 'Disconnected client.')
+      store.saveSelection({ flow: key, stepIds })
+      return { value: undefined }
     }
     if (
       state.integration.pending() &&

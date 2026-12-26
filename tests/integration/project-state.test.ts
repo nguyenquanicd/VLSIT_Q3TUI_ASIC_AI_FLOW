@@ -135,7 +135,7 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 16 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
 })
 
 test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
@@ -159,7 +159,7 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   const state = open()
   expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
   expect(state.session.id).toBe(oldSession)
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 16 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
   const flow = { source: { kind: 'project' }, id: 'chip' } as const
   const id = state.models.stepSession(flow, 'design.rtl')
   expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
@@ -226,7 +226,7 @@ test('v14 preserves legacy tool calls without reconstructing their evidence', ()
   const db = inspect()
   db.run('DROP TABLE tool_evidence; PRAGMA user_version = 13;')
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 16 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
   expect(upgraded.tools.call(call.id)).toEqual(call)
   expect(upgraded.tools.evidence(call.id)).toBeUndefined()
 
@@ -247,6 +247,24 @@ test('v14 preserves legacy tool calls without reconstructing their evidence', ()
     call.id,
     next.id,
   ])
+})
+
+test('selective migration preserves project state and differentiates absent and empty preferences', () => {
+  const flow = { source: { kind: 'project' }, id: 'chip' } as const
+  const first = ProjectState.open(root)
+  const session = first.session
+  first.executions.defer(flow, 'saved-definition')
+  first.close()
+  const db = inspect()
+  db.run('DROP TABLE execution_selections; PRAGMA user_version = 16;')
+
+  const upgraded = open()
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
+  expect(upgraded.session).toEqual(session)
+  expect(upgraded.executions.deferred(flow)).toBe('saved-definition')
+  expect(upgraded.executions.selection(flow)).toBeNull()
+  upgraded.executions.saveSelection({ flow, stepIds: [] })
+  expect(open().executions.selection(flow)).toEqual({ flow, stepIds: [] })
 })
 
 test('refuses future schemas without overwriting their version', () => {
