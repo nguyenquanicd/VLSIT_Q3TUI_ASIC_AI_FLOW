@@ -1,26 +1,27 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `93424ef` (after S08).
+Updated 2026-12-26. Tracked checkpoint: `d459894` (S06-G31).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
 Resume from this tracked checkpoint, the [roadmap](ROADMAP.md), and the
-[S08 plan](planning/S08-selective-execution.md) for selective execution.
+[S06 plan](planning/S06-integration-acceptance.md) for remaining acceptance work.
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G30 work. The S06-G30 Linux
-staged regression passed 1045/1045 across 82 files. See the
+QC accepted S06-DOCS, S06-WF and scoped G6–G31 work. The S06-G31 Linux
+staged hook passed 5 verification tests and 1,834 product tests across 103
+product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 63 Covered,
-19 Partial and 2 Live numbered entries, plus a separate Partial File menu
+The [conformance inventory](verification/conformance.md) has 64 Covered,
+18 Partial and 2 Live numbered entries, plus a separate Partial File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -38,9 +39,10 @@ acceptance and staged regression. See the [S08 review](verification/reviews/S08.
 for scoped Linux evidence and limitations. Both deliveries are in
 `origin/dev/v2.0.0`; neither is a release.
 
-G31 verifies the approved recovery rule: fresh Execute after terminal
-failure; Retry only for an interrupted active tool invocation. The
-artifact entry remains Partial pending verification and QC. Follow the
+G31 covers [failed attempts and recovery](verification/reviews/S06.md#failed-attempts-and-fresh-execute):
+fresh Execute after the execution ends in failure; Retry only for an
+interrupted active tool invocation. G32's real-launcher File menu journey
+is pending headless IPC verification and independent review. Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [credential routing clause](../spec/llm.md#L233) remains
@@ -48,6 +50,5 @@ Partial: G25 verified distinct local settings, not credential delivery.
 [LLM lines 222–223](../spec/llm.md#L222) remain Live and run last.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under
 [ADR-0004](decisions/ADR-0004-tool-trust-boundary.md). Q3 Studio enforces
-task grants at its interfaces and does not sandbox trusted scripts. Keep the
-separate [artifact retry gap](../spec/artifacts.md#failed-attempts-and-retries)
-open. Follow the [team workflow](guidelines/workflow.md) for review and handoff.
+task grants at its interfaces and does not sandbox trusted scripts. Follow
+the [team workflow](guidelines/workflow.md) for review and handoff.

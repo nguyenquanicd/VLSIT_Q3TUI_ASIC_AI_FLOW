@@ -107,7 +107,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G28 | - | DEV_BE, DEV_UI | Model costs and rate attribution | Verify [LLM lines 263–269](../../spec/llm.md#L263): capture each connection's rates at dispatch, prefer reported charges, and distinguish subscription estimates from unknown costs. | Delivered; scoped coverage recorded |
 | S06-G29 | - | DEV_BE, DEV_UI | Model budgets and manual fallback | Verify [LLM lines 270–278](../../spec/llm.md#L270): record completed charges, hold later covered calls without stopping eligible tool work, count subscription estimates against budgets, retain project-session spend across `/new`, and allow the user to handle a delegated decision at the Assistant limit. | Delivered; scoped coverage recorded |
 | S06-G30 | - | DEV_BE, DEV_UI | Workflow source validation and diagnostics | Verify [Scope lines 53–55](../../spec/scope.md#L53): apply the same validation across sources and identify an offending third-party declaration before any of its steps execute. | Delivered; scoped coverage recorded |
-| S06-G31 | - | DEV_BE, DEV_UI | Failure recovery and acceptance records | Verify the owner-approved recovery rule for [failed attempts](../../spec/artifacts.md#failed-attempts-and-retries): after terminal failure, start a fresh Execute. Reuse valid results by default for applicable inputs and revision. Exercise a successfully committed prefix before failure without merging it. Preserve inspection history; do not promise transfer of unpublished commits, terminal tool Retry or automatic tool checkpoint resume. Retry is for an interrupted active tool invocation. Reconcile G30 and split test references. | Verification and QC pending |
+| S06-G31 | - | DEV_BE, DEV_UI | Failure recovery and acceptance records | Verify [failed attempts](../../spec/artifacts.md#failed-attempts-and-retries): fresh Execute after execution failure, reuse of valid results on the applicable revision, retained failed evidence and an approved unpublished prefix. Retry is only for an interrupted active tool invocation. Reconcile G30 and split test references. | Delivered at `d459894`; [scoped coverage recorded](../verification/reviews/S06.md#failed-attempts-and-fresh-execute) |
+| S06-G32 | - | DEV_BE, DEV_UI | Real-launcher File menu | Drive [New Project and Open Project](../../spec/tui.md#file-menu) in the headless shell through the real launcher and local IPC. Verify canonical and exact-directory behavior, managed-worktree rejection and preservation of the current attachment on failure. Record G31 delivery separately. | Verification and QC pending; no packaged terminal claim |
 
 ## Exit criteria
 
@@ -136,10 +137,9 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-G31 failure recovery remains Partial pending verification and independent
-review. After G31, work through these gaps in order:
+Work through the remaining gaps in order:
 
-1. File menu: verify New and Open with the real launcher, including a
+1. G32 File menu: verify New and Open with the real launcher, including a
    managed-worktree rejection that preserves the current attachment. Keep
    any packaged terminal check separate from the headless journey.
 2. Group Chat: resolve an ambiguous mention that requires the user to choose
@@ -154,7 +154,7 @@ review. After G31, work through these gaps in order:
 5. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has
-63 Covered, 19 Partial and 2 Live numbered entries, plus the separate
+64 Covered, 18 Partial and 2 Live numbered entries, plus the separate
 Partial File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and

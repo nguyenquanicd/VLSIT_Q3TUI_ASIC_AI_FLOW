@@ -1,4 +1,17 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { act } from 'react'
 import type {
@@ -6,10 +19,13 @@ import type {
   AssistantSubmission,
 } from '../../src/api/assistant'
 import type { ProjectClient } from '../../src/api/client'
+import { connectProject } from '../../src/api/transport/project-client'
+import { launcher, projectEndpoint } from '../../src/cli/launcher'
 import { createProjectSwitch } from '../../src/tui/features/project/lib/project-switch'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
+import { enterUserHome } from '../fixtures/home'
 import { openTestProject } from '../fixtures/project'
 import { openSettingsProject } from '../fixtures/settings'
 import {
@@ -22,6 +38,216 @@ import {
 } from './shell-fixture'
 
 afterEach(disposeShell)
+
+test.skipIf(process.platform !== 'linux')(
+  'File menu uses the real launcher for nested creation and project switching',
+  async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), 'q3-file-')))
+    const home = join(directory, 'home')
+    const restoreHome = enterUserHome(home)
+    const root = join(directory, 'project')
+    const nested = join(root, 'rtl', 'nested')
+    const checkout = join(root, '.q3studio', 'state', 'worktrees', 'lint')
+    const alias = join(directory, 'project-alias')
+    const endpoints: {
+      path: string
+      endpoint: Awaited<ReturnType<typeof projectEndpoint>>
+    }[] = []
+    const sessions = new Map<string, string>()
+    let initial: ProjectClient | undefined
+    let observer: ProjectClient | undefined
+    let owner: ReturnType<typeof createProjectSwitch> | undefined
+    let s: Awaited<ReturnType<typeof renderProjectSwitch>> | undefined
+    try {
+      await mkdir(home)
+      await launcher.initializeProject(root)
+      // Register a real worktree only in the disposable project.
+      const git = (...args: string[]) =>
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=fixture@example.invalid',
+            ...args,
+          ],
+          {
+            cwd: root,
+            env: {
+              PATH: process.env.PATH,
+              HOME: home,
+              GIT_CONFIG_NOSYSTEM: '1',
+            },
+          },
+        )
+      git('init', '-qb', 'main')
+      git('commit', '--allow-empty', '-qm', 'Fixture base')
+      await mkdir(join(root, '.q3studio', 'state', 'worktrees'), {
+        recursive: true,
+      })
+      git('worktree', 'add', '-qb', 'lint', checkout)
+      await writeFile(join(checkout, '.gitignore'), '# keep checkout\n')
+      await symlink(root, alias, 'junction')
+      const contents = async () => ({
+        entries: (await readdir(checkout, { recursive: true })).sort(),
+        git: await readFile(join(checkout, '.git'), 'utf8'),
+        ignore: await readFile(join(checkout, '.gitignore'), 'utf8'),
+        ownerIgnore: await readFile(join(root, '.gitignore'), 'utf8'),
+      })
+      const before = await contents()
+      for (const path of [root, nested])
+        endpoints.push({ path, endpoint: await projectEndpoint(path) })
+      initial = await launcher.openProject(root)
+      observer = await launcher.openProject(root)
+      expect(initial.info.access).toBe('manager')
+      expect(observer.info.access).toBe('read_only')
+      const session = initial.project.session.id
+      sessions.set(root, session)
+      expect(observer.project.session.id).toBe(session)
+      const ended: string[] = []
+      observer.subscribe((event) => {
+        if (event.type === 'session.ended') ended.push(event.sessionId)
+      })
+
+      const workspace = createProjectSwitch(initial, launcher)
+      owner = workspace
+      const screen = await renderProjectSwitch(workspace, 150)
+      s = screen
+      await screen.click('View')
+      await screen.click('Task Manager')
+      const original = workspace.getView()
+      expect(original.store.getState().pathname).toBe('/task-manager')
+
+      await screen.click('File')
+      await screen.click('New Project…')
+      await screen.path('.q3studio/state/worktrees/lint/child')
+      await screen.click('Create Project')
+      await screen.waitFor((frame) =>
+        frame
+          .replace(/\s+/g, ' ')
+          .includes(
+            'This directory is inside a managed worktree. Choose a directory outside the worktree or open its owning project at',
+          ),
+      )
+      expect(await contents()).toEqual(before)
+      expect(workspace.getView()).toBe(original)
+      await screen.key('ESCAPE')
+
+      await screen.click('File')
+      await screen.click('Open Project…')
+      await screen.path(join(alias, '.q3studio'))
+      await screen.key('RETURN')
+      await screen.waitFor('Titlebar › Menubar › File')
+      expect(workspace.getView()).toBe(original)
+      expect(original.store.getState().pathname).toBe('/task-manager')
+      expect((await initial.getSnapshot()).access).toBe('manager')
+
+      await screen.click('File')
+      await screen.click('New Project…')
+      await screen.path('rtl/nested')
+      expect(await readdir(root)).not.toContain('rtl')
+      await screen.click('Create Project')
+      await screen.waitFor(
+        () =>
+          workspace.getView().client.project.info.path === nested &&
+          screen.ui.renderer.currentFocusedEditor?.id === 'assistant-prompt',
+      )
+      const next = workspace.getView()
+      sessions.set(nested, next.client.project.session.id)
+      expect(next.client).not.toBe(initial)
+      expect(next.store.getState().entries).toEqual(['/'])
+      expect((await next.client.getSnapshot()).access).toBe('manager')
+      expect((await launcher.discoverProject(nested)).path).toBe(nested)
+      expect((await readdir(nested)).sort()).toEqual([
+        '.gitignore',
+        '.q3studio',
+      ])
+      expect(await contents()).toEqual(before)
+      await screen.waitFor(() => initial?.connectionState === 'disconnected')
+      expect((await observer.getSnapshot()).access).toBe('read_only')
+      expect(observer.project.session.id).toBe(session)
+      expect(ended).toEqual([])
+
+      await screen.click('File')
+      await screen.click('Open Project…')
+      await screen.path(join(alias, '.q3studio'))
+      await screen.key('RETURN')
+      await screen.waitFor(
+        () => workspace.getView().client.project.info.path === root,
+      )
+      const returned = workspace.getView()
+      expect(returned.client).not.toBe(initial)
+      expect(returned.client.project.session.id).toBe(session)
+      expect((await returned.client.getSnapshot()).hasExecutionHistory).toBe(
+        false,
+      )
+      expect(returned.store.getState().entries).toEqual(['/'])
+      await screen.waitFor(() => next.client.connectionState === 'disconnected')
+      expect((await observer.getSnapshot()).access).toBe('read_only')
+      expect(ended).toEqual([])
+    } finally {
+      try {
+        if (s) await s.close()
+        else if (owner) await owner.close()
+        else await initial?.close()
+      } finally {
+        let stopped = false
+        try {
+          await observer?.close()
+          const results = await Promise.allSettled(
+            endpoints.map(async ({ path, endpoint: { lock, socket } }) => {
+              try {
+                const entry = await lstat(socket).catch(
+                  (error: NodeJS.ErrnoException) => {
+                    if (error.code !== 'ENOENT') throw error
+                  },
+                )
+                if (!entry) return
+                expect(entry.isSocket()).toBe(true)
+                // Reattach without launching a daemon, and end only the fixture session.
+                const cleanup = await connectProject(socket)
+                try {
+                  expect(cleanup.project.info.path).toBe(path)
+                  expect(cleanup.info.access).toBe('manager')
+                  const sessionId = cleanup.project.session.id
+                  const expected = sessions.get(path)
+                  if (expected) expect(sessionId).toBe(expected)
+                  await cleanup.project.endSession({ sessionId })
+                } finally {
+                  await cleanup.close()
+                }
+              } finally {
+                // close() only detaches. Wait for idle shutdown before removing files.
+                const waiter = Bun.spawn(
+                  ['flock', '--timeout', '22', lock, '/bin/true'],
+                  { stdout: 'ignore', stderr: 'ignore' },
+                )
+                expect(
+                  await waiter.exited,
+                  `Daemon lock not released for ${path}; retaining fixture ${directory}.`,
+                ).toBe(0)
+                await expect(lstat(socket)).rejects.toMatchObject({
+                  code: 'ENOENT',
+                })
+                await rm(lock, { force: true })
+              }
+            }),
+          )
+          const failed = results.flatMap((result) =>
+            result.status === 'rejected' ? [String(result.reason)] : [],
+          )
+          expect(failed).toEqual([])
+          stopped = true
+        } finally {
+          restoreHome()
+          if (stopped) await rm(directory, { recursive: true, force: true })
+        }
+      }
+    }
+  },
+  60000,
+)
 
 test('File opens a canonical project with execution history and starts a new route history', async () => {
   await using first = await openTestProject()
