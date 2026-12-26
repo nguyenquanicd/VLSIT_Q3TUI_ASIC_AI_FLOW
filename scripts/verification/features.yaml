@@ -12,8 +12,25 @@ automation:
     ]
   suites: [scripts/verification/verification.test.ts]
 shell:
-  paths: [src/tui/features/shell/**, src/tui/app/**, src/tui/start.tsx]
+  paths:
+    [
+      src/tui/features/shell/**,
+      src/tui/app/**,
+      src/tui/start.tsx,
+      tests/runtime/shell-fixture.tsx,
+    ]
   suites:
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
     - tests/runtime/home.test.tsx
 project:
@@ -27,6 +44,17 @@ project:
     - tests/integration/project.test.ts
     - tests/integration/project-state.test.ts
     - tests/runtime/home.test.tsx
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 server:
   paths:
@@ -56,6 +84,17 @@ settings:
     - tests/integration/user-home.test.ts
     - tests/runtime/connection.test.tsx
     - tests/runtime/assistant-activity.test.tsx
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 sites:
   paths:
@@ -84,6 +123,17 @@ workflow:
     - tests/integration/definition-resources.test.ts
     - tests/api/definition-preview.test.ts
     - tests/api/definition-completions.test.ts
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 execution:
   paths:
@@ -146,12 +196,17 @@ assistant:
       src/server/application/assistant-requests.ts,
       src/server/persistence/assistant-store.ts,
       src/server/runtime/opencode/agent*.ts,
+      tests/integration/agent-worker-fixture.ts,
       src/tui/features/assistant/**,
     ]
   suites:
     - tests/integration/agent-operations.test.ts
     - tests/integration/agent-runtime.test.ts
     - tests/integration/agent-worker.test.ts
+    - tests/integration/agent-worker-lifecycle.test.ts
+    - tests/integration/agent-worker-login.test.ts
+    - tests/integration/agent-worker-overlap.test.ts
+    - tests/integration/agent-worker-permissions.test.ts
     - tests/integration/assistant-actor.test.ts
     - tests/integration/assistant-context.test.ts
     - tests/integration/assistant-delegation.test.ts
@@ -160,6 +215,17 @@ assistant:
     - tests/integration/assistant-transport.test.ts
     - src/server/assistant/permissions.test.ts
     - tests/runtime/assistant-activity.test.tsx
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 models:
   paths:
@@ -190,6 +256,17 @@ tickets:
     - tests/integration/ticket-transport.test.ts
     - tests/integration/questions.test.ts
     - tests/integration/repair.test.ts
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 problems:
   paths:
@@ -214,6 +291,17 @@ usage:
   suites:
     - tests/integration/usage.test.ts
     - tests/integration/usage-transport.test.ts
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 extensions:
   paths: [src/sdk/**, src/server/runtime/extensions/**]
@@ -243,6 +331,17 @@ tools:
     - tests/integration/tool-runtime.test.ts
     - tests/integration/tool-source.test.ts
     - tests/integration/tool-store.test.ts
+    - tests/runtime/shell-assistant-controls.test.tsx
+    - tests/runtime/shell-assistant-uart.test.tsx
+    - tests/runtime/shell-assistant.test.tsx
+    - tests/runtime/shell-chat.test.tsx
+    - tests/runtime/shell-project.test.tsx
+    - tests/runtime/shell-repair.test.tsx
+    - tests/runtime/shell-sessions.test.tsx
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-tools.test.tsx
+    - tests/runtime/shell-usage.test.tsx
+    - tests/runtime/shell-workflow.test.tsx
     - tests/runtime/shell.test.tsx
 api:
   paths:

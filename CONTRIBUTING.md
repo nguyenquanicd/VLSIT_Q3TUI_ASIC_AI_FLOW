@@ -40,7 +40,7 @@ Reserve full regression for the staged candidate at commit time.
 | `bun run verify --manifest` | List changed paths and identify the workspace candidate |
 | `bun run verify --plan FEATURE` | Preview [feature verification](docs/guidelines/testing.md#feature-verification). Omit `--plan` to run and record evidence |
 | `bun run verify --check UUID` | Validate a passing report against current files and commands without rerunning tests |
-| `bun run check` | Pre-commit regression covering docs, route generation, typecheck, lint and all tests (four Bun workers, then the timing-sensitive shell and agent-worker suites serially) |
+| `bun run check` | Pre-commit regression covering docs, route generation, typecheck, lint and all tests (eight Bun workers across files) |
 | `bun run build` | Build the standalone TUI and server in `dist/q3studio` |
 | `bun run check:release` | Build and check the standalone CLI, TUI, server and workers |
 

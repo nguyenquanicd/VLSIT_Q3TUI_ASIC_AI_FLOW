@@ -1,0 +1,1376 @@
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { RGBA } from '@opentui/core'
+import { act } from 'react'
+import { routeManifest } from '../../.tcn-router/routes.generated'
+import type { ProjectClient } from '../../src/api/client'
+import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
+import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
+import { definition } from '../fixtures/workflow'
+import { disposeShell, projectManifest, renderShell } from './shell-fixture'
+
+afterEach(disposeShell)
+
+test('F6 can wrap from Manage Flows to the first flow after delayed discovery', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  await client.workflow.selectFlow({ source: { kind: 'user' }, id: 'quick' })
+  const list = client.workflow.listFlows
+  const late = Promise.withResolvers<void>()
+  client.workflow.listFlows = async () => {
+    await late.promise
+    return list()
+  }
+  const s = await renderShell(projectManifest(client), 132, 32)
+  try {
+    await s.waitFor(/^.*Quick Check/)
+    await s.key('F6')
+    expect(s.screen()).toContain('Loading flows')
+    expect(s.screen()).toContain('Manage Flows')
+    await act(async () => late.resolve())
+    await s.waitFor('project/uart')
+    await s.key('ARROW_DOWN')
+    await s.key('RETURN')
+    await s.waitFor(/^.*ASIC Signoff/)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key.id).toBe(
+      'signoff',
+    )
+  } finally {
+    late.resolve()
+    s.close()
+  }
+})
+
+test('F6 refreshes flows and pauses only after confirming a switch', async () => {
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
+  const list = mock(client.workflow.listFlows)
+  const pause = mock(client.execution.pause)
+  const select = mock(client.workflow.selectFlow)
+  client.workflow.listFlows = list
+  client.execution.pause = pause
+  client.workflow.selectFlow = select
+  const s = await renderShell(projectManifest(client), 132, 32)
+  try {
+    await s.waitFor(/^.*UART Design Flow/)
+    await s.key('F6')
+    await s.waitFor('Quick Check')
+    expect(s.screen().indexOf('Manage Flows')).toBeGreaterThan(
+      s.screen().indexOf('ASIC Signoff'),
+    )
+    await s.click('Quick Check')
+    await s.click('Cancel')
+    expect(pause).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
+    await s.click('UART Design Flow')
+    expect(list).toHaveBeenCalledTimes(2)
+    await s.click('Quick Check')
+    await s.click('Pause and switch')
+    await s.waitFor(/^.*Quick Check/)
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(select).toHaveBeenCalledWith({
+      source: { kind: 'user' },
+      id: 'quick',
+    })
+    expect((await client.getSnapshot()).execution?.execution.status).toBe(
+      'paused',
+    )
+  } finally {
+    s.close()
+  }
+})
+
+test('a pause conflict leaves the original flow selected and never attempts the switch', async () => {
+  await using project = await openUartAuthoringProject(true)
+  const { client } = project
+  const select = mock(client.workflow.selectFlow)
+  client.workflow.selectFlow = select
+  client.execution.pause = async () => {
+    throw Error('Execution changed before pause')
+  }
+  const s = await renderShell(projectManifest(client), 132, 32)
+  try {
+    await s.key('F6')
+    await s.click('Quick Check')
+    await s.click('Pause and switch')
+    await s.waitFor('Execution changed before pause')
+    await s.key('ESCAPE')
+    expect(s.screen().split('\n')[0]).toContain('UART Design Flow')
+    expect(select).not.toHaveBeenCalled()
+  } finally {
+    s.close()
+  }
+})
+
+test('read-only Flow selector keeps Manage Flows available without switching', async () => {
+  await using project = await openUartAuthoringProject()
+  const client = await project.connect()
+  const select = mock(client.workflow.selectFlow)
+  const pause = mock(client.execution.pause)
+  client.workflow.selectFlow = select
+  client.execution.pause = pause
+  const s = await renderShell(projectManifest(client), 122, 32)
+  try {
+    await s.key('F6')
+    await s.waitFor('Read-only')
+    const check = mock(client.tools.check)
+    client.tools.check = check
+    await s.click('Check tools')
+    expect(check).not.toHaveBeenCalled()
+    await s.click('Quick Check')
+    await s.click('Manage Flows')
+    await s.waitFor('uart/FLOW.md')
+    expect(select).not.toHaveBeenCalled()
+    expect(pause).not.toHaveBeenCalled()
+  } finally {
+    s.close()
+  }
+})
+
+test('Flow Manager browses definitions without selecting another execution flow', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const before = (await client.getSnapshot()).selectedFlow
+  const s = await renderShell(projectManifest(client), 150, 36)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor('uart/FLOW.md')
+    await s.click(`${cod.chevron_down} Project`)
+    expect(s.screen().split('\n').slice(1).join('\n')).not.toContain(
+      `${cod.type_hierarchy} UART Design Flow`,
+    )
+    await s.click('Quick Check')
+    await s.waitFor('quick/FLOW.md')
+    await s.key('ARROW_LEFT')
+    await s.key('RETURN')
+    expect(s.screen()).not.toContain(`${cod.type_hierarchy} Quick Check`)
+    await s.key('RETURN')
+    await s.click('Quick Check')
+    expect(s.screen()).toContain('quick/FLOW.md')
+    await s.click('ASIC Signoff')
+    await s.waitFor('read-only')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.frame()
+    await s.click('Static Timing')
+    await s.waitFor('sta/STEP.md')
+    expect(s.screen()).not.toContain('Dependencies')
+    await s.click(cod.close)
+    expect(s.screen()).not.toContain('Sites / silicon')
+    await s.click('View')
+    await s.click('Explorer')
+    expect(s.screen()).toContain('Sites / Project / silicon')
+    expect((await client.getSnapshot()).selectedFlow).toEqual(before)
+  } finally {
+    s.close()
+  }
+})
+
+test('Flow Manager opens from the title bar with an empty project', async () => {
+  const s = await renderShell(routeManifest, 90, 24)
+  try {
+    await s.click('Flow')
+    await s.waitFor('No flows found.')
+    await s.click('Manage Flows')
+    await s.waitFor('Select a definition.')
+    expect(s.screen()).toContain('No flows found.')
+    expect(s.screen()).not.toContain('Overview')
+    expect(s.screen()).toContain('Select a definition.')
+    await s.click('Problems')
+    expect(s.screen()).toContain('No problems to display.')
+    await s.click('Details')
+    await s.click('Flows')
+    await s.key('ARROW_DOWN')
+    await s.key('RETURN')
+    await s.frame()
+    expect(s.screen()).toContain('No stages found.')
+  } finally {
+    s.close()
+  }
+})
+
+test('Definition editor colors YAML, retains unsaved edits and protects site files', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor('name: UART')
+    expect(s.screen()).toMatch(/1 +---/)
+    await s.click('name: UART')
+    const editor = () => s.ui.renderer.currentFocusedEditor
+    const initial = editor()?.plainText
+    expect(initial).toContain('name: UART')
+    for (let i = 0; i < 80 && !editor()?.getLineHighlights(1).length; i++) {
+      await act(async () => {
+        await Bun.sleep(50)
+      })
+    }
+    expect(editor()?.getLineHighlights(1).length).toBeGreaterThan(0)
+    await s.frame()
+    const spans = s.ui.captureSpans().lines.flatMap((line) => line.spans)
+    expect(
+      spans.some(
+        (span) =>
+          span.text.includes('display_name') &&
+          span.fg.equals(RGBA.fromHex('#7aa2f7')),
+      ),
+    ).toBe(true)
+    expect(
+      spans.some(
+        (span) =>
+          span.text.includes('UART') && span.fg.equals(RGBA.fromHex('#9ece6a')),
+      ),
+    ).toBe(true)
+    await s.key('x')
+    const edited = editor()?.plainText
+    expect(edited).not.toBe(initial)
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.click('Quick Check')
+    await s.waitFor('quick/FLOW.md')
+    expect(s.screen()).not.toContain('* quick/FLOW.md')
+    await s.click('UART Design Flow', 1, 1)
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('stages:')
+    expect(editor()?.plainText).toBe(edited)
+    await s.click('ASIC Signoff')
+    await s.click('name: ASIC')
+    const locked = editor()?.plainText
+    expect(locked).toContain('ASIC Signoff')
+    await s.key('x')
+    await act(async () => {
+      await s.ui.mockInput.pasteBracketedText('blocked')
+    })
+    await s.frame()
+    expect(editor()?.plainText).toBe(locked)
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Definition editor previews unsaved content, saves explicitly and jumps to invalid YAML', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 160, 40)
+  const key = { kind: 'flow', id: 'uart', source: { kind: 'project' } } as const
+  const saved = () => client.workflow.getDefinition(key)
+  const original = await saved()
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.frame()
+    await s.click('name: UART')
+    const editor = s.ui.renderer.currentFocusedEditor
+    if (!editor) throw Error('Expected focused editor')
+    const content =
+      '---\ndisplay_name: Logic only\nstages: [rtl]\nschema_version: 1\nversion: 1.0.0\ndescription: Example\n---\n'
+    await act(async () => {
+      editor.setText(content)
+      await Bun.sleep(280)
+    })
+    await s.waitFor(/Stages\s+\S*1 item/)
+    expect(s.screen()).not.toContain('dv.lint')
+    expect((await saved()).content).toBe(original.content)
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.key('s', true)
+    await s.waitFor(/│ uart\/FLOW\.md/)
+    expect((await saved()).content).toBe(content)
+    expect(s.screen()).not.toContain('* uart/FLOW.md')
+    await act(async () => {
+      editor.setText(
+        '---\ndisplay_name: Broken\nstages: []\nschema_version: 1\nversion: 1.0.0\ndescription: Example\n---\n',
+      )
+    })
+    await s.frame()
+    await s.click('Save')
+    await s.waitFor('Invalid')
+    expect(s.screen()).toContain('stages must NOT have fewer')
+    expect((await saved()).content).toBe(content)
+    await s.click('uart/FLOW.md:3')
+    expect(s.ui.renderer.currentFocusedEditor?.logicalCursor.row).toBe(2)
+    expect(editor.plainText).toContain('Broken')
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Inline flow diagnostics open the exact dirty step source and ignore superseded lookups', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const stepKey = {
+    kind: 'step',
+    id: 'generate',
+    source: { kind: 'project' },
+  } as const
+  const flowKey = {
+    kind: 'flow',
+    id: 'uart',
+    source: { kind: 'project' },
+  } as const
+  const step = await client.workflow.getDefinition(stepKey)
+  const flow = await client.workflow.getDefinition(flowKey)
+  const sibling = await client.workflow.createDefinition({
+    key: { ...stepKey, source: { kind: 'user' } },
+    content: definition('display_name: User Generator'),
+  })
+  const originalSelection = (await client.getSnapshot()).selectedFlow?.flow.key
+  const stepDraft = step.content.replace('model: demo/uart', 'model: @invalid')
+  const flowDraft = `${flow.content}\nDraft flow notes.\n`
+  const editedFlowDraft = `${flowDraft}More unsaved notes.\n`
+  const result = await client.workflow.previewFlow({
+    flow: flowKey,
+    drafts: [{ key: stepKey, content: stepDraft }],
+  })
+  const location = result.diagnostics.find(
+    (diagnostic) => diagnostic.location?.path === step.path,
+  )?.location
+  if (!location?.line || !location.column)
+    throw Error('Expected a referenced step diagnostic with coordinates')
+  const expectedOffset =
+    stepDraft
+      .split('\n')
+      .slice(0, location.line - 1)
+      .join('\n').length +
+    (location.line > 1 ? 1 : 0) +
+    location.column -
+    1
+  const lateSuccess = Promise.withResolvers<typeof step>()
+  const lateFailure = Promise.withResolvers<typeof step>()
+  const get = client.workflow.getDefinition
+  const reads: string[] = []
+  let held: Promise<typeof step> | undefined
+  client.workflow.getDefinition = (key) => {
+    if (key.kind === stepKey.kind && key.id === stepKey.id && held) {
+      expect(key).toEqual(stepKey)
+      const pending = held
+      held = undefined
+      reads.push(key.source.kind)
+      return pending
+    }
+    return get(key)
+  }
+  const saveDefinition = spyOn(client.workflow, 'saveDefinition')
+  const createDefinition = spyOn(client.workflow, 'createDefinition')
+  const selectFlow = spyOn(client.workflow, 'selectFlow')
+  const s = await renderShell(projectManifest(client), 180, 50)
+  const editor = () => s.ui.renderer.currentFocusedEditor
+  async function edit(label: string, content: string) {
+    await s.click(label)
+    const node = editor()
+    if (!node) throw Error(s.screen())
+    await act(async () => node.setText(content))
+  }
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor('name: UART')
+    await edit('name: UART', flowDraft)
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click('RTL Generation')
+    await s.waitFor('model: demo/uart')
+    await edit('model: demo/uart', stepDraft)
+    await s.waitFor('* generate/STEP.md')
+    await s.click('Problems')
+    await s.click(`generate/STEP.md:${location.line}`)
+    expect(editor()?.plainText).toBe(stepDraft)
+    expect(editor()?.cursorOffset).toBe(expectedOffset)
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.waitFor('* uart/FLOW.md')
+    const affected = `Project / generate/STEP.md:${location.line}`
+    await s.waitFor(affected)
+
+    await s.click('name: UART')
+    const flowEditor = editor()
+    if (!flowEditor) throw Error(s.screen())
+    const rows = s.screen().split('\n')
+    const y = rows.findIndex((row) => row.includes(affected))
+    const row = rows[y]
+    if (!row) throw Error(s.screen())
+    const x = Bun.stringWidth(row.slice(0, row.indexOf(affected))) + 1
+    await act(async () => {
+      flowEditor.setText(editedFlowDraft)
+      await s.ui.mockMouse.click(x, y)
+    })
+    await s.waitFor('The diagnostic source has changed.')
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.waitFor('The diagnostic source has changed.', false)
+    await s.waitFor(affected)
+
+    held = lateSuccess.promise
+    await s.click(affected)
+    expect(reads).toEqual(['project'])
+    held = lateFailure.promise
+    await s.click(affected)
+    expect(reads).toEqual(['project', 'project'])
+    await s.click(affected)
+    await s.waitFor('* generate/STEP.md')
+    expect(editor()?.plainText).toBe(stepDraft)
+    expect(editor()?.cursorOffset).toBe(expectedOffset)
+    expect(s.screen()).toContain('Flow Manager › Definition source')
+    await act(async () => {
+      lateSuccess.resolve(step)
+      lateFailure.reject(Error('Superseded source lookup'))
+    })
+    await s.frame()
+    expect(s.screen()).not.toContain('Unable to open the diagnostic source.')
+    expect(editor()?.plainText).toBe(stepDraft)
+    expect(editor()?.cursorOffset).toBe(expectedOffset)
+
+    await s.click('User Generator')
+    await s.waitFor('display_name: User Generator')
+    await s.click('display_name: User Generator')
+    expect(editor()?.plainText).toBe(sibling.content)
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('name: UART')
+    expect(editor()?.plainText).toBe(editedFlowDraft)
+    expect(await client.workflow.getDefinition(stepKey)).toEqual(step)
+    expect(await client.workflow.getDefinition(flowKey)).toEqual(flow)
+    expect(await client.workflow.getDefinition(sibling.key)).toEqual(sibling)
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual(
+      originalSelection,
+    )
+    expect(saveDefinition).not.toHaveBeenCalled()
+    expect(createDefinition).not.toHaveBeenCalled()
+    expect(selectFlow).not.toHaveBeenCalled()
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Inline diagnostics route to a new unsaved source before its first save', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const key = {
+    kind: 'step',
+    id: 'draft_target',
+    source: { kind: 'project' },
+  } as const
+  const sibling = await client.workflow.createDefinition({
+    key: { ...key, source: { kind: 'user' } },
+    content: definition('display_name: Saved User Target'),
+  })
+  await client.workflow.createDefinition({
+    key: { kind: 'stage', id: 'draft_stage', source: { kind: 'project' } },
+    content: definition('steps: [draft_target]'),
+  })
+  await client.workflow.createDefinition({
+    key: { kind: 'flow', id: 'draft_flow', source: { kind: 'project' } },
+    content: definition(
+      'display_name: Draft Routing Flow\nstages: [draft_stage]',
+    ),
+  })
+  const content = '---\ndisplay_name: @invalid\n---\n'
+  const exists = async () =>
+    (await client.workflow.listDefinitions('step')).some(
+      (item) => item.key.id === key.id && item.key.source.kind === 'project',
+    )
+  const s = await renderShell(projectManifest(client), 180, 50)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click('New')
+    await act(async () => {
+      await s.ui.mockInput.pasteBracketedText(key.id)
+    })
+    await s.click('Open draft')
+    await s.waitFor('* draft_target/STEP.md')
+    await s.click('schema_version')
+    const editor = s.ui.renderer.currentFocusedEditor
+    if (!editor) throw Error(s.screen())
+    await act(async () => editor.setText(content))
+    await s.click('Problems')
+    await s.click('draft_target/STEP.md:2')
+    expect(s.ui.renderer.currentFocusedEditor?.cursorOffset).toBe(
+      content.indexOf('@'),
+    )
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.click('Draft Routing Flow')
+    await s.click('Project / draft_target/STEP.md:2')
+    await s.waitFor('* draft_target/STEP.md')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(content)
+    expect(s.ui.renderer.currentFocusedEditor?.cursorOffset).toBe(
+      content.indexOf('@'),
+    )
+    expect(await exists()).toBe(false)
+    await s.click(cod.ellipsis)
+    await s.click('Discard draft')
+    await s.key('TAB')
+    await s.key('RETURN')
+    await s.waitFor('* draft_target/STEP.md', false)
+    await s.click('Saved User Target')
+    await s.waitFor('display_name: Saved User Target')
+    expect(await client.workflow.getDefinition(sibling.key)).toEqual(sibling)
+    expect(await exists()).toBe(false)
+
+    const persisted = await client.workflow.createDefinition({
+      key,
+      content: definition('display_name: Saved Project Target'),
+    })
+    await Bun.write(persisted.path, content)
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.click('Draft Routing Flow')
+    await s.click('Project / draft_target/STEP.md:2')
+    await s.waitFor('display_name: @invalid')
+    expect(s.ui.renderer.currentFocusedEditor?.cursorOffset).toBe(
+      content.indexOf('@'),
+    )
+    const stageKey = {
+      kind: 'stage',
+      id: 'draft_stage',
+      source: { kind: 'project' },
+    } as const
+    const stage = await client.workflow.getDefinition(stageKey)
+    await client.workflow.saveDefinition({
+      key: stageKey,
+      revision: stage.revision,
+      content: definition('steps: [spec]'),
+    })
+    await s.click(cod.ellipsis)
+    await s.click('Delete')
+    await s.waitFor('Delete this definition')
+    await s.key('TAB')
+    await s.key('RETURN')
+    await s.waitFor('display_name: @invalid', false)
+    expect(await exists()).toBe(false)
+    await s.click('Saved User Target')
+    await s.waitFor('display_name: Saved User Target')
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Inline diagnostics reject stale saved coordinates and validation against a different draft', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const key = {
+    kind: 'step',
+    id: 'generate',
+    source: { kind: 'project' },
+  } as const
+  const step = await client.workflow.getDefinition(key)
+  const invalid = step.content.replace('model: demo/uart', 'model: @invalid')
+  await Bun.write(step.path, invalid)
+  const s = await renderShell(projectManifest(client), 180, 50)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Problems')
+    await s.waitFor('Project / generate/STEP.md:')
+    await Bun.write(step.path, invalid.replace('@invalid', '@different'))
+    await s.click('Project / generate/STEP.md:')
+    await s.waitFor('The diagnostic source has changed.')
+    expect(s.screen()).toContain('uart/FLOW.md')
+
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click(`${cod.symbol_method} generate`)
+    await s.click('model: @different')
+    const stepEditor = s.ui.renderer.currentFocusedEditor
+    if (!stepEditor) throw Error(s.screen())
+    const repaired = `${step.content}\nUnsaved step repair.\n`
+    await act(async () => stepEditor.setText(repaired))
+    await s.waitFor('* generate/STEP.md')
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.waitFor('rtl.generate')
+    await s.click('name: UART')
+    const flowEditor = s.ui.renderer.currentFocusedEditor
+    if (!flowEditor) throw Error(s.screen())
+    await act(async () =>
+      flowEditor.setText(`${flowEditor.plainText}\nDraft notes.\n`),
+    )
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('Save')
+    await s.click('Project / generate/STEP.md:')
+    await s.waitFor('The diagnostic source has changed.')
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click(`${cod.symbol_method} generate`)
+    await s.click('model: demo/uart')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(repaired)
+    expect((await client.workflow.getDefinition(key)).content).toContain(
+      'model: @different',
+    )
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Flow Manager refreshes the same site key and re-previews an open Project parent', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client, root, home } = project
+  const upstream = join(root, 'upstream')
+  async function updateSite() {
+    const site = (await client.workflow.listSites()).find(
+      (item) => item.id === 'silicon' && item.scope === 'project',
+    )
+    if (!site) throw Error('Missing site fixture')
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '-qam',
+        'Update site fixture',
+      ],
+      {
+        cwd: upstream,
+        env: { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1' },
+      },
+    )
+    await act(async () =>
+      client.workflow.changeSite({
+        action: 'update',
+        scope: site.scope,
+        id: site.id,
+        commit: site.commit,
+        version: 'main',
+      }),
+    )
+  }
+  const parent = await client.workflow.createDefinition({
+    key: { kind: 'flow', id: 'site_parent', source: { kind: 'project' } },
+    content: definition('display_name: Project Site Parent\nstages: [closure]'),
+  })
+  const selectedFlow = (await client.getSnapshot()).selectedFlow?.flow.key
+  const key = {
+    kind: 'step',
+    id: 'sta',
+    source: { kind: 'site', siteId: 'project:silicon' },
+  } as const
+  const original = await client.workflow.getDefinition(key)
+  const s = await renderShell(projectManifest(client), 160, 42)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('name: UART')
+    const editor = s.ui.renderer.currentFocusedEditor
+    if (!editor) throw Error(s.screen())
+    const draft = `${editor.plainText}\nKeep unrelated draft.\n`
+    await act(async () => editor.setText(draft))
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click('Static Timing')
+    await s.waitFor('display_name: Static Timing')
+    const replacement = original.content.replace(
+      'Static Timing',
+      'Timing Reloaded',
+    )
+    await Bun.write(join(upstream, 'steps/sta/STEP.md'), replacement)
+    await updateSite()
+    await s.waitFor('display_name: Timing Reloaded')
+    expect(s.screen()).toContain('sta/STEP.md')
+    await s.click('display_name: Timing Reloaded')
+    await s.key('x')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(replacement)
+    await s.click('Steps')
+    await s.click('Flows')
+    await s.waitFor('* uart/FLOW.md')
+    await s.click('name: UART')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(draft)
+
+    await s.click('Project Site Parent')
+    await s.waitFor('closure.sta')
+    await s.click('display_name: Project Site Parent')
+    const parentEditor = s.ui.renderer.currentFocusedEditor
+    if (!parentEditor) throw Error(s.screen())
+    const parentDraft = `${parent.content}\nKeep the Project parent open.\n`
+    await act(async () => parentEditor.setText(parentDraft))
+    await s.waitFor('* site_parent/FLOW.md')
+    const stagePath = join(upstream, 'stages/closure/STAGE.md')
+    await Bun.write(
+      stagePath,
+      definition('display_name: Timing Closure\nsteps: [{sta: {as: retimed}}]'),
+    )
+    await updateSite()
+    await s.waitFor('closure.retimed')
+    expect(s.screen()).not.toContain('closure.sta')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(parentEditor)
+    expect(parentEditor.plainText).toBe(parentDraft)
+
+    const brokenStage = definition(
+      'display_name: Timing Closure\nsteps: [missing_entry]',
+    )
+    await Bun.write(stagePath, brokenStage)
+    await updateSite()
+    await s.waitFor('Missing step: missing_entry.')
+    expect(s.screen()).not.toContain('closure.retimed')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(parentEditor)
+    await s.click('Problems')
+    const location = 'Project / silicon / closure/STAGE.md:6'
+    await s.waitFor((frame) =>
+      frame
+        .split('\n')
+        .some(
+          (row) =>
+            row.includes(location) &&
+            row.includes('Missing step: missing_entry.'),
+        ),
+    )
+    expect(parentEditor.plainText).toBe(parentDraft)
+    expect(await client.workflow.getDefinition(parent.key)).toEqual(parent)
+    await s.click(location)
+    await s.waitFor(
+      () =>
+        s.ui.renderer.currentFocusedEditor?.plainText === brokenStage &&
+        s.ui.renderer.currentFocusedEditor.cursorOffset ===
+          brokenStage.indexOf('steps:'),
+    )
+    await s.key('x')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(brokenStage)
+    await s.click('Stages')
+    await s.click('Flows')
+    await s.click('Project Site Parent')
+    await s.waitFor('* site_parent/FLOW.md')
+    await s.click('display_name: Project Site Parent')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(parentDraft)
+    const currentFlow = (await client.getSnapshot()).selectedFlow?.flow.key
+    expect(currentFlow).toEqual(selectedFlow)
+  } finally {
+    s.close()
+  }
+}, 20000)
+
+test('Definition editor keeps edits made while Save is pending and uses the returned revision', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const write = client.workflow.saveDefinition
+  const pending = Promise.withResolvers<void>()
+  const writes: string[] = []
+  client.workflow.saveDefinition = async (req) => {
+    writes.push(req.content)
+    await pending.promise
+    return write(req)
+  }
+  const s = await renderShell(projectManifest(client), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.frame()
+    await s.click('name: UART')
+    const node = s.ui.renderer.currentFocusedEditor
+    if (!node) throw Error('Missing editor')
+    node.setCursor(1, 15)
+    await s.key('x')
+    const first = node.plainText
+    await s.key('s', true)
+    await s.waitFor('Saving...')
+    expect(writes).toEqual([first])
+    await s.key('y')
+    const second = node.plainText
+    await act(async () => {
+      pending.resolve()
+      await Bun.sleep(5)
+    })
+    await s.waitFor(/│ \* uart\/FLOW\.md .* Save /)
+    expect(node.plainText).toBe(second)
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.key('s', true)
+    await s.waitFor(/│ uart\/FLOW\.md/)
+    expect(writes).toEqual([first, second])
+    expect(s.screen()).not.toContain('* uart/FLOW.md')
+  } finally {
+    pending.resolve()
+    s.close()
+  }
+}, 20000)
+
+test('Definition editor completes a stage ID without losing focus or saving', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 140, 36)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.frame()
+    await s.click('name: UART')
+    const node = s.ui.renderer.currentFocusedEditor
+    if (!node) throw Error('Missing editor')
+    await act(async () => {
+      node.setText('---\nstages:\n  - rt\n---')
+      node.setCursor(2, 6)
+    })
+    await s.key(' ', true)
+    await s.waitFor('rtl')
+    expect(s.ui.renderer.currentFocusedEditor === node).toBe(true)
+    await s.key('TAB')
+    await s.frame()
+    expect(node.plainText).toBe('---\nstages:\n  - rtl\n---')
+    await act(async () => {
+      node.setText('---\n\n---')
+      node.setCursor(1, 0)
+    })
+    for (const key of ['d', 's', 'c']) await s.key(key)
+    await s.frame()
+    expect(s.screen()).toContain('description:')
+    await s.key('RETURN')
+    expect(node.plainText).toBe('---\ndsc\n\n---')
+    expect(s.ui.renderer.currentFocusedEditor === node).toBe(true)
+    await s.frame()
+    expect(s.screen()).not.toContain('description:')
+    await s.key('TAB')
+    expect(node.plainText).toBe('---\ndsc\n  \n---')
+    expect(s.ui.renderer.currentFocusedEditor === node).toBe(true)
+    await act(async () => {
+      node.setText('---\ndsc\n---')
+      node.setCursor(1, 3)
+    })
+    await s.key(' ', true)
+    await s.key('TAB')
+    expect(node.plainText).toBe('---\ndescription: \n---')
+    await act(async () => {
+      node.setText(
+        '---\nstages:\n  - rtl:\n      overrides:\n        lint:\n          gate:\n---',
+      )
+      node.setCursor(5, 15)
+    })
+    await s.key(' ')
+    await s.frame()
+    expect(s.screen()).toContain('unattended')
+    await s.key('ARROW_DOWN')
+    await s.key('ESCAPE')
+    await s.frame()
+    expect(s.screen()).not.toContain('unattended')
+    expect(node.plainText).toContain('gate: \n')
+    await s.key(' ', true)
+    await s.key('ARROW_DOWN')
+    await s.key('TAB')
+    expect(node.plainText).toContain('gate: auto\n')
+    await act(async () => {
+      node.setText(
+        '---\nstages:\n  - dv:\n      drop: [formal]\n      overrides:\n        sim: {gate: auto}\n---',
+      )
+      node.setCursor(4, 16)
+    })
+    await s.key('RETURN')
+    await s.frame()
+    expect(node.logicalCursor.col).toBe(8)
+    expect(s.screen()).toContain('lint:')
+    await s.key('TAB')
+    expect(node.plainText).toContain('overrides:\n        lint: \n        sim:')
+    await s.key('RETURN')
+    await s.frame()
+    expect(node.logicalCursor.col).toBe(10)
+    expect(s.screen()).toContain('run_after:')
+    await s.key('ESCAPE')
+    const padding = `# ${'x'.repeat(100)}\n`
+    await act(async () => {
+      node.setText(
+        `---\nstages:\n  - dv:\n      overrides:\n        sim: {gate: manual}\n${padding.repeat(90)}      drop: [formal]\n---`,
+      )
+      node.setCursor(3, 16)
+      await Bun.sleep(300)
+    })
+    await s.key('RETURN')
+    for (let i = 0; i < 30 && !s.screen().includes('lint:'); i++) {
+      await act(async () => {
+        await Bun.sleep(20)
+      })
+      await s.frame()
+    }
+    expect(s.screen()).toContain('lint:')
+    await s.key('ARROW_DOWN')
+    await s.key('TAB')
+    expect(node.plainText).toContain('overrides:\n        lint: \n        sim:')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(node)
+  } finally {
+    s.close()
+  }
+}, 20000)
+test('Explorer New remains a draft until Save and supports confirmed deletion', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 160, 40)
+  const exists = async () =>
+    (await client.workflow.listDefinitions('flow')).some(
+      (d) => d.key.id === 'sample',
+    )
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.frame()
+    await s.click('New')
+    expect(s.screen()).toContain('New flow')
+    await act(async () => {
+      await s.ui.mockInput.pasteBracketedText('sample')
+    })
+    await s.frame()
+    await s.click('Open draft')
+    await s.frame()
+    expect(s.screen()).toContain('* sample/FLOW.md')
+    expect(await exists()).toBe(false)
+    await s.click('Quick Check')
+    await s.click('sample')
+    await s.frame()
+    expect(s.screen()).toContain('schema_version')
+    await s.click('Save')
+    await s.frame()
+    expect(await exists()).toBe(true)
+    expect(s.screen()).not.toContain('* sample/FLOW.md')
+    await s.click(cod.ellipsis)
+    await s.click('Delete')
+    await s.frame()
+    expect(s.screen()).toContain('Delete this definition')
+    expect(await exists()).toBe(true)
+    await s.key('TAB')
+    await s.key('RETURN')
+    await s.frame()
+    expect(await exists()).toBe(false)
+  } finally {
+    s.close()
+  }
+}, 20000)
+test('Explorer duplicates site steps to User and reports dependents on Delete', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.frame()
+    await s.click('Static Timing')
+    await s.click(cod.ellipsis)
+    expect(s.screen()).not.toContain('Delete')
+    await s.click('Duplicate')
+    await s.frame()
+    expect(s.screen()).toContain('Duplicate step')
+    await act(async () => {
+      await s.ui.mockInput.pasteBracketedText('my_sta')
+    })
+    await s.frame()
+    await s.key('TAB')
+    await s.key('ARROW_RIGHT')
+    await s.frame()
+    await s.click('my_sta')
+    await s.key('RETURN')
+    await s.waitFor('my_sta/STEP.md')
+    expect(
+      (await client.workflow.listDefinitions('step')).some(
+        (d) => d.key.id === 'my_sta' && d.key.source.kind === 'user',
+      ),
+    ).toBe(true)
+    await s.click('RTL Generation')
+    await s.click(cod.ellipsis)
+    await s.click('Delete')
+    await s.frame()
+    expect(s.screen()).toContain('Referenced by')
+    expect(s.screen()).toContain('project / stage / rtl')
+    await s.key('ESCAPE')
+    expect(s.screen()).toContain('generate/STEP.md')
+  } finally {
+    s.close()
+  }
+}, 20000)
+test('Definition editor leaves project files read-only for observers', async () => {
+  await using project = await openUartAuthoringProject()
+  const observer = await project.connect()
+  const s = await renderShell(projectManifest(observer), 130, 32)
+  try {
+    expect(observer.info.access).toBe('read_only')
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.frame()
+    await s.click('name: UART')
+    const editor = s.ui.renderer.currentFocusedEditor
+    const original = editor?.plainText
+    expect(original).toContain('name: UART')
+    await s.key('BACKSPACE')
+    await s.key('x')
+    expect(editor?.plainText).toBe(original)
+    expect(s.screen()).toContain(`${cod.lock} uart/FLOW.md`)
+  } finally {
+    s.close()
+  }
+})
+test('Explorer scrolls to the active step and opens its source', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 110, 16)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.frame()
+    await s.click(`${cod.chevron_down} Project`)
+    await s.key('ARROW_RIGHT')
+    await s.key('END')
+    await s.frame()
+    expect(s.screen()).toContain(`${cod.symbol_method} Static Timing`)
+    await s.click('Static Timing')
+    await s.waitFor('sta/STEP.md')
+    expect(s.screen()).toContain('sta/STEP.md')
+    await s.key('RETURN')
+    expect(s.screen().split('\n')[15]).toContain('Definition source')
+  } finally {
+    s.close()
+  }
+})
+
+test('Flow Manager opens Assistant with the unsaved definition and restores Explorer', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  let context: unknown
+  const c: ProjectClient = {
+    ...client,
+    assistant: {
+      ...client.assistant,
+      send(req) {
+        context = req.context
+        return client.assistant.send(req)
+      },
+    },
+  }
+  const s = await renderShell(projectManifest(c), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor('Dependencies')
+    await s.click('name: UART')
+    const editor = s.ui.renderer.currentFocusedEditor
+    if (!editor) throw Error('Expected editor')
+    const content = '---\ndisplay_name: Draft\nstages: []\n---\n'
+    await act(async () => {
+      editor.setText(content)
+      await Bun.sleep(280)
+    })
+    await s.frame()
+    await s.key('F7')
+    expect(s.screen()).toContain('Ask Assistant')
+    await act(async () => {
+      await client.assistant.getSession()
+    })
+    await s.key('x')
+    await s.key('RETURN')
+    await act(async () => {
+      for (let attempt = 0; !context && attempt < 50; attempt++)
+        await Bun.sleep(10)
+    })
+    const key = { kind: 'flow', id: 'uart', source: { kind: 'project' } }
+    expect(context).toMatchObject({
+      workbench: 'flow_manager',
+      definition: key,
+      draft: { key, content },
+    })
+    await s.click('Explorer')
+    expect(s.screen()).toContain('* uart/FLOW.md')
+    await s.click('View')
+    await s.click(' Assistant', 2, 5)
+    expect(s.screen()).toContain('Ask Assistant')
+  } finally {
+    s.close()
+  }
+})
+
+test('Flow Manager selects diagram nodes independently of the open definition', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor('Dependencies')
+    expect(s.screen()).not.toContain('Overview')
+    expect(s.screen()).toContain('Dependencies')
+    expect(s.screen()).not.toContain(`Dependencies ${cod.chevron_down}`)
+    expect(s.screen()).toContain('Verification')
+    expect(s.screen()).toMatch(/Type +Flow.*\n.*Name +UART Design Flow/)
+    await s.click('rtl.generate')
+    expect(s.screen()).toMatch(/Gate +Manual/)
+    expect(s.screen()).toContain('uart/FLOW.md')
+    await s.click('Quick Check')
+    await s.waitFor('Local Checks')
+    expect(s.screen()).not.toContain('RTL Design')
+    await s.click('ASIC Signoff')
+    await s.click('closure.sta')
+    expect(s.screen()).toContain('closure.sta')
+    await s.click('Runner')
+    await s.key('ARROW_DOWN')
+    await s.click('Parameters')
+    await s.key('ARROW_RIGHT')
+    await s.key('ARROW_RIGHT')
+    expect(s.screen()).toMatch(/corner +slow/)
+    expect(s.screen()).toContain('signoff/FLOW.md')
+    await s.click('Flows')
+    await s.click('Stages')
+    await s.waitFor('Sequence')
+    await s.click('RTL Design')
+    await s.waitFor('rtl/STAGE.md')
+    await s.waitFor(/Type +Stage.*\n.*Name +RTL Design/)
+    expect(s.screen()).toMatch(/Type +Stage.*\n.*Name +RTL Design/)
+    await s.click(' generate ')
+    expect(s.screen()).toMatch(/Instance +generate/)
+    expect(s.screen()).toMatch(/Type +Step.*\n.*Name +generate/)
+    await s.key('e')
+    expect(s.screen()).toMatch(/Reason +Sequence/)
+    expect(s.screen()).toMatch(
+      /Type +Dependency.*\n.*Name +spec \u2192 generate/,
+    )
+    await s.click('Stages')
+    await s.click('Steps')
+    await s.frame()
+    await s.click('RTL Generation')
+    await s.waitFor('generate/STEP.md')
+    await s.waitFor(/Type +Step.*\n.*Name +RTL Generation/)
+    await s.waitFor('Task Flow')
+    await s.click(' generate ')
+    expect(s.screen()).toMatch(/Invocation +generate/)
+    expect(s.screen()).toMatch(/Type +Task.*\n.*Name +generate/)
+  } finally {
+    s.close()
+  }
+})
+
+test('Invalid flow keeps its source and ignores a late preview', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const original = client.workflow.previewFlow
+  const late = Promise.withResolvers<void>()
+  client.workflow.previewFlow = async (request) => {
+    if (request.flow.id === 'quick') await late.promise
+    if (request.flow.id === 'signoff')
+      return {
+        resolved: null,
+        diagnostics: [
+          {
+            severity: 'error',
+            code: 'UNKNOWN_STAGE',
+            message: 'Missing stage',
+          },
+        ],
+      }
+    return original(request)
+  }
+  const s = await renderShell(projectManifest(client), 150, 36)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Quick Check')
+    await s.click('ASIC Signoff')
+    await act(async () => late.resolve())
+    await s.frame()
+    expect(s.screen()).toContain('Invalid')
+    expect(s.screen()).toContain('Missing stage')
+    expect(s.screen()).toContain('signoff/FLOW.md')
+    expect(s.screen()).not.toContain('Local Checks')
+  } finally {
+    late.resolve()
+    s.close()
+  }
+})
+
+test('Dependencies preserves the step and inspects separate constraints on one pair', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 170, 57)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('rtl.generate')
+    expect(s.screen()).toMatch(/Gate +Manual/)
+    expect(s.screen()).toContain('dv.formal')
+    const preview = s.screen().split('\n')
+    const border = preview.findIndex((line) =>
+      line.includes('\u256d\u2500 Verification'),
+    )
+    const rail = preview[border] ?? ''
+    const crossing = rail.indexOf('\u2502', rail.indexOf('Verification'))
+    expect(crossing).toBeGreaterThan(0)
+    const xWire = Bun.stringWidth(rail.slice(0, crossing))
+    await act(async () => {
+      await s.ui.mockMouse.click(xWire, border)
+    })
+    await s.frame()
+    expect(s.screen()).toContain('Artifact: generate')
+    expect(s.screen()).toContain('RTL Generation (rtl.generate)')
+    await s.click('Verification')
+    expect(s.screen()).toMatch(/Definition +dv/)
+    expect(s.screen()).toMatch(/Type +Stage.*\n.*Name +Verification/)
+    expect(s.screen()).toContain('3 items')
+    await s.key('s')
+    expect(s.screen()).toMatch(/Instance +dv.lint/)
+    await s.key('s')
+    expect(s.screen()).toMatch(/Definition +dv/)
+    await s.click(' rtl.generate ')
+    const rows = s.screen().split('\n')
+    const center = rows.findIndex((l) => l.includes('rtl.generate \u251c'))
+    const line = rows[center] ?? ''
+    const left = Bun.stringWidth(line.slice(0, line.indexOf('│ rtl.generate ')))
+    function cellsAt(y: number) {
+      return (
+        s.ui
+          .captureSpans()
+          .lines[y]?.spans.flatMap((span) =>
+            Array(Bun.stringWidth(span.text)).fill(span),
+          ) ?? []
+      )
+    }
+    const active = cellsAt(center)[left + 2]
+    const background = cellsAt(center)[left - 1]?.bg
+    expect(active?.fg).toBeDefined()
+    for (let y = center - 1; y <= center + 1; y++) {
+      const cells = cellsAt(y)
+      for (let col = left; col < left + 16; col++) {
+        expect(cells[col]?.bg).toEqual(background)
+        expect(cells[col]?.fg).toEqual(active.fg)
+      }
+    }
+    const y = rows.findIndex((line) => line.includes('rtl.spec'))
+    const row = rows[y] ?? ''
+    const x = Bun.stringWidth(row.slice(0, row.indexOf('rtl.spec'))) + 4
+    const idle = cellsAt(y + 2)[x]
+    await act(async () => {
+      await s.ui.mockMouse.moveTo(x, y + 2)
+    })
+    await s.frame()
+    const hovered = cellsAt(y + 2)[x]
+    expect(hovered.fg).not.toEqual(idle.fg)
+    expect(hovered.fg).not.toEqual(active.fg)
+    expect(hovered.bg).toEqual(background)
+    await act(async () => {
+      await s.ui.mockMouse.click(x, y + 2)
+    })
+    await s.frame()
+    expect(s.screen()).toContain('Stage order')
+    expect(cellsAt(y + 2)[x].fg).toEqual(active.fg)
+    expect(cellsAt(y + 2)[x].bg).toEqual(background)
+    await s.click('dv.sim')
+    expect(s.screen()).toContain('dv.sim')
+    await s.key('ARROW_UP')
+    expect(s.screen()).toMatch(/Gate +Manual/)
+    await s.click('rtl.spec')
+    await s.key('e')
+    expect(s.screen()).toContain('Artifact: spec')
+    expect(s.screen()).toContain('Stage order')
+    await s.click('dv.sim')
+    for (let i = 0; i < 4 && !s.screen().includes('Artifact: lint'); i++)
+      await s.key('e')
+    expect(s.screen()).toContain('Lint (dv.lint)')
+    expect(s.screen()).toContain('Artifact: lint')
+    expect(s.screen()).toContain('Reasons')
+    await s.click(cod.screen_full)
+    expect(s.screen()).toContain('Artifact: lint')
+    await s.key('ESCAPE')
+    expect(s.screen()).toContain('uart/FLOW.md')
+    await s.click('dv.lint')
+    expect(s.screen()).not.toContain('Artifact: lint')
+    await s.click('Quick Check')
+    await s.waitFor('No dependencies.')
+    expect(s.screen()).toContain('checks.syntax')
+    expect(s.screen()).not.toContain('impl.synth')
+  } finally {
+    s.close()
+  }
+})
+
+test('A short dependency viewport reveals the selected instance during navigation', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 116, 18)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('rtl.spec')
+    for (let i = 0; i < 7 && !s.screen().includes(' impl.timing '); i++)
+      await s.key('ARROW_DOWN')
+    await s.frame()
+    expect(s.screen()).toContain(' impl.timing ')
+  } finally {
+    s.close()
+  }
+})
+
+test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const s = await renderShell(projectManifest(client), 80, 30)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor(' rtl.spec ')
+    expect(s.screen()).toContain(' rtl.spec ')
+    await act(async () => {
+      for (let i = 0; i < 25; i++) await s.ui.mockMouse.scroll(37, 8, 'down')
+      for (let i = 0; i < 30; i++) await s.ui.mockMouse.scroll(37, 8, 'right')
+    })
+    await s.frame()
+    expect(s.screen()).toContain('dv.formal')
+  } finally {
+    s.close()
+  }
+})
+
+test('Details aligns wrapped fields and navigates nested groups', async () => {
+  for (const width of [160, 84]) {
+    await using project = await openUartAuthoringProject()
+    const { client } = project
+    const s = await renderShell(projectManifest(client), width, 52)
+    try {
+      await s.click('View')
+      await s.click('Flow Manager')
+      await s.frame()
+      await s.click('rtl.generate')
+      await s.frame()
+      const details = () => s.screen().split('\n').slice(37, -2).join('\n')
+      expect(details()).toMatch(/Type +Step.*\n.*Name +RTL Generation/)
+      expect(details()).toMatch(/Instance +rtl.generate/)
+      expect(details()).toMatch(/Model +demo\/uart/)
+      expect(details()).toContain('Source')
+      const lines = s.screen().split('\n')
+      const header = lines.findIndex(
+        (l) => l.includes('Source') && l.includes('Project'),
+      )
+      const line = lines[header] ?? ''
+      const x = Bun.stringWidth(line.slice(0, line.lastIndexOf('Project')))
+      await act(async () => {
+        await s.ui.mockMouse.moveTo(x + 1, header)
+      })
+      await act(async () => {
+        await Bun.sleep(400)
+      })
+      await s.frame()
+      await s.frame()
+      expect(s.screen().replace(/[\s│█]/g, '')).toContain(
+        `${project.root}/.q3studio/steps/generate/STEP.md`,
+      )
+      await s.click('Runner')
+      await s.key('END')
+      await s.frame()
+      expect(details()).toContain('Checks')
+      expect(details()).not.toContain('onFail')
+      await s.key('ARROW_RIGHT')
+      await s.key('ARROW_RIGHT')
+      await s.frame()
+      expect(details()).toContain('kind')
+      await s.key('ARROW_LEFT')
+      await s.key('ARROW_LEFT')
+      expect(details()).not.toContain('kind')
+      await s.key('ARROW_LEFT')
+      await s.key('RETURN')
+      expect(details()).not.toContain('[1]')
+      await s.key('HOME')
+      expect(details()).toContain('RTL Generation')
+    } finally {
+      s.close()
+    }
+  }
+})
