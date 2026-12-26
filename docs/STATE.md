@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `878d34e` (S06-G32 R2).
+Updated 2026-12-26. Tracked checkpoint: `fcd56a9` (S06-G33).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,8 +13,8 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G32 work. The S06-G32 R2 Linux
-staged hook passed 5 verification tests and 1,835 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G33 work. The S06-G33 Linux
+staged hook passed 5 verification tests and 1,836 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
@@ -43,8 +43,11 @@ G31 covers [failed attempts and recovery](verification/reviews/S06.md#failed-att
 fresh Execute after the execution ends in failure; Retry only for an
 interrupted active tool invocation. G32 covers the File menu with the
 real launcher in Linux headless IPC, not packaged terminal behavior.
-G33 verification is pending for unresolved STEP mentions that require
-the user to choose a worktree. Follow the
+G33 verified the worktree chooser with an injected missing default.
+Public reachability remains Partial. G34 verification is underway for
+read-only nested inspection during a STEP ticket investigation while the
+ordinary invocation waits, and for restoring its scope and authorized
+history. Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [credential routing clause](../spec/llm.md#L233) remains

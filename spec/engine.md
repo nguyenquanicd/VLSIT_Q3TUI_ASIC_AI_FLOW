@@ -306,9 +306,9 @@ history together. The runner uses the same context when dispatching a tool task.
 
 For a ticket handling pass, derive artifact grants from the receiving step's effective
 declarations in the ticket's worktree. For an invocation, derive grants from the task's
-[`read` and `write` declarations](step.md#task-access) in its assigned worktree. This also
-applies to a task invoked during ticket handling. Apply the usual source and artifact ownership
-rules in both cases.
+[`read` and `write` declarations](step.md#task-access) in its assigned worktree. A
+[read-only investigation task](tickets.md#read-only-investigation-task) can read only its
+declared inputs supplied to the pass. Apply the usual source and artifact ownership rules.
 
 Apply the active assignment's scope at dispatch before preparing model context or calling tools.
 When switching assignments, wait for outgoing model requests and tool calls to complete or stop

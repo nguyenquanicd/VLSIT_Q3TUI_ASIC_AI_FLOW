@@ -67,7 +67,7 @@ previous resolution and verification. The shared context's `evidence` carries su
 material and its provenance under the recipient's effective access.
 
 The handling pass uses the receiving step's artifact grants in the ticket's worktree.
-Any task invoked during the pass uses its own [task access scope](step.md#task-access).
+An invoked task uses its own scope; see [read-only investigation tasks](#read-only-investigation-task).
 
 The initial assignment can ask for investigation or an answer. If the discussion identifies
 a repair, validate its recipient and write access under the [repair rules](#repair-and-verification)
@@ -263,3 +263,27 @@ Keep the recorded revisions available and verify the selected revision before pr
 - A requester that rejects a resolution records the reason and returns the same ticket
   to the receiving step's queue. The receiving step marks it `in-progress` when it
   starts the next handling pass. The ticket retains its earlier history.
+
+## Read-only investigation task
+
+During a STEP report investigation, the recipient may explicitly request one
+listed invocation per automated turn with `{"tool":"run_task","invocation":"<id>"}`.
+Only a resolved built-in invocation of that STEP with a read-only LLM task
+is eligible. Every declared read must be available in the bounded evidence
+already authorized and supplied to the investigation in the ticket's worktree
+and revision. Do not supply other files, assets, skills, or the parent history.
+
+Use the declared task prompt and output format, without scripts, tools,
+writes, successor dispatch, or another nested invocation. Return at most 8 KiB
+of result data only to the resumed investigation. That turn can explain the
+finding or ask for clarification; the child cannot grant repair authority or
+publish a message. Count only the published reply as a discussion turn, and
+meter all model calls under the ticket's execution.
+
+Recheck the assignment and evidence before dispatch, on continuation, and before
+publishing. Keep phase data private to the active discussion. A known budget
+or connection hold can continue that phase without replaying completed calls;
+an interrupted request of uncertain outcome requires guidance. Keep the
+ordinary invocation's checkpoint intact. Exclude child results and wider
+ticket content, including derived replies and summaries, from its history
+unless their provenance is independently authorized in that scope.

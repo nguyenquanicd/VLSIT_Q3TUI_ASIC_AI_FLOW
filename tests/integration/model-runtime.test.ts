@@ -7,7 +7,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type {
   ConnectionConfig,
   ConnectionInfo,
@@ -3576,7 +3576,8 @@ for (const outbound of [false, true])
         })
         expect(investigations).toHaveLength(1)
         const investigation = investigations[0] ?? ''
-        expect(JSON.parse(investigation)).toMatchObject({
+        const request = JSON.parse(investigation)
+        expect(request).toMatchObject({
           kind: 'ticket',
           work_id: reportingRun.workId,
           workspace: {
@@ -3584,7 +3585,7 @@ for (const outbound of [false, true])
             head_revision: reportingRun.revision,
             input_fingerprints: { report: revision },
           },
-          access: { read: ['report'], write: [], tools: ['ask'] },
+          access: { read: ['report'], write: [] },
           discussion: {
             investigation: {
               inputs: [
@@ -3598,6 +3599,15 @@ for (const outbound of [false, true])
             },
           },
         })
+        expect(request.access.tools).toEqual(
+          outbound ? ['ask'] : ['ask', 'run_task'],
+        )
+        if (outbound)
+          expect(request.assignment).not.toHaveProperty('available_tasks')
+        else
+          expect(request.assignment.available_tasks).toEqual([
+            { invocation: 'draft', task_id: 'draft' },
+          ])
         expect(investigation).not.toContain('excluded.md')
         expect(investigation).not.toContain(excluded)
         expect(investigation).not.toContain('Unshared report content')
@@ -7154,9 +7164,66 @@ sources:
   45000,
 )
 
-linux(
-  'narrowed STEP session restores a waiting task after a wider ticket pass',
-  async () => {
+type InspectionCase =
+  | 'ordinary'
+  | 'nested'
+  | 'unknown'
+  | 'writable'
+  | 'script'
+  | 'uncited'
+  | 'child-action'
+  | 'recursive'
+  | 'oversize'
+  | 'json'
+  | 'json-hold'
+  | 'json-invalid'
+  | 'json-expansion'
+  | 'hold'
+  | 'hold-return'
+  | 'drift'
+  | 'interrupt'
+
+const inspectionCases: [string, InspectionCase][] = [
+  [
+    'narrowed STEP session restores a waiting task after a wider ticket pass',
+    'ordinary',
+  ],
+  [
+    'STEP investigation child restores the waiting ordinary invocation without history leaks',
+    'nested',
+  ],
+  ['STEP investigation holds resume only the pending child phase', 'hold'],
+  [
+    'STEP investigation holds resume only the pending child phase (return)',
+    'hold-return',
+  ],
+  ['STEP investigation interruption does not replay the child', 'interrupt'],
+  ['STEP investigation rejects input drift while held', 'drift'],
+  ['STEP investigation returns sanitized schema-valid JSON unchanged', 'json'],
+  ['STEP investigation resumes with sanitized schema-valid JSON', 'json-hold'],
+  ['STEP investigation rejects invalid child JSON schema', 'json-invalid'],
+  [
+    'STEP investigation rejects redacted JSON over the byte limit',
+    'json-expansion',
+  ],
+]
+for (const mode of [
+  'unknown',
+  'writable',
+  'script',
+  'uncited',
+  'child-action',
+  'recursive',
+  'oversize',
+] as const)
+  inspectionCases.push([
+    `STEP investigation rejects unsafe or recursive child requests (${mode})`,
+    mode,
+  ])
+
+linux.each(inspectionCases)(
+  '%s',
+  async (_title, mode) => {
     const rtl = 'chip.chip'
     const source = 'scope-marker RTL_ONLY_PAYLOAD'
     const lint = 'scope-marker LINT_REPORT_PAYLOAD'
@@ -7165,6 +7232,29 @@ linux(
     const decision = 'Continue with the lint report only.'
     const pending = 'May I continue reviewing the lint report?'
     const ticketTitle = 'Review RTL from the reporter checkout'
+    const nested = mode !== 'ordinary'
+    const held = mode === 'hold' || mode === 'drift'
+    const holdReturn = mode === 'hold-return' || mode === 'json-hold'
+    const jsonChild = mode.startsWith('json')
+    const childSchema = {
+      type: 'object',
+      required: ['note'],
+      properties: { note: { type: 'string' } },
+      additionalProperties: false,
+    }
+    const rawJson = '{"note":"token=x"}'
+    const sanitizedJson = '{"note":"token=[redacted]"}'
+    const expansionJson = JSON.stringify({ note: 'token=x '.repeat(650) })
+    const stagePrompt = 'Apply the role: captured inspection reviewer.'
+    const stageProse = 'HUMAN_ONLY_STAGE_PROSE'
+    const childFinding =
+      'CHILD_RESULT: lint report mentions no reset violation.'
+    const childDerived = 'CHILD_DERIVED_SUMMARY: no lint finding.'
+    const childPrompt = 'Inspect the lint report with your own instructions.'
+    const available = [
+      { invocation: 'inspect', task_id: 'inspect' },
+      { invocation: 'finish', task_id: 'inspect' },
+    ]
     const tool = (call: object) => `Q3_TOOL ${JSON.stringify(call)}`
     const readLint = tool({ tool: 'read', path: 'lint.txt' })
     const ask = tool({ tool: 'ask', recipient: 'User', content: pending })
@@ -7174,16 +7264,25 @@ linux(
     const replies = [readLint, ask, list, search, readRTL, reply.text]
     const narrow: string[] = []
     const wide: string[] = []
+    const children: string[] = []
+    const resumed: string[] = []
     const sendReport = Promise.withResolvers<void>()
     const finishPass = Promise.withResolvers<void>()
+    const finishChild = Promise.withResolvers<void>()
+    const finishParent = Promise.withResolvers<void>()
+    let childAborted = false
     let reported = false
     const t = await setup(
       '/bin/true',
-      '    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n',
+      `    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n${
+        held || holdReturn
+          ? `  llm_budget: {amount: ${held ? 4 : 5}, currency: USD}\n`
+          : ''
+      }`,
       step,
       false,
       '',
-      async ({ prompt }) => {
+      async ({ prompt, signal }) => {
         const context = JSON.parse(prompt)
         if (context.step === 'dv.dv') {
           if (reported) return reply
@@ -7196,19 +7295,79 @@ linux(
               recipient: rtl,
               title: ticketTitle,
               content: 'Investigate the shared RTL input.',
-              artifacts: ['rtl'],
+              artifacts: nested ? ['rtl', 'lint_report'] : ['rtl'],
             }),
           }
         }
         if (context.step !== rtl) throw Error('Unexpected model actor.')
         if (context.kind === 'ticket') {
+          if (context.assignment.task_id === 'inspect') {
+            children.push(prompt)
+            if (mode === 'interrupt') {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  childAborted = true
+                  finishChild.resolve()
+                },
+                { once: true },
+              )
+            }
+            await finishChild.promise
+            return {
+              ...reply,
+              text:
+                mode === 'child-action'
+                  ? tool({ tool: 'write', path: 'rtl.sv', content: 'No write' })
+                  : mode === 'oversize'
+                    ? 'x'.repeat(8193)
+                    : mode === 'json-invalid'
+                      ? '{"note":42}'
+                      : mode === 'json-expansion'
+                        ? expansionJson
+                        : jsonChild
+                          ? rawJson
+                          : childFinding,
+            }
+          }
+          if (context.inspection) {
+            resumed.push(prompt)
+            await finishParent.promise
+            return {
+              ...reply,
+              text:
+                mode === 'recursive'
+                  ? JSON.stringify({ tool: 'run_task', invocation: 'inspect' })
+                  : JSON.stringify({
+                      content: `${summary}\n${finding}\n${childDerived}`,
+                    }),
+            }
+          }
           wide.push(prompt)
           if (wide.length !== 1) throw Error('Unexpected ticket redispatch.')
           await finishPass.promise
           return {
             ...reply,
-            text: JSON.stringify({ content: `${summary}\n${finding}` }),
+            text: nested
+              ? JSON.stringify({
+                  tool: 'run_task',
+                  invocation:
+                    mode === 'unknown'
+                      ? 'unlisted'
+                      : mode === 'writable'
+                        ? 'draft'
+                        : mode === 'script' || mode === 'uncited'
+                          ? mode
+                          : 'inspect',
+                })
+              : JSON.stringify({ content: `${summary}\n${finding}` }),
           }
+        }
+        if (context.assignment.run_entry === 'finish') {
+          expect(prompt).not.toContain(source)
+          expect(prompt).not.toContain(summary)
+          expect(prompt).not.toContain(childFinding)
+          return jsonChild ? { ...reply, text: '{"note":"done"}' } : reply
         }
         const text = replies[narrow.length]
         if (text === undefined) throw Error('Unexpected narrow turn.')
@@ -7216,6 +7375,15 @@ linux(
         return { ...reply, text }
       },
     )
+    const resultsSaved: string[] = []
+    const persist = t.state.tickets.put.bind(t.state.tickets)
+    const ticketWrites = jsonChild
+      ? spyOn(t.state.tickets, 'put').mockImplementation((thread) => {
+          const result = thread.discussion?.[0]?.inspection?.result
+          if (result !== undefined) resultsSaved.push(result)
+          persist(thread)
+        })
+      : undefined
     try {
       const { c, observer, root, git, state } = t
       const home = join(root, 'user')
@@ -7226,6 +7394,10 @@ linux(
       )
       writeFileSync(join(root, 'rtl.sv'), `${source}\n`)
       writeFileSync(join(root, 'lint.txt'), `${lint}\n`)
+      if (nested) {
+        writeFileSync(join(root, 'uncited.txt'), 'UNCITED_INPUT\n')
+        git('add', 'uncited.txt')
+      }
       git('add', 'rtl.sv', 'lint.txt')
       git('commit', '-qm', 'Scope fixture inputs')
       const header =
@@ -7243,6 +7415,23 @@ Report the finding in this checkout.
 <!-- /SYSTEM PROMPT -->
 `,
       })
+      if (nested) {
+        const key = { ...flow, kind: 'stage' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: `${header}steps: [chip]
+params:
+  role: {type: string, default: captured inspection reviewer}
+---
+${stageProse}
+<!-- SYSTEM PROMPT -->
+Apply the role: {{role}}.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+      }
       const flowKey = { ...flow, kind: 'flow' } as const
       const flowDoc = await c.workflow.getDefinition(flowKey)
       await c.workflow.saveDefinition({
@@ -7252,26 +7441,64 @@ Report the finding in this checkout.
 sources:
   rtl: {paths: [rtl.sv]}
   lint_report: {paths: [lint.txt]}
----
+${nested ? '  uncited: {paths: [uncited.txt]}\n' : ''}---
 `,
       })
       for (const [id, inputs, read] of [
-        ['chip', 'rtl, lint_report', 'lint_report'],
-        ['dv', 'rtl', 'rtl'],
+        [
+          'chip',
+          nested ? 'rtl, lint_report, uncited' : 'rtl, lint_report',
+          'lint_report',
+        ],
+        [
+          'dv',
+          nested ? 'rtl, lint_report' : 'rtl',
+          nested ? 'rtl, lint_report' : 'rtl',
+        ],
       ] as const) {
         const key =
           id === 'chip'
             ? ({ ...flow, kind: 'step' } as const)
             : ({ ...flow, kind: 'step', id } as const)
         const doc = await c.workflow.getDefinition(key)
+        let content = doc.content
+          .replace('outputs:', `inputs: [${inputs}]\noutputs:`)
+          .replace('      write:', `      read: [${read}]\n      write:`)
+        if (nested && id === 'chip') {
+          if (jsonChild)
+            writeFileSync(
+              join(dirname(doc.path), 'inspection.json'),
+              JSON.stringify(childSchema),
+            )
+          content = content
+            .replace(
+              '\npass:',
+              `\n  - inspect: {type: llm, output_format: ${jsonChild ? 'json, output_schema: inspection.json' : 'text'}, read: [lint_report]}
+  - uncited: {type: llm, output_format: text, read: [uncited]}
+  - script: {type: tool, tool: lint, read: [lint_report]}
+run:
+  - draft: {next: finish}
+  - inspect
+  - uncited
+  - script
+  - inspect: {as: finish}
+pass:`,
+            )
+            .replace('Review the task.', childPrompt)
+            .concat(
+              '<!-- uncited -->\nInspect the uncited input.\n<!-- /uncited -->\n',
+            )
+        }
         await c.workflow.saveDefinition({
           key,
           revision: doc.revision,
-          content: doc.content
-            .replace('outputs:', `inputs: [${inputs}]\noutputs:`)
-            .replace('      write:', `      read: [${read}]\n      write:`),
+          content,
         })
       }
+      if (nested)
+        for (const check of await c.tools.check())
+          if (check.status === 'untrusted')
+            await c.workspace.trustExternalSource(check.source, check.revision)
       const executionId = await t.start()
       const current = () => state.executions.get(executionId)
       const taskThread = () =>
@@ -7313,19 +7540,236 @@ sources:
         step_session_id: first.step_session_id,
         work_id: reporter.workId,
         workspace: { head_revision: reporter.revision },
-        access: { read: ['rtl'], write: [] },
+        access: { read: nested ? ['rtl', 'lint_report'] : ['rtl'], write: [] },
         assignment: { ticket_id: assignment.id, step_run_id: reporter.id },
         discussion: {
           investigation: {
-            inputs: [{ artifactId: 'rtl', content: `${source}\n` }],
+            inputs: expect.arrayContaining([
+              expect.objectContaining({
+                artifactId: 'rtl',
+                content: `${source}\n`,
+              }),
+            ]),
           },
         },
       })
+      const invocationsOverIPC = async () =>
+        (await observer.execution.listInvocations({ stepRunId: run.id })).items
+      if (nested) {
+        const parent = JSON.parse(wide[0] ?? '{}')
+        expect(parent.assignment.available_tasks).toEqual(available)
+        expect(parent.access.tools).toEqual(['ask', 'run_task'])
+        expect(parent.discussion.investigation.inputs).toMatchObject([
+          { artifactId: 'rtl', content: `${source}\n` },
+          { artifactId: 'lint_report', content: `${lint}\n` },
+        ])
+      }
       finishPass.resolve()
+      async function releaseBudget(expectedChildren: number) {
+        await until(() => investigation()?.discussion?.[0]?.status === 'budget')
+        expect(children).toHaveLength(expectedChildren)
+        expect(resumed).toHaveLength(0)
+        const budget = await observer.usage.getBudget({
+          owner: 'execution',
+          executionId,
+        })
+        if (budget?.owner !== 'execution' || !budget.held)
+          throw Error('Expected an execution budget hold.')
+        if (mode === 'drift')
+          writeFileSync(
+            join(reporter.worktree, 'lint.txt'),
+            'Changed while held\n',
+          )
+        await c.usage.increaseBudget({
+          executionId,
+          ticketId: budget.ticketId,
+          revision: budget.revision,
+          newLimit: 100,
+        })
+      }
+      if (held) await releaseBudget(0)
+      if (
+        mode === 'nested' ||
+        mode === 'hold' ||
+        mode === 'hold-return' ||
+        mode === 'interrupt' ||
+        mode === 'recursive' ||
+        mode === 'child-action' ||
+        mode === 'oversize' ||
+        jsonChild
+      ) {
+        await until(() => children.length === 1)
+        const child = JSON.parse(children[0] ?? '{}')
+        expect(child).toMatchObject({
+          kind: 'ticket',
+          step: rtl,
+          step_session_id: first.step_session_id,
+          flow_execution_id: executionId,
+          work_id: reporter.workId,
+          workspace: { head_revision: reporter.revision },
+          access: { read: ['lint_report'], write: [], tools: [], contacts: [] },
+          assignment: {
+            step_run_id: reporter.id,
+            ticket_id: assignment.id,
+            task_id: 'inspect',
+            run_entry: 'inspect',
+            system_prompt: stagePrompt,
+            prompt: childPrompt,
+            output_format: jsonChild ? 'json' : 'text',
+            inputs: [
+              {
+                artifact_id: 'lint_report',
+                files: [{ path: 'lint.txt', content: `${lint}\n` }],
+              },
+            ],
+          },
+        })
+        expect(Object.keys(child.workspace.input_fingerprints)).toEqual([
+          'lint_report',
+        ])
+        expect(child.assignment.invocation_id).not.toBe(invocation.id)
+        expect(child.history).toBeUndefined()
+        expect(child.discussion).toBeUndefined()
+        expect(child.evidence).toBeUndefined()
+        for (const marker of [
+          source,
+          'rtl.sv',
+          'UNCITED_INPUT',
+          ticketTitle,
+          pending,
+          summary,
+          stageProse,
+          '{{role}}',
+        ])
+          expect(children[0]).not.toContain(marker)
+        if (jsonChild)
+          expect(child.assignment.output_schema).toEqual(childSchema)
+        expect(await invocationsOverIPC()).toMatchObject([
+          { id: invocation.id, status: 'waiting' },
+        ])
+        if (mode === 'interrupt') {
+          await c.execution.pause(executionId)
+          expect(childAborted).toBe(true)
+          await c.execution.resume(executionId)
+        } else finishChild.resolve()
+      }
+      if (holdReturn) await releaseBudget(1)
+      const completedChild =
+        mode === 'nested' || mode === 'hold' || holdReturn || mode === 'json'
+      if (completedChild || mode === 'recursive') {
+        await until(() => resumed.length === 1)
+        const active = await observer.tickets.getTicket(assignment.id)
+        expect(active.discussionTurns).toBe(0)
+        expect(active.status).toBe('in-progress')
+        for (const exposed of [
+          active,
+          await observer.tickets.getQuestion(assignment.openQuestions[0] ?? ''),
+          await observer.tickets.listMessages({ ticketId: assignment.id }),
+        ])
+          expect(JSON.stringify(exposed)).not.toContain(
+            jsonChild ? 'token=[redacted]' : childFinding,
+          )
+        if (jsonChild) {
+          const result = JSON.parse(resumed[0] ?? '{}').inspection.result
+          expect(result).toBe(sanitizedJson)
+          expect(JSON.parse(result)).toEqual({ note: 'token=[redacted]' })
+          expect(resultsSaved.length).toBeGreaterThan(0)
+          expect(new Set(resultsSaved)).toEqual(new Set([sanitizedJson]))
+          expect(resumed[0]).not.toContain('token=x')
+        }
+        finishParent.resolve()
+      }
+      if (nested && !completedChild) {
+        await until(() => !!investigation()?.ticket.escalation)
+        const failed = await observer.tickets.getTicket(assignment.id)
+        const transcript = await observer.tickets.listMessages({
+          ticketId: assignment.id,
+        })
+        expect(failed.discussionTurns).toBe(0)
+        expect(failed.proposal).toBeUndefined()
+        if (mode === 'interrupt')
+          expect(failed.escalation?.reason).toContain('interrupted')
+        expect(JSON.stringify(transcript)).not.toContain(childFinding)
+        expect(JSON.stringify(failed)).not.toContain('inspection')
+        expect(wide).toHaveLength(1)
+        expect(resumed).toHaveLength(mode === 'recursive' ? 1 : 0)
+        expect(children).toHaveLength(
+          jsonChild ||
+            ['interrupt', 'recursive', 'child-action', 'oversize'].includes(
+              mode,
+            )
+            ? 1
+            : 0,
+        )
+        expect(await invocationsOverIPC()).toMatchObject([
+          { id: invocation.id, status: 'waiting' },
+        ])
+        expect((await observer.tickets.getQuestion(question.id)).status).toBe(
+          'open',
+        )
+        expect(narrow).toHaveLength(2)
+        expect(
+          (await observer.execution.listStepRuns({ executionId })).items,
+        ).toHaveLength(2)
+        expect(readFileSync(join(reporter.worktree, 'rtl.sv'), 'utf8')).toBe(
+          `${source}\n`,
+        )
+        if (jsonChild) expect(resultsSaved).toEqual([])
+        if (mode === 'json-expansion') {
+          expect(Buffer.byteLength(expansionJson)).toBeLessThanOrEqual(8192)
+          expect(
+            Buffer.byteLength(
+              expansionJson.replaceAll('token=x', 'token=[redacted]'),
+            ),
+          ).toBeGreaterThan(8192)
+        }
+        return
+      }
       await until(() => investigation()?.ticket.status === 'resolved')
       expect(JSON.stringify(investigation()?.messages)).toContain(finding)
       expect(JSON.stringify(investigation()?.resolutions)).toContain(summary)
       expect(invocations()[0]?.status).toBe('waiting')
+      if (nested) {
+        expect(wide).toHaveLength(1)
+        expect(children).toHaveLength(1)
+        expect(resumed).toHaveLength(1)
+        expect(JSON.parse(resumed[0] ?? '{}')).toMatchObject({
+          step_session_id: first.step_session_id,
+          work_id: reporter.workId,
+          access: { read: ['rtl', 'lint_report'], tools: ['ask'], write: [] },
+          inspection: {
+            invocation: 'inspect',
+            result: jsonChild ? sanitizedJson : childFinding,
+          },
+        })
+        expect(resumed[0]).toContain(source)
+        const published = await observer.tickets.getTicket(assignment.id)
+        expect(published.discussionTurns).toBe(1)
+        expect(published.proposal).toBeUndefined()
+        expect(JSON.stringify(published)).not.toContain(childFinding)
+        const transcript = JSON.stringify(
+          await observer.tickets.listMessages({ ticketId: assignment.id }),
+        )
+        expect(transcript).not.toContain(childFinding)
+        expect(transcript).not.toContain('token=[redacted]')
+        expect(transcript).toContain(childDerived)
+        const calls = (
+          await observer.usage.listCalls({ scope: 'project', executionId })
+        ).items.filter(
+          (call) =>
+            call.owner === 'step' &&
+            call.stepId === rtl &&
+            call.stepRunId === reporter.id &&
+            call.taskInvocationId.startsWith('discussion:'),
+        )
+        expect(calls).toHaveLength(3)
+        expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(3)
+        expect(calls).toContainEqual(
+          expect.objectContaining({
+            taskInvocationId: `discussion:${JSON.parse(children[0] ?? '{}').assignment.invocation_id}`,
+          }),
+        )
+      }
       await c.tickets.submitAnswer({
         questions: [
           {
@@ -7338,9 +7782,17 @@ sources:
       })
       await until(() => current().state.steps[rtl]?.status === 'waiting')
       expect(narrow).toHaveLength(replies.length)
-      expect(invocations()).toMatchObject([
-        { id: invocation.id, status: 'completed' },
-      ])
+      expect(invocations()[0]).toMatchObject({
+        id: invocation.id,
+        status: 'completed',
+      })
+      expect(
+        invocations()
+          .slice(1)
+          .map(({ declarationId, status }) => ({ declarationId, status })),
+      ).toEqual(
+        nested ? [{ declarationId: 'finish', status: 'completed' }] : [],
+      )
       const history = [
         { text: readLint, feedback: { result: `${lint}\n` } },
         {
@@ -7377,14 +7829,28 @@ sources:
           access: { read: ['lint_report'] },
           assignment: { step_run_id: run.id, invocation_id: invocation.id },
         })
-        for (const text of [source, summary, finding, assignment.id])
+        for (const text of [
+          source,
+          summary,
+          finding,
+          childFinding,
+          childDerived,
+          'token=[redacted]',
+          assignment.id,
+        ])
           expect(prompt).not.toContain(text)
         if (index >= 2) expect(context.history).toEqual(history.slice(0, index))
       }
     } finally {
       sendReport.resolve()
       finishPass.resolve()
-      await t.close()
+      finishChild.resolve()
+      finishParent.resolve()
+      try {
+        await t.close()
+      } finally {
+        ticketWrites?.mockRestore()
+      }
     }
   },
   45000,

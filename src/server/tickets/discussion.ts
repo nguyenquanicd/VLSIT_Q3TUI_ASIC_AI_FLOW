@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../api/error'
 import type { Message, Participant, TicketContext } from '../../api/tickets'
 import { Hold } from '../assistant/model'
 import type { ProjectState } from '../persistence/project-state'
 import {
   type DiscussionJob,
+  type InspectionCheckpoint,
   queueDiscussion,
   repairQuestion,
   repairTicket,
@@ -35,6 +37,10 @@ type Respond = (
   actor: Participant,
   context: TicketContext,
   signal: AbortSignal,
+  checkpoint: (
+    before: InspectionCheckpoint | undefined,
+    after: InspectionCheckpoint,
+  ) => void,
 ) => Promise<DiscussionReply>
 function resolve(state: ProjectState, thread: Thread, job: DiscussionJob) {
   const { ticket } = thread
@@ -377,10 +383,40 @@ export function discussion(
         job.status = 'running'
         store.put(thread)
         notify()
-        const reply = await respond(thread, message, job.actor, context, signal)
+        const reply = await respond(
+          thread,
+          message,
+          job.actor,
+          context,
+          signal,
+          (before, after) => {
+            signal.throwIfAborted()
+            store.atomic(() => {
+              const latest = store.get(id)
+              const head = latest.discussion?.[0]
+              if (
+                closed(latest) ||
+                !head ||
+                head.status !== 'running' ||
+                head.messageId !== job.messageId ||
+                head.answerId !== job.answerId ||
+                name(head.actor) !== name(job.actor) ||
+                !isDeepStrictEqual(head.inspection, before) ||
+                !isDeepStrictEqual(
+                  resolve(state, latest, head).context,
+                  context,
+                )
+              )
+                throw Error('Discussion changed')
+              head.inspection = after
+              store.put(latest)
+            })
+          },
+        )
         if (signal.aborted) return
         store.atomic(() => {
           const latest = store.get(id)
+          if (!closed(latest)) reply.validateInspection?.(latest)
           const head = latest.discussion?.shift()
           if (
             head?.messageId !== job.messageId ||

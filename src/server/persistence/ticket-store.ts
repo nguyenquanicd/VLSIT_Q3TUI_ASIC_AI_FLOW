@@ -28,6 +28,14 @@ export interface StepQueueEntry {
   status: DiscussionJob['status'] | null
 }
 
+export interface InspectionCheckpoint {
+  invocation: string
+  scope: string
+  requestId: string
+  resumeId: string
+  result?: string
+}
+
 export interface DiscussionJob {
   answerId?: string
   messageId: string
@@ -35,6 +43,7 @@ export interface DiscussionJob {
   context?: TicketContext
   status: 'pending' | 'running' | 'budget' | 'unavailable'
   held?: HeldModelRequest
+  inspection?: InspectionCheckpoint
 }
 
 export type Thread = {
