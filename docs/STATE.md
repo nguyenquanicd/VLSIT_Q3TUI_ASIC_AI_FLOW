@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `fa4782e` (S06-G44).
+Updated 2026-12-26. Tracked checkpoint: `e917bab` (S06-G45).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G44 work. The S06-G44 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G45 work. The S06-G45 Linux
 staged hook passed 5 verification tests and 1,854 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 75 Covered,
-7 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 76 Covered,
+6 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Evidence is Linux-only. WSL 2 verification is pending; native Windows
 and macOS are deferred, not dropped. Run live AI verification last, after
 offline and platform work. No private flow migration, push or release.
@@ -58,7 +58,8 @@ G41 covers [tool logs, blocker clearing and addon trust](verification/reviews/S0
 G42 covers [Flow Manager diagrams and source diagnostics](verification/reviews/S06.md#flow-manager-diagrams-and-source-diagnostics).
 G43 covers [Group Chat ticket and reply routing](verification/reviews/S06.md#group-chat-ticket-and-reply-routing).
 G44 covers [Task Manager calls, retry and history](verification/reviews/S06.md#task-manager-calls-retry-and-history).
-G45 verification is pending for [TUI lines 645–648](../spec/tui.md#L645).
+G45 covers [Settings precedence and validation](verification/reviews/S06.md#settings-precedence-and-validation).
+G46 verification is pending for [Workspace lines 314–322](../spec/workspace.md#L314).
 Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 

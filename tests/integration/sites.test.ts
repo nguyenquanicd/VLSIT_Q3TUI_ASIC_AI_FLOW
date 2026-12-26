@@ -8,6 +8,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { connectProject } from '../../src/api/transport/project-client'
+import { serveProject } from '../../src/server/ipc/server'
+import { ProjectState } from '../../src/server/persistence/project-state'
+import { discoverProject } from '../../src/server/workspace/project'
+import { definition } from '../fixtures/workflow'
 import { flow, setup, until } from './runtime-fixture'
 
 const project = { scope: 'project', id: 'tools' } as const
@@ -177,6 +182,314 @@ test('updates preserve aliases, reject stale commits and protect referenced site
     await t.close()
   }
 })
+
+test.skipIf(process.platform !== 'linux')(
+  'cloned project restores colliding site aliases and resolves internal step references',
+  async () => {
+    const t = await setup('/bin/true')
+    try {
+      const installPackage = async (id: 'alpha' | 'beta') => {
+        const source = join(t.root, `upstream-${id}`)
+        const reference = { kind: 'site', siteId: `project:${id}` } as const
+        const stepAlias = id === 'alpha' ? 'verify' : 'beta-verify'
+        const stepKey = {
+          kind: 'step',
+          id: stepAlias,
+          source: reference,
+        } as const
+        const stageKey = { kind: 'stage', id, source: reference } as const
+        const flowKey = { id, source: reference }
+        const content = definition(`display_name: ${id} verifier`)
+        for (const [folder, file, text] of [
+          ['steps/verify', 'STEP.md', content],
+          [`stages/${id}`, 'STAGE.md', definition('steps: [verify]')],
+          [`flows/${id}`, 'FLOW.md', definition(`stages: [${id}]`)],
+        ] as const) {
+          mkdirSync(join(source, folder), { recursive: true })
+          writeFileSync(join(source, folder, file), text)
+        }
+        t.git('-C', source, 'init', '-qb', 'main')
+        t.git('-C', source, 'add', '.')
+        t.git('-C', source, 'commit', '-qm', `Publish ${id}`)
+        const commit = t
+          .git('-C', source, 'rev-parse', 'HEAD')
+          .toString()
+          .trim()
+        const address = { scope: 'project', id } as const
+        await t.c.workflow.changeSite({
+          ...address,
+          action: 'install',
+          source,
+          version: 'HEAD',
+        })
+        return {
+          address,
+          source,
+          commit,
+          content,
+          flowKey,
+          stageKey,
+          stepKey,
+          links: [
+            { kind: 'flow', name: id, alias: id },
+            { kind: 'stage', name: id, alias: id },
+            { kind: 'step', name: 'verify', alias: stepAlias },
+          ],
+        }
+      }
+      const packages = [
+        await installPackage('alpha'),
+        await installPackage('beta'),
+      ]
+      const expectRegistrations = async (
+        client: typeof t.observer,
+        status: 'installed' | 'missing',
+      ) => {
+        const sites = await client.workflow.listSites()
+        expect(sites).toHaveLength(packages.length)
+        for (const { address, source, commit, links } of packages) {
+          const site = sites.find((row) => row.id === address.id)
+          expect(site).toMatchObject({ ...address, source, commit, status })
+          expect(site?.links).toHaveLength(links.length)
+          expect(site?.links).toEqual(expect.arrayContaining(links))
+        }
+      }
+      const expectResolution = async (
+        client: typeof t.observer,
+        root: string,
+      ) => {
+        for (const site of packages) {
+          const base = join(root, '.q3studio')
+          const path = join(
+            base,
+            'sites',
+            site.address.id,
+            'steps/verify/STEP.md',
+          )
+          expect(
+            lstatSync(join(base, 'steps', site.stepKey.id)).isSymbolicLink(),
+          ).toBe(true)
+          const result = await client.workflow.resolveFlow(site.flowKey)
+          expect(result.stages).toHaveLength(1)
+          expect(result.stages[0]?.steps).toHaveLength(1)
+          expect(result.stages[0]).toMatchObject({
+            definition: site.stageKey,
+            steps: [{ definition: site.stepKey, path }],
+          })
+          expect(
+            await client.workflow.getDefinition(site.stepKey),
+          ).toMatchObject({
+            key: site.stepKey,
+            siteName: 'verify',
+            readOnly: true,
+            path,
+            content: site.content,
+          })
+        }
+      }
+      await expectRegistrations(t.observer, 'installed')
+      await expectResolution(t.observer, t.root)
+      t.git('add', '.gitignore', '.q3studio/sites.yaml', '.q3studio/.gitignore')
+      t.git('commit', '-qm', 'Record the project site registrations')
+      const clone = join(t.root, 'cloned-project')
+      t.git('clone', '--quiet', '--local', t.root, clone)
+      for (const { address, stepKey } of packages) {
+        for (const path of [
+          join(clone, '.q3studio', 'sites', address.id),
+          join(clone, '.q3studio', 'steps', stepKey.id),
+        ])
+          expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined()
+      }
+      const info = await discoverProject(clone)
+      const state = ProjectState.open(info.path)
+      try {
+        const socket = join(clone, 'restore.sock')
+        const server = serveProject(
+          socket,
+          info,
+          state,
+          () => {},
+          15000,
+          async () => {
+            throw Error('Site restoration must not invoke a model.')
+          },
+        )
+        try {
+          const client = await connectProject(socket)
+          try {
+            await expectRegistrations(client, 'missing')
+            for (const { address, commit } of [...packages].reverse())
+              await client.workflow.changeSite({
+                ...address,
+                action: 'restore',
+                commit,
+              })
+            await expectRegistrations(client, 'installed')
+            await expectResolution(client, info.path)
+          } finally {
+            await client.close()
+          }
+        } finally {
+          await server.stop(true)
+        }
+      } finally {
+        state.close()
+      }
+    } finally {
+      await t.close()
+    }
+  },
+  20000,
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'pinned site runs use project then user then bundled resources and the linked schema',
+  async () => {
+    const prompts: string[] = []
+    const answer = { verdict: 'accepted' }
+    const t = await setup(
+      '/bin/true',
+      '',
+      undefined,
+      false,
+      '',
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        return { text: JSON.stringify(answer), tokens: {} }
+      },
+    )
+    try {
+      const { root, c, observer } = t
+      const home = join(root, 'user')
+      const projectRoot = join(root, '.q3studio')
+      const { install, publish } = repository(t)
+      const rules = 'assets/rules.md'
+      const guide = 'skills/guide/SKILL.md'
+      const schema = {
+        type: 'object',
+        properties: { verdict: { const: 'accepted' } },
+        required: ['verdict'],
+        additionalProperties: false,
+      }
+      for (const [directory, label] of [
+        [projectRoot, 'project'],
+        [home, 'user'],
+        [install.source, 'bundled'],
+      ] as const) {
+        mkdirSync(join(directory, 'assets'), { recursive: true })
+        mkdirSync(join(directory, 'skills', 'guide'), { recursive: true })
+        writeFileSync(join(directory, rules), `${label} asset`)
+        writeFileSync(join(directory, guide), `${label} skill`)
+      }
+      writeFileSync(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      writeFileSync(
+        join(install.source, 'steps/chip/response.json'),
+        JSON.stringify(schema),
+      )
+      const content = `${definition(`gate: manual
+model: team/vendor/model
+assets: {rules: ${rules}}
+skills: {guide: ${guide}}
+tasks:
+  - assess:
+      type: llm
+      assets: [rules]
+      skills: [guide]
+      output_format: json
+      output_schema: response.json`)}
+<!-- assess -->
+Assess these inputs.
+<!-- /assess -->
+`
+      const { commit } = publish('Resource package', content)
+      await c.workflow.changeSite({ ...project, ...install })
+      const stageKey = { ...flow, kind: 'stage' } as const
+      const stage = await c.workflow.getDefinition(stageKey)
+      await c.workflow.saveDefinition({
+        key: stageKey,
+        revision: stage.revision,
+        content: stage.content.replace('"chip"', '"tools-chip"'),
+      })
+      const path = join(projectRoot, 'sites/tools/steps/chip/STEP.md')
+      expect(
+        lstatSync(join(projectRoot, 'steps', linked.id)).isSymbolicLink(),
+      ).toBe(true)
+      expect(await observer.workflow.getDefinition(linked)).toMatchObject({
+        key: linked,
+        path,
+        content,
+      })
+      const executions = new Set<string>()
+      for (const [index, label] of ['project', 'user', 'bundled'].entries()) {
+        const preview = await c.execution.preview({ flow, force: true })
+        expect(preview.force).toBe(true)
+        const started = await c.execution.execute({ previewId: preview.id })
+        expect(started.outcome).toBe('started')
+        const { executionId } = started
+        expect(executions.has(executionId)).toBe(false)
+        executions.add(executionId)
+        const signal = AbortSignal.timeout(6000)
+        while (true) {
+          const { execution } = await observer.execution.getState(executionId, {
+            signal,
+          })
+          if (execution.status === 'waiting') break
+          expect(execution.status).toBe('running')
+          await Bun.sleep(25)
+        }
+        expect(prompts).toHaveLength(index + 1)
+        const prompt = prompts[index] ?? ''
+        const request = JSON.parse(prompt)
+        expect(request).toMatchObject({
+          flow_execution_id: executionId,
+          assignment: { output_format: 'json' },
+        })
+        expect(request.access.assets).toEqual([
+          { id: 'rules', content: `${label} asset` },
+        ])
+        expect(request.access.skills).toEqual([
+          { id: 'guide', content: `${label} skill` },
+        ])
+        expect(request.assignment.output_schema).toEqual(schema)
+        for (const other of ['project', 'user', 'bundled'].filter(
+          (tier) => tier !== label,
+        )) {
+          expect(prompt).not.toContain(`${other} asset`)
+          expect(prompt).not.toContain(`${other} skill`)
+        }
+        const { items } = await observer.execution.listStepRuns({ executionId })
+        expect(items).toHaveLength(1)
+        const [run] = items
+        if (!run) throw Error('Missing resource STEP run.')
+        const result = await observer.review.getResult({ stepRunId: run.id })
+        expect(result).toMatchObject({
+          gate: 'manual',
+          canApprove: true,
+          approval: null,
+        })
+        expect(await c.review.approve(result.ref)).toMatchObject({
+          result: result.ref,
+          actor: 'user',
+        })
+        expect(
+          (await observer.execution.getState(executionId)).execution.status,
+        ).toBe('completed')
+        expect(await observer.workflow.listSites()).toMatchObject([
+          { ...project, commit, status: 'installed', links: [alias] },
+        ])
+        if (label !== 'bundled')
+          for (const file of [rules, guide])
+            rmSync(join(label === 'project' ? projectRoot : home, file))
+      }
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
 
 for (const tamper of [false, true])
   test.skipIf(process.platform !== 'linux')(

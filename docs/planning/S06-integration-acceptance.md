@@ -121,7 +121,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G42 | - | DEV_UI | Flow Manager diagrams and source diagnostics | Verify [TUI lines 631–635](../../spec/tui.md#L631): selecting a step in Dependencies updates Details without closing `FLOW.md`, `run_after` identifies its prerequisite, Task Flow shows the return edge, and selecting a frontmatter error opens `STEP.md` at the reported location when available. | Delivered at `f7a4325`; [scoped coverage recorded](../verification/reviews/S06.md#flow-manager-diagrams-and-source-diagnostics) |
 | S06-G43 | - | DEV_UI | Group Chat ticket and reply routing | Verify [TUI lines 636–641](../../spec/tui.md#L636): creating a ticket opens the selected worktree and revision in the STEP's thread, a plain User mention does not queue a reply, and an awaiting-answer ticket opens its original thread. Replying to one question and adding a second shows both references before submission. | Delivered at `6d71bc8`; [scoped coverage recorded](../verification/reviews/S06.md#group-chat-ticket-and-reply-routing) |
 | S06-G44 | - | DEV_UI | Task Manager calls, retry and history | Verify [TUI lines 642–644](../../spec/tui.md#L642): separate rows and matching logs for calls to the same tool in different worktrees, a separate row for an eligible retry, and the previous log still available from History. | Delivered at `fa4782e`; [scoped coverage recorded](../verification/reviews/S06.md#task-manager-calls-retry-and-history) |
-| S06-G45 | - | DEV_UI | Settings precedence and validation | Verify [TUI lines 645–648](../../spec/tui.md#L645): retain User and Project limits under a session override, restore the Project value and update the User annotation after removal, and leave saved configuration unchanged on invalid Apply. | Pending verification |
+| S06-G45 | - | DEV_UI | Settings precedence and validation | Verify [TUI lines 645–648](../../spec/tui.md#L645): retain User and Project limits under a session override, restore the Project value and update the User annotation after removal, and leave saved configuration unchanged on invalid Apply. | Delivered at `e917bab`; [scoped coverage recorded](../verification/reviews/S06.md#settings-precedence-and-validation) |
+| S06-G46 | - | - | Workspace resolution and site restoration | Verify [Workspace lines 314–322](../../spec/workspace.md#L314): scoped definition lookup, site aliases and recorded versions on restore, precedence for relative assets and skills, and schemas beside symlinked definitions. | Pending verification |
 
 ## Exit criteria
 
@@ -156,8 +157,8 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. G45 TUI: verify settings precedence and validation in
-   [TUI lines 645–648](../../spec/tui.md#L645).
+1. G46 Workspace: verify resolution and site restoration in
+   [Workspace lines 314–322](../../spec/workspace.md#L314).
 2. Remaining TUI and Workspace journeys: use the split suites and record
    platform and packaged evidence separately. The Group Chat chooser is
    verified with a missing default injected; a supported public path to that
@@ -165,7 +166,7 @@ G6–G8 cover the scoped fork, handback, continuation and queue journeys
 3. Live connections and credential routing last.
 
 The current [conformance inventory](../verification/conformance.md) has
-75 Covered, 7 Partial and 2 Live numbered entries, plus the separate
+76 Covered, 6 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. WSL 2 is pending; native Windows and
