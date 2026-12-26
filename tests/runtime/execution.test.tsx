@@ -1248,12 +1248,22 @@ linux('Overview opens a file without a declared view in Outputs', async () => {
     await s.hover('Configuration')
     await s.waitFor(/^[ \t]*Waiting · missing[ \t]*$/m, false)
     await s.waitFor('report · reports/report.md')
+    await s.waitFor('metrics · reports/metrics.json')
     await s.click('reports/report.md')
     await s.waitFor('# UART report')
     expect(s.screen()).not.toContain('generate exists')
     expect(s.screen()).toContain('Step Inspect › Outputs')
+    expect(s.screen()).toContain(`reports/report.md ${cod.chevron_down}`)
     await s.click('reports/report.md')
     expect(s.screen()).toContain('rtl/uart.sv')
+    await s.key('ESCAPE')
+    await s.click('Overview')
+    await s.waitFor('metrics · reports/metrics.json')
+    await s.click('reports/metrics.json')
+    await s.waitFor('uart_tx')
+    expect(s.screen()).toMatch(/module +inputs +outputs/)
+    expect(s.screen()).not.toContain('# UART report')
+    expect(s.screen()).toContain(`reports/metrics.json ${cod.chevron_down}`)
   } finally {
     await s.close()
   }
@@ -1626,6 +1636,18 @@ linux(
       await s.waitFor('5 pending items')
       await s.click('Cancel')
       expect(s.screen()).toContain('5/5')
+      await s.click(cod.chevron_right)
+      await s.waitFor(/reports\/synth\.md[^\n]*\b1\/5\b/)
+      await s.click(cod.chevron_right)
+      await s.waitFor(/reports\/synth\.md[^\n]*\b2\/5\b/)
+      await s.click(cod.chevron_right)
+      await s.waitFor(/reports\/utilization\.json[^\n]*\b3\/5\b/)
+      await s.waitFor(new RegExp(`${cod.circle} +uart_bank_01\\b`))
+      await s.click(cod.chevron_right)
+      await s.waitFor('4/5')
+      await s.click(cod.chevron_right)
+      await s.waitFor('5/5')
+      await s.waitFor('uart_bank_31')
       await s.click('Approve All')
       await s.click('Approve items')
       await s.waitFor('35/35')
@@ -1883,20 +1905,51 @@ linux(
   async () => {
     const s = await renderGeneration(44, 110, { openOutputs: true })
     try {
+      const result = await s.client.review.getResult({ stepRunId: s.run.id })
+      const output = result.outputs.find(
+        ({ artifactId }) => artifactId === 'generate',
+      )
+      if (!output) throw Error('Missing generated RTL output')
+      const tickets = () => s.client.tickets.listTickets({ flow: output.flow })
+      const before = (await tickets()).items
+      const checked = new RegExp(`${fa.check} +Blocking`)
       await s.waitFor('assign tx')
       await s.drag('module uart', 'assign tx')
+      await s.click('Discuss', true)
+      await s.waitFor('Your feedback')
+      expect(s.screen()).toMatch(/RTL Generation · rtl\/uart\.sv/)
+      expect(s.screen()).toMatch(/1-2/)
+      expect(s.screen()).not.toMatch(checked)
+      await s.click('Cancel')
+      await s.waitFor('Your feedback', false)
+      expect((await tickets()).items).toEqual(before)
+      await s.drag('module uart', 'assign tx')
       await s.click('Request Changes')
-      expect(s.screen()).toContain('1-2')
-      expect(s.screen()).toContain('Blocking')
+      await s.waitFor('Your feedback')
+      expect(s.screen()).toMatch(/RTL Generation · rtl\/uart\.sv/)
+      expect(s.screen()).toMatch(/1-2/)
+      expect(s.screen()).toMatch(checked)
       await s.click('Your feedback')
       await s.type('Check the reset')
       await s.click('Create ticket')
       await s.waitFor('Create ticket', false)
       const id = (await s.client.getSnapshot()).pendingTickets[0]?.id
       if (!id) throw Error(s.screen())
-      expect(
-        (await s.client.tickets.getTicket(id)).feedback?.repairRunId,
-      ).toBeUndefined()
+      const ticket = await s.client.tickets.getTicket(id)
+      expect(ticket).toMatchObject({
+        blocking: true,
+        feedback: {
+          intent: 'request_changes',
+          target: {
+            kind: 'output',
+            path: 'rtl/uart.sv',
+            artifactId: output.artifactId,
+            artifactRevision: output.revision,
+          },
+          selection: { kind: 'lines', first: 1, last: 2 },
+        },
+      })
+      expect(ticket.feedback?.repairRunId).toBeUndefined()
       await s.click(id)
       expect(s.screen()).toContain('Back')
       await s.waitFor('Check the reset')
@@ -3291,8 +3344,13 @@ linux(
   async () => {
     await using project = await openUartRepairProject()
     const { original: old, replacement } = project
-    const s = await renderExecution(project.client, 42, 165)
+    const s = await renderExecution(project.client, 42, 420)
     try {
+      expect(replacement.worktree).not.toBe(old.worktree)
+      const result = (stepRunId: string) =>
+        s.client.review.getResult({ stepRunId })
+      const originalApproval = (await result(old.id)).approval
+      expect(originalApproval).toMatchObject({ result: { stepRunId: old.id } })
       const [task] = (
         await s.client.execution.listInvocations({ stepRunId: old.id })
       ).items
@@ -3335,10 +3393,37 @@ linux(
         (await s.client.getSnapshot()).execution?.steps['rtl.spec']
           ?.currentRunId,
       ).toBe(replacement.id)
+      const current = await result(replacement.id)
+      expect(current.approval).toBeNull()
+      expect(current.ref).toMatchObject({ stepRunId: replacement.id })
+      await s.waitFor(
+        ` · ${current.ref.stepRunId} · ${replacement.worktree} · ${current.ref.revision}`,
+      )
+      await s.waitForEnabled('approve-step')
+      const approve = spyOn(s.client.review, 'approve')
+      try {
+        await s.clickControl('approve-step')
+        expect(approve.mock.calls).toEqual([[current.ref]])
+        const dispatched = approve.mock.results[0]
+        if (dispatched?.type !== 'return')
+          throw Error('Approval did not return a response')
+        await act(async () => {
+          await dispatched.value
+        })
+        await s.waitFor('Approved')
+        expect((await result(replacement.id)).approval).toMatchObject({
+          actor: 'user',
+          result: current.ref,
+        })
+        expect((await result(old.id)).approval).toEqual(originalApproval)
+      } finally {
+        approve.mockRestore()
+      }
     } finally {
       await s.close()
     }
   },
+  12000,
 )
 linux(
   'Log feedback keeps exact historical text across reconnect and clears it on call switch',

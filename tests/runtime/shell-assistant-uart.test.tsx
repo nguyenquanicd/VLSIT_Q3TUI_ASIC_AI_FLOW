@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
+import { join } from 'node:path'
 import { act } from 'react'
 import type { AssistantMessage } from '../../src/api/assistant'
 import type { ProjectClient } from '../../src/api/client'
@@ -327,6 +328,28 @@ test.skipIf(process.platform !== 'linux')(
     }
     await using project = await openUartAuthoringProject('lint-context', answer)
     const { client } = project
+    const simulatorRelease = join(project.home, 'release-simulator')
+    const releaseSimulator = () => Bun.write(simulatorRelease, '')
+    await client.settings.apply({
+      layer: 'project',
+      revision: (await client.settings.get('project')).revision,
+      edits: [
+        {
+          op: 'set',
+          path: ['tools', 'simulate', 'cmd'],
+          value: `/bin/sh -c 'test -s lint.txt || exit 1; for i in $(seq 1 300); do if test -f "$1"; then echo Simulated > simulation.txt; exit; fi; sleep 0.05; done; exit 1' sh ${JSON.stringify(simulatorRelease)}`,
+        },
+      ],
+    })
+    const simulator = (await client.tools.check()).find(
+      ({ tool }) => tool === 'simulate',
+    )
+    if (simulator?.status !== 'untrusted')
+      throw Error('Expected the disposable simulator command to require trust')
+    await client.workspace.trustExternalSource(
+      simulator.source,
+      simulator.revision,
+    )
     const afterUpdate = async <T,>(
       label: string,
       read: (signal: AbortSignal) => Promise<T | undefined>,
@@ -367,14 +390,8 @@ test.skipIf(process.platform !== 'linux')(
     for (const stepId of ['rtl.spec', 'rtl.generate'])
       await client.review.approve((await approval(stepId)).ref)
     const { ref: lintRef } = await approval('dv.lint')
-    await client.review.approve(lintRef)
-    const { ref: simRef } = await approval('dv.sim')
     const lint = await client.execution.getStepRun(lintRef.stepRunId)
-    const simulation = await client.execution.getStepRun(simRef.stepRunId)
     expect(lint).toMatchObject({ executionId, stepId: 'dv.lint' })
-    expect(simulation).toMatchObject({ executionId, stepId: 'dv.sim' })
-    expect(simulation.id).not.toBe(lint.id)
-    expect(simulation.worktree).not.toBe(lint.worktree)
     const result = await client.review.getResult({ stepRunId: lint.id })
     expect(result.stepId).toBe('dv.lint')
     expect(result.ref.revision).toBeTruthy()
@@ -400,7 +417,7 @@ test.skipIf(process.platform !== 'linux')(
     )
     expect(command?.effective?.source).toBe('project')
     const session = await client.assistant.getSession()
-    const s = await renderShell(projectRoutes(client), 155, 44)
+    const s = await renderShell(projectRoutes(client), 420, 44)
     const submit = async (text: string) => {
       await s.key('F7')
       await s.waitFor(() => {
@@ -422,13 +439,57 @@ test.skipIf(process.platform !== 'linux')(
         ),
       )
     try {
-      await s.waitFor('Waiting 3/4', true, 5000)
       await s.click('View')
       await s.click('Flow execution')
       await s.waitFor('Lint')
       await s.click('Lint')
-      await s.waitFor('Verification / Lint')
-      await s.waitFor(lint.id.slice(0, 13))
+      const expectLint = async () => {
+        await s.waitFor('Verification / Lint')
+        expect(
+          (await client.getSnapshot()).execution?.steps['dv.lint']
+            ?.currentRunId,
+        ).toBe(lint.id)
+        const { ref } = await client.review.getResult({ stepRunId: lint.id })
+        await s.waitFor(
+          ` · ${ref.stepRunId} · ${lint.worktree} · ${ref.revision}`,
+        )
+      }
+      await expectLint()
+      await s.waitFor('Simulation')
+      await s.click(' Assistant ')
+      await s.waitFor('Ask Assistant…')
+      await expectLint()
+      await s.click('Problems')
+      await s.waitFor('No problems to display.')
+      await expectLint()
+      await s.click('Flow Tree')
+      await s.waitFor('Simulation')
+      await expectLint()
+      expect(s.screen()).not.toContain(`${cod.play_circle} Simulation`)
+      expect(
+        (await client.getSnapshot()).execution?.steps['dv.sim']?.status,
+      ).not.toBe('running')
+
+      await act(async () => {
+        await client.review.approve(lintRef)
+      })
+      await s.waitFor(`${cod.play_circle} Simulation`, true, 5000)
+      const running = await client.getSnapshot()
+      expect(running.execution).toMatchObject({
+        execution: { id: executionId },
+        steps: {
+          'dv.lint': { currentRunId: lint.id },
+          'dv.sim': { status: 'running' },
+        },
+      })
+      await expectLint()
+      await releaseSimulator()
+      const { ref: simRef } = await approval('dv.sim')
+      const simulation = await client.execution.getStepRun(simRef.stepRunId)
+      expect(simulation).toMatchObject({ executionId, stepId: 'dv.sim' })
+      expect(simulation.id).not.toBe(lint.id)
+      expect(simulation.worktree).not.toBe(lint.worktree)
+      await s.waitFor('Waiting 3/4', true, 5000)
       await client.assistant.saveDraft(lintQuestion, session.id)
       await submit(lintQuestion)
       await s.waitFor(() => prompts.length === 1, true, 5000)
@@ -510,7 +571,11 @@ test.skipIf(process.platform !== 'linux')(
       })
     } finally {
       releaseLint.resolve()
-      await s.close()
+      try {
+        await releaseSimulator()
+      } finally {
+        await s.close()
+      }
     }
   },
   45000,
