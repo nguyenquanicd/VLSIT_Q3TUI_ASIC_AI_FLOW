@@ -422,6 +422,56 @@ async def test_settings_dialog_shows_the_providers_models(monkeypatch):
         assert len(efforts) == 1 and "m-two: not in LiteLLM's model data" in efforts[0]
 
 
+@pytest.mark.parametrize("how", ["dialog closed", "app left"])
+async def test_a_model_list_that_comes_while_the_settings_dialog_closes_is_dropped(monkeypatch, how):
+    """It was put into fields already taken down: NoMatches in the worker, and the whole TUI went down."""
+    import asyncio
+    import threading
+
+    from textual.app import App
+    from textual.widgets._select import SelectOverlay
+
+    from q3tui.core import settings
+    from q3tui.core.config import Config
+    from q3tui.llm import models
+    from q3tui.tui.screens import SettingsScreen
+
+    going, answered = threading.Event(), []
+
+    def late_list(provider, base=None, refresh=False):  # (answers once the first field's list is taken down)
+        answered.append(going.wait(60))
+        return [("m-one", "m-one"), ("m-two", "m-two")], ""
+
+    async def taken_down(self):
+        going.set()
+        end = time.monotonic() + 60
+        while any(w.group == "models" and w.is_running for w in self.app.workers) and time.monotonic() < end:
+            await asyncio.sleep(0.01)  # (the rest of the dialog stays until the answer was dealt with: the same order on every machine)
+
+    monkeypatch.setattr(models, "list_models", late_list)
+    monkeypatch.setattr(SelectOverlay, "on_unmount", taken_down, raising=False)
+    values = {s.path: settings.get_value(Config(), s.path) for t in settings.tabs_for() for s in t.settings
+              if not s.path.startswith(settings.KEYS)}
+
+    class Host(App):
+        def on_mount(self):
+            self.push_screen(SettingsScreen(values, tabs=settings.tabs_for()))
+
+    app = Host()
+    async with app.run_test(size=(160, 50)) as pilot:  # (a crash of the TUI is raised at its end)
+        for _ in range(5):
+            await pilot.pause(0.05)
+        assert isinstance(app.screen, SettingsScreen) and not going.is_set()
+        if how == "dialog closed":
+            app.screen.dismiss(None)
+            for _ in range(200):
+                await pilot.pause(0.05)
+                if not isinstance(app.screen, SettingsScreen):
+                    break
+            assert not isinstance(app.screen, SettingsScreen)
+    assert answered and all(answered)
+
+
 def test_claude_api_models_from_a_gateway_that_lists_them_beside_its_anthropic_path(monkeypatch, tmp_path):
     """A gateway serving the Claude API under `…/anthropic` lists its models at `…/v1/models` (OpenAI style, Bearer);
     a base given with /v1 is not asked at /v1/v1; every request names its client (Cloudflare refuses Python's)."""

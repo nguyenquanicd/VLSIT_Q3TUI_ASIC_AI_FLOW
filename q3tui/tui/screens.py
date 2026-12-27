@@ -204,6 +204,8 @@ class SettingsScreen(Dialog[dict | None]):
         note = self.query_one("#provider-models-note", Static)
         note.update(f"listing the models of {provider}…")
         found, why = await asyncio.to_thread(models.list_models, provider, base)
+        if not self.is_running:  # (closed meanwhile: its fields are being taken down, filling them would crash the TUI)
+            return
         if (self._now("llm.provider") or "claude", self._now("llm.api_base")) != (provider, base):  # (changed meanwhile)
             return
         self._listed = (provider, base)

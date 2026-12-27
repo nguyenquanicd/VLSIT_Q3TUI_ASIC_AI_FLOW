@@ -8,6 +8,7 @@
   decide changes neither side and becomes a question with the arguments for each side.
 - dv flow: VER-39 to VER-41: for an external device the plan asks for the official model of its manufacturer; the plain testbench includes the files you put in
   `src/tb/models/`, unmodified, beside the self-written model that judges the DUT.
+- TUI: closing the Settings dialog (or leaving the TUI from it) while a provider's model list was still on its way could crash the TUI.
 - Spec template: error injection for silicon tests and clock / reset monitors in the security and safety section (N/A without an ASIL target).
 - Tests: the tool reports of `tests/data/` that were never committed are back (`tests/data/README.md`): nextpnr / Yosys logs
   recorded from a small design, and Design Compiler, Formality, Vivado, Quartus and VC Static reports written by hand in the tools'
