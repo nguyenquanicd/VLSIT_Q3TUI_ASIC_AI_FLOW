@@ -132,7 +132,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G53 | S06-G25, S06-G52 | DEV_BE | Shared STEP credential routing | Verify [LLM lines 233–234](../../spec/llm.md#L233) through the default STEP worker, with two sequential isolated homes and one loopback gateway using synthetic credentials. | Delivered at `3b9e103`; [accepted offline evidence](../verification/reviews/S06.md#shared-step-credential-routing) completes the G25 row |
 | S06-G54 | S06-G53 | DEV_BE, DEV_UI | Conformance reconciliation and live trial procedure | Record G53 acceptance, reconcile the open S06 cases, and document the [Linux live AI trial](../verification/backend.md#live-ai-trial) without running it. | Delivered at `d5f2fc9`; [accepted documentation and separate offline evidence](../verification/reviews/S06.md#live-trial-procedure-and-offline-recheck); no live trial run |
 | S06-G55 | S06-G49, S06-G54 | DEV_BE, DEV_UI | Ticket-aware post-merge cleanup | Retain the managed checkout and default tool scratch while any ticket assigned to that Work is not `done`, without delaying publication. Verify the last-ticket trigger, restart, Work isolation and preservation of removal guards. | Delivered at `458a60f`; [accepted cleanup evidence](../verification/reviews/S06.md#ticket-aware-post-merge-cleanup) |
-| S06-G56 | S06-G55 | DEV_BE, DEV_UI | Assigned STEP mention on retained merged work | Over local IPC, verify that a discussion opened before merge still defaults an implicit STEP mention to its assigned checkout after merge and before the last ticket is `done`. This is not a missing-default case and does not change eligibility. | Pending verification |
+| S06-G56 | S06-G55 | DEV_BE, DEV_UI | Assigned STEP mention on retained merged work | Over local IPC, verify that a discussion opened before merge still defaults an implicit STEP mention to its assigned checkout after merge and before the last ticket is `done`. This is not a missing-default case and does not change eligibility. | Delivered at `426725b`; [accepted local IPC evidence](../verification/reviews/S06.md#assigned-step-mention-on-retained-merged-work) |
+| S06-G57 | S06-G33, S06-G43, S06-G50, S06-G56 | DEV_BE, DEV_UI | Assigned and defensive STEP mention acceptance | Distinguish an implicit assignment, a valid explicit override, and controlled missing-default responses with multiple choices. Require selection before sending or dispatch in the defensive case; do not introduce a public path to lose the assignment. | Service evidence pending verification; Interactions remains Partial |
 
 ## Exit criteria
 
@@ -167,10 +168,10 @@ G34 covers the combined narrowed-session sequence left open by G9.
 G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
-1. Verify G56 and run applicable Linux offline checks on the candidate. The unresolved
-   public STEP mention remains Partial; the audit found no supported
-   missing-default journey. If the owner wants one, decide when the original
-   assignment should become ineligible before changing behavior.
+1. Verify G57 and run applicable Linux offline checks on the candidate. The
+   defensive chooser uses controlled missing-default responses; no supported
+   public missing-default journey was found, and none is required to exercise
+   this contract.
 2. Run the [live AI trial](../verification/backend.md#live-ai-trial) last on
    Linux. The Assistant blocker report ([lines 316–318](../../spec/assistant.md#L316))
    remains Partial pending a live report; full stage migration

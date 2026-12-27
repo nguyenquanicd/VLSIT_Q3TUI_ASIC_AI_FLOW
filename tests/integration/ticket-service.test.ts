@@ -396,6 +396,123 @@ test('thread replies, worktree mentions, feed and pagination stay scoped', async
   ).toHaveLength(0)
 })
 
+async function mentionFixture(assigned: 'present' | 'missing') {
+  setup()
+  const ticket = await api.createFeedback(request)
+  const record = state.executions.get(ticket.executionId)
+  const original = state.executions.run(ticket.context.stepRunId)
+  const alternatives = ['a', 'b'].map((suffix) => ({
+    ...original,
+    id: `alternate-run-${suffix}`,
+    workId: `alternate-work-${suffix}`,
+    worktree: join(root, `alternate-work-${suffix}`),
+    revision: `alternate-revision-${suffix}`,
+  }))
+  const [choice, latest] = alternatives
+  const current = record.state.steps[step.stepId]
+  if (!choice || !latest || !current)
+    throw Error('Missing fixture run or STEP.')
+  current.currentRunId = latest.id
+  // This deliberately seeds an unresolved assignment at the service boundary,
+  // not a public operation that removes the original run or rewrites a ticket.
+  record.runs = [...alternatives, ...(assigned === 'present' ? [original] : [])]
+  state.executions.save(record)
+  expect(await api.listParticipants(ticket.id)).toContainEqual({
+    participant: step,
+    worktrees: [
+      ...(assigned === 'present'
+        ? [
+            {
+              workId: ticket.context.workId,
+              path: original.worktree,
+              revision: ticket.context.revision,
+            },
+          ]
+        : []),
+      ...alternatives.map(({ worktree, workId, revision }) => ({
+        workId,
+        path: worktree,
+        revision,
+      })),
+    ],
+  })
+  const { id: stepRunId, workId, revision } = choice
+  return { ticket, selected: { stepRunId, workId, revision } }
+}
+
+test('a STEP mention prefers the assigned Work and a valid override is per message', async () => {
+  const { ticket, selected } = await mentionFixture('present')
+  const reply = { ticketId: ticket.id, content: 'Review the result.' }
+  const mention = { participant: step }
+  const implicit = await api.sendMessage({ ...reply, mentions: [mention] })
+  const explicit = await api.sendMessage({
+    ...reply,
+    mentions: [{ ...mention, workId: selected.workId }],
+  })
+  const next = await api.sendMessage({ ...reply, mentions: [mention] })
+  expect(implicit.mentions).toEqual([{ ...mention, workId: context.workId }])
+  expect(explicit.mentions).toEqual([{ ...mention, workId: selected.workId }])
+  expect(next.mentions).toEqual(implicit.mentions)
+  const thread = state.tickets.get(ticket.id)
+  expect(thread.discussion).toEqual(
+    [implicit, explicit, next].map((message) => ({
+      messageId: message.id,
+      actor: step,
+      context: message.id === explicit.id ? selected : ticket.context,
+      status: 'pending',
+    })),
+  )
+  expect(thread.ticket.context).toEqual(ticket.context)
+  expect(thread.ticket.evidence).toEqual(ticket.evidence)
+})
+
+test('an unresolved STEP mention with two Works requires a valid explicit choice before publication', async () => {
+  const { ticket, selected } = await mentionFixture('missing')
+  const reply = { ticketId: ticket.id, content: 'Review the selected Work.' }
+  const mention = { participant: step }
+  const priorThreads = state.tickets.all()
+  const priorExecution = state.executions.get(ticket.executionId)
+  const priorResult = state.results.get(ticket.context.stepRunId)
+  const selectWork = expect.objectContaining({
+    code: 'CONFLICT',
+    message: 'Select an available worktree.',
+  })
+  for (const invalidMention of [
+    mention,
+    { ...mention, workId: ticket.context.workId },
+    { ...mention, workId: 'unknown' },
+  ]) {
+    await expect(
+      api.sendMessage({
+        ...reply,
+        mentions: [{ participant: { type: 'assistant' } }, invalidMention],
+      }),
+    ).rejects.toEqual(selectWork)
+    expect(state.tickets.all()).toEqual(priorThreads)
+    expect(state.tickets.pendingDiscussions()).toEqual([])
+    expect(state.executions.get(ticket.executionId)).toEqual(priorExecution)
+    expect(state.results.get(ticket.context.stepRunId)).toEqual(priorResult)
+  }
+
+  const posted = await api.sendMessage({
+    ...reply,
+    mentions: [{ ...mention, workId: selected.workId }],
+  })
+  expect(posted.mentions).toEqual([{ ...mention, workId: selected.workId }])
+  const thread = state.tickets.get(ticket.id)
+  expect(thread.discussion).toEqual([
+    {
+      messageId: posted.id,
+      actor: step,
+      context: selected,
+      status: 'pending',
+    },
+  ])
+  expect(thread.messages).toHaveLength(2)
+  expect(thread.ticket.context).toEqual(ticket.context)
+  expect(thread.ticket.evidence).toEqual(ticket.evidence)
+})
+
 test('failure after linking rolls back the ticket, message, blocker and item together', async () => {
   const target = setup()
   const link = state.results.link.bind(state.results)

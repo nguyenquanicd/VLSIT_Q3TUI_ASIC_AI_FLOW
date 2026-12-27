@@ -96,10 +96,10 @@ Keep the original invocation and its results intact. A discussion request grants
 no permission to edit files, start a step run, dispatch a repair or create another
 ticket.
 
-Use the thread's assigned worktree for the mention unless the sender selects a different
-one. If the context does not resolve a step mention to one of several possible worktrees,
-show the available worktrees for selection. Completing a workflow action uses the referenced
-question or request and its permissions. A handback follows the ticket's repair workflow.
+An implicit STEP mention uses the ticket's assigned Work and revision even when alternatives exist. A valid
+explicit choice overrides that context only for that mention. If the assignment is unresolved and multiple Works
+are possible, show the chooser; do not guess, send the message, or dispatch the mention before selection.
+Workflow actions use the referenced question or request and its permissions. Handback follows the ticket's repair workflow.
 
 ## Acceptance
 
@@ -113,9 +113,9 @@ question or request and its permissions. A handback follows the ticket's repair 
 - A blocking discussion holds the gate even with zero items remaining. Accepting
   an explanation clears that blocker without granting approval.
 
-- The shared feed opens the original ticket for a reply. A mention in a DV thread
-  receives the DV worktree context. An ambiguous mention asks the sender to select
-  the intended worktree. Mentioning a step alone starts no repair.
+- The shared feed opens the original ticket for a reply. An implicit mention in a DV thread uses its assigned Work and revision;
+  an explicit valid choice overrides only that mention. A controlled response with no resolvable assignment and multiple
+  choices requires selection before sending or dispatch. Mentioning a step alone starts no repair.
 - When the user asks the Assistant to answer a DV question, the ticket thread shows
   **Assistant** as the answer author and the answer record links to the user authorization.
 - After one of twelve reviewed requirements is edited, eleven confirmations remain valid.
