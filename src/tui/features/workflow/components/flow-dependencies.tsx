@@ -8,16 +8,21 @@ import { useOverlayFocus } from '@tui/hooks/use-focus-info'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { workflowFocus } from '../lib/focus-info'
-import type { DiagramData } from '../utils/dependency-diagram'
-import { dependencyDiagram, type Target } from '../utils/dependency-diagram'
+import type {
+  DiagramData,
+  dependencyDiagram,
+  Target,
+} from '../utils/dependency-diagram'
 import { DependencyCanvas } from './dependency-canvas'
 export function FlowDependencies({
   data,
+  diagram,
   current,
   select,
   open,
 }: {
   data: DiagramData
+  diagram: ReturnType<typeof dependencyDiagram>
   current?: Target
   select: (target: Target) => void
   open: () => void
@@ -36,7 +41,6 @@ export function FlowDependencies({
     [title],
   )
   useOverlayFocus(expanded ? expandedFocus : null)
-  const diagram = useMemo(() => dependencyDiagram(data), [data])
   const edge = current?.edge
   if (flow && !flow.stages.some((stage) => stage.steps.length))
     return <text>No active steps.</text>

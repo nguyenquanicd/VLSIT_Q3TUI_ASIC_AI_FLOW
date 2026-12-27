@@ -39,7 +39,7 @@ export function useEditorHighlights(
     idle.current = onIdle
   })
   const state = useRef<{
-    changed: () => void
+    changed: (notify?: boolean) => void
     viewport: (top: number, height: number) => void
   } | null>(null)
   useLayoutEffect(() => {
@@ -117,14 +117,18 @@ export function useEditorHighlights(
       if (pending) send()
     }
     state.current = {
-      changed() {
+      changed(notify = true) {
         version++
         dirty = true
         clearTimeout(timer)
+        if (!notify) {
+          body.current = undefined
+          node.clearAllHighlights()
+        }
         timer = setTimeout(() => {
           if (disposed || node.isDestroyed) return
           source = node.plainText
-          idle.current(source)
+          if (notify) idle.current(source)
           dirty = false
           send()
         }, 180)
@@ -165,7 +169,7 @@ export function useEditorHighlights(
   return {
     body,
     parse,
-    changed: () => state.current?.changed(),
+    changed: (notify?: boolean) => state.current?.changed(notify),
     viewport: (top: number, height: number) =>
       state.current?.viewport(top, height),
   }

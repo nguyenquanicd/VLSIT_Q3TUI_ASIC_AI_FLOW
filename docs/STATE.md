@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `4083102` (S06-G60).
+Updated 2026-12-27. Tracked checkpoint: `62abccb` (S06-G61).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -16,7 +16,8 @@ Linux offline product baseline of 900/900 tests across 82 files. Independent
 QC accepted S06-DOCS, S06-WF and scoped G6–G60 work. The G60 Linux staged
 hook passed 5 verification tests and 1,877/1,877 product tests across 103
 files. The owner accepted S06 for Linux and live ChatGPT subscription use.
-The sprint is closed in that scope; [release acceptance](verification/backend.md#standalone-and-release-checks)
+QC accepted the scoped closure record at `62abccb`. The sprint is closed in
+that scope; [release acceptance](verification/backend.md#standalone-and-release-checks)
 remains open.
 
 The [conformance inventory](verification/conformance.md) has 84 Covered,
@@ -27,6 +28,12 @@ is supplementary and remains unverified for G60. Native Windows and macOS
 are deferred, not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
+
+Verify the [S06-FB-001 follow-up](verification/reviews/S06.md#flow-manager-refresh-after-an-assistant-save)
+against the [Flow Manager contract](../spec/tui.md#flow-manager-workbench).
+Check a mounted view after an Assistant save, dependent previews and
+revision-safe handling of unsaved drafts, including recovery after deletion.
+This does not add a filesystem watcher.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

@@ -123,6 +123,8 @@ workflow:
     - tests/integration/definition-resources.test.ts
     - tests/api/definition-preview.test.ts
     - tests/api/definition-completions.test.ts
+    - tests/runtime/assistant-definition-refresh.test.tsx
+    - tests/runtime/definition-conflict.test.tsx
     - tests/runtime/shell-assistant-controls.test.tsx
     - tests/runtime/shell-assistant-uart.test.tsx
     - tests/runtime/shell-assistant.test.tsx

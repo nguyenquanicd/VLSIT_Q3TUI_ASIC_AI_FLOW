@@ -137,6 +137,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G58 | S06-G57 | DEV_UI | Verification handoff | Record G57 acceptance and checkpoint the remaining live-only evidence. | Delivered at `1726e2b`; [accepted documentation](../verification/reviews/S06.md#verification-handoff) |
 | S06-G59 | S06-G58 | LEAD, DEV_UI | Packaged Linux ChatGPT evidence | Record observed ChatGPT Assistant and STEP inference, blocker reporting and synthetic branch migration, with their limits. | Delivered at `6279d62`; [accepted evidence record](../verification/reviews/S06.md#packaged-linux-chatgpt-trial) |
 | S06-G60 | S06-G59 | DEV_BE, DEV_UI | Cold ChatGPT restore and Git compatibility | Verify saved ChatGPT catalog discovery without implicit sign-in, reconnect or inference. Verify Git 2.30.2 checkout and approval path handling without weakening repository identity or safety checks. | Delivered at `4083102`; [accepted offline evidence](../verification/reviews/S06.md#cold-chatgpt-restore-and-git-compatibility) |
+| S06-G61 | S06-G60 | LEAD, DEV_UI | Scoped acceptance record | Separate live ChatGPT evidence from offline checks and retain unverified providers. | Delivered at `62abccb` |
+| S06-FB-001 | S06-G61 | DEV_UI, DEV_BE | Flow Manager refresh and draft conflicts | Refresh lists, clean documents and dependent views on workflow changes. Preserve dirty drafts and require an explicit, revision-safe conflict decision. | Pending verification |
 
 ## Exit criteria
 
@@ -164,6 +166,13 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
   evidence distinct. Verify executable launch outside the checkout.
 
 ## Outstanding items
+
+S06-FB-001 is a post-acceptance correction to the
+[Flow Manager workbench](../../spec/tui.md#flow-manager-workbench).
+Verify the mounted view with a scripted Assistant and real local IPC.
+Check that drafts survive deletion, can be discarded or explicitly saved
+again, and never overwrite a newly created file without a decision.
+Use Q3 workflow notifications, not external filesystem monitoring.
 
 The API-key and Claude subscription parts of
 [LLM lines 222–223](../../spec/llm.md#L222) remain Live and do not block

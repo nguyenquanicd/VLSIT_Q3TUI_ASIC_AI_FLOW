@@ -29,6 +29,7 @@ import {
 } from '@tui/lib/ui/focus/use-focusable'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
+import { ApiError } from '../../../../api/error'
 import type { DefinitionDocument } from '../../../../api/workflow'
 import type { useDefinitions } from '../hooks/use-definitions'
 import { useEditorCompletion } from '../hooks/use-editor-completion'
@@ -36,8 +37,9 @@ import { useEditorHighlights } from '../hooks/use-editor-highlights'
 import { useEditorSyntax } from '../hooks/use-editor-syntax'
 import { workflowFocus } from '../lib/focus-info'
 import { editorComplete, editorIndent, editorSave } from '../lib/keymap'
-import { editorDrafts } from '../utils/editor-drafts'
+import { definitionWrites, editorDrafts } from '../utils/editor-drafts'
 import { CompletionPopup } from './completion-popup'
+import { DefinitionConflictDialog } from './definition-conflict-dialog'
 import { DefinitionDialog } from './definition-dialog'
 
 export type EditorHandle = FocusableHandle & {
@@ -61,19 +63,48 @@ export function DefinitionEditor({
   const style = useEditorSyntax()
   const client = useProject()
   const drafts = editorDrafts(client)
+  const writes = definitionWrites(drafts)
   const [saved] = useState(() => (readOnly ? undefined : drafts.get(doc.path)))
   const [initial] = useState(() => saved?.content ?? doc.content)
-  const base = useRef({ ...doc, revision: saved?.revision ?? doc.revision })
+  const base = useRef({
+    ...doc,
+    content: saved?.baseContent ?? doc.content,
+    revision: saved?.revision ?? doc.revision,
+  })
+  const incoming = useRef(doc)
+  const disk = useRef(doc)
+  const write = useRef(writes.get(doc.path))
+  const writable = useRef(!readOnly)
   const [actions, setActions] = useState(false)
-  const [action, setAction] = useState<'Duplicate' | 'Delete'>()
+  const [action, setAction] = useState<{
+    kind: 'Duplicate' | 'Delete'
+    discard?: DefinitionDocument
+  }>()
   useOverlayFocus(actions ? workflowFocus.actions : null)
   const [saving, setSaving] = useState(false)
   const busy = useRef(false)
-  const [dirty, setDirty] = useState(!doc.revision || initial !== doc.content)
+  const [dirty, setDirty] = useState(
+    !doc.revision || initial !== base.current.content,
+  )
+  const [changedOnDisk, setChangedOnDisk] = useState(false)
+  const [conflict, setConflict] = useState<{
+    disk: DefinitionDocument
+    error: string
+    stale?: boolean
+  }>()
   const { setFocusInfo } = useFocusInfo()
   const focus = useFocusable<TextareaRenderable>({
     label: 'Definition source',
-    onFocus: () => setFocusInfo(workflowFocus.editor(readOnly)),
+    autoFocus: saved?.focused,
+    onFocus: () => {
+      const draft = drafts.get(base.current.path)
+      if (draft?.newFile) draft.focused = true
+      setFocusInfo(workflowFocus.editor(readOnly))
+    },
+    onBlur: () => {
+      const draft = drafts.get(base.current.path)
+      if (draft?.newFile) draft.focused = false
+    },
   })
   const props = focus.getFocusProps()
   const editor = props.ref
@@ -103,54 +134,187 @@ export function DefinitionEditor({
     () => String(initial.split('\n').length).length,
   )
   const active = useRef(false)
-  const loading = useRef(true)
+  const replacing = useRef(false)
   const remember = useCallback(
     (content: string, cursor: number) => {
       const file = base.current
-      if (file.revision && content === file.content) drafts.delete(file.path)
-      else
-        drafts.set(file.path, {
-          newFile: file.revision ? undefined : file,
-          key: file.key,
-          content,
-          cursor,
-          revision: file.revision,
-        })
+      const draft = drafts.get(file.path)
+      // Returning to the old base during a save is a later edit to preserve.
+      if (
+        file.revision &&
+        content === file.content &&
+        !draft?.deleted &&
+        !writes.has(file.path)
+      )
+        return drafts.delete(file.path)
+      drafts.set(file.path, {
+        newFile: draft?.newFile,
+        baseFile: file.revision ? file : draft?.baseFile,
+        deleted: draft?.deleted,
+        focused: draft?.focused,
+        baseContent: file.content,
+        key: file.key,
+        content,
+        cursor,
+        revision: file.revision,
+      })
+      return false
     },
-    [drafts],
+    [drafts, writes],
   )
   useLayoutEffect(() => {
     const node = editor.current
     if (!node) return
     if (saved) node.cursorOffset = saved.cursor
     active.current = true
+    if (saved && !saved.newFile) saved.focused = undefined
     return () => {
       if (!active.current) return
       active.current = false
-      if (readOnly || node.isDestroyed) return
-      remember(node.plainText, node.cursorOffset)
+      if (node.isDestroyed) return
+      const draft = drafts.get(base.current.path)
+      if (draft?.content === node.plainText) draft.cursor = node.cursorOffset
+      if (draft?.newFile) draft.focused = false
     }
-  }, [editor, readOnly, saved, remember])
-  const submitted = useRef<string | undefined>(undefined)
-  const highlights = useEditorHighlights(editor, style, (content) => {
-    if (readOnly) return
-    remember(content, editor.current?.cursorOffset ?? 0)
-    setDirty(!base.current.revision || content !== base.current.content)
-    if (submitted.current !== content) browser.changed()
-    submitted.current = undefined
+  }, [editor, saved, drafts])
+  // A workflow refresh can snapshot an intermediate edit before idle. Track
+  // whether this edit was published, not whether its text has been seen before.
+  const editPublished = useRef(true)
+  const highlights = useEditorHighlights(editor, style, () => {
+    if (!readOnly && !editPublished.current) {
+      editPublished.current = true
+      browser.changed()
+    }
   })
-  async function save() {
+  const completion = useEditorCompletion(
+    editor,
+    doc.key.kind,
+    readOnly,
+    highlights.body,
+    highlights.parse,
+  )
+  function adopt(file: DefinitionDocument) {
     const node = editor.current
-    const { key, revision } = base.current
-    if (!node || readOnly || busy.current || key.source.kind === 'site') return
-    const content = node.plainText
-    remember(content, node.cursorOffset)
-    submitted.current = content
-    browser.changed()
-    if (revision && content === base.current.content) {
-      setDirty(false)
+    base.current = file
+    editPublished.current = true
+    if (node && node.plainText !== file.content) {
+      const { row, col } = node.logicalCursor
+      const { offsetX, offsetY, width, height } = node.editorView.getViewport()
+      replacing.current = true
+      try {
+        node.setText(file.content)
+        node.setCursor(Math.min(row, node.lineCount - 1), col)
+        node.editorView.setViewport(
+          offsetX,
+          Math.min(offsetY, Math.max(0, node.lineCount - height)),
+          width,
+          height,
+          false,
+        )
+      } finally {
+        replacing.current = false
+      }
+      completion.cancel()
+      highlights.changed(false)
+      node.requestRender()
+    }
+    setDirty(false)
+    setChangedOnDisk(false)
+  }
+  useLayoutEffect(() => {
+    writable.current = !readOnly
+    if (
+      incoming.current.revision !== doc.revision ||
+      incoming.current.content !== doc.content
+    )
+      disk.current = doc
+    incoming.current = doc
+    const node = editor.current
+    if (!node || base.current.path !== doc.path) return
+    const pending = writes.get(doc.path)
+    if (pending) write.current = pending
+    // A save can complete after navigating away and reopening this editor.
+    if (write.current?.result?.path === doc.path)
+      base.current = write.current.result
+    if (!pending) write.current = undefined
+    const deleted = drafts.get(doc.path)?.deleted
+    const modified =
+      deleted ||
+      !base.current.revision ||
+      node.plainText !== base.current.content
+    if (
+      (readOnly || (!modified && !pending)) &&
+      (base.current.revision !== disk.current.revision ||
+        node.plainText !== disk.current.content)
+    ) {
+      adopt(disk.current)
       return
     }
+    setDirty(modified)
+    setChangedOnDisk(
+      !readOnly &&
+        !!disk.current.revision &&
+        (deleted || disk.current.revision !== base.current.revision) &&
+        // The workflow event can arrive before our save's response.
+        disk.current.content !== pending?.content,
+    )
+  })
+  function save() {
+    const node = editor.current
+    if (
+      !node ||
+      readOnly ||
+      browser.attachingDraft ||
+      busy.current ||
+      writes.has(doc.path) ||
+      conflict
+    )
+      return
+    const file = base.current
+    const deleted = drafts.get(doc.path)?.deleted
+    if (
+      disk.current.revision &&
+      (deleted || disk.current.revision !== file.revision)
+    ) {
+      setConflict({ disk: disk.current, error: '' })
+      return
+    }
+    if (!deleted && file.revision && node.plainText === file.content) return
+    void submit(deleted ? '' : file.revision)
+  }
+  async function readConflictDisk(file: DefinitionDocument) {
+    const readFrom = incoming.current
+    const latest = await client.workflow.getDefinition(file.key)
+    if (!active.current || !writable.current) return
+    if (latest.path !== file.path || latest.readOnly)
+      throw Error('The definition is no longer writable at this path.')
+    if (incoming.current.revision === readFrom.revision) disk.current = latest
+    return disk.current
+  }
+  async function submit(revision: string, shown?: DefinitionDocument) {
+    const node = editor.current
+    const { key, path: previousPath } = base.current
+    if (
+      !node ||
+      !writable.current ||
+      busy.current ||
+      writes.has(previousPath) ||
+      key.source.kind === 'site'
+    )
+      return
+    const content = node.plainText
+    const recreating = !revision && !!drafts.get(previousPath)?.deleted
+    const settled = Promise.withResolvers<void>()
+    const operation: NonNullable<typeof write.current> = {
+      content,
+      settled: settled.promise,
+    }
+    const before = incoming.current
+    write.current = operation
+    writes.set(previousPath, operation)
+    remember(content, node.cursorOffset)
+    editPublished.current = true
+    browser.changed()
     busy.current = true
     setSaving(true)
     try {
@@ -158,10 +322,20 @@ export function DefinitionEditor({
         key,
         content,
       })
+      if (!active.current && !drafts.has(previousPath)) return
+      if (!writable.current) return
       if (!validation.valid) {
         if (active.current && node.plainText === content) {
-          browser.setSaveErrors(validation.diagnostics, { key, content })
-          showProblems()
+          if (shown)
+            setConflict({
+              disk: shown,
+              error:
+                validation.diagnostics[0]?.message ?? 'The draft is invalid.',
+            })
+          else {
+            browser.setSaveErrors(validation.diagnostics, { key, content })
+            showProblems()
+          }
         }
         return
       }
@@ -175,54 +349,122 @@ export function DefinitionEditor({
             revision,
             content,
           })
-      const previousPath = base.current.path
-      if (!revision) {
-        const draft = drafts.get(previousPath)
-        drafts.delete(previousPath)
-        if (draft && draft.content !== content)
-          drafts.set(next.path, {
-            ...draft,
-            newFile: undefined,
-            revision: next.revision,
-          })
-      }
+      operation.result = next
+      writes.delete(previousPath)
+      const draft = drafts.get(previousPath)
+      drafts.delete(previousPath)
+      if (draft && draft.content !== next.content)
+        drafts.set(next.path, {
+          ...draft,
+          newFile: undefined,
+          baseFile: next,
+          deleted: undefined,
+          focused: undefined,
+          baseContent: next.content,
+          revision: next.revision,
+        })
       base.current = next
       if (active.current && !node.isDestroyed) {
-        const latest = node.plainText
-        remember(latest, node.cursorOffset)
-        setDirty(latest !== next.content)
-      } else {
-        const draft = drafts.get(next.path)
-        if (draft?.content === content) drafts.delete(next.path)
-        else if (draft) draft.revision = next.revision
+        if (incoming.current.revision === before.revision) disk.current = next
+        setConflict(undefined)
+        editPublished.current = true
+        setDirty(node.plainText !== next.content)
       }
       browser.saved(next, previousPath)
     } catch (error) {
-      if (active.current) {
+      if (!active.current) return
+      const message = error instanceof Error ? error.message : String(error)
+      const stale =
+        (!!revision || recreating) &&
+        error instanceof ApiError &&
+        error.code === 'CONFLICT'
+      if (stale) {
+        let latest: DefinitionDocument | undefined
+        try {
+          latest = await readConflictDisk(base.current)
+        } catch {
+          // The draft remains recoverable even if the new revision cannot be read.
+        }
+        if (!active.current || !writable.current) return
+        if (shown) {
+          setConflict({
+            disk: shown,
+            stale: true,
+            error: latest
+              ? 'The disk changed again. Reload, or cancel and save again.'
+              : 'The disk changed again. Its latest revision could not be read.',
+          })
+          return
+        }
+        if (latest) {
+          setConflict({ disk: latest, error: '' })
+          return
+        }
+      }
+      if (shown)
+        setConflict({
+          disk: shown,
+          error: message,
+        })
+      else {
         browser.setSaveErrors(
-          [
-            {
-              severity: 'error',
-              code: 'SAVE_FAILED',
-              message: error instanceof Error ? error.message : String(error),
-            },
-          ],
+          [{ severity: 'error', code: 'SAVE_FAILED', message }],
           { key, content },
         )
         showProblems()
       }
     } finally {
+      writes.delete(previousPath)
+      settled.resolve()
+      const draft = drafts.get(previousPath)
+      if (
+        draft?.revision &&
+        !draft.deleted &&
+        draft.content === draft.baseContent
+      ) {
+        drafts.delete(previousPath)
+        browser.changed()
+      }
       busy.current = false
       if (active.current) setSaving(false)
     }
   }
-  const completion = useEditorCompletion(
-    editor,
-    doc.key.kind,
-    readOnly,
-    highlights.body,
-    highlights.parse,
-  )
+  async function reload() {
+    const node = editor.current
+    if (!node || !conflict || busy.current || !writable.current) return
+    const shown = conflict
+    const previous = base.current
+    const content = node.plainText
+    const before = incoming.current
+    busy.current = true
+    setSaving(true)
+    try {
+      const next = await client.workflow.getDefinition(previous.key)
+      if (!active.current || !writable.current || node.isDestroyed) return
+      if (node.plainText !== content)
+        throw Error('The draft changed while reloading. Try Reload again.')
+      if (
+        next.path !== previous.path ||
+        (incoming.current.revision !== before.revision &&
+          incoming.current.revision !== next.revision)
+      )
+        throw Error('The disk changed while reloading. Try Reload again.')
+      drafts.delete(previous.path)
+      disk.current = next
+      adopt(next)
+      setConflict(undefined)
+      browser.saved(next, previous.path)
+    } catch (error) {
+      if (active.current)
+        setConflict({
+          ...shown,
+          error: error instanceof Error ? error.message : String(error),
+        })
+    } finally {
+      busy.current = false
+      if (active.current) setSaving(false)
+    }
+  }
   // Consume plain Tab before the enclosing focus scope moves focus.
   const renderer = useRenderer()
   const tabAction = useRef(completion)
@@ -261,7 +503,7 @@ export function DefinitionEditor({
       { shortcut: editorComplete, run: () => completion.show(true) },
       ...completion.bindings,
     ],
-    () => !readOnly && !!editor.current?.focused,
+    () => !readOnly && !conflict && !!editor.current?.focused,
   )
   function updateViewport() {
     const node = editor.current
@@ -290,25 +532,39 @@ export function DefinitionEditor({
           <Button
             icon={cod.save}
             variant="ghost"
-            disabled={!dirty || saving}
-            onPress={() => void save()}
+            disabled={
+              !dirty || saving || browser.attachingDraft || writes.has(doc.path)
+            }
+            onPress={save}
           >
             {saving ? 'Saving...' : 'Save'}
           </Button>
         )}
         {!browser.observer && (
           <DropdownMenu open={actions} onOpenChange={setActions}>
-            <DropdownMenuTrigger label="Definition actions" disabled={saving}>
+            <DropdownMenuTrigger
+              label="Definition actions"
+              disabled={saving || writes.has(doc.path)}
+            >
               {cod.ellipsis}
             </DropdownMenuTrigger>
             <DropdownMenuContent>
               {!!doc.revision && (
-                <DropdownMenuItem onSelect={() => setAction('Duplicate')}>
+                <DropdownMenuItem
+                  onSelect={() => setAction({ kind: 'Duplicate' })}
+                >
                   Duplicate
                 </DropdownMenuItem>
               )}
               {!readOnly && (
-                <DropdownMenuItem onSelect={() => setAction('Delete')}>
+                <DropdownMenuItem
+                  onSelect={() =>
+                    setAction({
+                      kind: 'Delete',
+                      discard: doc.revision ? undefined : doc,
+                    })
+                  }
+                >
                   {doc.revision ? 'Delete' : 'Discard draft'}
                 </DropdownMenuItem>
               )}
@@ -316,13 +572,37 @@ export function DefinitionEditor({
           </DropdownMenu>
         )}
       </box>
+      {(browser.deletedOnDisk || changedOnDisk) && (
+        <text fg={theme.destructive} height={1} flexShrink={0} wrapMode="none">
+          {browser.deletedOnDisk ? 'Deleted on disk' : 'Changed on disk'}
+        </text>
+      )}
+      {!readOnly && conflict && (
+        <DefinitionConflictDialog
+          disk={conflict.disk}
+          busy={saving}
+          error={conflict.error}
+          close={() => setConflict(undefined)}
+          reload={() => void reload()}
+          overwrite={
+            conflict.stale
+              ? undefined
+              : () => void submit(conflict.disk.revision, conflict.disk)
+          }
+        />
+      )}
       {action && (
         <DefinitionDialog
-          action={action}
-          browser={browser}
+          action={action.kind}
+          browser={
+            action.discard ? { ...browser, document: action.discard } : browser
+          }
           close={() => setAction(undefined)}
           done={(file) => {
-            if (action === 'Delete') {
+            if (action.discard) {
+              active.current = false
+              browser.discard(action.discard)
+            } else if (action.kind === 'Delete') {
               active.current = false
               browser.removed(file)
             } else browser.added(file)
@@ -360,15 +640,31 @@ export function DefinitionEditor({
           focusedTextColor={theme.foreground}
           cursorColor={theme.foreground}
           onContentChange={() => {
-            if (!active.current || readOnly) return
-            if (loading.current) {
-              loading.current = false
-              if (editor.current?.plainText === initial) return
+            const node = editor.current
+            if (!node || !active.current || readOnly || replacing.current)
+              return
+            editPublished.current = false
+            const removedDraft = remember(node.plainText, node.cursorOffset)
+            const modified =
+              !!drafts.get(doc.path)?.deleted ||
+              !base.current.revision ||
+              node.plainText !== base.current.content
+            setDirty(modified)
+            if (
+              !modified &&
+              (removedDraft || disk.current.revision !== base.current.revision)
+            ) {
+              editPublished.current = true
+              browser.changed()
             }
-            submitted.current = undefined
-            setDirty(true)
             highlights.changed()
             completion.show(false)
+          }}
+          onCursorChange={() => {
+            const node = editor.current
+            if (!node || readOnly || replacing.current) return
+            const draft = drafts.get(base.current.path)
+            if (draft) draft.cursor = node.cursorOffset
           }}
           onKeyDown={(key) => {
             if (!readOnly) {

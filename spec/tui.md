@@ -474,7 +474,7 @@ Offer Create, Duplicate, Save, and Delete for flows, stages, and steps under the
 let the user choose User or Project and enter an ID. Save edits explicitly without
 autosaving. If deletion is blocked, show which definitions depend on the selected one.
 
-Open `FLOW.md`, `STAGE.md`, and `STEP.md` in the Markdown editor. Open
+Open `FLOW.md`, `STAGE.md`, and `STEP.md` in the Markdown editor. [Refresh on workflow changes](#flow-manager-refresh-and-conflicts). Open
 [site definitions](workspace.md#sites-and-symbolic-links) read-only and support
 [copying a shared flow into an editable definition](flow.md#local-customization).
 
@@ -652,3 +652,31 @@ update its status and show the effective setting that changed.
 - Switching from Flow execution to Group Chat or Task Manager opens that workbench in the
   central content area and keeps the shared title and status bars. Calling the Assistant
   keeps the active workbench available.
+
+### Flow Manager refresh and conflicts
+
+Refresh the open Flow Manager on workflow changes independently of Sites.
+Refresh Explorer and the saved definition for every kind and source. Keep the
+same file open and preserve valid selection, expansion, scroll and focus.
+Refresh diagrams, Details and diagnostics when the selected definition or a
+dependency changes. Preview with the current project's drafts as overlays;
+the saved definition remains distinct from the local editor buffer.
+
+When the saved contents of the open file change, a clean editor follows the
+new revision. Keep a dirty buffer and show **Changed on disk**. Save or
+Ctrl+S then offers **Overwrite**, **Reload**, or **Cancel**. Overwrite still
+validates and saves against the on-disk revision shown by the dialog, not
+against a later unseen revision; if it changes again, keep the draft and
+report the conflict. Reload discards the draft only after successfully
+reading the latest saved definition. Cancel or Escape keeps both the
+draft and the saved contents unchanged. Keep read-only and observer
+restrictions; refreshing never grants permission to write.
+
+If another Q3 operation deletes a saved definition with unsaved edits, keep
+the buffer editable and its Explorer entry accessible, even when another
+definition is selected. Mark the entry **Deleted on disk**. Do not recreate
+the file until Save or Ctrl+S. Validate and create it at the original key
+only if still absent, without an extra confirmation. Discard removes the
+draft and its missing entry. If another operation creates a file at a draft's
+key, show one entry, retain the draft and use the same conflict choices as
+for a changed file. Never overwrite a file that appeared during a save.

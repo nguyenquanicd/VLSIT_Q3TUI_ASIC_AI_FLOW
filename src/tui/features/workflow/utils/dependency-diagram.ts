@@ -21,6 +21,13 @@ export type Target = {
   x: number
   y: number
 }
+export function targetId({ node, edge }: Target) {
+  return JSON.stringify(
+    edge
+      ? ['edge', edge.from, edge.to]
+      : ['steps' in node ? 'stage' : 'node', node.id],
+  )
+}
 const label = (text: string) => text.replace(/["\p{Cc}]/gu, '_')
 function standalone(data: StageDeclaration | StepDeclaration) {
   const blocks: Block[] = []

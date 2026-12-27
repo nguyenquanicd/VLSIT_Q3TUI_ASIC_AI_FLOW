@@ -13,7 +13,6 @@ import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { Pressable } from '@tui/lib/ui/pressable'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { siteLabel } from '../../../../api/common'
-import type { DefinitionSummary } from '../../../../api/workflow'
 import type { useDefinitions } from '../hooks/use-definitions'
 import { workflowFocus } from '../lib/focus-info'
 import { DefinitionDialog } from './definition-dialog'
@@ -23,7 +22,7 @@ type Row = {
   key: string
   name: string
   parent?: string
-  item?: DefinitionSummary
+  item?: ReturnType<typeof useDefinitions>['items'][number]
 }
 const icons = {
   flow: cod.type_hierarchy,
@@ -202,6 +201,11 @@ export function DefinitionExplorer({
                   ? ` (${item.key.id})`
                   : ''}
               </text>
+              {item?.deletedOnDisk && (
+                <text selectable={false} flexShrink={0} fg={theme.destructive}>
+                  {' Deleted on disk'}
+                </text>
+              )}
               {item?.readOnly && (
                 <text
                   selectable={false}

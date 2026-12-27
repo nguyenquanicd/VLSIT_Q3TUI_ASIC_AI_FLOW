@@ -29,6 +29,7 @@ import {
 import { DefinitionExplorer } from '@tui/features/workflow/components/definition-explorer'
 import { FlowDependencies } from '@tui/features/workflow/components/flow-dependencies'
 import { useDefinitions } from '@tui/features/workflow/hooks/use-definitions'
+import { targetId } from '@tui/features/workflow/utils/dependency-diagram'
 import {
   editorDrafts,
   newDocuments,
@@ -315,13 +316,18 @@ function FlowManager() {
               >
                 <ResizablePanel minSize={20}>
                   <box height="100%" paddingRight={1} overflow="hidden">
+                    {doc && browser.error && (
+                      <text flexShrink={0} fg={theme.destructive}>
+                        {browser.error}
+                      </text>
+                    )}
                     {!doc ? (
                       <text>{message}</text>
                     ) : previewError ? (
                       <text fg={theme.destructive}>{previewError}</text>
                     ) : !preview ? (
                       <text>Loading...</text>
-                    ) : !data ? (
+                    ) : !data || !browser.diagram ? (
                       <text
                         fg={theme.destructive}
                       >{`Invalid\n${preview.diagnostics.map((d) => d.message).join('\n')}`}</text>
@@ -329,6 +335,7 @@ function FlowManager() {
                       <FlowDependencies
                         key={doc.path}
                         data={data}
+                        diagram={browser.diagram}
                         current={target}
                         select={selectTarget}
                         open={() => panels.setManagerBottom('Details')}
@@ -345,11 +352,7 @@ function FlowManager() {
                   <box paddingLeft={1} height="100%">
                     {doc ? (
                       <DefinitionEditor
-                        key={
-                          doc.key.source.kind === 'site'
-                            ? JSON.stringify([doc.path, doc.revision])
-                            : doc.path
-                        }
+                        key={doc.path}
                         browser={browser}
                         showProblems={() => panels.setManagerBottom('Problems')}
                         ref={source}
@@ -406,7 +409,10 @@ function FlowManager() {
                   <TabsContent value="Details">
                     {doc ? (
                       <DefinitionDetails
-                        key={JSON.stringify([doc.path, node?.id, edge, fields])}
+                        key={JSON.stringify([
+                          doc.path,
+                          target && targetId(target),
+                        ])}
                         doc={doc}
                         flow={flow}
                         stageFile={browser.stageFile}

@@ -20,8 +20,25 @@ import type {
   Site,
   SiteChange,
 } from '../../../../api/workflow'
-import type { DiagramData, Target } from '../utils/dependency-diagram'
-import { editorDrafts, newDocuments } from '../utils/editor-drafts'
+import {
+  type DiagramData,
+  dependencyDiagram,
+  type Target,
+  targetId,
+} from '../utils/dependency-diagram'
+import {
+  attachNewDraft,
+  definitionWrites,
+  editorDrafts,
+  newDocuments,
+} from '../utils/editor-drafts'
+
+type CatalogItem = DefinitionSummary & { deletedOnDisk?: true }
+
+function onDisk(item: CatalogItem) {
+  return !item.deletedOnDisk && !('revision' in item && item.revision === '')
+}
+
 export function useSites(client: ProjectClient, enabled = true) {
   const [sites, setSites] = useState<Site[]>()
   const [siteError, setError] = useState('')
@@ -75,24 +92,51 @@ export function useSites(client: ProjectClient, enabled = true) {
 export function useDefinitions(initial?: DefinitionKey) {
   const client = useProject()
   const registry = useSites(client)
-  const revision = registry.sites
+  const [revision, setRevision] = useState(0)
+  const readVersion = useRef(0)
   const [kind, setKind] = useState<DefinitionKind>(initial?.kind ?? 'flow')
   const destination = useRef(initial)
   const opened = useRef<DefinitionDocument>(undefined)
   const navigation = useRef(0)
-  useLayoutEffect(() => {
-    // A new dependency catalog also supersedes an in-flight diagnostic jump.
-    if (revision) navigation.current++
-  }, [revision])
-  const mutation = useRef(0)
-  const lastRegistry = useRef(revision)
-  const [items, setItems] = useState<DefinitionSummary[]>([])
+  const invalidate = useCallback(() => {
+    navigation.current++
+    setRevision(++readVersion.current)
+  }, [])
+  useEffect(
+    () =>
+      client.subscribe((event) => {
+        if (
+          event.type === 'project.changed' &&
+          event.areas.includes('workflow')
+        )
+          invalidate()
+      }),
+    [client, invalidate],
+  )
+  const [items, setItems] = useState<CatalogItem[]>([])
   const latestItems = useRef(items)
   latestItems.current = items
   const [selected, select] = useState<DefinitionSummary>()
+  const selectedRow = items.find((item) =>
+    isDeepStrictEqual(item.key, selected?.key),
+  )
+  const listed = !!selectedRow && onDisk(selectedRow)
+  const missing = !!selectedRow?.deletedOnDisk
   const previous = useRef(selected)
   previous.current = selected
-  const [document, setDocument] = useState<DefinitionDocument>()
+  const [loaded, setDocument] = useState<{
+    client: ProjectClient
+    doc: DefinitionDocument
+    revision: number
+    deleted?: true
+  }>()
+  const document =
+    loaded?.client === client &&
+    isDeepStrictEqual(loaded.doc.key, selected?.key) &&
+    selected?.key.kind === kind
+      ? loaded.doc
+      : undefined
+  const documentCurrent = !!document && loaded?.revision === revision
   const [preview, setPreview] = useState<DefinitionPreview<DiagramData>>()
   const [drafts, setDrafts] = useState(() =>
     Array.from(editorDrafts(client).values()),
@@ -120,79 +164,118 @@ export function useDefinitions(initial?: DefinitionKey) {
     basis: typeof basis
     message: string
   }>()
-  const [diagramTarget, selectTarget] = useState<Target>()
-  const previewCurrent =
-    previewBasis?.revision === revision &&
-    previewBasis?.document === document &&
-    previewBasis?.client === client
+  const [diagramSelection, setDiagramSelection] = useState<{
+    path: string
+    id: string
+  }>()
+  const visiblePreview =
+    previewBasis?.client === client &&
+    document &&
+    previewBasis.document?.path === document.path &&
+    isDeepStrictEqual(previewBasis.document.key, document.key)
+      ? preview
+      : undefined
+  const diagram = useMemo(
+    () =>
+      visiblePreview?.resolved && dependencyDiagram(visiblePreview.resolved),
+    [visiblePreview?.resolved],
+  )
   const currentSaveErrors =
     saveErrors?.document === document && saveErrors?.revision === revision
       ? saveErrors
       : undefined
-  const target = previewCurrent ? diagramTarget : undefined
+  const target =
+    diagramSelection && diagramSelection.path === document?.path
+      ? diagram?.targets?.find((item) => targetId(item) === diagramSelection.id)
+      : undefined
+  useLayoutEffect(() => {
+    if (diagramSelection && previewBasis === basis && !target)
+      setDiagramSelection(undefined)
+  }, [diagramSelection, previewBasis, basis, target])
   const node = target?.node
-  const [stageFile, setStageFile] = useState<DefinitionDocument>()
+  const [stageDetails, setStageDetails] = useState<{
+    client: ProjectClient
+    doc: DefinitionDocument
+  }>()
   const stage = node && 'steps' in node ? node : undefined
+  const stageFile =
+    stageDetails?.client === client &&
+    isDeepStrictEqual(stageDetails.doc.key, stage?.definition)
+      ? stageDetails.doc
+      : undefined
+  const stageRevision = previewBasis?.revision
   useEffect(() => {
+    if (!stage) return
     let active = true
-    setStageFile(undefined)
-    if (stage)
-      void client.workflow.getDefinition(stage.definition).then(
-        (file) => {
-          if (active) setStageFile(file)
-        },
-        () => {
-          if (active) setStageFile(undefined)
-        },
-      )
+    const live = () => active && stageRevision === readVersion.current
+    void client.workflow.getDefinition(stage.definition).then(
+      (doc) => {
+        if (live()) setStageDetails({ client, doc })
+      },
+      () => {
+        if (live()) setStageDetails(undefined)
+      },
+    )
     return () => {
       active = false
     }
-  }, [client, stage])
-  const [error, setError] = useState('')
+  }, [client, stage, stageRevision])
+  const [listError, setListError] = useState('')
+  const [documentError, setDocumentError] = useState('')
   const [loading, setLoading] = useState(true)
   useEffect(() => {
     let active = true
     setLoading(true)
-    if (!revision) return
     const request = navigation.current
-    const listVersion = mutation.current
-    const refresh = revision !== lastRegistry.current
-    lastRegistry.current = revision
+    const live = () => active && revision === readVersion.current
     const retained =
       previous.current?.key.kind === kind ? previous.current : undefined
     if (!retained) {
       setItems([])
       select(undefined)
     }
-    setError('')
+    setListError('')
     async function load() {
       try {
         const [list, snapshot] = await Promise.all([
           client.workflow.listDefinitions(kind),
-          kind === 'flow' && !destination.current
+          kind === 'flow' && !retained && !destination.current
             ? client.getSnapshot()
             : undefined,
         ])
-        if (!active || listVersion !== mutation.current) return
+        if (!live()) return
         const current = retained?.key ?? snapshot?.selectedFlow?.flow.key
-        list.push(
-          ...newDocuments(client).filter((doc) => doc.key.kind === kind),
-        )
-        setItems(list)
+        const rows: CatalogItem[] = [...list]
+        for (const draft of editorDrafts(client).values()) {
+          const file = draft.newFile ?? draft.baseFile
+          if (
+            !file ||
+            file.key.kind !== kind ||
+            list.some(({ key }) => isDeepStrictEqual(key, file.key))
+          )
+            continue
+          if (draft.newFile) rows.push(draft.newFile)
+          else {
+            // A successful list is the authority for absence. Remember that
+            // it was observed even if a writer recreates identical contents.
+            draft.deleted = true
+            rows.push({ ...file, deletedOnDisk: true })
+          }
+        }
+        setItems(rows)
         if (navigation.current !== request) return
         const requested = destination.current
         destination.current = undefined
         if (requested?.kind === kind) {
-          const match = list.find(({ key }) =>
+          const match = rows.find(({ key }) =>
             isDeepStrictEqual(key, requested),
           )
           if (!match)
-            setError('The reported definition is no longer available.')
+            setListError('The reported definition is no longer available.')
           select(match)
           return
         }
-        const match = list.find(
+        const match = rows.find(
           ({ key }) =>
             key.id === current?.id &&
             key.source.kind === current.source.kind &&
@@ -200,13 +283,12 @@ export function useDefinitions(initial?: DefinitionKey) {
               (current.source.kind === 'site' &&
                 key.source.siteId === current.source.siteId)),
         )
-        if (match && retained && !(refresh && match.key.source.kind === 'site'))
-          return
-        select(match ?? list[0])
+        if (match && retained) return
+        select(match ?? rows[0])
       } catch (e) {
-        if (active && navigation.current === request) setError(String(e))
+        if (live() && navigation.current === request) setListError(String(e))
       } finally {
-        if (active) setLoading(false)
+        if (live()) setLoading(false)
       }
     }
     void load()
@@ -214,48 +296,84 @@ export function useDefinitions(initial?: DefinitionKey) {
       active = false
     }
   }, [client, kind, revision])
-  useEffect(() => {
-    setDocument(undefined)
-    setPreview(undefined)
-    setPreviewFailure(undefined)
-    selectTarget(undefined)
-    if (!selected) return
+  useLayoutEffect(() => {
+    setDocumentError('')
+    if (!selected || selected.key.kind !== kind) return
     let active = true
-    setError('')
-    setSaveErrors(undefined)
+    const live = () => active && readVersion.current === revision
+    function show(doc: DefinitionDocument, deleted?: true) {
+      setDocument((old) =>
+        old?.client === client &&
+        old.deleted === deleted &&
+        isDeepStrictEqual(old.doc, doc)
+          ? old.revision === revision
+            ? old
+            : { ...old, revision }
+          : { client, doc, revision, deleted },
+      )
+    }
+    const current = editorDrafts(client)
+    const recovery = Array.from(current.values()).find(
+      (draft) => draft.deleted && isDeepStrictEqual(draft.key, selected.key),
+    )
     const file = opened.current
     opened.current = undefined
-    if (file && isDeepStrictEqual(file.key, selected.key)) {
-      setDrafts(Array.from(editorDrafts(client).values()))
-      setDocument(file)
+    if (
+      file &&
+      isDeepStrictEqual(file.key, selected.key) &&
+      !missing &&
+      (file.revision || !listed)
+    ) {
+      setDrafts(Array.from(current.values()))
+      show(file)
+      return
+    }
+    if (missing && recovery?.baseFile) {
+      setDrafts(Array.from(current.values()))
+      show({ ...recovery.baseFile, revision: '' }, true)
       return
     }
     const local = newDocuments(client).find((doc) =>
       isDeepStrictEqual(doc.key, selected.key),
     )
-    if (local) {
-      setDrafts(Array.from(editorDrafts(client).values()))
-      setDocument(local)
+    if (local && !listed) {
+      setDrafts(Array.from(current.values()))
+      show(local)
       return
     }
-    void client.workflow.getDefinition(selected.key).then(
-      (doc) => {
-        if (active) {
-          setDrafts(Array.from(editorDrafts(client).values()))
-          setDocument(doc)
+    const key = selected.key
+    async function load() {
+      try {
+        let doc = await client.workflow.getDefinition(key)
+        if (!live()) return
+        const draftPath = local?.path ?? recovery?.baseFile?.path
+        if (draftPath) {
+          // This can be our own create echo. Wait for its response before
+          // treating the returned disk file as a competing create.
+          const pending = definitionWrites(current).get(draftPath)
+          if (pending) {
+            await pending.settled
+            if (!live()) return
+            doc = await client.workflow.getDefinition(key)
+            if (!live()) return
+          }
+          if (local) attachNewDraft(current, local, doc)
         }
-      },
-      (e) => {
-        if (active) setError(String(e))
-      },
-    )
+        setDrafts(Array.from(current.values()))
+        show(doc)
+      } catch (e) {
+        if (live()) setDocumentError(String(e))
+      }
+    }
+    void load()
     return () => {
       active = false
     }
-  }, [client, selected])
+  }, [client, selected, kind, revision, listed, missing])
   useEffect(() => {
-    if (!document) return
+    if (!document || !documentCurrent) return
     let active = true
+    const live = () => active && readVersion.current === revision
     const key = document.key
     const { overlays } = basis
     const request =
@@ -267,15 +385,14 @@ export function useDefinitions(initial?: DefinitionKey) {
     setPreviewFailure(undefined)
     void request.then(
       (result) => {
-        if (!active) return
-        selectTarget(undefined)
+        if (!live()) return
         setPreview(result)
         setPreviewBasis(basis)
       },
       (e) => {
-        if (active) {
+        if (live()) {
           setPreview(undefined)
-          selectTarget(undefined)
+          setPreviewBasis(basis)
           setPreviewFailure({ basis, message: String(e) })
         }
       },
@@ -283,44 +400,65 @@ export function useDefinitions(initial?: DefinitionKey) {
     return () => {
       active = false
     }
-  }, [client, document, basis])
+  }, [client, document, documentCurrent, basis, revision])
   function changed() {
     setSaveErrors(undefined)
     setDrafts(Array.from(editorDrafts(client).values()))
   }
   function saved(next: DefinitionDocument, previousPath: string) {
-    setDocument((current) => (current?.path === previousPath ? next : current))
-    setItems((list) =>
-      list.map((item) =>
-        isDeepStrictEqual(item.key, next.key)
-          ? { ...item, displayName: next.displayName }
-          : item,
-      ),
-    )
+    const canApply = revision === readVersion.current
+    invalidate()
+    if (canApply) {
+      // A workflow notification received while the operation was pending may
+      // already represent a later write. In that case trust the fresh read.
+      const version = readVersion.current
+      setDocument((current) =>
+        current?.client === client && current.doc.path === previousPath
+          ? { client, doc: next, revision: version }
+          : current,
+      )
+      setItems((list) =>
+        list.map((item) =>
+          isDeepStrictEqual(item.key, next.key) ? next : item,
+        ),
+      )
+    }
+    changed()
+  }
+  function drop(file: DefinitionDocument, draftOnly: boolean) {
+    invalidate()
+    editorDrafts(client).delete(file.path)
+    const keep = (item: CatalogItem) =>
+      !isDeepStrictEqual(item.key, file.key) || (draftOnly && onDisk(item))
+    setItems((list) => list.filter(keep))
+    if (isDeepStrictEqual(previous.current?.key, file.key))
+      select(
+        latestItems.current.find(
+          (item) => !isDeepStrictEqual(item.key, file.key),
+        ),
+      )
     changed()
   }
   return {
     ...registry,
-    sites: revision ?? [],
+    sites: registry.sites ?? [],
     added(file: DefinitionDocument) {
-      mutation.current++
-      navigation.current++
-      setItems((list) => [...list, file])
+      invalidate()
+      setItems((list) => {
+        const match = (item: DefinitionSummary) =>
+          isDeepStrictEqual(item.key, file.key)
+        if (!list.some(match)) return [...list, file]
+        return file.revision
+          ? list.map((item) => (match(item) ? file : item))
+          : list
+      })
       select(file)
     },
     removed(file: DefinitionDocument) {
-      mutation.current++
-      editorDrafts(client).delete(file.path)
-      const remaining = latestItems.current.filter(
-        (item) => !isDeepStrictEqual(item.key, file.key),
-      )
-      setItems((list) =>
-        list.filter((item) => !isDeepStrictEqual(item.key, file.key)),
-      )
-      if (isDeepStrictEqual(previous.current?.key, file.key)) {
-        navigation.current++
-        select(remaining[0])
-      }
+      drop(file, false)
+    },
+    discard(file: DefinitionDocument) {
+      drop(file, true)
     },
     changed,
     saved,
@@ -346,29 +484,38 @@ export function useDefinitions(initial?: DefinitionKey) {
     kind,
     setKind(next: DefinitionKind) {
       navigation.current++
+      setDiagramSelection(undefined)
       setKind(next)
     },
     items,
-    selected:
-      items.find((item) => isDeepStrictEqual(item.key, selected?.key)) ??
-      selected,
+    selected: selectedRow ?? selected,
     select(item: DefinitionSummary | undefined) {
+      if (isDeepStrictEqual(item?.key, selected?.key)) return
       navigation.current++
+      setDiagramSelection(undefined)
       select(item)
     },
     openDefinition(file: DefinitionDocument) {
+      if (!isDeepStrictEqual(file.key, selected?.key))
+        setDiagramSelection(undefined)
       opened.current = file
       navigation.current++
       setKind(file.key.kind)
       select(file)
     },
     document,
-    error,
+    deletedOnDisk: !!document && loaded?.deleted === true,
+    attachingDraft: !!document && !document.revision && listed,
+    error: documentError || listError,
     loading,
-    preview: previewCurrent ? preview : undefined,
+    preview: visiblePreview,
     previewError: previewFailure?.basis === basis ? previewFailure.message : '',
     stageFile,
+    diagram,
     target,
-    selectTarget,
+    selectTarget(target: Target) {
+      if (document)
+        setDiagramSelection({ path: document.path, id: targetId(target) })
+    },
   }
 }

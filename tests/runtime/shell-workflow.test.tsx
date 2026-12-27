@@ -1007,6 +1007,270 @@ test('Flow Manager refreshes the same site key and re-previews an open Project p
   }
 }, 20000)
 
+test('Mounted Flow Manager follows saved flow, stage and step changes and keeps a valid diagram selection', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const selectedFlow = (await client.getSnapshot()).selectedFlow?.flow.key
+  const stage = { ...uartFlow, kind: 'stage', id: 'rtl' } as const
+  const step = { ...uartFlow, kind: 'step', id: 'generate' } as const
+  async function rename(
+    key: Parameters<typeof client.workflow.saveDefinition>[0]['key'],
+    from: string,
+    to: string,
+  ) {
+    const { revision, content } = await client.workflow.getDefinition(key)
+    await act(async () => {
+      await client.workflow.saveDefinition({
+        key,
+        revision,
+        content: content.replace(
+          `display_name: ${from}`,
+          `display_name: ${to}`,
+        ),
+      })
+    })
+  }
+  const s = await renderShell(projectManifest(client), 180, 50)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('display_name: UART Design Flow')
+    const editor = s.ui.renderer.currentFocusedEditor
+    expect(editor).toBeDefined()
+    await rename(
+      { ...uartFlow, kind: 'flow' },
+      'UART Design Flow',
+      'UART Updated',
+    )
+    await s.waitFor('display_name: UART Updated')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(editor)
+    await s.waitFor(/Name +UART Updated/)
+    await s.click('rtl.generate')
+    await s.waitFor(/Name +RTL Generation/)
+    const diagram = s.ui.renderer.currentFocusedRenderable
+    expect(diagram).toBeDefined()
+    await rename(step, 'RTL Generation', 'RTL Revised')
+    await s.waitFor(/Name +RTL Revised/)
+    expect(s.ui.renderer.currentFocusedRenderable).toBe(diagram)
+    expect(s.screen()).toContain('uart/FLOW.md')
+    await s.click('Flows')
+    await s.click('Stages')
+    await s.click('RTL Design')
+    await s.waitFor('display_name: RTL Design')
+    await rename(stage, 'RTL Design', 'RTL Updated')
+    await s.waitFor('display_name: RTL Updated')
+    await s.waitFor(/Name +RTL Updated/)
+    await s.click('Local Checks')
+    await s.waitFor('display_name: Local Checks')
+    await rename(
+      { kind: 'stage', id: 'checks', source: { kind: 'user' } },
+      'Local Checks',
+      'User Checks Updated',
+    )
+    await s.waitFor('display_name: User Checks Updated')
+    await s.click('Stages')
+    await s.click('Steps')
+    await s.click('RTL Revised')
+    await s.waitFor('display_name: RTL Revised')
+    await rename(step, 'RTL Revised', 'RTL Current')
+    await s.waitFor('display_name: RTL Current')
+    await s.waitFor(/Name +RTL Current/)
+    expect(s.screen()).not.toContain('RTL Revised')
+    expect((await client.getSnapshot()).selectedFlow?.flow.key).toEqual(
+      selectedFlow,
+    )
+  } finally {
+    await s.close()
+  }
+})
+
+test.each(['clean', 'dirty'] as const)(
+  'Reverting before idle to %s source supersedes an overlay picked up by workflow refresh',
+  async (state) => {
+    await using project = await openUartAuthoringProject()
+    const { client } = project
+    const key = { ...uartFlow, kind: 'flow' } as const
+    const get = client.workflow.getDefinition
+    const a = await get(key)
+    const settled = state === 'dirty'
+    const b = a.content.replace('description: Example', 'description: Settled')
+    const x = a.content.replace('stages: [rtl, dv, impl]', 'stages: [missing]')
+    expect(b).not.toBe(a.content)
+    expect(x).not.toBe(a.content)
+    const preview = client.workflow.previewFlow
+    const good = await preview({
+      flow: key,
+      drafts: settled ? [{ key, content: b }] : [],
+    })
+    const bad = await preview({ flow: key, drafts: [{ key, content: x }] })
+    expect(good.resolved).not.toBeNull()
+    expect(bad.resolved).toBeNull()
+    const diagnostic = bad.diagnostics[0]?.message
+    if (!diagnostic) throw Error('Expected a diagnostic for the draft.')
+    const gate = Promise.withResolvers<typeof a>()
+    let hold = false
+    client.workflow.getDefinition = (requested, options) => {
+      if (hold && requested.kind === 'flow' && requested.id === key.id) {
+        hold = false
+        return gate.promise
+      }
+      return get(requested, options)
+    }
+    const overlays: (string | undefined)[] = []
+    client.workflow.previewFlow = async (request) => {
+      if (request.flow.id !== key.id) return preview(request)
+      const content = request.drafts?.find(
+        (draft) => draft.key.id === key.id,
+      )?.content
+      overlays.push(content)
+      return content === x ? bad : good
+    }
+    const s = await renderShell(projectManifest(client), 180, 50)
+    try {
+      await s.click('View')
+      await s.click('Flow Manager')
+      await s.waitFor('rtl.generate')
+      await s.click('display_name: UART Design Flow')
+      const node = s.ui.renderer.currentFocusedEditor
+      if (!node) throw Error('Expected a focused source editor.')
+      if (settled) {
+        await act(async () => node.setText(b))
+        await s.waitFor(() => overlays.at(-1) === b)
+        expect(s.screen()).toContain('* uart/FLOW.md')
+      }
+      const quick = await get({
+        kind: 'flow',
+        id: 'quick',
+        source: { kind: 'user' },
+      })
+      hold = true
+      await act(async () => {
+        await client.workflow.saveDefinition({
+          key: { kind: 'flow', id: 'quick', source: { kind: 'user' } },
+          revision: quick.revision,
+          content: `${quick.content}\nUnrelated workflow update.\n`,
+        })
+      })
+      await s.waitFor(() => !hold)
+      // The refresh is already pending. Release A while X is in the buffer,
+      // then revert without a timed wait or IPC round trip between edits.
+      await act(async () => {
+        node.setText(x)
+        gate.resolve(a)
+      })
+      expect(overlays.at(-1)).toBe(x)
+      await act(() => s.ui.renderOnce())
+      expect(s.screen()).toContain('Invalid')
+      expect(s.screen()).toContain(diagnostic)
+      await act(async () => node.setText(settled ? b : a.content))
+      await s.waitFor('rtl.generate')
+      expect(overlays.at(-1)).toBe(settled ? b : undefined)
+      expect(s.screen()).not.toContain(diagnostic)
+      expect(s.screen().includes('* uart/FLOW.md')).toBe(settled)
+      expect(node.plainText).toBe(settled ? b : a.content)
+      expect(s.ui.renderer.currentFocusedEditor).toBe(node)
+    } finally {
+      gate.resolve(a)
+      await s.close()
+    }
+  },
+  20_000,
+)
+
+test('Mounted Explorer reflects an external addition and deletion without following a stale document read', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const key = { ...uartFlow, kind: 'step', id: 'added_step' } as const
+  const get = client.workflow.getDefinition
+  const late = Promise.withResolvers<Awaited<ReturnType<typeof get>>>()
+  let hold = false
+  let reading = false
+  client.workflow.getDefinition = (selected, options) => {
+    if (hold && selected.id === key.id) {
+      hold = false
+      reading = true
+      return late.promise
+    }
+    return get(selected, options)
+  }
+  const s = await renderShell(projectManifest(client), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Flows')
+    await s.click('Steps')
+    await s.click('RTL Generation')
+    await s.waitFor('generate/STEP.md')
+    await act(async () => {
+      await client.workflow.createDefinition({
+        key,
+        content: definition('display_name: New External Step'),
+      })
+    })
+    const added = await get(key)
+    await s.waitFor('New External Step')
+    expect(s.screen()).toContain('generate/STEP.md')
+    await s.click('New External Step')
+    await s.waitFor('added_step/STEP.md')
+    hold = true
+    await act(async () => {
+      await client.workflow.saveDefinition({
+        key,
+        revision: added.revision,
+        content: definition('display_name: Updated External Step'),
+      })
+    })
+    await s.waitFor(() => reading)
+    await s.click('RTL Generation')
+    await s.waitFor('generate/STEP.md')
+    await s.click('Updated External Step')
+    await s.waitFor('display_name: Updated External Step')
+    await act(async () => late.resolve(added))
+    await s.frame()
+    expect(s.screen()).toContain('display_name: Updated External Step')
+    expect(s.screen()).not.toContain('New External Step')
+    await act(async () => client.workflow.deleteDefinition(key))
+    await s.waitFor('added_step/STEP.md', false)
+    await s.waitFor('Updated External Step', false)
+    await s.click('RTL Generation')
+    await s.waitFor('generate/STEP.md')
+  } finally {
+    if (reading) late.reject(Error('Released by test cleanup'))
+    await s.close()
+  }
+})
+
+test('An observer drops a clean deleted definition without a recovery row', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const key = { ...uartFlow, kind: 'flow', id: 'clean_delete' } as const
+  const original = await client.workflow.getDefinition({
+    ...uartFlow,
+    kind: 'flow',
+  })
+  await client.workflow.createDefinition({
+    key,
+    content: original.content.replace('UART Design Flow', 'Clean Delete'),
+  })
+  const observer = await project.connect()
+  const s = await renderShell(projectManifest(observer), 160, 40)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Clean Delete')
+    await s.waitFor(`${cod.lock} clean_delete/FLOW.md`)
+    await act(async () => client.workflow.deleteDefinition(key))
+    await s.waitFor('Clean Delete', false)
+    expect(s.screen()).not.toContain('clean_delete/FLOW.md')
+    expect(s.screen()).not.toContain('Deleted on disk')
+    expect(s.screen()).not.toContain('Discard draft')
+    await s.click('Quick Check')
+    await s.waitFor(`${cod.lock} quick/FLOW.md`)
+  } finally {
+    await s.close()
+  }
+}, 20_000)
+
 test('Definition editor keeps edits made while Save is pending and uses the returned revision', async () => {
   await using project = await openUartAuthoringProject()
   const { client } = project
@@ -1241,6 +1505,7 @@ test('Explorer duplicates site steps to User and reports dependents on Delete', 
 }, 20000)
 test('Definition editor leaves project files read-only for observers', async () => {
   await using project = await openUartAuthoringProject()
+  const { client } = project
   const observer = await project.connect()
   const s = await renderShell(projectManifest(observer), 130, 32)
   try {
@@ -1256,6 +1521,23 @@ test('Definition editor leaves project files read-only for observers', async () 
     await s.key('x')
     expect(editor?.plainText).toBe(original)
     expect(s.screen()).toContain(`${cod.lock} uart/FLOW.md`)
+    const key = { ...uartFlow, kind: 'flow' } as const
+    const file = await client.workflow.getDefinition(key)
+    const content = file.content.replace(
+      'UART Design Flow',
+      'Updated UART Flow',
+    )
+    await act(async () => {
+      await client.workflow.saveDefinition({
+        key,
+        revision: file.revision,
+        content,
+      })
+    })
+    await s.waitFor('display_name: Updated UART Flow')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(editor)
+    await s.key('x')
+    expect(editor?.plainText).toBe(content)
   } finally {
     s.close()
   }

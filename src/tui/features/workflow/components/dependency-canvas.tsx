@@ -4,7 +4,7 @@ import {
   type MouseEvent,
   type ScrollBoxRenderable,
 } from '@opentui/core'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useFocusInfo } from '@tui/hooks/use-focus-info'
 import { useShortcuts } from '@tui/hooks/use-shortcut'
 import { useFocusable } from '@tui/lib/ui/focus/use-focusable'
@@ -42,10 +42,10 @@ export function DependencyCanvas({
   const props = focus.getFocusProps()
   const nodes = targets.filter((t) => !t.edge && !('steps' in t.node))
   const active = current ?? nodes[0]
-  function reveal() {
+  const { x, y } = active ?? {}
+  const reveal = useCallback(() => {
     const box = viewport.current
-    if (!active || !box) return
-    const { x, y } = active
+    if (x === undefined || y === undefined || !box) return
     const w = box.viewport.width,
       h = box.viewport.height
     if (!w || !h) return
@@ -61,8 +61,8 @@ export function DependencyCanvas({
           ? Math.max(0, y - Math.floor(h / 2))
           : top,
     })
-  }
-  useLayoutEffect(reveal, [active])
+  }, [x, y])
+  useLayoutEffect(reveal, [reveal])
   function move(dx: number, dy: number) {
     if (!active) return
     let best: Target | undefined
