@@ -8,9 +8,9 @@ close the remaining acceptance gaps against the specification.
 ## Scope
 
 Isolated Linux builds and terminal observations, real local IPC and Git,
-offline provider replies, conformance mapping and remaining verification.
-The G5a product baseline, S06-DOCS and the scoped G6 work are delivered. Release acceptance
-remains open.
+offline provider replies, and the packaged Linux ChatGPT subscription trial.
+The owner accepted and closed S06 in that scope. Unverified provider and
+platform cases remain outside that acceptance; release acceptance is open.
 
 ## Requirements
 
@@ -136,7 +136,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G57 | S06-G33, S06-G43, S06-G50, S06-G56 | DEV_BE, DEV_UI | Assigned and defensive STEP mention acceptance | Distinguish an implicit assignment, a valid explicit override, and controlled missing-default responses with multiple choices. Require selection before sending or dispatch in the defensive case; do not introduce a public path to lose the assignment. | Delivered at `1d586fe`; [accepted combined evidence](../verification/reviews/S06.md#assigned-and-defensive-step-mention-acceptance) |
 | S06-G58 | S06-G57 | DEV_UI | Verification handoff | Record G57 acceptance and checkpoint the remaining live-only evidence. | Delivered at `1726e2b`; [accepted documentation](../verification/reviews/S06.md#verification-handoff) |
 | S06-G59 | S06-G58 | LEAD, DEV_UI | Packaged Linux ChatGPT evidence | Record observed ChatGPT Assistant and STEP inference, blocker reporting and synthetic branch migration, with their limits. | Delivered at `6279d62`; [accepted evidence record](../verification/reviews/S06.md#packaged-linux-chatgpt-trial) |
-| S06-G60 | S06-G59 | DEV_BE, DEV_UI | Cold ChatGPT restore and Git compatibility | Verify saved ChatGPT catalog discovery without implicit sign-in, reconnect or inference. Verify Git 2.30.2 checkout and approval path handling without weakening repository identity or safety checks. | [Pending offline verification](../verification/reviews/S06.md#cold-chatgpt-restore-and-git-compatibility) |
+| S06-G60 | S06-G59 | DEV_BE, DEV_UI | Cold ChatGPT restore and Git compatibility | Verify saved ChatGPT catalog discovery without implicit sign-in, reconnect or inference. Verify Git 2.30.2 checkout and approval path handling without weakening repository identity or safety checks. | Delivered at `4083102`; [accepted offline evidence](../verification/reviews/S06.md#cold-chatgpt-restore-and-git-compatibility) |
 
 ## Exit criteria
 
@@ -165,18 +165,12 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 ## Outstanding items
 
-Work through the remaining gaps in order:
-
-G34 covers the combined narrowed-session sequence left open by G9.
-G6–G8 cover the scoped fork, handback, continuation and queue journeys
-([lines 411–425](../../spec/engine.md#L411)).
-
-1. Verify G60 and run applicable Linux offline checks on the candidate.
-2. For the remaining API-key and Claude subscription parts of
-   [LLM lines 222–223](../../spec/llm.md#L222), follow the
-   [live AI trial](../verification/backend.md#live-ai-trial) last on Linux.
-   Wait for separate authorization, isolated tester-supplied accounts and
-   approved limits. Keep credentials out of evidence.
+The API-key and Claude subscription parts of
+[LLM lines 222–223](../../spec/llm.md#L222) remain Live and do not block
+scoped S06 acceptance. If separately authorized, run applicable offline
+checks first, then follow the [live AI trial](../verification/backend.md#live-ai-trial)
+with isolated tester-supplied accounts and approved limits. Keep credentials
+out of evidence.
 
 The current [conformance inventory](../verification/conformance.md) has
 84 Covered, 0 Partial and 1 Live numbered entry, plus the separate

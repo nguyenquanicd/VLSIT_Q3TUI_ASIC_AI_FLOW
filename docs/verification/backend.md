@@ -78,7 +78,9 @@ Q3 tries Git directly first. If the exact acknowledgement is missing at the
 bounded deadline, Q3 aborts that transaction and retries with the same
 expected ref value only after the first process exits cleanly. Q3 never
 publishes without the exact `prepare` acknowledgement. Modern Git that
-acknowledges directly does not need `stdbuf`. G60 verification is pending.
+acknowledges directly does not need `stdbuf`. The
+[G60 offline matrix](reviews/S06.md#cold-chatgpt-restore-and-git-compatibility)
+covered Git 2.30.2 and 2.56.1.
 
 Run `bun benchmarks/artifacts/run.ts 32 12 3` on Linux for a 32 MiB
 artifact, 12 sequential 64 KiB reads after the first page, and three rounds.
@@ -131,8 +133,9 @@ filesystem, rendering, validation and persistence boundaries.
 
 ## Standalone and release checks
 
-Release acceptance remains open. The [S06 review](reviews/S06.md)
-records the accepted Linux evidence for specific candidates. Automated PTYs show
+The owner accepted S06 for Linux and live ChatGPT subscription use. Release
+acceptance remains open. The [S06 review](reviews/S06.md) separates the G59
+live trial from G60 offline evidence. Automated PTYs show
 the standalone launcher, manager and read-only observer working from `rtl/`.
 Separate terminal observations cover the scoped chip workflow; headless tests
 exercise TUI behavior over real local IPC with isolated Git and SQLite. None of
@@ -212,9 +215,9 @@ The rerun does not gate Linux acceptance or live checks.
 The [observed ChatGPT subscription trial](reviews/S06.md#packaged-linux-chatgpt-trial)
 used a temporary Q3 IPC manager to reconnect after a cold TUI reported **Not
 connected**. It is not evidence of cold TUI self-reconnect. G60 separately
-targets saved ChatGPT catalog discovery and Git 2.30.2 compatibility offline;
-neither change has new live evidence. This procedure still applies to the
-unrun API-key and Claude subscription paths, each with separate authorization.
+verified saved ChatGPT catalog discovery and Git 2.30.2 compatibility offline.
+This procedure still applies to the unrun API-key and Claude subscription
+paths, each with separate authorization.
 
 Run the [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
 last, after the Linux offline checks, and only with explicit owner authorization

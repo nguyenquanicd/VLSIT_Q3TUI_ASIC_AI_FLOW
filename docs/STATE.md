@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `6279d62` (S06-G59).
+Updated 2026-12-27. Tracked checkpoint: `4083102` (S06-G60).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,22 +13,18 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G59 work. The S06-G59 Linux
-staged hook passed 5 verification tests and 1,867/1,867 product tests across 103
-product test files. See the
-[S06 review](verification/reviews/S06.md)
-and the [backend evidence and release checks](verification/backend.md). This is
-not release acceptance; integration and release checks remain open.
+QC accepted S06-DOCS, S06-WF and scoped G6–G60 work. The G60 Linux staged
+hook passed 5 verification tests and 1,877/1,877 product tests across 103
+files. The owner accepted S06 for Linux and live ChatGPT subscription use.
+The sprint is closed in that scope; [release acceptance](verification/backend.md#standalone-and-release-checks)
+remains open.
 
 The [conformance inventory](verification/conformance.md) has 84 Covered,
 0 Partial and 1 Live numbered entry, plus a separate Covered File menu
-entry. Current evidence is Linux-only. After applicable Linux offline
-candidate checks, follow the [live AI trial](verification/backend.md#live-ai-trial)
-through the Q3 backend with isolated tester-supplied accounts and no credentials
-in evidence. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
-is supplementary and remains unverified for this candidate; it does not
-gate Linux acceptance or live checks. Native Windows and macOS are deferred,
-not dropped. No private flow migration, push or release.
+entry. API-key and Claude subscription inference remain unverified and do not
+block scoped S06 acceptance. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
+is supplementary and remains unverified for G60. Native Windows and macOS
+are deferred, not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
 
@@ -36,11 +32,10 @@ The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-ch
 records Assistant and STEP inference, blocker reports in `ask` and `full`,
 and complete synthetic named-branch migration. G59 documentation is accepted.
 [G60](verification/reviews/S06.md#cold-chatgpt-restore-and-git-compatibility)
-is pending offline verification for cold ChatGPT catalog restore and Git
-2.30.2 checkout and approval compatibility. The API-key and Claude subscription
-paths remain unverified. Use the [live AI trial](verification/backend.md#live-ai-trial)
-only with separate owner authorization, isolated tester accounts and approved
-trial limits.
+separately verifies cold catalog restore and Git 2.30.2 compatibility
+offline, not live sign-in or native picker behavior. Any further provider trial
+requires separate owner authorization, isolated tester accounts and approved
+limits; see the [live AI trial](verification/backend.md#live-ai-trial).
 
 [S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
@@ -85,8 +80,7 @@ defensive contract instead; no eligibility rule changed.
 [G51 Linux offline standalone verification](verification/reviews/S06.md#linux-offline-standalone-verification)
 was accepted at `d70588b`, including the separate source fixture and the
 full packaged check with a private local `TMPDIR`.
-Follow the
-[ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
+See [remaining work outside the accepted scope](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [accepted G25 and G53 evidence](verification/reviews/S06.md#shared-step-credential-routing)
 covers [LLM lines 224–234](../spec/llm.md#L224) offline. The grouped live
