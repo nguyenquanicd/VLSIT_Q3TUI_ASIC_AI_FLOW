@@ -40,6 +40,11 @@ test('shared changes include direct consumers and deduplicate test files', () =>
   ).toHaveLength(1)
   expect(commands(features, ['docs'])).toEqual([['bun', 'run', 'check:docs']])
   expect(affected(features, ['docs/STATE.md'])).toEqual(['docs'])
+  const changelog = affected(features, ['CHANGELOG.md'])
+  expect(changelog).toEqual(['automation', 'docs'])
+  const [docs, automation] = commands(features, changelog)
+  expect(docs).toEqual(['bun', 'run', 'check:docs'])
+  expect(automation).toContain('./scripts/verification/release-notes.test.ts')
 })
 test('specification Markdown selects docs, while each schema selects its runtime suite', () => {
   const docs = affected(features, ['spec/conformance.md'])

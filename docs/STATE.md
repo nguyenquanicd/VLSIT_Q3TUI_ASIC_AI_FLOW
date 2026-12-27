@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `245eacf` (S06-FB-002).
+Updated 2026-12-27. Tracked checkpoint: `9254401` (S09 local verification).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -34,7 +34,10 @@ at `a2c19d1` after corrections. The staged Linux regression passed 5
 verification tests and 1,896 product tests across 105 files. Local delivery only.
 Independent QC accepted [Assistant Markdown](verification/reviews/S06.md#assistant-markdown)
 at `245eacf`. Both feedback changes are local, not a release.
-S09 is implementing scoped selection and Linux CI. Check the
+S09 delivered scoped selection and Linux CI locally at `9254401`.
+The follow-up replaces per-main drafts with version-tag drafts and reviewed
+changelog notes. Follow the [branch checklist](../CONTRIBUTING.md#branch-and-release-checklist)
+and keep the staged hook until hosted checks and policy adoption are confirmed. Check the
 [verification record](verification/reviews/S09.md) before rollout. No hosted
 run, branch migration or release is established by local workflow tests.
 

@@ -63,6 +63,21 @@ each local commit. A changed candidate requires
 fresh affected evidence and QC acceptance before retrying. Push and release
 each require separate explicit owner authorization.
 
+## Integration and release responsibilities
+
+Use the [contributor checklist](../../CONTRIBUTING.md#branch-and-release-checklist)
+for every handoff. DEV supplies user-visible effects, verification limits and
+known issues. LEAD owns `CHANGELOG.md`, consolidates accepted changes in
+`Unreleased` and prepares a dated section for the owner-selected version.
+Include the notes in the reviewed candidate, not an unreviewed post-QC edit.
+QC checks accuracy, omissions, tag/heading agreement and the extracted text.
+
+Only maintainers with approval merge reviewed PRs through `dev/candidate`
+to `main`. Record the exact successful main push SHA before requesting
+separate tag approval. A tag requests a draft, not publication. Stop on
+missing permissions, failed checks or a changed target. The owner alone
+reviews the final draft and publishes it manually.
+
 ## Tracked progress
 
 At delivery, handoff and whenever blockers change, LEAD synchronizes

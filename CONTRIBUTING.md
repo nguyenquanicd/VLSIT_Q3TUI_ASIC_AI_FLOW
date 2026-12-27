@@ -3,6 +3,71 @@
 Start with the [local setup](README.md#try-q3-studio), the relevant
 [product requirements](SPEC.md) and the [implementation guide](docs/architecture/README.md).
 Agree on an observable outcome and its acceptance checks before changing behavior.
+Before pushing, follow the [branch and release checklist](#branch-and-release-checklist).
+
+## Branch and release checklist
+
+**Merge integrates code. A version tag requests a draft. Only the owner publishes.**
+These are separate decisions. Write access is not approval.
+
+1. **Develop on `dev/<topic>`.** Keep each accepted change in its own
+   commit. Give LEAD a short user-facing summary and any known limitations.
+   Push only the approved development branch. Never push directly to
+   `dev/candidate` or `main`, force-update shared history or move release tags.
+2. **Open a PR to `dev/candidate`.** Include scope, affected tests, evidence
+   and limitations. Wait for review and green Linux CI on the latest revision.
+   An authorized maintainer merges. Until maintainers coordinate the switch
+   from `develop`, ask for the integration target; do not rename branches
+   or bypass integration by targeting `main`.
+3. **Prepare a version through review.** LEAD maintains English entries under
+   `## Unreleased` in [CHANGELOG.md](CHANGELOG.md). When the owner selects
+   a version, move only included entries into a dated section below it.
+   Use a development PR to update the candidate. QC checks the notes against
+   the included changes, including known issues. Example format only:
+
+   ```markdown
+   ## Unreleased
+
+   ## [2.0.0] - 2026-12-28
+
+   ### Fixed
+   - Preserve unsaved Flow Manager edits when the file changes on disk.
+   ```
+
+   Preview the exact Markdown locally before requesting review. Replace
+   the example version with the approved one. This creates no tag and
+   contacts no service; the output file must not already exist.
+
+   ```sh
+   preview=$(mktemp -d) &&
+     bun scripts/ci/release-notes.ts v2.0.0 CHANGELOG.md "$preview/notes.md" &&
+     cat "$preview/notes.md"
+   ```
+
+4. **Open `dev/candidate` → `main` as a PR.** Require independent review,
+   full regression and standalone verification before a maintainer merges.
+   Wait for the separate successful Linux CI **push** run on the actual
+   `main` commit. For the first rollout, the updated workflow must itself
+   complete on `main` before tagging. A PR, manual run or older workflow
+   without the main-branch verification marker does not qualify.
+   Branch builds produce artifacts, not releases.
+5. **Tag only with explicit owner approval for the version and SHA.**
+   An authorized maintainer creates and pushes just the new `vMAJOR.MINOR.PATCH`
+   tag at that verified `main` tip. Do not push all tags. Tags are public
+   in this repository even while the release is a draft. CI verifies the
+   target, repeats full checks, rebuilds and tests Linux x64, and uses the
+   matching dated section body as release notes. Missing, duplicate or empty
+   notes block the draft. Never substitute `Unreleased` or another version.
+6. **Owner reviews and publishes manually.** Compare the tag, SHA, notes,
+   `build-info.txt`, archive and `SHA256SUMS`. On failure, inspect the run
+   and any partial draft. Never publish incomplete assets, overwrite a
+   release or retarget a tag to repair it. Correct source through PRs and
+   obtain approval for a new version if the commit must change.
+
+Maintainers: before rollout, restrict updates to integration branches to
+reviewed PRs with required CI, restrict `v*` tag creation to authorized
+releasers, and block tag updates and deletion. Confirm Actions permissions.
+These are repository settings, not protections installed by this workflow.
 
 ## Working on the client
 
@@ -72,8 +137,8 @@ runs, use full Linux x64 regression and `bun run check:release`. The
 standalone artifact contains the tested executable in a tar archive,
 its checksum and build metadata. Download it within 14 days and run
 `sha256sum -c SHA256SUMS` before extraction. Treat PR artifacts as untrusted.
-Only a successful push to `main` can prepare a release draft; review the
-commit, version, assets and release notes before authorizing publication.
+Only a [new approved version tag](#branch-and-release-checklist) can trigger
+a draft. Manual runs and branch pushes never create one.
 See the [rollout checks](docs/verification/reviews/S09.md#pipeline).
 
 For a focused diagnostic, run `bun run verify --diagnose tests/runtime/home.test.tsx`.

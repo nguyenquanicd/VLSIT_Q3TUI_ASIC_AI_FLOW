@@ -3,6 +3,7 @@ name: Linux CI
 on:
   push:
     branches: ['dev/**', main]
+    tags: ['v*']
   pull_request:
     branches: [dev/candidate, main]
   workflow_dispatch:
@@ -17,7 +18,72 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
+    outputs:
+      release-commit: ${{ steps.tag.outputs.commit }}
+      release-object: ${{ steps.tag.outputs.tag_object }}
     steps:
+      - name: Authorize new stable tag against main and its Linux CI run
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/')
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_CREATED: ${{ github.event.created }}
+          CI_DELETED: ${{ github.event.deleted }}
+          CI_FORCED: ${{ github.event.forced }}
+          CI_BEFORE: ${{ github.event.before }}
+          CI_AFTER: ${{ github.event.after }}
+          CI_REQUIRE_MAIN_RUN: 'true'
+        run: &release_identity |
+          fail() { echo "$1" >&2; exit 1; }
+          is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ && "$1" != 0000000000000000000000000000000000000000 ]]; }
+          version='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          tag="$GITHUB_REF_NAME"
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF" == "refs/tags/$tag" && "$tag" =~ $version ]] \
+            || fail 'Expected a stable version tag push.'
+          [[ "$CI_CREATED" == true && "$CI_DELETED" == false && "$CI_FORCED" == false && "$CI_BEFORE" == 0000000000000000000000000000000000000000 ]] \
+            || fail 'Only newly created tags qualify.'
+          is_sha "$CI_AFTER" && is_sha "$GITHUB_SHA" || fail 'Invalid tag event object.'
+
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2" 2>/dev/null; }
+          field='[.object.type, .object.sha] | @tsv'
+          ref=$(api "git/ref/tags/$tag" "$field") || fail 'Could not resolve release tag.'
+          IFS=$'\t' read -r kind object <<< "$ref"
+          is_sha "$object" || fail 'Invalid tag object.'
+          peeled="$object"
+          # Follow annotated tags to the commit; reject noncommit or unbounded chains.
+          for ((depth=0; depth<16; depth++)); do
+            [[ "$kind" == tag ]] || break
+            ref=$(api "git/tags/$peeled" "$field") || fail 'Could not peel annotated tag.'
+            IFS=$'\t' read -r kind peeled <<< "$ref"
+            is_sha "$peeled" || fail 'Invalid annotated tag target.'
+          done
+          [[ "$kind" == commit && ( "$CI_AFTER" == "$object" || "$CI_AFTER" == "$peeled" ) \
+            && ( "$GITHUB_SHA" == "$object" || "$GITHUB_SHA" == "$peeled" ) ]] \
+            || fail 'Tag no longer matches the triggering object.'
+          if [[ "$CI_REQUIRE_MAIN_RUN" == false ]]; then
+            [[ "$peeled" == "${CI_EXPECTED_COMMIT:-}" && "$object" == "${CI_EXPECTED_OBJECT:-}" ]] \
+              || fail 'Tag changed since verification.'
+          fi
+          main=$(api 'git/ref/heads/main' "$field") || fail 'Could not resolve main.'
+          [[ "$main" == "commit"$'\t'"$peeled" ]] || fail 'Tag must point to the current main tip.'
+
+          if [[ "$CI_REQUIRE_MAIN_RUN" == true ]]; then
+            run=$(api "actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$peeled&status=success&per_page=1" \
+              ".workflow_runs[] | select(.head_branch == \"main\" and .event == \"push\" and .head_sha == \"$peeled\" and .status == \"completed\" and .conclusion == \"success\") | [.id, .run_attempt] | @tsv") \
+              || fail 'Could not read Linux CI history.'
+            run_pattern=$'^[1-9][0-9]*\t[1-9][0-9]*$'
+            [[ "$run" =~ $run_pattern ]] || fail 'Exact main commit is missing successful Linux CI.'
+            IFS=$'\t' read -r run_id attempt <<< "$run"
+            # The runs API names a short head ref. Require a successful step
+            # that can run only for refs/heads/main, never a tag named main.
+            proof=$(api "actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
+              '.jobs[] | select(.name == "verify" and .status == "completed" and .conclusion == "success") | .steps[] | select(.name == "Record verified main branch push" and .status == "completed" and .conclusion == "success") | .conclusion') \
+              || fail 'Could not read main branch verification evidence.'
+            [[ "$proof" == success ]] || fail 'Successful Linux CI run is missing main branch evidence.'
+          fi
+          printf 'commit=%s\ntag_object=%s\n' "$peeled" "$object" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -32,6 +98,7 @@ jobs:
         id: scope
         env:
           CI_BEFORE: ${{ github.event.before }}
+          CI_TAG_COMMIT: ${{ steps.tag.outputs.commit }}
         run: bun scripts/ci/scope.ts
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
@@ -53,7 +120,12 @@ jobs:
         run: bun run check:release
       - name: Package tested binary
         if: steps.scope.outputs.mode == 'full'
-        run: bash scripts/ci/package.sh "$RUNNER_TEMP/q3studio-linux-x64"
+        env:
+          CI_TAG_COMMIT: ${{ steps.tag.outputs.commit }}
+        run: GITHUB_SHA="${CI_TAG_COMMIT:-$GITHUB_SHA}" bash scripts/ci/package.sh "$RUNNER_TEMP/q3studio-linux-x64"
+      - name: Extract release notes for the verified version
+        if: steps.scope.outputs.reason == 'version-tag'
+        run: bun scripts/ci/release-notes.ts "$GITHUB_REF_NAME" CHANGELOG.md "$RUNNER_TEMP/q3studio-linux-x64/release-notes.md"
       - name: Upload standalone artifact
         if: steps.scope.outputs.mode == 'full'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -63,8 +135,12 @@ jobs:
             ${{ runner.temp }}/q3studio-linux-x64/q3studio-linux-x64.tar.gz
             ${{ runner.temp }}/q3studio-linux-x64/SHA256SUMS
             ${{ runner.temp }}/q3studio-linux-x64/build-info.txt
+            ${{ steps.tag.outputs.commit && format('{0}/q3studio-linux-x64/release-notes.md', runner.temp) || '' }}
           if-no-files-found: error
           retention-days: 14
+      - name: Record verified main branch push
+        if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/main' && github.event.deleted != true
+        run: echo 'Linux verification completed for this main branch push.'
       - name: Verification summary
         if: always()
         env:
@@ -80,10 +156,10 @@ jobs:
 
   draft:
     needs: verify
-    if: github.event_name == 'push' && github.event.deleted != true && github.ref == 'refs/heads/main' && needs.verify.result == 'success'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted && !github.event.forced && startsWith(github.ref, 'refs/tags/v') && needs.verify.result == 'success' && needs.verify.outputs.release-commit != '' && needs.verify.outputs.release-object != ''
     runs-on: ubuntu-24.04
     concurrency:
-      group: q3studio-draft-${{ github.sha }}
+      group: q3studio-draft-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -93,23 +169,41 @@ jobs:
           name: q3studio-linux-x64
           path: ${{ runner.temp }}/q3studio-linux-x64
       # Do not check out the repository or run the binary/scripts in this job.
-      - name: Create draft once for the verified commit
+      - name: Recheck remote tag and main before drafting
+        id: recheck
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_CREATED: ${{ github.event.created }}
+          CI_DELETED: ${{ github.event.deleted }}
+          CI_FORCED: ${{ github.event.forced }}
+          CI_BEFORE: ${{ github.event.before }}
+          CI_AFTER: ${{ github.event.after }}
+          CI_EXPECTED_COMMIT: ${{ needs.verify.outputs.release-commit }}
+          CI_EXPECTED_OBJECT: ${{ needs.verify.outputs.release-object }}
+          CI_REQUIRE_MAIN_RUN: 'false'
+        run: *release_identity
+      - name: Create draft once for the verified tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_EXPECTED_COMMIT: ${{ steps.recheck.outputs.commit }}
         working-directory: ${{ runner.temp }}/q3studio-linux-x64
         run: |
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" != 0000000000000000000000000000000000000000 ]]
+          version='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ $version && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF" == "refs/tags/$tag" ]]
+          [[ "$CI_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$CI_EXPECTED_COMMIT" != 0000000000000000000000000000000000000000 ]]
           archive=q3studio-linux-x64.tar.gz
-          for file in "$archive" SHA256SUMS build-info.txt; do
+          for file in "$archive" SHA256SUMS build-info.txt release-notes.md; do
             [[ -f "$file" && ! -L "$file" && -s "$file" ]]
           done
           # Compare the fixed asset rather than treating the manifest as input paths.
           checksum=$(sha256sum -- "$archive")
           printf '%s\n' "$checksum" | cmp -s - SHA256SUMS
-          grep -Fxq -- "commit=$GITHUB_SHA" build-info.txt
+          grep -Fxq -- "commit=$CI_EXPECTED_COMMIT" build-info.txt
+          grep -q -- '[^[:space:]]' release-notes.md
 
-          tag="q3studio-$GITHUB_SHA"
           # The authenticated release list includes drafts; lookup errors are not absence.
           if ! existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.tag_name == \"$tag\") | .tag_name" 2>/dev/null); then
@@ -121,9 +215,8 @@ jobs:
             exit 0
           fi
           if ! gh release create "$tag" "$archive" SHA256SUMS build-info.txt \
-            --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
-            --title "Q3 Studio Linux $GITHUB_SHA" \
-            --notes 'Verified Linux x64 build. Review the assets before publishing.' >/dev/null 2>&1; then
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Q3 Studio $tag" --notes-file release-notes.md >/dev/null 2>&1; then
             echo 'Draft creation or asset upload failed; inspect the release before retrying.' >&2
             exit 1
           fi

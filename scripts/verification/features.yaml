@@ -1,7 +1,12 @@
 # Paths and exclusions are repository-relative Bun globs. Suites are exact
 # test files. Exclusions only narrow automatic selection, not named groups.
 docs:
-  paths: ["*.md", "docs/**", "spec/**/*.md", scripts/check-docs.ts]
+  paths:
+    - "*.md"
+    - "docs/**"
+    - "spec/**/*.md"
+    - .github/pull_request_template.md
+    - scripts/check-docs.ts
   suites: []
 automation:
   paths:
@@ -9,12 +14,14 @@ automation:
       "scripts/verification/**",
       "scripts/ci/**",
       ".github/workflows/**",
+      CHANGELOG.md,
       ".opencode/agents/*.md",
       opencode.json,
       .githooks/pre-commit,
     ]
   suites:
     - scripts/verification/ci.test.ts
+    - scripts/verification/release-notes.test.ts
     - scripts/verification/verification.test.ts
 shell:
   paths:

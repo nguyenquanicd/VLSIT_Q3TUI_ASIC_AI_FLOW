@@ -5,7 +5,10 @@ const newBranch = '0'.repeat(40)
 const sha = /^[0-9a-f]{40}$/
 
 type Scope =
-  | { mode: 'full'; reason: 'event-policy' | 'unavailable-history' }
+  | {
+      mode: 'full'
+      reason: 'event-policy' | 'unavailable-history' | 'version-tag'
+    }
   | { mode: 'noop'; reason: 'identical-trees' }
   | {
       mode: 'scoped'
@@ -17,6 +20,7 @@ type Event = {
   ref?: string
   baseRef?: string
   before?: string
+  verifiedTag?: string
 }
 type History = {
   hasCommit: (commit: string) => boolean
@@ -44,6 +48,17 @@ function compare(
 }
 
 export function selectScope(event: Event, history: History): Scope {
+  if (event.name === 'push' && event.ref?.startsWith('refs/tags/')) {
+    const version = event.ref.slice('refs/tags/'.length)
+    if (
+      /[^0-9.v]/.test(version) ||
+      !/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version) ||
+      event.before !== newBranch ||
+      !validCommit(event.verifiedTag)
+    )
+      throw new Error('Expected a new, verified stable version tag')
+    return { mode: 'full', reason: 'version-tag' }
+  }
   if (
     event.name === 'workflow_dispatch' ||
     (event.name === 'pull_request' &&
@@ -78,7 +93,8 @@ if (import.meta.main) {
     })
     return result.exitCode === 0 ? result.stdout.toString().trim() : undefined
   }
-  const head = process.env.GITHUB_SHA
+  const verifiedTag = process.env.CI_TAG_COMMIT
+  const head = verifiedTag || process.env.GITHUB_SHA
   if (!validCommit(head) || git('rev-parse', 'HEAD') !== head)
     throw new Error('Checked-out HEAD must match the triggering commit')
 
@@ -88,6 +104,7 @@ if (import.meta.main) {
       ref: process.env.GITHUB_REF,
       baseRef: process.env.GITHUB_BASE_REF,
       before: process.env.CI_BEFORE,
+      verifiedTag,
     },
     {
       hasCommit: (commit) => git('cat-file', '-t', commit) === 'commit',

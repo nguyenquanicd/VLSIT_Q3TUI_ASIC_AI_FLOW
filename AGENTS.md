@@ -14,7 +14,8 @@ the current diff before resuming. Keep verification evidence bound to the candid
 
 - `README.md` introduces the project, `SPEC.md` and `spec/` define product
   behavior, `CONTRIBUTING.md` explains contribution checks, and `AGENTS.md`
-  records repository instructions. `CHANGELOG.md` records released changes.
+  records repository instructions. `CHANGELOG.md` holds unreleased changes
+  and the versioned source of release notes.
 - `src/` contains the product, including the client contract, server, CLI and
   TUI. `tests/` holds tests and isolated fixtures; `scripts/` holds project tools.
 
@@ -115,3 +116,9 @@ QC reviews evidence without editing the candidate or running tests. Never discar
 stash or commit unrelated work. Only LEAD may commit after independent acceptance
 and the [staged gate](docs/guidelines/workflow.md#review-and-delivery).
 Never bypass hooks. Push and release each need separate owner approval.
+Follow the [branch and release checklist](CONTRIBUTING.md#branch-and-release-checklist).
+Use reviewed PRs from `dev/<topic>` to `dev/candidate` and from there to
+`main`. No direct integration pushes. LEAD writes the changelog; QC checks
+it. Never infer permission to merge, tag or publish from a green build.
+Only a separately approved stable version tag requests a draft. Publication
+is manual and reserved for the owner.

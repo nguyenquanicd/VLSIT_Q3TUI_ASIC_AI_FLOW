@@ -19,9 +19,12 @@ feedback unit separately; board completion never authorizes delivery.
 
 Run scoped checks on development pushes. Require full offline regression
 and a tested standalone build for `dev/candidate` and `main`, including
-pull requests targeting them. A successful main push may prepare a draft
-for that exact revision, never publish it. A draft is not release acceptance.
-An authorized push and an authorized publication are distinct decisions.
+pull requests targeting them. Integrate by reviewed PR only. A successful
+main push builds an artifact, not a draft. Only a separately approved new
+stable version tag at the verified main tip requests a draft. Match the tag
+to one dated changelog section, verify the build again and fail closed if
+the target or notes cannot be verified. The owner publishes manually.
+See the [release checklist](../../CONTRIBUTING.md#branch-and-release-checklist).
 
 ## Transition
 
@@ -38,3 +41,6 @@ rendering change run most of the project. Select a changed test directly,
 keep cross-feature checks for shared source and rely on independent full
 test discovery at the integration boundary. A missing mapping is a visible
 planning error, not permission to skip a change.
+
+Separating integration from tagging avoids a draft per merge. Keeping the
+notes in the tagged source makes them reviewable alongside the changes.
