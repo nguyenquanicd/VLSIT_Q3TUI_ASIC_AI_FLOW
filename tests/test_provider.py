@@ -397,20 +397,29 @@ async def test_settings_dialog_shows_the_providers_models(monkeypatch):
               if not s.path.startswith(settings.KEYS)}
     values |= {"llm.provider": "openai_api", "llm.api_base": "http://x/v1", "llm.model": "m-two", "llm.effort": "high"}
 
+    said: list[tuple[str, str]] = []  # every notice (title, text) as it is raised: the app drops it after 6 s, which a busy machine takes to get here
+
     class Host(App):
         def on_mount(self):
             self.push_screen(SettingsScreen(values, tabs=settings.tabs_for()))
 
+        def notify(self, message, *, title="", **kw):
+            said.append((title, message))
+            super().notify(message, title=title, **kw)
+
     app = Host()
     async with app.run_test(size=(160, 50)) as pilot:
-        for _ in range(30):
-            await pilot.pause(0.05)
         scr = app.screen
+        end = time.monotonic() + 60
+        while "Models:" not in str(scr.query_one("#provider-models-note", Static).render()) and time.monotonic() < end:
+            await pilot.pause(0.05)
+        for _ in range(10):  # (the change events of the lists just set: each could raise the notice again)
+            await pilot.pause(0.05)
         sel = scr.query_one("#" + scr._wid("llm.model"), Select)
         assert [o[1] for o in sel._options][:2] == ["m-one", "m-two"] and sel.value == "m-two"
         assert "2 from openai_api" in str(scr.query_one("#provider-models-note", Static).render())
-        efforts = [n for n in app._notifications if n.title == "Effort"]  # (was: one per model field, ~10)
-        assert len(efforts) == 1 and "m-two: not in LiteLLM's model data" in efforts[0].message
+        efforts = [text for title, text in said if title == "Effort"]  # (was: one per model field, ~10)
+        assert len(efforts) == 1 and "m-two: not in LiteLLM's model data" in efforts[0]
 
 
 def test_claude_api_models_from_a_gateway_that_lists_them_beside_its_anthropic_path(monkeypatch, tmp_path):
