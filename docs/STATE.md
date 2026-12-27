@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `426725b` (S06-G56).
+Updated 2026-12-27. Tracked checkpoint: `1d586fe` (S06-G57).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G56 work. The S06-G56 Linux
-staged hook passed 5 verification tests and 1,865/1,865 product tests across 103
+QC accepted S06-DOCS, S06-WF and scoped G6–G57 work. The S06-G57 Linux
+staged hook passed 5 verification tests and 1,867/1,867 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 81 Covered,
-2 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 82 Covered,
+1 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Current evidence is Linux-only. After applicable Linux offline
 candidate checks, follow the [live AI trial](verification/backend.md#live-ai-trial)
 through the Q3 backend with isolated tester-supplied accounts and no credentials
@@ -32,10 +32,10 @@ not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
 
-G55 [ticket-aware post-merge cleanup](verification/reviews/S06.md#ticket-aware-post-merge-cleanup)
-and G56 [assigned STEP mention on retained merged work](verification/reviews/S06.md#assigned-step-mention-on-retained-merged-work)
-are accepted in scope. G57 aligns mention acceptance and awaits verification
-of the defensive service case with multiple choices and no default.
+G57 [assigned and defensive STEP mention acceptance](verification/reviews/S06.md#assigned-and-defensive-step-mention-acceptance)
+is Covered. The remaining verification requires live evidence through Q3
+and is unverified, pending isolated tester account access and approved trial
+limits. Follow the [live AI trial](verification/backend.md#live-ai-trial).
 
 [S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
@@ -82,9 +82,9 @@ Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [accepted G25 and G53 evidence](verification/reviews/S06.md#shared-step-credential-routing)
-covers [LLM lines 224–234](../spec/llm.md#L224) offline. The remaining Partial
-cases are defensive STEP mention handling (G57 pending) and the Assistant's live blocker
-report ([lines 316–318](../spec/assistant.md#L316)). Full stage migration
+covers [LLM lines 224–234](../spec/llm.md#L224) offline. The Assistant's live
+blocker report ([lines 316–318](../spec/assistant.md#L316)) is the remaining
+Partial entry. Full stage migration
 ([line 304](../spec/assistant.md#L304)) and live connection cases
 ([LLM line 222](../spec/llm.md#L222)) remain Live.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under
