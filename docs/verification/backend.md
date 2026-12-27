@@ -71,6 +71,15 @@ under Bash on Linux or WSL 2. The merge flow tests use Git, the Unix client
 and temporary projects. The competing writer is injected into the resolved
 execution to exercise both sides without depending on tool timing.
 
+For Linux Git versions that buffer the `prepare` acknowledgement from
+`git update-ref --stdin` on a pipe (as observed with Git 2.30.2), GNU
+coreutils `stdbuf` must be on `PATH` for the `stdbuf -oL` fallback.
+Q3 tries Git directly first. If the exact acknowledgement is missing at the
+bounded deadline, Q3 aborts that transaction and retries with the same
+expected ref value only after the first process exits cleanly. Q3 never
+publishes without the exact `prepare` acknowledgement. Modern Git that
+acknowledges directly does not need `stdbuf`. G60 verification is pending.
+
 Run `bun benchmarks/artifacts/run.ts 32 12 3` on Linux for a 32 MiB
 artifact, 12 sequential 64 KiB reads after the first page, and three rounds.
 The benchmark measures local evidence access and excludes IPC, parsing
@@ -202,9 +211,10 @@ The rerun does not gate Linux acceptance or live checks.
 
 The [observed ChatGPT subscription trial](reviews/S06.md#packaged-linux-chatgpt-trial)
 used a temporary Q3 IPC manager to reconnect after a cold TUI reported **Not
-connected**. It is not evidence of cold TUI self-reconnect. This procedure
-still applies to the unrun API-key and Claude subscription paths, each with
-separate authorization.
+connected**. It is not evidence of cold TUI self-reconnect. G60 separately
+targets saved ChatGPT catalog discovery and Git 2.30.2 compatibility offline;
+neither change has new live evidence. This procedure still applies to the
+unrun API-key and Claude subscription paths, each with separate authorization.
 
 Run the [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
 last, after the Linux offline checks, and only with explicit owner authorization

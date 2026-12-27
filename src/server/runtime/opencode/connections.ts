@@ -2,6 +2,7 @@ import { fork } from 'node:child_process'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { RequestOptions } from '../../../api/common'
 import { ApiError } from '../../../api/error'
 import type {
@@ -241,12 +242,21 @@ export function connections(
     }
   }
   const known = new Map<string, ConnectionInfo>()
+  const cold = new Map<
+    string,
+    {
+      config: ConnectionConfig
+      ready?: { info: ConnectionInfo; models: string[] }
+      pending?: Promise<void>
+    }
+  >()
   function check() {
     if (closed) throw unavailable()
   }
   async function saved(options?: RequestOptions) {
     check()
     const view = await settings.get('user', options)
+    check()
     if (view.layer !== 'user') throw unavailable()
     return view.connections
   }
@@ -280,7 +290,10 @@ export function connections(
             reason:
               'Set the configured credential environment variable and reconnect.',
           }
-    if (method !== 'api_key') return subscriptions.state(info)?.info ?? info
+    if (method !== 'api_key') {
+      const local = provider === 'chatgpt' ? discovered(id, config) : undefined
+      return subscriptions.state(info)?.info ?? local?.ready?.info ?? info
+    }
     const cached = known.get(connectionKey(id, config))
     return cached?.provider === provider ? { ...cached } : info
   }
@@ -290,13 +303,71 @@ export function connections(
     if (!config) throw new ApiError('NOT_FOUND', 'Connection not found.')
     return { id, config, info: describe(id, config) }
   }
+  function discovered(id: string, config: ConnectionConfig) {
+    const found = cold.get(id)
+    return found && isDeepStrictEqual(found.config, config) ? found : undefined
+  }
+  function discover({ id, config, info }: Awaited<ReturnType<typeof get>>) {
+    const cached = discovered(id, config)
+    if (cached) return cached.pending
+    if (subscriptions.state(info) || !hasAccountStore(home, id, config)) return
+    const entry: NonNullable<ReturnType<typeof discovered>> = {
+      config: structuredClone(config),
+    }
+    cold.set(id, entry)
+    entry.pending = (async () => {
+      try {
+        const result = await subscriptions.discover(info).catch(() => null)
+        const current = await get(id)
+        check()
+        if (!isDeepStrictEqual(current.config, entry.config))
+          throw new ApiError(
+            'CONFLICT',
+            'Connection changed. Refresh and try again.',
+          )
+        if (
+          result === undefined ||
+          cold.get(id) !== entry ||
+          subscriptions.state(current.info)
+        )
+          return
+        const models = result?.models ?? []
+        entry.ready = {
+          info: result
+            ? {
+                ...info,
+                status:
+                  result.stored && models.length
+                    ? 'connected'
+                    : 'unauthenticated',
+              }
+            : {
+                ...info,
+                status: 'reconnect_required',
+                reason:
+                  'Stored sign-in could not be checked. Try reconnecting.',
+              },
+          models: result?.stored ? models : [],
+        }
+        // Passive discovery only updates list(); it must not publish the
+        // interactive authentication notification that retries held turns.
+      } finally {
+        entry.pending = undefined
+        if (!entry.ready && cold.get(id) === entry) cold.delete(id)
+      }
+    })()
+    return entry.pending
+  }
   async function inspect(
     { id, config, info }: Awaited<ReturnType<typeof get>>,
     key?: string,
   ) {
     const models = new Set(Object.keys(config.models ?? {}))
     if (info.method !== 'api_key') {
-      for (const model of subscriptions.state(info)?.models ?? [])
+      const subscription = subscriptions.state(info)
+      const local =
+        info.provider === 'chatgpt' ? discovered(id, config) : undefined
+      for (const model of subscription?.models ?? local?.ready?.models ?? [])
         models.add(model)
     } else if (
       info.status !== 'unavailable' &&
@@ -333,7 +404,24 @@ export function connections(
       return Object.entries(configs).map(([id, config]) => describe(id, config))
     },
     async listModels(id, options) {
-      const target = await get(id, options)
+      let target = await get(id, options)
+      if (
+        target.config.provider === 'chatgpt' &&
+        target.info.status !== 'unavailable'
+      ) {
+        const pending = discover(target)
+        if (pending) {
+          const expected = structuredClone(target.config)
+          await pending
+          options?.signal?.throwIfAborted()
+          target = await get(id, options)
+          if (!isDeepStrictEqual(target.config, expected))
+            throw new ApiError(
+              'CONFLICT',
+              'Connection changed. Refresh and try again.',
+            )
+        }
+      }
       // Static gateway catalogs need no host. Check an existing store on first
       // access so reopening Settings does not ask for a saved key again.
       if (
@@ -351,8 +439,10 @@ export function connections(
       if (target.info.method !== request.method)
         throw new ApiError('VALIDATION_ERROR', 'Wrong authentication method.')
       if (target.info.status === 'unavailable') return target.info
-      if (request.method !== 'api_key')
+      if (request.method !== 'api_key') {
+        cold.delete(request.connectionId)
         return subscriptions.begin(target.info, true)
+      }
       if ('credential_env' in target.config && target.config.credential_env)
         throw new ApiError(
           'VALIDATION_ERROR',
@@ -380,16 +470,19 @@ export function connections(
             ? { ...session.info, signIn: session.prompt }
             : session.info
         }
+        cold.delete(id)
         return subscriptions.begin(target.info, false)
       }
       return (await inspect(target)).info
     },
     async cancelAuthentication(id) {
       await get(id)
+      cold.delete(id)
       await subscriptions.cancel(id)
     },
     async close() {
       closed = true
+      cold.clear()
       await Promise.all([subscriptions.close(), retire()])
     },
   }

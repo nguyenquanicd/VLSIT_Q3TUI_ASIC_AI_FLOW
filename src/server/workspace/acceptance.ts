@@ -276,6 +276,17 @@ function readGit(cwd: string, ...args: string[]) {
   return value.replace(/\n$/, '')
 }
 
+function gitDirectory(cwd: string, path: string) {
+  // Git 2.30 can report repository paths relative to its command cwd.
+  // Resolve on disk before collapsing any ".." after a symlink.
+  if (!path) conflict('Missing Git directory.')
+  try {
+    return realpathSync.native(isAbsolute(path) ? path : `${cwd}/${path}`)
+  } catch {
+    return conflict('Cannot resolve the Git directory.')
+  }
+}
+
 // Retain a prepared comparison independently of checkout movement and Git GC.
 // Each ref names a specific object. Never replace or follow a foreign ref.
 export function retainComparison(root: string, candidate: string) {
@@ -369,13 +380,11 @@ function checkedOut(root: string, branch: string) {
 
 // Use an independent index and empty configuration. Only read objects from
 // the project. Disable Git's built-in transformations as well as filters.
-async function snapshot(git: Git, temp: string, commit: string) {
-  const objects = await git([
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-path',
-    'objects',
-  ])
+async function snapshot(root: string, git: Git, temp: string, commit: string) {
+  const objects = gitDirectory(
+    root,
+    await git(['rev-parse', '--git-path', 'objects']),
+  )
   const format = commit.length === 64 ? 'sha256' : 'sha1'
   await repository(temp)([
     'init',
@@ -431,6 +440,117 @@ async function inspectTarget(
   return { mode, oid, digest: hash(local.bytes) }
 }
 
+class PrepareUnacknowledged extends ApiError {
+  constructor() {
+    super('CONFLICT', 'Git did not acknowledge the target ref lock.')
+  }
+}
+
+const bufferedGit = new Set<string>()
+
+async function waitForPrepare(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  const expired = Promise.withResolvers<never>()
+  const timer = setTimeout(
+    () => expired.reject(new PrepareUnacknowledged()),
+    2000,
+  )
+  const expected = 'start: ok\nprepare: ok\n'
+  let response = ''
+  try {
+    while (response.replaceAll('\r\n', '\n') !== expected) {
+      const { value, done } = await Promise.race([
+        reader.read(),
+        expired.promise,
+      ])
+      if (done) return false
+      response += Buffer.from(value).toString('utf8')
+      if (
+        !expected.startsWith(
+          response.replaceAll('\r\n', '\n').replace(/\r$/, ''),
+        )
+      )
+        conflict('Unexpected Git ref transaction response.')
+    }
+    return true
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function refTransaction(
+  root: string,
+  command: string[],
+  branch: string,
+  old: string,
+  next: string,
+  verify: () => Promise<boolean>,
+) {
+  const ref = `refs/heads/${branch}`
+  const child = Bun.spawn(command, {
+    cwd: root,
+    env: environment(),
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'ignore',
+  })
+  const reader = child.stdout.getReader()
+  let commitSent = false
+  let unanswered = false
+  try {
+    child.stdin.write(`start\nupdate ${ref} ${next} ${old}\nprepare\n`)
+    await child.stdin.flush()
+    if (!(await waitForPrepare(reader))) {
+      if (targetHead(root, branch) !== old) throw new TargetAdvanced()
+      conflict('Git could not lock the expected target revision.')
+    }
+    if (!(await verify())) return
+    child.stdin.write('commit\n')
+    commitSent = true
+    await child.stdin.flush()
+  } catch (error) {
+    unanswered = error instanceof PrepareUnacknowledged
+    throw error
+  } finally {
+    // Even if Git never flushed its prepare reply it may hold the ref lock.
+    // Send abort and EOF first so Git can retire its own transaction.
+    // Once commit is sent, wait without a deadline: the checkout may already
+    // have changed and Git must finish publishing the ref.
+    const terminate = commitSent
+      ? undefined
+      : setTimeout(() => child.kill('SIGTERM'), 2000)
+    const kill = commitSent
+      ? undefined
+      : setTimeout(() => child.kill('SIGKILL'), 4000)
+    try {
+      if (child.exitCode === null) {
+        try {
+          try {
+            if (!commitSent) {
+              child.stdin.write('abort\n')
+              await child.stdin.flush()
+            }
+          } finally {
+            child.stdin.end()
+          }
+        } catch {
+          // The pipe may already have closed; wait for Git to exit.
+        }
+      }
+      await child.exited
+      if (unanswered && child.exitCode !== 0)
+        conflict('Git did not exit cleanly after the target ref lock timeout.')
+    } finally {
+      clearTimeout(terminate)
+      clearTimeout(kill)
+      reader.releaseLock()
+    }
+  }
+  if (child.exitCode !== 0)
+    conflict(
+      'Git publication failed. Inspect the target checkout and index before retrying.',
+    )
+}
+
 // Prepare a fast-forward under Git's ref lock. A two-tree checkout keeps
 // unrelated index entries and working edits. Never force a checkout or reset.
 async function publish(
@@ -445,59 +565,41 @@ async function publish(
   stage?: ForkPublication['stage'],
   secondParent?: string,
 ) {
-  const ref = `refs/heads/${branch}`
-  const child = Bun.spawn(
-    ['git', ...flags, 'update-ref', '--no-deref', '--stdin'],
-    {
-      cwd: root,
-      env: environment(),
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'ignore',
-    },
-  )
-  const reader = child.stdout.getReader()
-  let prepared = false
-  try {
-    child.stdin.write(`start\nupdate ${ref} ${next} ${old}\nprepare\n`)
-    await child.stdin.flush()
-    let response = ''
-    const decoder = new TextDecoder()
-    while (!response.includes('prepare: ok\n')) {
-      const { value, done } = await reader.read()
-      if (done) {
-        if (targetHead(root, branch) !== old) throw new TargetAdvanced()
-        conflict('Git could not lock the expected target revision.')
-      }
-      response += decoder.decode(value)
-    }
-    prepared = true
+  const lookup = { PATH: process.env.PATH, cwd: root }
+  const binary = Bun.which('git', lookup) ?? 'git'
+  const args = [...flags, 'update-ref', '--no-deref', '--stdin']
+  const run = (command: string[]) =>
+    refTransaction(root, command, branch, old, next, verify)
+  async function verify() {
     await check()
     if (stage) {
       retainComparison(root, next)
       stage(old, next)
-      child.stdin.write('abort\n')
-      await child.stdin.flush()
-      return
+      return false
     }
     prepare?.(old, next, secondParent)
     if (checkedOut(root, branch) !== local)
       conflict('Target checkout changed during acceptance.')
     if (local) await git(['read-tree', '-m', '-u', old, next])
-    child.stdin.write('commit\n')
-    await child.stdin.flush()
-  } catch (error) {
-    if (prepared && child.exitCode === null) child.stdin.write('abort\n')
-    throw error
-  } finally {
-    child.stdin.end()
-    reader.releaseLock()
-    await child.exited
+    return true
   }
-  if (child.exitCode !== 0)
-    conflict(
-      'Git publication failed. Inspect the target checkout and index before retrying.',
-    )
+  const lineBuffer = () =>
+    process.platform === 'linux' ? Bun.which('stdbuf', lookup) : null
+  if (bufferedGit.has(binary)) {
+    const stdbuf = lineBuffer()
+    if (stdbuf) return run([stdbuf, '-oL', binary, ...args])
+  }
+  try {
+    await run([binary, ...args])
+  } catch (error) {
+    if (!(error instanceof PrepareUnacknowledged)) throw error
+    // Older Git buffers update-ref stdout on a pipe. Retry only after
+    // aborting the unanswered transaction, with the same expected old ref.
+    const stdbuf = lineBuffer()
+    if (!stdbuf) throw error
+    await run([stdbuf, '-oL', binary, ...args])
+    bufferedGit.add(binary)
+  }
 }
 
 function checkGitState(admin: string, targetLockHeld = false) {
@@ -722,7 +824,12 @@ async function integrate(
     } else {
       const temp = mkdtempSync(join(tmpdir(), 'q3-target-'))
       try {
-        verify(changed, current, await snapshot(git, temp, current), candidate)
+        verify(
+          changed,
+          current,
+          await snapshot(root, git, temp, current),
+          candidate,
+        )
       } finally {
         rmSync(temp, { recursive: true, force: true })
       }
@@ -977,8 +1084,8 @@ export async function prepareWorkCommit(
       const before = mkdtempSync(join(temp, 'base-'))
       const after = mkdtempSync(join(temp, 'repair-'))
       selected.verifyRepair(
-        await snapshot(git, before, run.revision),
-        await snapshot(git, after, tree),
+        await snapshot(root, git, before, run.revision),
+        await snapshot(root, git, after, tree),
       )
     }
     if (!updates.length) return run.revision
@@ -1018,13 +1125,8 @@ export function advanceWorkCheckout(
   if (
     realpathSync(admin) !== admin ||
     git('rev-parse', '--show-toplevel') !== run.worktree ||
-    git('rev-parse', '--path-format=absolute', '--git-common-dir') !==
-      readGit(
-        root,
-        'rev-parse',
-        '--path-format=absolute',
-        '--git-common-dir',
-      ) ||
+    gitDirectory(run.worktree, git('rev-parse', '--git-common-dir')) !==
+      gitDirectory(root, readGit(root, 'rev-parse', '--git-common-dir')) ||
     resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd()) !==
       join(run.worktree, '.git')
   )
@@ -1189,7 +1291,7 @@ export async function publishWork(
   try {
     await git(['read-tree', current], undefined, index)
     const materialize = async (tree: string) =>
-      snapshot(git, mkdtempSync(join(temp, 'prefix-')), tree)
+      snapshot(root, git, mkdtempSync(join(temp, 'prefix-')), tree)
     snapshots.push(await materialize(current))
     for (const head of heads) {
       if (!commitId.test(head)) conflict('Invalid local work commit.')

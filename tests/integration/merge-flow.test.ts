@@ -4,17 +4,22 @@ import { execFileSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ProjectClient } from '../../src/api/client'
 import type { FlowKey } from '../../src/api/common'
 import type { Question } from '../../src/api/tickets'
 import { fingerprint } from '../../src/server/artifacts/evidence'
+import { validateTicketCheckout } from '../../src/server/artifacts/manual'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { advanceWorkCheckout } from '../../src/server/workspace/acceptance'
 import { openTestProject } from '../fixtures/project'
 import { definition } from '../fixtures/workflow'
 import { flow, setup, until } from './runtime-fixture'
@@ -72,6 +77,42 @@ async function startReview(client: ProjectClient, key: FlowKey) {
   return { id, run, result }
 }
 
+function legacyGitPaths(suppressPrepare = false) {
+  const path = process.env.PATH
+  const git = Bun.which('git', { PATH: path })
+  if (!git) throw Error('Git is required for the fixture.')
+  const dir = mkdtempSync(join(tmpdir(), 'q3-legacy-git-'))
+  // Exercise Git's default path output even on Git that supports --path-format.
+  writeFileSync(
+    join(dir, 'git'),
+    `#!/bin/sh
+for arg do
+  case "$arg" in
+    --path-format=*) exit 129 ;;
+  esac
+done
+git='${git.replaceAll("'", "'\\''")}'
+${
+  suppressPrepare
+    ? `case " $* " in
+  *" update-ref --no-deref --stdin "*) "$git" "$@" >/dev/null; exit $? ;;
+esac
+`
+    : ''
+}exec "$git" "$@"
+`,
+    { mode: 0o700 },
+  )
+  process.env.PATH = path === undefined ? dir : `${dir}:${path}`
+  return {
+    [Symbol.dispose]() {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+      rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
 async function seedPublication(
   project: Awaited<ReturnType<typeof openTestProject>>,
 ) {
@@ -123,6 +164,39 @@ async function seedPublication(
   await client.workspace.trustExternalSource(check.source, check.revision)
   return { git, head, ...(await startReview(client, flow)) }
 }
+
+linux(
+  'missing Git prepare acknowledgment preserves the target and allows explicit retry',
+  async () => {
+    await using project = await openTestProject()
+    const { client, root, state } = project
+    const { git, head, id, run, result } = await seedPublication(project)
+    const base = head('main')
+    const index = join(root, '.git', 'index')
+    git('read-tree', 'HEAD')
+    const before = readFileSync(index)
+    {
+      using _git = legacyGitPaths(true)
+      await expect(client.review.approve(result.ref)).rejects.toMatchObject({
+        code: 'CONFLICT',
+        message: 'Git did not acknowledge the target ref lock.',
+      })
+    }
+    expect(head('main')).toBe(base)
+    expect(readFileSync(index)).toEqual(before)
+    expect(existsSync(join(root, 'alpha.txt'))).toBe(false)
+    expect(state.integration.pending()).toBeNull()
+    expect((await client.review.getResult(result.ref)).approval).toBeNull()
+    expect(await Bun.file(join(run.worktree, 'alpha.txt')).text()).toBe(
+      'approved\n',
+    )
+    await client.review.approve(result.ref)
+    await waitForExecution(client, id, 'completed')
+    expect(head('main')).not.toBe(base)
+    expect(await Bun.file(join(root, 'alpha.txt')).text()).toBe('approved\n')
+  },
+  20000,
+)
 
 linux(
   'startup reconciles a published merge once and preserves history before fresh follow-on work',
@@ -1092,6 +1166,7 @@ sources:
 
 linux.each([
   'publish',
+  'publish with legacy Git paths',
   'failed second step',
   'no-op goal',
   'stale input',
@@ -1106,6 +1181,8 @@ linux.each([
 ] as const)(
   'same-work cross-stage acceptance keeps scoped commits unpublished until the goal (%s)',
   async (mode) => {
+    const legacy = mode === 'publish with legacy Git paths'
+    using _git = legacy ? legacyGitPaths() : undefined
     const fails = mode === 'failed second step'
     const noop = mode === 'no-op goal'
     const interrupted = mode === 'recover local acceptance'
@@ -1198,6 +1275,42 @@ linux.each([
       await until(() => runFor(producer)?.status === 'waiting')
       const first = runFor(producer)
       if (!first) throw Error('Missing producer review.')
+      if (legacy) {
+        expect(oid('rev-parse', '--git-common-dir')).toBe('.git')
+        expect(oid('rev-parse', '--git-path', 'objects')).toBe('.git/objects')
+        expect(oid('-C', first.worktree, 'rev-parse', '--git-common-dir')).toBe(
+          join(root, '.git'),
+        )
+        expect(() =>
+          validateTicketCheckout(
+            root,
+            first.workId,
+            first.worktree,
+            first.revision,
+          ),
+        ).not.toThrow()
+
+        // A real linked checkout at the expected path and revision still
+        // fails both guards when its common directory belongs to another Git repo.
+        const workId = 'foreign-fixture'
+        const worktree = join(root, '.q3studio', 'state', 'worktrees', workId)
+        const foreign = join(root, '.q3studio', 'foreign-fixture')
+        git('clone', '--local', '--quiet', '--no-checkout', '.', foreign)
+        git('-C', foreign, 'worktree', 'add', '-qd', worktree, first.revision)
+        expect(() =>
+          validateTicketCheckout(root, workId, worktree, first.revision),
+        ).toThrow('The ticket checkout or revision changed.')
+        expect(() =>
+          advanceWorkCheckout(
+            root,
+            { ...first, workId, worktree },
+            first.revision,
+            new Map(),
+            undefined,
+            true,
+          ),
+        ).toThrow('Managed work registration changed.')
+      }
       const reviewed = join(first.worktree, 'alpha.txt')
       expect(runFor(consumer)).toBeUndefined()
       const workNote = join(first.worktree, 'work-note.txt')

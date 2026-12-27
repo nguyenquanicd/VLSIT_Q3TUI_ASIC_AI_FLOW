@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `1726e2b` (S06-G58).
+Updated 2026-12-27. Tracked checkpoint: `6279d62` (S06-G59).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,7 +13,7 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G58 work. The S06-G58 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G59 work. The S06-G59 Linux
 staged hook passed 5 verification tests and 1,867/1,867 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
@@ -34,10 +34,13 @@ not dropped. No private flow migration, push or release.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,
-and complete synthetic named-branch migration. G59 documentation is pending
-review. The API-key and Claude subscription paths remain unverified. Use
-the [live AI trial](verification/backend.md#live-ai-trial) only with separate
-owner authorization, isolated tester accounts and approved trial limits.
+and complete synthetic named-branch migration. G59 documentation is accepted.
+[G60](verification/reviews/S06.md#cold-chatgpt-restore-and-git-compatibility)
+is pending offline verification for cold ChatGPT catalog restore and Git
+2.30.2 checkout and approval compatibility. The API-key and Claude subscription
+paths remain unverified. Use the [live AI trial](verification/backend.md#live-ai-trial)
+only with separate owner authorization, isolated tester accounts and approved
+trial limits.
 
 [S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
@@ -55,7 +58,9 @@ fresh Execute after the execution ends in failure; Retry only for an
 interrupted active tool invocation. G32 covers the File menu with the
 real launcher in Linux headless IPC, not packaged terminal behavior.
 G33 verified the worktree chooser with an injected missing default.
-Public reachability remains Partial. G34 covers read-only nested
+[G57 combined evidence](verification/reviews/S06.md#assigned-and-defensive-step-mention-acceptance)
+covers the defensive contract without establishing public assignment loss.
+G34 covers read-only nested
 inspection during a STEP ticket investigation while the ordinary
 invocation waits, including restoration of its scope and authorized
 history. G35 covers publication to the captured target after a fresh

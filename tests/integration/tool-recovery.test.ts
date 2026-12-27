@@ -176,6 +176,9 @@ linux.each(['interrupted', 'auth'] as const)(
                 async begin() {
                   throw Error('Unexpected subscription sign-in.')
                 },
+                async discover() {
+                  throw Error('Unexpected passive subscription discovery.')
+                },
                 state: (info) =>
                   connected && info.id === connected.id
                     ? {
@@ -388,6 +391,9 @@ linux.each(['auth', 'quota'] as const)(
         return {
           async begin() {
             throw Error('Unexpected subscription sign-in.')
+          },
+          async discover() {
+            throw Error('Unexpected passive subscription discovery.')
           },
           state(candidate) {
             return restored && candidate.id === info.id ? session : undefined

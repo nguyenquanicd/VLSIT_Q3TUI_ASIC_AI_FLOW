@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { join } from 'node:path'
 import { act } from 'react'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
+import type { ConnectionInfo } from '../../src/api/settings'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
@@ -704,6 +705,80 @@ test('Failed connection authentication leaves a retryable record and no visible 
     await s.close()
   }
 })
+
+for (const result of ['models', 'empty', 'failed', 'late'] as const) {
+  test(`Settings refreshes saved ChatGPT status after ${result} discovery`, async () => {
+    await using project = await openSettingsProject(true)
+    const client = project.client
+    const list = client.connections.list
+    const catalog = fixtureModelCatalog(client)
+    const release = Promise.withResolvers<void>()
+    let lateSignal: AbortSignal | undefined
+    let discoveries = 0
+    client.connections.list = async (options) => {
+      const stale = result === 'late' && discoveries > 0 && !lateSignal
+      if (stale) lateSignal = options?.signal
+      const status: ConnectionInfo['status'] =
+        stale || (result === 'failed' && discoveries)
+          ? 'unavailable'
+          : discoveries
+            ? 'connected'
+            : 'unauthenticated'
+      const snapshot = (await list()).map((item) =>
+        item.id === 'personal' ? { ...item, status } : item,
+      )
+      // Resolve despite abort to exercise rejection of a late client reply.
+      if (stale) await release.promise
+      return snapshot
+    }
+    client.connections.listModels = async (id) => {
+      if (id !== 'personal') throw Error('Unexpected model discovery target')
+      discoveries++
+      if (result === 'failed') throw Error('Private provider error')
+      return result === 'empty' ? [] : catalog(id)
+    }
+    const authenticate = spyOn(
+      client.connections,
+      'authenticate',
+    ).mockRejectedValue(Error('Unexpected authentication'))
+    const reconnect = spyOn(client.connections, 'reconnect').mockRejectedValue(
+      Error('Unexpected reconnect'),
+    )
+    const s = await renderShell(projectManifest(client), 110, 36)
+    try {
+      await s.click('Edit')
+      await s.click('Settings')
+      await s.click('Connections')
+      expect(discoveries).toBe(0)
+      await s.click('personal')
+      if (result === 'late') {
+        await s.waitFor('demo-chat')
+        expect(lateSignal?.aborted).toBe(false)
+        await s.click('Execution')
+        expect(lateSignal?.aborted).toBe(true)
+        await s.click('personal')
+        await s.waitFor('Status      Connected')
+        await act(async () => release.resolve())
+        await s.frame()
+      }
+      await s.waitFor(
+        result === 'failed'
+          ? 'Status      Unavailable'
+          : 'Status      Connected',
+      )
+      expect(discoveries).toBe(result === 'late' ? 2 : 1)
+      expect(s.screen().includes('demo-chat')).toBe(
+        result === 'models' || result === 'late',
+      )
+      expect(s.screen()).not.toContain('Private provider error')
+      expect(authenticate).not.toHaveBeenCalled()
+      expect(reconnect).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await s.close()
+    }
+  })
+}
 
 test('Models groups by connection and keeps the complete selected reference until Apply', async () => {
   await using project = await openSettingsProject(true)

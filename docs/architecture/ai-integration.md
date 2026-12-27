@@ -65,6 +65,16 @@ through authenticate or reconnect. Keep it out of lists, events and logs.
 Poll reconnect while connecting and cancel on dismissal. The worker expires
 after five minutes. The SDK handles OAuth state and credential storage.
 
+Listing saved connections does not open an SDK host. When Settings first
+requests models for a saved ChatGPT connection, the server waits for a
+noninteractive lookup of its private SDK store and local catalog. Concurrent
+lookups share the result. A subsequent connection list reflects a usable
+catalog, but does not verify live provider access. Missing credentials,
+unusable catalogs and failed probes do not mark the connection connected.
+This lookup starts neither browser sign-in nor inference, and it does not
+resume held turns. Explicit authentication and reconnect still manage sign-in
+and recovery.
+
 OpenCode loads its optional Claude Agent SDK peer for the Claude Agent provider.
 Keep the runtime dependency pinned to the version declared by @opencode/core.
 Build the standalone application with `bun run build`, which bundles its

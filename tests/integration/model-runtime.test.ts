@@ -2336,6 +2336,9 @@ linux(
         async begin() {
           throw Error('Unexpected subscription sign-in')
         },
+        async discover() {
+          throw Error('Unexpected passive subscription discovery')
+        },
         state(info) {
           const session = sessions.get(info.id)
           return session?.info.provider === info.provider ? session : undefined

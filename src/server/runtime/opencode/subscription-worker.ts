@@ -15,27 +15,30 @@ type Provider = 'chatgpt' | 'claude-agent'
 type Prompt = NonNullable<AuthenticationResult['signIn']>
 type Result = { stored: boolean; models: string[] }
 type Message = { prompt: Prompt } | Result
-type Input = { provider: Provider; id: string; login: boolean }
+type Input = { provider: Provider; id: string; login: boolean; passive?: true }
 
 const compiled = Bun.main.includes('$bunfs') || Bun.main.includes('~BUN')
 if (!compiled && import.meta.main && process.send && process.env.Q3_SUB_HOME)
   runSubscriptionWorker()
 export function runSubscriptionWorker() {
-  if (!process.send || !process.env.Q3_SUB_HOME)
-    throw Error('Missing private worker environment.')
-  const hosts = embeddedHosts(process.env.Q3_SUB_HOME, {
-    models: { fetch: false, snapshot: true },
-    config: { project: false, claude: false },
-    log: { emit: () => {} },
-  })
+  const home = process.env.Q3_SUB_HOME
+  if (!process.send || !home) throw Error('Missing private worker environment.')
   const controller = new AbortController()
   process.on('disconnect', () => controller.abort())
-  process.once('message', async ({ id, provider, login }: Input) => {
+  process.once('message', async ({ id, provider, login, passive }: Input) => {
+    const hosts = embeddedHosts(home, {
+      models: { fetch: false, snapshot: true },
+      config: { project: false, claude: false },
+      log: { emit: () => {} },
+      ...(passive
+        ? { fetch: async () => new Response(null, { status: 403 }) }
+        : {}),
+    })
     process.once('message', () => controller.abort())
     try {
       const { subscribe, subscriptionModels } = await import('./subscriptions')
       const result = await hosts.use(id, { provider }, async (host) => {
-        if (login)
+        if (login && !passive)
           await subscribe(host, provider, controller.signal, (prompt) =>
             process.send?.({ prompt }),
           )
@@ -60,44 +63,52 @@ export function subscriptionSessions(
     prompt?: Prompt
     models: string[]
     cancel: () => Promise<void>
+    discovery?: Promise<Result | null | undefined>
   }
   const sessions = new Map<string, Session>()
-  async function cancel(id: string) {
+  const opening = new Map<string, Promise<void>>()
+  let closed = false
+  async function cancelCurrent(id: string) {
     const session = sessions.get(id)
     sessions.delete(id)
     await session?.cancel()
   }
-  async function begin(
-    info: ConnectionInfo,
-    login: boolean,
-  ): Promise<AuthenticationResult> {
-    const { provider, id } = info
-    if (provider !== 'chatgpt' && provider !== 'claude-agent') return info
-    const previous = sessions.get(id)
-    if (
-      previous?.info.provider === provider &&
-      previous.info.status === 'connecting'
+  function serialize<T>(id: string, run: () => Promise<T>) {
+    const next = (opening.get(id) ?? Promise.resolve()).then(run)
+    const tail = next.then(
+      () => {},
+      () => {},
     )
-      return previous.prompt
-        ? { ...previous.info, signIn: previous.prompt }
-        : previous.info
-    await cancel(id)
+    opening.set(id, tail)
+    void tail.then(() => {
+      if (opening.get(id) === tail) opening.delete(id)
+    })
+    return next
+  }
+  function closedInfo(info: ConnectionInfo): ConnectionInfo {
+    return {
+      ...info,
+      status: 'unavailable',
+      reason: 'Connection storage is unavailable.',
+    }
+  }
+  async function launch(info: ConnectionInfo, login: boolean, passive?: true) {
+    const { provider, id } = info
+    if (closed || (provider !== 'chatgpt' && provider !== 'claude-agent'))
+      return
     const dir = await privateDirectory(home, connectionKey(id, { provider }))
+    if (closed) return
     const cli = provider === 'claude-agent' ? Bun.which('claude') : null
-    if (provider === 'claude-agent' && !cli)
-      return {
-        ...info,
-        status: 'unavailable',
-        reason: 'Install Claude Code and retry sign-in.',
-      }
+    if (provider === 'claude-agent' && !cli) return
+    const discovery = Promise.withResolvers<Result | null | undefined>()
     const session: Session = {
       info: { id, provider, method: info.method, status: 'connecting' },
       models: [],
       cancel: async () => {},
+      ...(passive ? { discovery: discovery.promise } : {}),
     }
     // Fail before registering, so a refused directory leaves no pending sign-in.
     shareRefreshLocks(home, join(dir, 'state'))
-    sessions.set(id, session)
     const child = fork(
       compiled ? '--internal-subscription' : import.meta.path,
       [],
@@ -124,19 +135,27 @@ export function subscriptionSessions(
         },
       },
     )
+    sessions.set(id, session)
     child.stdout?.resume()
     child.stderr?.resume()
     let completed = false
+    let discovered: Result | null = null
     const exited = new Promise<void>((done) =>
       child.once('close', () => {
         clearTimeout(timer)
         if (!completed) failed()
+        if (passive && !closed && sessions.get(id) === session) {
+          // Settle the shared probe once, before any waiter can start another.
+          sessions.delete(id)
+          discovery.resolve(discovered)
+        } else discovery.resolve(undefined)
         done()
       }),
     )
     function failed() {
       if (completed || sessions.get(id) !== session) return
       completed = true
+      if (passive) return
       session.prompt = undefined
       session.info = {
         id,
@@ -166,10 +185,14 @@ export function subscriptionSessions(
     child.on('message', (value: Message) => {
       if (completed || sessions.get(id) !== session) return
       if ('prompt' in value) {
-        session.prompt = value.prompt
+        if (!passive) session.prompt = value.prompt
         return
       }
       completed = true
+      if (passive) {
+        discovered = value
+        return
+      }
       session.prompt = undefined
       session.models = value.models
       session.info = {
@@ -180,21 +203,64 @@ export function subscriptionSessions(
       }
       settled?.(session.info)
     })
-    child.send({ id, provider, login }, (error) => {
+    child.send({ id, provider, login, passive }, (error) => {
       if (error) failed()
     })
-    return session.info
+    return session
   }
   return {
-    begin,
-    cancel,
+    begin(info: ConnectionInfo, login: boolean): Promise<AuthenticationResult> {
+      return serialize(info.id, async () => {
+        const previous = sessions.get(info.id)
+        if (
+          !previous?.discovery &&
+          previous?.info.provider === info.provider &&
+          previous.info.status === 'connecting'
+        )
+          return previous.prompt
+            ? { ...previous.info, signIn: previous.prompt }
+            : previous.info
+        await cancelCurrent(info.id)
+        const session = await launch(info, login)
+        if (session) return session.info
+        if (info.provider === 'claude-agent' && !closed)
+          return {
+            ...info,
+            status: 'unavailable',
+            reason: 'Install Claude Code and retry sign-in.',
+          }
+        return closedInfo(info)
+      })
+    },
+    async discover(info: ConnectionInfo) {
+      const session = await serialize(info.id, async () => {
+        if (closed || info.provider !== 'chatgpt') return
+        const previous = sessions.get(info.id)
+        if (previous?.info.provider === info.provider)
+          return previous.discovery ? previous : undefined
+        // Reusing the ID for another provider never reuses its worker or store.
+        if (previous) await cancelCurrent(info.id)
+        return launch(info, false, true)
+      })
+      return session?.discovery
+    },
+    cancel(id: string) {
+      return serialize(id, () => cancelCurrent(id))
+    },
     state(info: ConnectionInfo) {
       const current = sessions.get(info.id)
-      if (!current || current.info.provider !== info.provider) return
+      if (
+        !current ||
+        current.discovery ||
+        current.info.provider !== info.provider
+      )
+        return
       return current
     },
     async close() {
-      await Promise.all([...sessions.keys()].map(cancel))
+      closed = true
+      await Promise.all([...opening.values()])
+      await Promise.all([...sessions.keys()].map(cancelCurrent))
     },
   }
 }

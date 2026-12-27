@@ -987,6 +987,9 @@ linux(
         async begin() {
           throw Error('Unexpected subscription sign-in')
         },
+        async discover() {
+          throw Error('Unexpected passive subscription discovery')
+        },
         state(info) {
           return {
             info: info.id === 'team' ? team : { ...info, status: 'connected' },

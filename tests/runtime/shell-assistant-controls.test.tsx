@@ -85,19 +85,45 @@ test('Assistant toolbar restores drafts, model and background replies by convers
   }
 })
 
-test('Home handles /model and /new locally without submitting a model request', async () => {
-  await using project = await openSettingsProject(true)
+test('First /model discovers a saved ChatGPT catalog and /new stays local', async () => {
+  const send = mock(async () => {
+    throw Error('Unexpected inference')
+  })
+  await using project = await openSettingsProject(true, send)
   const c = project.client
-  c.connections.listModels = fixtureModelCatalog(c)
+  const catalog = fixtureModelCatalog(c)
+  let discovered = false
+  const list = c.connections.list
+  c.connections.list = async (options) =>
+    (await list(options)).map((item) =>
+      item.id === 'personal'
+        ? { ...item, status: discovered ? 'connected' : 'unauthenticated' }
+        : item,
+    )
+  const discovery = mock(async (id: string) => {
+    if (id === 'personal') discovered = true
+    return catalog(id)
+  })
+  c.connections.listModels = discovery
+  const authenticate = spyOn(c.connections, 'authenticate').mockRejectedValue(
+    Error('Unexpected authentication'),
+  )
+  const reconnect = spyOn(c.connections, 'reconnect').mockRejectedValue(
+    Error('Unexpected reconnect'),
+  )
   const first = await c.assistant.getSession()
   await c.assistant.saveDraft('/model')
   const s = await renderShell(projectManifest(c), 110, 32)
   try {
     await s.waitFor('/model')
+    expect(discovered).toBe(false)
     await s.key('RETURN')
     await s.waitFor('Search connections or models')
     await s.click('demo-chat')
     await s.waitFor('Search connections or models', false)
+    expect(
+      discovery.mock.calls.filter(([id]) => id === 'personal'),
+    ).toHaveLength(1)
     expect((await c.assistant.getSession()).modelOverride).toBe(
       'personal/demo-chat',
     )
@@ -110,6 +136,9 @@ test('Home handles /model and /new locally without submitting a model request', 
     await s.frame()
     expect((await c.assistant.getSession()).id).not.toBe(first.id)
     expect((await c.assistant.listMessages(first.id)).items).toEqual([])
+    expect(authenticate).not.toHaveBeenCalled()
+    expect(reconnect).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
     expect(s.store.getState().pathname).toBe('/')
     await act(async () => {
       await c.assistant.switchSession(first.id)

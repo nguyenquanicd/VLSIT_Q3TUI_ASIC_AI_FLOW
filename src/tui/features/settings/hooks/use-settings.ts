@@ -200,11 +200,14 @@ export function useSettings(destination?: SettingDestination) {
             }
           }),
         )
-        // SDK discovery can restore stored API keys after a server restart.
+        // Discovery can resolve a stored ChatGPT session or API key even
+        // when the provider does not return any models.
         if (
           live() &&
           targets.some(
-            (c) => c.method === 'api_key' && c.status === 'unauthenticated',
+            (c) =>
+              c.method === 'chatgpt' ||
+              (c.method === 'api_key' && c.status === 'unauthenticated'),
           )
         ) {
           const refreshed = await client.connections.list(options)

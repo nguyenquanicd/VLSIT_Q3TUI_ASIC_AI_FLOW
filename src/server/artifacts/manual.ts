@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { artifactConflict, matchesArtifact } from '../../api/artifact-claims'
 import type { ConfirmManualEditRequest, ManualEdit } from '../../api/artifacts'
 import { ApiError } from '../../api/error'
@@ -738,6 +738,20 @@ export async function applyEdit(
   }
 }
 
+function ticketCommonDirectory(cwd: string) {
+  const bytes = git(cwd, ['rev-parse', '--git-common-dir'])
+  const value = bytes.toString('utf8')
+  const path = value.replace(/\r?\n$/, '')
+  if (!path || !Buffer.from(value).equals(bytes))
+    conflict('The ticket checkout or revision changed.')
+  try {
+    // Older Git reports relative paths from the checkout used for this call.
+    return realpathSync.native(isAbsolute(path) ? path : `${cwd}/${path}`)
+  } catch {
+    return conflict('The ticket checkout or revision changed.')
+  }
+}
+
 // Manual ticket verification must read the managed checkout, never the main tree.
 export function validateTicketCheckout(
   root: string,
@@ -753,12 +767,7 @@ export function validateTicketCheckout(
     git(worktree, ['rev-parse', 'HEAD']).toString().trim() !== revision ||
     git(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).toString().trim() !==
       'HEAD' ||
-    git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-      .toString()
-      .trim() !==
-      git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-        .toString()
-        .trim()
+    ticketCommonDirectory(worktree) !== ticketCommonDirectory(root)
   )
     conflict('The ticket checkout or revision changed.')
 }
