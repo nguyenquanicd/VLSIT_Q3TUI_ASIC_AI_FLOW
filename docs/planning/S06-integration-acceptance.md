@@ -101,7 +101,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G22 | - | DEV_BE, DEV_UI | STEP invocation, diagnostics and check evidence | Verify [STEP lines 465–476](../../spec/step.md#L465): alias evidence without replacing task identity, enforce scoped argument mapping and overrides, resolve only active declarations, distinguish empty JSON evidence from missing fields, and retain earlier invocations when the newest check evidence becomes stale. | Delivered; scoped coverage recorded |
 | S06-G23 | - | DEV_BE, DEV_UI | STEP scoped access and declared successor | Verify built-in list, search and read access, authorized Lint inputs, and a separate invocation and result for a declared Lint successor. | Scoped delivery; current [STEP lines 477–482](../../spec/step.md#L477) are Covered under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md), not by sandbox proof |
 | S06-G24 | - | DEV_BE, DEV_UI | LLM budget attribution and model identity | Verify [LLM lines 218–221](../../spec/llm.md#L218): each STEP or Assistant call in the same ticket contributes to only its own budget, and two STEPs in one flow use distinct configured connections and model IDs. Verify configured setup-library use under [ADR-0004](../decisions/ADR-0004-tool-trust-boundary.md). | Delivered; scoped coverage recorded |
-| S06-G25 | - | DEV_BE, DEV_UI | LLM connection holds and model precedence | Verify [LLM lines 224–232](../../spec/llm.md#L224): independent connections, targeted recovery, override precedence, nested model IDs and missing-override blocking. | Scoped delivery; G25 verified local settings only for [lines 233–234](../../spec/llm.md#L233), then G53 verified offline credential routing. [Lines 222–223](../../spec/llm.md#L222) remain Live and run last |
+| S06-G25 | - | DEV_BE, DEV_UI | LLM connection holds and model precedence | Verify [LLM lines 224–232](../../spec/llm.md#L224): independent connections, targeted recovery, override precedence, nested model IDs and missing-override blocking. | Scoped delivery; G25 verified local settings only for [lines 233–234](../../spec/llm.md#L233), then G53 verified offline credential routing. Separate live evidence for [lines 222–223](../../spec/llm.md#L222) is tracked in the inventory |
 | S06-G26 | - | DEV_BE, DEV_UI | STEP session continuity and Resume freshness | Verify [LLM lines 238–241](../../spec/llm.md#L238): preserve STEP session identity and authorized prior evidence when a later run uses another provider, mark paused runs stale when their effective model changes, and retain the recorded connection and model on eligible Resume. | Delivered; scoped coverage recorded |
 | S06-G27 | - | DEV_BE, DEV_UI | Model retry, holds and recovery | Verify [LLM lines 242–262](../../spec/llm.md#L242): scheduled and authorized retries, connection and quota holds, and recovery that preserves request identity and recorded edits. | Delivered; scoped coverage recorded |
 | S06-G28 | - | DEV_BE, DEV_UI | Model costs and rate attribution | Verify [LLM lines 263–269](../../spec/llm.md#L263): capture each connection's rates at dispatch, prefer reported charges, and distinguish subscription estimates from unknown costs. | Delivered; scoped coverage recorded |
@@ -134,6 +134,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G55 | S06-G49, S06-G54 | DEV_BE, DEV_UI | Ticket-aware post-merge cleanup | Retain the managed checkout and default tool scratch while any ticket assigned to that Work is not `done`, without delaying publication. Verify the last-ticket trigger, restart, Work isolation and preservation of removal guards. | Delivered at `458a60f`; [accepted cleanup evidence](../verification/reviews/S06.md#ticket-aware-post-merge-cleanup) |
 | S06-G56 | S06-G55 | DEV_BE, DEV_UI | Assigned STEP mention on retained merged work | Over local IPC, verify that a discussion opened before merge still defaults an implicit STEP mention to its assigned checkout after merge and before the last ticket is `done`. This is not a missing-default case and does not change eligibility. | Delivered at `426725b`; [accepted local IPC evidence](../verification/reviews/S06.md#assigned-step-mention-on-retained-merged-work) |
 | S06-G57 | S06-G33, S06-G43, S06-G50, S06-G56 | DEV_BE, DEV_UI | Assigned and defensive STEP mention acceptance | Distinguish an implicit assignment, a valid explicit override, and controlled missing-default responses with multiple choices. Require selection before sending or dispatch in the defensive case; do not introduce a public path to lose the assignment. | Delivered at `1d586fe`; [accepted combined evidence](../verification/reviews/S06.md#assigned-and-defensive-step-mention-acceptance) |
+| S06-G58 | S06-G57 | DEV_UI | Verification handoff | Record G57 acceptance and checkpoint the remaining live-only evidence. | Delivered at `1726e2b`; [accepted documentation](../verification/reviews/S06.md#verification-handoff) |
+| S06-G59 | S06-G58 | LEAD, DEV_UI | Packaged Linux ChatGPT evidence | Record observed ChatGPT Assistant and STEP inference, blocker reporting and synthetic branch migration, with their limits. | [Evidence recorded](../verification/reviews/S06.md#packaged-linux-chatgpt-trial); pending independent review |
 
 ## Exit criteria
 
@@ -169,16 +171,14 @@ G6–G8 cover the scoped fork, handback, continuation and queue journeys
 ([lines 411–425](../../spec/engine.md#L411)).
 
 1. Run applicable Linux offline checks on the candidate.
-2. Run the [live AI trial](../verification/backend.md#live-ai-trial) last on
-   Linux. The Assistant blocker report ([lines 316–318](../../spec/assistant.md#L316))
-   remains Partial pending a live report; full stage migration
-   ([line 304](../../spec/assistant.md#L304)) and the API key, ChatGPT subscription
-   and Claude subscription cases ([LLM line 222](../../spec/llm.md#L222)) remain
-   Live. Use only isolated tester-supplied accounts through the Q3 backend with
-   no credentials in evidence.
+2. For the remaining API-key and Claude subscription parts of
+   [LLM lines 222–223](../../spec/llm.md#L222), follow the
+   [live AI trial](../verification/backend.md#live-ai-trial) last on Linux.
+   Wait for separate authorization, isolated tester-supplied accounts and
+   approved limits. Keep credentials out of evidence.
 
 The current [conformance inventory](../verification/conformance.md) has
-82 Covered, 1 Partial and 2 Live numbered entries, plus the separate
+84 Covered, 0 Partial and 1 Live numbered entry, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. A later

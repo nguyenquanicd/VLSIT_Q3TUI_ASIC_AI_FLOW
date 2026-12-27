@@ -112,7 +112,9 @@ filesystem, rendering, validation and persistence boundaries.
 - Run `bun run check:release` on Linux. The startup check forks the model
   worker from `dist/q3studio` with an empty credential database outside the
   repository and expects an authentication hold.
-- Live OpenAI, Anthropic and ChatGPT requests still require account verification.
+- The [packaged Linux trial](reviews/S06.md#packaged-linux-chatgpt-trial) covers
+  ChatGPT subscription inference only; the API-key and Claude subscription
+  paths remain unverified.
   The gateway test uses the installed SDK with a local synthetic transport. It
   checks nested model IDs and reported charges. Claude Agent requires Claude
   Code in the server PATH and provider sign-in. A configured credential
@@ -197,6 +199,12 @@ The rerun does not gate Linux acceptance or live checks.
    provider check or release.
 
 ### Live AI trial
+
+The [observed ChatGPT subscription trial](reviews/S06.md#packaged-linux-chatgpt-trial)
+used a temporary Q3 IPC manager to reconnect after a cold TUI reported **Not
+connected**. It is not evidence of cold TUI self-reconnect. This procedure
+still applies to the unrun API-key and Claude subscription paths, each with
+separate authorization.
 
 Run the [LLM candidate checks](../../spec/conformance.md#llm-candidate-checks)
 last, after the Linux offline checks, and only with explicit owner authorization

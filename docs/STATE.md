@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `1d586fe` (S06-G57).
+Updated 2026-12-27. Tracked checkpoint: `1726e2b` (S06-G58).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,15 +13,15 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G57 work. The S06-G57 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G58 work. The S06-G58 Linux
 staged hook passed 5 verification tests and 1,867/1,867 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
 and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
-The [conformance inventory](verification/conformance.md) has 82 Covered,
-1 Partial and 2 Live numbered entries, plus a separate Covered File menu
+The [conformance inventory](verification/conformance.md) has 84 Covered,
+0 Partial and 1 Live numbered entry, plus a separate Covered File menu
 entry. Current evidence is Linux-only. After applicable Linux offline
 candidate checks, follow the [live AI trial](verification/backend.md#live-ai-trial)
 through the Q3 backend with isolated tester-supplied accounts and no credentials
@@ -32,10 +32,12 @@ not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
 
-G57 [assigned and defensive STEP mention acceptance](verification/reviews/S06.md#assigned-and-defensive-step-mention-acceptance)
-is Covered. The remaining verification requires live evidence through Q3
-and is unverified, pending isolated tester account access and approved trial
-limits. Follow the [live AI trial](verification/backend.md#live-ai-trial).
+The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
+records Assistant and STEP inference, blocker reports in `ask` and `full`,
+and complete synthetic named-branch migration. G59 documentation is pending
+review. The API-key and Claude subscription paths remain unverified. Use
+the [live AI trial](verification/backend.md#live-ai-trial) only with separate
+owner authorization, isolated tester accounts and approved trial limits.
 
 [S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
@@ -82,11 +84,9 @@ Follow the
 [ordered S06 follow-ups](planning/S06-integration-acceptance.md#outstanding-items).
 
 The [accepted G25 and G53 evidence](verification/reviews/S06.md#shared-step-credential-routing)
-covers [LLM lines 224–234](../spec/llm.md#L224) offline. The Assistant's live
-blocker report ([lines 316–318](../spec/assistant.md#L316)) is the remaining
-Partial entry. Full stage migration
-([line 304](../spec/assistant.md#L304)) and live connection cases
-([LLM line 222](../spec/llm.md#L222)) remain Live.
+covers [LLM lines 224–234](../spec/llm.md#L224) offline. The grouped live
+connection requirement ([LLM lines 222–223](../spec/llm.md#L222)) remains Live:
+only the ChatGPT subscription path was exercised.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under
 [ADR-0004](decisions/ADR-0004-tool-trust-boundary.md). Q3 Studio enforces
 task grants at its interfaces and does not sandbox trusted scripts. Follow
