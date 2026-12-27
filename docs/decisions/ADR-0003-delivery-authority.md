@@ -25,4 +25,5 @@ Automation can verify the staged candidate without another planning conversation
 
 Return changed candidates for renewed evidence and review. Align agent rules in the governance phase before activating this workflow.
 
-See the [related guidance](../guidelines/conventions.md#delivery-and-review).
+See the [related guidance](../guidelines/conventions.md#delivery-and-review)
+and [staged gate transition](ADR-0006-scoped-delivery.md#transition).

@@ -113,4 +113,5 @@ Developers submit verified work as Ready for Review. Only the independent review
 it Accepted. Follow the [delivery rules](docs/guidelines/conventions.md#delivery-and-review).
 QC reviews evidence without editing the candidate or running tests. Never discard,
 stash or commit unrelated work. Only LEAD may commit after independent acceptance
-and successful staged regression. Push and release each need separate owner approval.
+and the [staged gate](docs/guidelines/workflow.md#review-and-delivery).
+Never bypass hooks. Push and release each need separate owner approval.

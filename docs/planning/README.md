@@ -12,6 +12,7 @@ exit criteria; reviews record the scope and limits of independent acceptance.
 - [S06 · Integration and acceptance](S06-integration-acceptance.md)
 - [S07 · Assistant agent](S07-assistant-agent.md)
 - [S08 · Selective execution](S08-selective-execution.md)
+- [S09 · Scoped verification and delivery](S09-verification-delivery.md)
 
 ## Sprint plan format
 

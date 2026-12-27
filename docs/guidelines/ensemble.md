@@ -103,5 +103,6 @@ or plugin automatically rotates sessions or writes checkpoint files.
 
 See [feature verification](testing.md#feature-verification) and the
 [team workflow](workflow.md#review-and-delivery). Only LEAD can commit after
-independent acceptance and successful staged regression. Task board completion
-alone cannot authorize a commit. Check the effective hook before delivery.
+independent acceptance and the [staged gate](workflow.md#review-and-delivery).
+Check the effective hook before delivery. Never bypass it. Task board
+completion alone cannot authorize a commit.

@@ -13,6 +13,7 @@ Use the [testing guide](../guidelines/testing.md) to scope checks and the
 - [S06: Integration and acceptance](reviews/S06.md)
 - [S07: Assistant agent](reviews/S07.md)
 - [S08: Selective execution](reviews/S08.md)
+- [S09: Scoped verification and delivery](reviews/S09.md)
 
 Use stable case names and file links for evolving tests. L0/L1 diagnostics
 guide corrections but never replace frozen L2 reports. LEAD checks each

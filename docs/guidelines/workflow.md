@@ -53,9 +53,13 @@ no independent reviewer is available, record the blocker.
 Under [delivery authority](../decisions/ADR-0003-delivery-authority.md), LEAD
 alone may commit accepted work. Inspect the index first. If unrelated changes
 are staged, preserve them and defer the commit. Stage only reviewed paths or
-hunks and compare the staged diff with the accepted candidate. Require the
-pre-commit hook to run L3 full regression on that unchanged staged tree. If the hook is
-missing or fails, stop delivery. Never bypass it. A changed candidate requires
+hunks and compare the staged diff with the accepted candidate. Recheck
+the selected L2 reports and commit each accepted feedback unit separately.
+During the [S09 transition](../decisions/ADR-0006-scoped-delivery.md#transition)
+the pre-commit hook must run full regression on the unchanged staged tree.
+Stop if a required hook is missing or any hook fails. Never bypass a hook.
+After migration, full regression belongs to integration CI rather than
+each local commit. A changed candidate requires
 fresh affected evidence and QC acceptance before retrying. Push and release
 each require separate explicit owner authorization.
 

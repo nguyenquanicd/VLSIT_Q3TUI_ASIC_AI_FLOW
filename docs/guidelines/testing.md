@@ -71,7 +71,8 @@ outcomes, observed results and limitations. The reviewer inspects the diff, chec
 architecture and regression risk, and independently evaluates the test design
 and evidence. QC does not rerun tests. Return missing or stale evidence to the
 developer. Developers run the affected feature suites during implementation.
-Reserve full regression for the staged candidate before commit.
+Reserve full regression for integration CI and the
+[transition gate](../decisions/ADR-0006-scoped-delivery.md#transition).
 Include typecheck, lint, tests and build as applicable. Report failures and skipped
 checks separately. Keep secrets out of records.
 
@@ -86,6 +87,10 @@ requires every applicable case to pass. No arbitrary line coverage percentage ap
 
 LEAD assigns files, expected results and offline checks together. Before
 READY, review the diff and resolve ordinary errors inside that assignment.
+On a fresh checkout, run `bun run typecheck` after installing dependencies
+and again after route changes. This generates the ignored route files
+needed by some runtime suites. Coordinate that write with LEAD; direct
+test selections and preflight do not regenerate routes.
 Use the installed verifier from the repository root, one command at a time:
 
 | Level | Example | Purpose |
@@ -109,7 +114,11 @@ unclear impact. Use `bun run check:docs` for documentation changes.
 
 Maintain [feature paths and suites](../../scripts/verification/features.yaml)
 with the feature. Assign each new test file to at least one group. The unit of
-selection is a test file. A shared file can exercise several behaviors.
+selection is a test file. An edited suite runs directly, not every group
+that lists it. Include integration checks for affected consumers when
+changing a shared helper, contract, fixture or dependency. For event-driven
+behavior, check subscribers as well as direct imports. Review the plan
+before running it: path matching alone cannot infer those dependencies.
 
 | Developer command | Purpose |
 | --- | --- |
@@ -118,6 +127,8 @@ selection is a test file. A shared file can exercise several behaviors.
 | `bun run verify shell execution` | Test the named groups and write evidence |
 | `bun run verify --plan --affected` | Inspect all workspace changes against HEAD, including untracked files |
 | `bun run verify --affected` | Run mapped suites when the entire workspace belongs to the task |
+| `bun run verify --plan --since BASE` | Preview the committed change from a full base commit ID to HEAD (not local edits) |
+| `bun run verify --since BASE` | Verify that committed range in a clean CI checkout |
 | `bun run verify automation docs` | Check tooling and documentation without product suites |
 | `bun run verify --check UUID` | Compare an existing report with current files and commands without rerunning tests |
 
@@ -142,8 +153,10 @@ Use `results[].elapsedMs` in new reports to compare command durations
 across similar units (test-only, product fixes,
 integration or tooling). Separate fixture and preflight failures from product
 defects and review findings. Parallel durations overlap; do not sum them as
-delivery time or treat fewer reports as success. After acceptance, L3 is
-the full staged regression through the commit hook, not another diagnostic.
+delivery time or treat fewer reports as success. L3 is full regression
+with independent test discovery, not another diagnostic. Keep it in the
+staged hook during migration. L4 verifies the packaged standalone artifact;
+neither level substitutes for live or cross-platform evidence.
 
 ## Cross-feature verification
 

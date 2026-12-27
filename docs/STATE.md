@@ -1,12 +1,12 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `a2c19d1` (S06-FB-001).
+Updated 2026-12-27. Tracked checkpoint: `245eacf` (S06-FB-002).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
-Resume from this tracked checkpoint, the [roadmap](ROADMAP.md), and the
-[S06 plan](planning/S06-integration-acceptance.md) for remaining acceptance work.
+Resume from this checkpoint, the [roadmap](ROADMAP.md) and the
+[S09 plan](planning/S09-verification-delivery.md).
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
@@ -32,8 +32,11 @@ are deferred, not dropped. No private flow migration, push or release.
 Independent QC accepted [Flow Manager refresh and draft recovery](verification/reviews/S06.md#flow-manager-refresh-after-an-assistant-save)
 at `a2c19d1` after corrections. The staged Linux regression passed 5
 verification tests and 1,896 product tests across 105 files. Local delivery only.
-Next, verify [Assistant Markdown](verification/reviews/S06.md#assistant-markdown)
-in streaming and settled replies, including narrow layouts and code fences.
+Independent QC accepted [Assistant Markdown](verification/reviews/S06.md#assistant-markdown)
+at `245eacf`. Both feedback changes are local, not a release.
+S09 is implementing scoped selection and Linux CI. Check the
+[verification record](verification/reviews/S09.md) before rollout. No hosted
+run, branch migration or release is established by local workflow tests.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

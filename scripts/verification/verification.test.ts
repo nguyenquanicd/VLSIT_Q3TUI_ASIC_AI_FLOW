@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import { record, same } from './evidence'
 import { diagnostic, preflight } from './preflight'
-import { affected, commands, matrix } from './verify'
+import { affected, commands, matrix } from './selection'
 
 const features = matrix(
   readFileSync(new URL('./features.yaml', import.meta.url), 'utf8'),
@@ -70,6 +70,78 @@ test('workflow sites dialog changes select sites and workflow suites', () => {
   expect(command).toContain('./tests/tui/sites.test.tsx')
   expect(command).toContain('./tests/integration/workflow.test.ts')
 })
+test('Assistant rendering is narrow; shared Markdown also checks its viewer consumers', () => {
+  const assistant = 'src/tui/features/assistant'
+  const rendering = [
+    `${assistant}/components/assistant-markdown.tsx`,
+    `${assistant}/components/assistant-message.tsx`,
+    `${assistant}/components/assistant-table.tsx`,
+    `${assistant}/lib/message-code.ts`,
+    `${assistant}/lib/message-markdown.ts`,
+  ]
+  for (const path of rendering)
+    expect(affected(features, [path])).toEqual(['assistant-rendering'])
+  const markdown = 'src/tui/features/execution/utils/markdown.ts'
+  const names = affected(features, [...rendering, markdown])
+  expect(names).toEqual(['assistant-rendering', 'markdown-viewers'])
+  expect(commands(features, names)).toEqual([
+    [
+      'bun',
+      'run',
+      'test',
+      './tests/runtime/assistant-activity.test.tsx',
+      './tests/runtime/assistant-code.test.ts',
+      './tests/runtime/assistant-markdown.test.tsx',
+      './tests/runtime/execution.test.tsx',
+      './tests/runtime/shell-assistant-controls.test.tsx',
+      './tests/runtime/shell-chat.test.tsx',
+    ],
+  ])
+  expect(
+    affected(features, [`${assistant}/hooks/use-assistant-prompt.ts`]),
+  ).toEqual(['assistant-prompt'])
+  const [prompt] = commands(features, ['assistant-prompt'])
+  expect(prompt).toContain('./tests/runtime/shell-assistant-controls.test.tsx')
+  expect(prompt).not.toContain('./tests/runtime/assistant-markdown.test.tsx')
+  expect(
+    affected(features, ['src/server/persistence/assistant-store.ts']),
+  ).toEqual(['assistant-persistence'])
+  expect(
+    affected(features, [`${assistant}/components/assistant-panel.tsx`]),
+  ).toEqual(['assistant'])
+  expect(commands(features, ['assistant'])[0]).toContain(
+    './tests/runtime/assistant-markdown.test.tsx',
+  )
+})
+
+test('test changes select only the owned file, not its parent globs or owner groups', () => {
+  const permission = 'src/server/assistant/permissions.test.ts'
+  const automation = 'scripts/verification/ci.test.ts'
+  const rendering = 'tests/runtime/assistant-markdown.test.tsx'
+  const names = affected(features, [
+    permission,
+    automation,
+    rendering,
+    rendering,
+  ])
+  expect(names).toEqual([automation, permission, rendering])
+  expect(commands(features, names)).toEqual([
+    ['bun', 'test', `./${automation}`],
+    ['bun', 'test', `./${permission}`],
+    ['bun', 'test', `./${rendering}`],
+  ])
+  expect(commands(features, ['assistant-rendering', rendering])).toEqual(
+    commands(features, ['assistant-rendering']),
+  )
+  expect(affected(features, ['.github/workflows/example.yml'])).toEqual([
+    'automation',
+  ])
+  expect(affected(features, ['scripts/ci/policy.ts'])).toEqual(['automation'])
+  expect(() =>
+    affected(features, ['scripts/verification/unowned.test.ts']),
+  ).toThrow('Unmapped test file')
+})
+
 test('unknown scope or unsafe paths cannot trigger full regression', () => {
   expect(() => affected(features, ['unknown'])).toThrow()
   expect(() =>
@@ -132,7 +204,7 @@ const verifier = fileURLToPath(new URL('./verify.ts', import.meta.url))
 const probe = 'tests/probe.test.ts'
 
 function withVerifierFixture(
-  check: (root: string, git: (...args: string[]) => void) => void,
+  check: (root: string, git: (...args: string[]) => string) => void,
 ) {
   const root = mkdtempSync(join(tmpdir(), 'q3-verify-'))
   try {
@@ -152,23 +224,23 @@ test.skip('only skipped', () => {})
 `,
     )
     check(root, (...args) => {
-      expect(
-        Bun.spawnSync(
-          [
-            'git',
-            '-c',
-            'user.name=Test',
-            '-c',
-            'user.email=test@example.invalid',
-            '-c',
-            'commit.gpgsign=false',
-            '-c',
-            'core.hooksPath=.fixture-hooks',
-            ...args,
-          ],
-          { cwd: root },
-        ).exitCode,
-      ).toBe(0)
+      const result = Bun.spawnSync(
+        [
+          'git',
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.invalid',
+          '-c',
+          'commit.gpgsign=false',
+          '-c',
+          'core.hooksPath=.fixture-hooks',
+          ...args,
+        ],
+        { cwd: root },
+      )
+      expect(result.exitCode).toBe(0)
+      return result.stdout.toString().trim()
     })
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -243,6 +315,214 @@ test('manifest retains staged rename sides, staged-only changes and deletions', 
     ])
     expect(invokeVerifier(root, '--manifest', '--write').exitCode).not.toBe(0)
     expect(existsSync(join(root, '.runtime'))).toBe(false)
+  })
+})
+
+test('--since plans committed changes through HEAD only, preserving rename sides and NUL paths', () => {
+  withVerifierFixture((root, git) => {
+    const run = (...args: string[]) => invokeVerifier(root, '--plan', ...args)
+    const put = (name: string) => writeFileSync(join(root, name), name)
+    put('old.ts')
+    writeFileSync(
+      join(root, 'scripts/verification/features.yaml'),
+      `automation: {paths: [old.ts], suites: [${probe}]}
+docs: {paths: ['docs/**'], suites: []}
+`,
+    )
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    const base = git('rev-parse', 'HEAD')
+    const blob = git('rev-parse', `HEAD:${probe}`)
+    mkdirSync(join(root, 'docs'))
+    git('mv', 'old.ts', 'docs/spaces and\nnewline.md')
+    git('commit', '-qm', 'rename across scopes')
+    const head = git('rev-parse', 'HEAD')
+    put('unmapped-local.ts')
+    const scoped = run('--since', base.toUpperCase())
+    expect(scoped.exitCode).toBe(0)
+    expect(JSON.parse(scoped.stdout.toString())).toEqual({
+      features: ['automation', 'docs'],
+      commands: [
+        ['bun', 'run', 'check:docs'],
+        ['bun', 'test', `./${probe}`],
+      ],
+    })
+    expect(run('--since', head).stderr.toString()).toContain('No changed paths')
+    expect(run('--affected').stderr.toString()).toContain('unmapped-local.ts')
+    for (const arg of [
+      'HEAD',
+      base.slice(0, 39),
+      '--help',
+      `${base}^`,
+      `${base}\n`,
+    ])
+      expect(run('--since', arg).stderr.toString()).toContain('40-hex')
+    for (const arg of ['0'.repeat(40), blob])
+      expect(run('--since', arg).stderr.toString()).toContain(
+        'not an available commit',
+      )
+    for (const args of [
+      ['--since'],
+      ['--since', base, '--affected'],
+      ['--affected', '--since', base],
+    ])
+      expect(run(...args).exitCode).toBe(1)
+    git('add', 'unmapped-local.ts')
+    git('commit', '-qm', 'unknown path')
+    expect(run('--since', head).stderr.toString()).toContain(
+      'unmapped-local.ts',
+    )
+    expect(existsSync(join(root, '.runtime'))).toBe(false)
+  })
+})
+
+test('--affected includes staged-only and untracked work, and never drops a test addition or deletion', () => {
+  withVerifierFixture((root, git) => {
+    const run = () => invokeVerifier(root, '--plan', '--affected')
+    const path = join(root, probe)
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    const original = readFileSync(path, 'utf8')
+    const base = git('rev-parse', 'HEAD')
+    expect(run().stderr.toString()).toContain('No changed paths')
+    writeFileSync(path, `${original}\n// Only staged`)
+    git('add', probe)
+    writeFileSync(path, original)
+    expect(JSON.parse(run().stdout.toString())).toEqual({
+      features: [probe],
+      commands: [['bun', 'test', `./${probe}`]],
+    })
+    const added = 'tests/added.test.ts'
+    writeFileSync(join(root, added), original)
+    expect(run().stderr.toString()).toContain(`Unmapped test file "${added}"`)
+    writeFileSync(
+      join(root, 'scripts/verification/features.yaml'),
+      `automation: {paths: [tests/**, scripts/verification/**], suites: [${probe}, ${added}]}`,
+    )
+    git('add', 'scripts/verification/features.yaml')
+    git('commit', '-qm', 'map new suite')
+    expect(JSON.parse(run().stdout.toString()).features).toEqual([added, probe])
+    git('rm', '-f', probe)
+    expect(run().stderr.toString()).toContain(`Missing suite ./${probe}`)
+    git('commit', '-qm', 'delete test')
+    expect(
+      invokeVerifier(root, '--plan', '--since', base).stderr.toString(),
+    ).toContain(`Missing suite ./${probe}`)
+    expect(existsSync(join(root, '.runtime'))).toBe(false)
+  })
+})
+
+test('mixed affected evidence checks docs, automation and standalone files independently', () => {
+  withVerifierFixture((root, git) => {
+    const direct = 'tests/standalone.test.ts'
+    const put = (path: string, body: string) =>
+      writeFileSync(join(root, path), body)
+    const passing = "import { test } from 'bun:test'\ntest('pass', () => {})"
+    const run = (...args: string[]) => invokeVerifier(root, ...args)
+    put(
+      'scripts/verification/features.yaml',
+      `automation: {paths: [automation.ts], suites: [${probe}]}
+docs: {paths: ['*.md'], suites: []}
+standalone: {paths: [standalone.ts], suites: [${direct}]}
+`,
+    )
+    put(
+      'package.json',
+      JSON.stringify({
+        scripts: { 'check:docs': 'bun docs-check.ts' },
+      }),
+    )
+    put('docs-check.ts', "console.log('docs command ran')")
+    put(probe, passing)
+    put(direct, passing)
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'fixture')
+    put('automation.ts', '// automation change')
+    put('README.md', '# Documentation change')
+    put(
+      direct,
+      "import { test } from 'bun:test'\ntest.skip('skipped', () => {})",
+    )
+    const failed = run('--affected')
+    expect(failed.exitCode).toBe(1)
+    expect(failed.stdout.toString()).toContain('docs command ran')
+    const failId = /reports\/([a-f0-9-]+)\.json/.exec(
+      failed.stdout.toString(),
+    )?.[1]
+    if (!failId) throw Error('No failing mixed report')
+    const report = JSON.parse(
+      readFileSync(join(root, `.runtime/reports/${failId}.json`), 'utf8'),
+    )
+    expect(report.results.map((r: { command: string[] }) => r.command)).toEqual(
+      [
+        ['bun', 'run', 'check:docs'],
+        ['bun', 'test', `./${probe}`],
+        ['bun', 'test', `./${direct}`],
+      ],
+    )
+    expect(report.results[1].passed).toBe(1)
+    expect(report.results[2].passed).toBe(0)
+    expect(report.results[2].skipped).toBe(1)
+    expect(run('--check', failId).exitCode).toBe(1)
+
+    put(direct, `${passing}\n// changed standalone file`)
+    const successful = run('--affected')
+    expect(successful.exitCode).toBe(0)
+    const id = /reports\/([a-f0-9-]+)\.json/.exec(
+      successful.stdout.toString(),
+    )?.[1]
+    if (!id) throw Error('No passing mixed report')
+    expect(run('--check', id).stdout.toString()).toContain('2 passed, 0 failed')
+    put('README.md', '# Changed after verification')
+    expect(run('--check', id).exitCode).toBe(1)
+  })
+})
+
+test('direct L2 files are mapped, safe, deduplicated and checkable as evidence', () => {
+  withVerifierFixture((root, git) => {
+    const run = (...args: string[]) => invokeVerifier(root, ...args)
+    const path = join(root, probe)
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-qm', 'fixture')
+    const base = git('rev-parse', 'HEAD')
+    writeFileSync(
+      path,
+      "import { test } from 'bun:test'\ntest('pass', () => {})",
+    )
+    git('add', probe)
+    git('commit', '-qm', 'new tests')
+    const official = run(`./${probe}`, probe)
+    expect(official.exitCode).toBe(0)
+    const id = /reports\/([a-f0-9-]+)\.json/.exec(
+      official.stdout.toString(),
+    )?.[1]
+    if (!id) throw Error('No direct-file report')
+    expect(run('--check', id).stdout.toString()).toContain('1 passed, 0 failed')
+    const scoped = run('--since', base)
+    expect(scoped.exitCode).toBe(0)
+    expect(scoped.stdout.toString()).toContain('PASS')
+    for (const input of [
+      '--watch',
+      'tests/*.test.ts',
+      `/tmp/${probe}`,
+      `tests/../${probe}`,
+      'tests/not-owned.test.ts',
+    ])
+      expect(run('--plan', input).exitCode).toBe(1)
+    rmSync(path)
+    symlinkSync('../.gitignore', path)
+    expect(run('--plan', probe).stderr.toString()).toContain(
+      'Symlink not allowed',
+    )
+    rmSync(join(root, 'tests'), { recursive: true })
+    symlinkSync('scripts', join(root, 'tests'))
+    expect(run('--plan', probe).stderr.toString()).toContain(
+      'Symlink not allowed',
+    )
   })
 })
 

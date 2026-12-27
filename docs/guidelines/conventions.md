@@ -48,7 +48,7 @@ refactors and preserve existing changes.
 | Changes Requested | The reviewer has identified specific gaps to address. |
 | Accepted | The reviewer verified the criteria and recorded the outcome. |
 | Blocked | A concrete dependency prevents progress. Record what would unblock it. |
-| Delivered | The accepted candidate passed staged regression and was committed. |
+| Delivered | The accepted candidate passed the applicable staged gate and was committed. |
 
 READY is a coordination message to stop writes, not a review status.
 The developer cannot self-accept. Return corrections to In Progress and resubmit
@@ -56,5 +56,5 @@ for review. Start dependent tasks only after prerequisites are accepted.
 
 Use Conventional Commits in the form `type(scope): description`. Follow the
 [delivery gates](workflow.md#review-and-delivery). LEAD may commit only the
-QC-accepted candidate after staged regression passes. Push and release each
+QC-accepted candidate after the staged gate passes. Push and release each
 require separate owner approval.

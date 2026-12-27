@@ -1,0 +1,130 @@
+name: Linux CI
+
+on:
+  push:
+    branches: ['dev/**', main]
+  pull_request:
+    branches: [dev/candidate, main]
+  workflow_dispatch:
+
+permissions: {}
+
+# Each scoped push verifies its own previous-tip range. A newer push does
+# not cover that range, so verification runs must not replace one another.
+jobs:
+  verify:
+    if: github.event_name != 'push' || github.event.deleted != true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.4'
+      - name: Select verification scope
+        id: scope
+        env:
+          CI_BEFORE: ${{ github.event.before }}
+        run: bun scripts/ci/scope.ts
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+      - name: Typecheck and lint development pushes
+        if: steps.scope.outputs.mode == 'scoped' || steps.scope.outputs.mode == 'noop'
+        run: |
+          bun run typecheck
+          bun run lint
+      - name: Verify changed features
+        if: steps.scope.outputs.mode == 'scoped'
+        env:
+          CI_BASE: ${{ steps.scope.outputs.base }}
+        run: bun run verify --since "$CI_BASE"
+      - name: Full regression
+        if: steps.scope.outputs.mode == 'full'
+        run: bun run check
+      - name: Verify standalone executable
+        if: steps.scope.outputs.mode == 'full'
+        run: bun run check:release
+      - name: Package tested binary
+        if: steps.scope.outputs.mode == 'full'
+        run: bash scripts/ci/package.sh "$RUNNER_TEMP/q3studio-linux-x64"
+      - name: Upload standalone artifact
+        if: steps.scope.outputs.mode == 'full'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: q3studio-linux-x64
+          path: |
+            ${{ runner.temp }}/q3studio-linux-x64/q3studio-linux-x64.tar.gz
+            ${{ runner.temp }}/q3studio-linux-x64/SHA256SUMS
+            ${{ runner.temp }}/q3studio-linux-x64/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verification summary
+        if: always()
+        env:
+          CI_MODE: ${{ steps.scope.outputs.mode }}
+          CI_REASON: ${{ steps.scope.outputs.reason }}
+          CI_STATUS: ${{ job.status }}
+        run: |
+          printf '### Linux verification\n\n- Commit: `%s`\n- Scope: `%s` (`%s`)\n- Status: `%s`\n' \
+            "$GITHUB_SHA" "${CI_MODE:-unknown}" "${CI_REASON:-unknown}" "$CI_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$CI_MODE" == 'noop' ]]; then
+            echo 'No committed tree changes. Typecheck and lint are required; no feature suites selected.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  draft:
+    needs: verify
+    if: github.event_name == 'push' && github.event.deleted != true && github.ref == 'refs/heads/main' && needs.verify.result == 'success'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: q3studio-draft-${{ github.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: q3studio-linux-x64
+          path: ${{ runner.temp }}/q3studio-linux-x64
+      # Do not check out the repository or run the binary/scripts in this job.
+      - name: Create draft once for the verified commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/q3studio-linux-x64
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" != 0000000000000000000000000000000000000000 ]]
+          archive=q3studio-linux-x64.tar.gz
+          for file in "$archive" SHA256SUMS build-info.txt; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
+          # Compare the fixed asset rather than treating the manifest as input paths.
+          checksum=$(sha256sum -- "$archive")
+          printf '%s\n' "$checksum" | cmp -s - SHA256SUMS
+          grep -Fxq -- "commit=$GITHUB_SHA" build-info.txt
+
+          tag="q3studio-$GITHUB_SHA"
+          # The authenticated release list includes drafts; lookup errors are not absence.
+          if ! existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .tag_name" 2>/dev/null); then
+            echo 'Could not determine whether the release already exists.' >&2
+            exit 1
+          fi
+          if [[ -n "$existing" ]]; then
+            echo 'Release already exists; no changes made.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! gh release create "$tag" "$archive" SHA256SUMS build-info.txt \
+            --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "Q3 Studio Linux $GITHUB_SHA" \
+            --notes 'Verified Linux x64 build. Review the assets before publishing.' >/dev/null 2>&1; then
+            echo 'Draft creation or asset upload failed; inspect the release before retrying.' >&2
+            exit 1
+          fi
+          echo 'Draft created. Only the owner publishes it.' >> "$GITHUB_STEP_SUMMARY"
