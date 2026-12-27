@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -515,6 +516,224 @@ test.skipIf(process.platform !== 'linux')(
       await rm(root, { recursive: true, force: true })
     }
   },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'an implicit STEP mention uses the original retained Work until its discussion is done',
+  async () => {
+    const requests: { modelId: string; prompt: string }[] = []
+    const reply = 'The original reset report is available for review.'
+    const scratchMarker = 'fixture-scratch-not-thread-evidence'
+    const t = await setup(
+      `/bin/sh -c 'printf "%s\\n" active-low > "$1"; echo ${scratchMarker} > scratch.txt; echo reset-checked' sh {out}`,
+      '',
+      `---
+schema_version: 1
+version: "1.0.0"
+description: Check reset
+gate: manual
+model: team/vendor/model
+outputs: {report: {paths: [report.md]}}
+tasks:
+  - verify:
+      type: tool
+      tool: lint
+      with: {out: {artifact: report}}
+      write: [report]
+pass:
+  - kind: exists
+    artifact: report
+---
+`,
+      false,
+      '',
+      async ({ modelId, prompt }) => {
+        requests.push({ modelId, prompt })
+        if (requests.length !== 1)
+          throw Error('Unexpected additional discussion turn.')
+        return { text: JSON.stringify({ content: reply }), tokens: {} }
+      },
+    )
+    try {
+      const { c, observer, state, git } = t
+      const home = join(t.root, 'user')
+      await mkdir(home, { recursive: true })
+      await writeFile(
+        join(home, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+      )
+      const targetHead = () => git('rev-parse', 'main').toString()
+      const base = targetHead()
+      await t.trust()
+      const executionId = await t.start()
+      const current = () => state.executions.get(executionId)
+      await until(() => current().state.execution.status === 'waiting')
+      const [ready] = current().runs
+      if (!ready) throw Error('Missing STEP run.')
+      const { id: stepRunId, stepId, workId, revision, worktree } = ready
+      const context = { stepRunId, workId, revision }
+      const step = { type: 'step' as const, stepId }
+      const { ref, outputs } = await c.review.getResult({ stepRunId })
+      const [output] = outputs
+      if (!output) throw Error('Missing reset output.')
+      const opened = await c.tickets.createFeedback({ ...feedback, context })
+      const { id: ticketId } = opened
+      expect(opened).toMatchObject({ context, status: 'open', blocking: false })
+      expect(opened.evidence).toEqual([
+        { kind: 'result', id: stepRunId, revision: ref.revision },
+      ])
+      expect(targetHead()).toBe(base)
+      expect(requests).toEqual([])
+
+      const approval = await c.review.approve(ref)
+      expect(
+        (await observer.execution.getState(executionId)).execution.status,
+      ).toBe('completed')
+      const run = await observer.execution.getStepRun(stepRunId)
+      expect(run).toMatchObject({
+        id: stepRunId,
+        workId,
+        revision,
+        status: 'completed',
+      })
+      const merged = targetHead()
+      expect(merged).not.toBe(base)
+      const result = await observer.review.getResult(ref)
+      const invocations = await observer.execution.listInvocations({
+        stepRunId,
+      })
+      const call = invocations.items[0]?.toolCallIds[0]
+      if (!call) throw Error('Missing original tool call.')
+      const scratch = join(
+        t.root,
+        '.q3studio',
+        'state',
+        'executions',
+        executionId,
+        'tools',
+        call,
+        'work',
+      )
+      const log = await observer.tools.readLog(call)
+      const worktreeStatus = () =>
+        git('-C', worktree, 'status', '--porcelain').toString()
+      const retainedStatus = worktreeStatus()
+      expect(log.text).toBe('reset-checked\n')
+      expect(invocations.items).toHaveLength(1)
+      expect(existsSync(worktree)).toBe(true)
+      expect(existsSync(join(scratch, 'scratch.txt'))).toBe(true)
+      const candidates = await observer.tickets.listParticipants(ticketId)
+      expect(
+        candidates.find(({ participant }) => participant.type === 'step'),
+      ).toEqual({
+        participant: step,
+        worktrees: [{ workId, path: worktree, revision }],
+      })
+
+      const scope = { flow: current().state.execution.flow }
+      const { items: feed } = await observer.tickets.listMessages(scope)
+      const opening = feed.find((message) => message.ticketId === ticketId)
+      if (!opening) throw Error('Missing original ticket opening.')
+      const sent = await c.tickets.sendMessage({
+        ticketId: opening.ticketId,
+        replyTo: opening.id,
+        content: 'Please review the permitted reset result.',
+        mentions: [{ participant: step }],
+      })
+      expect(sent.mentions).toEqual([{ participant: step, workId }])
+      await until(
+        () => state.tickets.get(ticketId).ticket.discussionTurns === 1,
+      )
+      expect(requests).toHaveLength(1)
+      const [request] = requests
+      if (!request) throw Error('Missing STEP discussion request.')
+      expect(request.modelId).toBe('vendor/model')
+      expect(request.prompt).not.toContain(scratchMarker)
+      expect(JSON.parse(request.prompt).discussion).toMatchObject({
+        actor: stepId,
+        context,
+        replyTo: sent.id,
+        ticket: { id: ticketId, context, evidence: opened.evidence },
+        messages: expect.arrayContaining([
+          expect.objectContaining({ id: opening.id, content: opening.content }),
+        ]),
+        result: { ref, stepId, outputs, checks: [{ status: 'passed' }] },
+      })
+      const thread = await observer.tickets.listMessages({ ticketId })
+      expect(thread.items).toHaveLength(3)
+      expect(thread.items).toContainEqual(
+        expect.objectContaining({
+          ticketId,
+          sender: step,
+          replyTo: sent.id,
+          context,
+          content: reply,
+        }),
+      )
+      expect(await observer.tickets.getTicket(ticketId)).toMatchObject({
+        context,
+        status: 'open',
+        repairRounds: 0,
+        discussionTurns: 1,
+      })
+      const tickets = await observer.tickets.listTickets(scope)
+      expect(tickets.items.map(({ id }) => id)).toEqual([ticketId])
+      expect(
+        (await observer.tickets.getTicket(ticketId)).proposal,
+      ).toBeUndefined()
+      expect(await observer.review.getResult(ref)).toEqual(result)
+      expect(
+        (await observer.execution.listInvocations({ stepRunId })).items,
+      ).toEqual(invocations.items)
+      expect(worktreeStatus()).toBe(retainedStatus)
+      expect(readFileSync(join(worktree, 'report.md'), 'utf8')).toBe(
+        'active-low\n',
+      )
+      expect(existsSync(worktree)).toBe(true)
+      expect(existsSync(scratch)).toBe(true)
+
+      const closed = await c.tickets.decideFeedback({
+        ticketId,
+        context,
+        outcome: 'no_change',
+        reason: 'The published report is correct.',
+      })
+      expect(closed.status).toBe('done')
+      await until(() => current().cleanup?.[workId]?.status === 'done')
+      expect(existsSync(worktree)).toBe(false)
+      expect(existsSync(scratch)).toBe(false)
+      expect(await observer.tickets.getTicket(ticketId)).toMatchObject({
+        context,
+        status: 'done',
+      })
+      expect((await observer.tickets.listMessages({ ticketId })).items).toEqual(
+        expect.arrayContaining(thread.items),
+      )
+      expect((await observer.review.getResult(ref)).approval).toEqual(approval)
+      expect(await observer.execution.getStepRun(stepRunId)).toEqual(run)
+      expect(
+        (await observer.execution.listStepRuns({ executionId })).items,
+      ).toEqual([run])
+      expect(await observer.execution.listInvocations({ stepRunId })).toEqual(
+        invocations,
+      )
+      expect(await observer.tools.readLog(call)).toEqual(log)
+      expect(
+        (
+          await observer.artifacts.getFileContent({
+            ...output,
+            path: 'report.md',
+          })
+        ).content,
+      ).toBe('active-low\n')
+      expect(targetHead()).toBe(merged)
+      expect(git('show', 'main:report.md').toString()).toBe('active-low\n')
+      expect(requests).toHaveLength(1)
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
 )
 
 test
