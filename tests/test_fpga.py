@@ -254,25 +254,40 @@ async def test_vivados_progress_reaches_the_log_and_stop_kills_it(proj):
     import anyio
     import subprocess
 
-    proj.cfg.pipeline.history = False  # (the history's git calls at each step end would eat into the 7 s this test gives the run, on a busy machine)
     fake = proj.root / "fake_vivado.py"
     fake.write_text(
         "import sys, time\nfrom pathlib import Path\nlog = Path(sys.argv[2]) / 'vivado.log'\n"
         "for line in ('Starting RTL Elaboration : Time (s): cpu = 00:00:03 ; elapsed = 00:00:04 . Memory (MB): peak = 1900',\n"
         "             'INFO: [Synth 8-6157] noise', 'Start Technology Mapping', 'Finished Technology Mapping : Time (s): cpu = 00:00:09'):\n"
         "    with log.open('a') as f:\n        f.write(line + '\\n')\n    time.sleep(1.2)\n"
-        "time.sleep(60)\n")
+        "time.sleep(300)\n")  # (longer than any wait below: what is gone was stopped, it did not end by itself)
     eng = Engine(proj)
     said: list[str] = []
     eng.bus.subscribe(lambda ev: said.append(ev.data.get("message", "")) if ev.kind == "log" else None)
-    with anyio.move_on_after(7) as scope:  # the run is stopped like `x` does: cancelled
-        await eng.run(yes=True)
-    assert scope.cancelled_caught
-    progress = [m for m in said if m.startswith("vivado:")]
-    assert progress[:3] == ["vivado: Starting RTL Elaboration", "vivado: Start Technology Mapping", "vivado: Finished Technology Mapping"]
+
+    def phases() -> list[str]:
+        return [m for m in said if m.startswith("vivado:")]
+
+    def running() -> list[str]:
+        return subprocess.run(["pgrep", "-f", str(proj.root / "build" / "syn" / "fpga" / "synth.tcl")], capture_output=True, text=True).stdout.split()
+
+    # stopped once the phases are shown, not after a fixed time: a busy machine needs longer to get there (the 120 s only end a run that never does)
+    at_stop: list[str] = []
+    with anyio.move_on_after(120):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(lambda: eng.run(yes=True))
+            while len(phases()) < 3:
+                await anyio.sleep(0.05)
+            at_stop = running()
+            tg.cancel_scope.cancel()  # the run is stopped like `x` does: cancelled
+    assert phases()[:3] == ["vivado: Starting RTL Elaboration", "vivado: Start Technology Mapping", "vivado: Finished Technology Mapping"]
     assert not any("noise" in m for m in said)  # only the phases, not every line
-    await anyio.sleep(1.5)
-    left = subprocess.run(["pgrep", "-f", str(proj.root / "build" / "syn" / "fpga" / "synth.tcl")], capture_output=True, text=True).stdout.split()
+    assert at_stop, "the tool was not running any more when the run was stopped"
+    with anyio.move_on_after(30):
+        while running():
+            await anyio.sleep(0.1)
+    left = running()
+    subprocess.run(["kill", "-9", *left], capture_output=True)  # (a failure here must not hold pytest up until the fake tool ends)
     assert left == [], "the tool was left running after the stop"
 
 
