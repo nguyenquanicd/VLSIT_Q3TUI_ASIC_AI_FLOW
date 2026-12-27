@@ -16,7 +16,10 @@ export type Diagram =
   | { kind: 'mermaid'; art: string; width: number; height: number }
   | { kind: 'failure'; source: string; diagnostic: string; contribute: boolean }
 
-function diagram(source: string, language: string): Diagram {
+export function renderMarkdownDiagram(
+  source: string,
+  language: string,
+): Diagram {
   const wave = language === 'wavedrom'
   const block = /^block(?:-beta)?[ \t]*(?:\n|$)/.test(source.trim())
   try {
@@ -78,7 +81,10 @@ export function markdownBlocks(source: string, theme: ThemeTokens) {
         const lang = token.lang?.trim().toLowerCase()
         if (lang === 'wavedrom' || lang === 'mermaid') {
           flush(offset)
-          blocks.push({ offset, diagram: diagram(token.text, lang) })
+          blocks.push({
+            offset,
+            diagram: renderMarkdownDiagram(token.text, lang),
+          })
           start = offset + token.raw.length
         }
       }

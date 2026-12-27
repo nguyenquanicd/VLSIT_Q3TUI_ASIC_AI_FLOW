@@ -241,6 +241,18 @@ replies without a background. Render Markdown in replies,
 including code and tables. Show Mermaid and WaveDrom fences as code while a
 reply streams and render the diagrams when it settles.
 
+In Assistant replies, use compact Markdown tables with a single horizontal
+rule below the header, not between body rows. Keep columns aligned as the
+reply streams and the panel resizes. Honor column alignment, retain inline
+styles and wrap long cell contents without losing data. Keep incomplete
+input readable and never interpret a fenced table example as a table.
+
+Distinguish heading levels, inline code, quotations, task states and
+thematic breaks. Resolve reference links without printing their definitions.
+Respect Markdown escapes and character references; do not execute HTML or
+fetch linked resources. Highlight recognized code and diff fences locally
+when the reply settles. Keep unknown languages readable as literal code.
+
 Show stopped, held, rejected and failed replies.
 Include the reported reason when available. Follow new output at the bottom
 of the conversation. When the user scrolls up, keep their place until they

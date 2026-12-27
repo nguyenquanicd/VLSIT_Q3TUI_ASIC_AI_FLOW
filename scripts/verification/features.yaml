@@ -217,6 +217,7 @@ assistant:
     - tests/integration/assistant-transport.test.ts
     - src/server/assistant/permissions.test.ts
     - tests/runtime/assistant-activity.test.tsx
+    - tests/runtime/assistant-code.test.ts
     - tests/runtime/shell-assistant-controls.test.tsx
     - tests/runtime/shell-assistant-uart.test.tsx
     - tests/runtime/shell-assistant.test.tsx

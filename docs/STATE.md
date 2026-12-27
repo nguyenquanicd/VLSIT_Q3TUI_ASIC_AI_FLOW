@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `62abccb` (S06-G61).
+Updated 2026-12-27. Tracked checkpoint: `a2c19d1` (S06-FB-001).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -29,11 +29,11 @@ are deferred, not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
 
-Verify the [S06-FB-001 follow-up](verification/reviews/S06.md#flow-manager-refresh-after-an-assistant-save)
-against the [Flow Manager contract](../spec/tui.md#flow-manager-workbench).
-Check a mounted view after an Assistant save, dependent previews and
-revision-safe handling of unsaved drafts, including recovery after deletion.
-This does not add a filesystem watcher.
+Independent QC accepted [Flow Manager refresh and draft recovery](verification/reviews/S06.md#flow-manager-refresh-after-an-assistant-save)
+at `a2c19d1` after corrections. The staged Linux regression passed 5
+verification tests and 1,896 product tests across 105 files. Local delivery only.
+Next, verify [Assistant Markdown](verification/reviews/S06.md#assistant-markdown)
+in streaming and settled replies, including narrow layouts and code fences.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

@@ -1,10 +1,5 @@
 import { memo, useMemo } from 'react'
 import { Button } from '@tui/components/ui/button'
-import { DiagramViewer } from '@tui/features/execution/components/diagram-viewer'
-import {
-  markdownBlocks,
-  renderMarkdown,
-} from '@tui/features/execution/utils/markdown'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type {
   AssistantOperation,
@@ -12,7 +7,9 @@ import type {
 } from '../../../../api/assistant'
 import type { HeldModelRequest } from '../../../../api/settings'
 import { replyParts } from '../lib/activity'
+import { messageReferences } from '../lib/message-markdown'
 import { ActivityRow } from './activity-row'
+import { AssistantMarkdown } from './assistant-markdown'
 import { PermissionRequest } from './permission-request'
 
 const replyLabels: Partial<Record<Message['state']['status'], string>> = {
@@ -40,20 +37,15 @@ export const AssistantMessage = memo(function AssistantMessage({
   const theme = useTheme()
   const user = role === 'user'
   const running = state.status === 'running'
-  const parts = useMemo(() => {
-    if (user) return []
-    return replyParts(text, operations).map((part) =>
-      part.kind === 'activity'
-        ? part
-        : {
-            ...part,
-            // Keep incomplete diagram fences as code until the turn settles.
-            blocks: running
-              ? [{ offset: 0, text: renderMarkdown(part.text.trim(), theme) }]
-              : markdownBlocks(part.text, theme),
-          },
-    )
-  }, [user, text, operations, theme, running])
+  const parts = useMemo(
+    () => (user ? [] : replyParts(text, operations)),
+    [user, text, operations],
+  )
+  const split = parts.filter((part) => part.kind === 'text').length > 1
+  const references = useMemo(
+    () => (split ? messageReferences(text) : undefined),
+    [split, text],
+  )
   if (user)
     return (
       <box flexShrink={0} alignItems="flex-end" marginBottom={1}>
@@ -93,19 +85,13 @@ export const AssistantMessage = memo(function AssistantMessage({
               ))}
             </box>
           ) : (
-            <box key={`text-${part.offset}`} flexShrink={0}>
-              {part.blocks.map((block) =>
-                'diagram' in block ? (
-                  <DiagramViewer
-                    key={block.offset}
-                    diagram={block.diagram}
-                    offset={part.offset + block.offset}
-                  />
-                ) : (
-                  <text key={block.offset} selectable content={block.text} />
-                ),
-              )}
-            </box>
+            <AssistantMarkdown
+              key={`text-${part.offset}`}
+              text={part.text}
+              offset={part.offset}
+              running={running}
+              references={references}
+            />
           ),
         )}
       </box>

@@ -430,13 +430,23 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
   const { client } = project
   await client.assistant.saveDraft('**UART**')
   const s = await renderShell(projectManifest(client), 135, 52)
+  const wireColor = () =>
+    s.ui
+      .captureSpans()
+      .lines.flatMap((line) => line.spans)
+      .find(({ text }) => text.includes('wire'))
+      ?.fg.toInts()
   try {
     await s.waitFor('**UART**')
     await s.key('RETURN')
     const reply = await stream.next()
     await act(async () =>
+      reply.push('## Report\n\n**Check**\n\n| Port | Rate |\n'),
+    )
+    await s.waitFor('| Port | Rate |')
+    await act(async () =>
       reply.push(
-        '## Report\n\n**Check**\n\n| Port | Rate |\n|---|---|\n| TX | 9600 |\n\n~~~verilog\nwire tx;\n~~~\n\n~~~mermaid\nflowchart LR\n A[Host] --> B[UART]\n',
+        '|:---|---:|\n| TX | 9600 |\n\n~~~verilog\nwire tx;\n~~~\n\n~~~mermaid\nflowchart LR\n A[Host] --> B[UART]\n',
       ),
     )
     await s.waitFor('flowchart LR')
@@ -444,8 +454,13 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
     expect(s.screen()).toContain('Report')
     expect(s.screen()).not.toContain('## Report')
     expect(s.screen()).not.toContain('**Check**')
-    expect(s.screen()).toContain('TX \u2502 9600')
+    await s.waitFor(/Port {2,}Rate/)
+    expect(s.screen()).toMatch(/─{4} {2}─{4}/)
+    expect(s.screen()).toMatch(/TX {4}9600/)
+    expect(s.screen()).not.toContain('| Port | Rate |')
     expect(s.screen()).toContain('wire tx;')
+    const streamingColor = wireColor()
+    expect(streamingColor).toBeDefined()
     expect(s.screen()).toContain('flowchart LR')
     expect(s.screen()).not.toContain('Unable to render diagram')
     await act(async () => {
@@ -464,6 +479,8 @@ test('Assistant keeps input literal and renders Markdown, tables and diagrams in
     expect(s.screen()).toContain('Host')
     expect(s.screen()).not.toContain('flowchart LR')
     expect(s.screen()).toContain('uart_clk')
+    expect(wireColor()).toBeDefined()
+    expect(wireColor()).not.toEqual(streamingColor)
     expect(s.screen()).not.toContain('Unable to render diagram')
   } finally {
     s.close()
