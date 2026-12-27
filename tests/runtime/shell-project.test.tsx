@@ -23,6 +23,7 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { launcher, projectEndpoint } from '../../src/cli/launcher'
 import { createProjectSwitch } from '../../src/tui/features/project/lib/project-switch'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
+import { createTerminalSignIn } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
 import { openLiveToolProject } from '../fixtures/flows/uart/live-tool'
 import { enterUserHome } from '../fixtures/home'
@@ -38,6 +39,181 @@ import {
 } from './shell-fixture'
 
 afterEach(disposeShell)
+
+function terminalFixture(suspend = Promise.resolve()) {
+  const calls: string[] = []
+  let destroyed = false
+  const terminal = {
+    get isDestroyed() {
+      return destroyed
+    },
+    suspend() {
+      calls.push('suspend')
+      return suspend
+    },
+    async resume() {
+      calls.push('resume')
+    },
+    destroy() {
+      destroyed = true
+      calls.push('destroy')
+    },
+  }
+  return { calls, terminal }
+}
+
+async function foregroundCheckpoint<T>(promise: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(Error('Foreground sign-in fixture did not settle')),
+          1000,
+        )
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+test('Foreground Claude sign-in waits for suspension, excludes a competing login, and restores the terminal', async () => {
+  const suspended = Promise.withResolvers<void>()
+  const { calls, terminal } = terminalFixture(suspended.promise)
+  const owner = createTerminalSignIn(
+    async (id) => {
+      calls.push(`launch:${id}`)
+      if (id === 'failed') throw Error('Fixture launch failed')
+    },
+    () => terminal,
+  )
+  const signIn = owner.signIn
+  if (!signIn) throw Error('Missing launcher capability')
+  const signal = new AbortController().signal
+  const login = signIn('isolated', signal)
+  try {
+    const competing = await foregroundCheckpoint(
+      signIn('other', signal).catch((cause: unknown) => cause),
+    )
+    expect(competing).toMatchObject({
+      message: 'Claude Code sign-in is already running.',
+    })
+    expect(calls).toEqual(['suspend'])
+  } finally {
+    suspended.resolve()
+    await foregroundCheckpoint(login)
+  }
+  expect(calls).toEqual(['suspend', 'launch:isolated', 'resume'])
+  expect(owner.interrupt()).toBe(false)
+  await expect(signIn('failed', signal)).rejects.toThrow(
+    'Fixture launch failed',
+  )
+  expect(calls.slice(3)).toEqual(['suspend', 'launch:failed', 'resume'])
+  await owner.close()
+})
+
+test('Foreground Claude interrupt cancels the launcher but waits for its cleanup before resuming', async () => {
+  const { calls, terminal } = terminalFixture()
+  const started = Promise.withResolvers<AbortSignal>()
+  const reaped = Promise.withResolvers<void>()
+  const owner = createTerminalSignIn(
+    async (_id, signal) => {
+      calls.push('launch')
+      started.resolve(signal)
+      await reaped.promise
+      calls.push('reaped')
+    },
+    () => terminal,
+  )
+  if (!owner.signIn) throw Error('Missing launcher capability')
+  const login = owner.signIn('isolated', new AbortController().signal)
+  const result = login.catch((cause: unknown) => cause)
+  try {
+    const signal = await foregroundCheckpoint(started.promise)
+    expect(owner.interrupt()).toBe(true)
+    expect(signal.aborted).toBe(true)
+    expect(calls).toEqual(['suspend', 'launch'])
+  } finally {
+    reaped.resolve()
+    await foregroundCheckpoint(result)
+  }
+  expect(await result).toMatchObject({ name: 'AbortError' })
+  expect(calls).toEqual(['suspend', 'launch', 'reaped', 'resume'])
+  expect(owner.interrupt()).toBe(false)
+  await owner.close()
+})
+
+test('Foreground Claude shutdown aborts and drains the active launcher before terminal cleanup', async () => {
+  const { calls, terminal } = terminalFixture()
+  const started = Promise.withResolvers<AbortSignal>()
+  const reaped = Promise.withResolvers<void>()
+  const owner = createTerminalSignIn(
+    async (_id, signal) => {
+      calls.push('launch')
+      started.resolve(signal)
+      await reaped.promise
+      calls.push('reaped')
+      signal.throwIfAborted()
+    },
+    () => terminal,
+  )
+  if (!owner.signIn) throw Error('Missing launcher capability')
+  const request = new AbortController()
+  const login = owner.signIn('isolated', request.signal)
+  const result = login.catch((cause: unknown) => cause)
+  let shutdown: Promise<void> | undefined
+  try {
+    const signal = await foregroundCheckpoint(started.promise)
+    shutdown = owner.close().then(() => terminal.destroy())
+    expect(signal.aborted).toBe(true)
+    expect(request.signal.aborted).toBe(false)
+    const competing = await foregroundCheckpoint(
+      owner.signIn('other', request.signal).catch((cause: unknown) => cause),
+    )
+    expect(competing).toMatchObject({
+      message: 'The interactive terminal is closing.',
+    })
+    expect(terminal.isDestroyed).toBe(false)
+    expect(calls).toEqual(['suspend', 'launch'])
+  } finally {
+    reaped.resolve()
+    await foregroundCheckpoint(Promise.all([result, shutdown ?? owner.close()]))
+  }
+  expect(await result).toMatchObject({ name: 'AbortError' })
+  expect(calls).toEqual(['suspend', 'launch', 'reaped', 'resume', 'destroy'])
+})
+
+test('Foreground Claude caller cancellation during suspension skips launch and restores the terminal', async () => {
+  const suspended = Promise.withResolvers<void>()
+  const { calls, terminal } = terminalFixture(suspended.promise)
+  const owner = createTerminalSignIn(
+    async () => {
+      calls.push('launch')
+    },
+    () => terminal,
+  )
+  if (!owner.signIn) throw Error('Missing launcher capability')
+  const request = new AbortController()
+  const login = owner.signIn('isolated', request.signal)
+  const result = login.catch((cause: unknown) => cause)
+  try {
+    await Promise.resolve()
+    expect(calls).toEqual(['suspend'])
+    request.abort(new DOMException('Fixture cancelled', 'AbortError'))
+  } finally {
+    suspended.resolve()
+    await foregroundCheckpoint(result)
+    await foregroundCheckpoint(owner.close())
+  }
+  expect(await result).toMatchObject({
+    name: 'AbortError',
+    message: 'Fixture cancelled',
+  })
+  expect(calls).toEqual(['suspend', 'resume'])
+  expect(createTerminalSignIn(undefined, () => terminal).signIn).toBeUndefined()
+})
 
 test.skipIf(process.platform !== 'linux')(
   'File menu uses the real launcher for nested creation and project switching',

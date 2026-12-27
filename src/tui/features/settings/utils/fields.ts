@@ -1,4 +1,6 @@
 import type {
+  ChatGPTSignIn,
+  ClaudeProfile,
   ConnectionConfig,
   FieldPath,
   SettingDiagnostic,
@@ -6,6 +8,9 @@ import type {
   SettingsRequest,
   SettingsView,
 } from '../../../../api/settings'
+export type SubscriptionSignIn =
+  | { method: 'chatgpt'; variant: ChatGPTSignIn }
+  | { method: 'claude'; variant: ClaudeProfile }
 export const layers = {
   user: 'User',
   project: 'Project',
@@ -55,6 +60,7 @@ export type ProviderDraft = {
   base_url?: string
   credential_env?: string
   stream_usage?: boolean
+  claude_profile?: ClaudeProfile
   models?: string
 }
 export type Draft = {

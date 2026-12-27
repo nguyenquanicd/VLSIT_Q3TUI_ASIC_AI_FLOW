@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import {
   cpSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
@@ -15,6 +16,92 @@ import {
 } from '../../src/server/runtime/opencode/inference'
 
 if (!process.env.Q3_OFFLINE_MODEL) {
+  test.skipIf(process.platform !== 'linux')(
+    'Claude status probes are bounded, reject other credential kinds and pin identity',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'q3-claude-status-'))
+      try {
+        const profile = join(dir, '.claude')
+        mkdirSync(profile)
+        writeFileSync(
+          join(dir, 'claude'),
+          `#!/bin/sh
+test "$*" = 'auth status --json' || exit 11
+test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$HTTPS_PROXY" || exit 12
+test "$PWD" = "$HOME" || exit 13
+test ! -f "$CLAUDE_CONFIG_DIR/wait" || exec sleep 30
+exec cat "$CLAUDE_CONFIG_DIR/status.json"
+`,
+          { mode: 0o700 },
+        )
+        const source = join(dir, 'test.ts')
+        const implementation = Bun.resolveSync(
+          '../../src/server/runtime/opencode/claude-profile',
+          import.meta.dir,
+        )
+        writeFileSync(
+          source,
+          `
+import { strict as assert } from 'node:assert'
+import { writeFileSync, rmSync, renameSync, symlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { verifyClaudeProfile, verifiedClaudeAccount } from ${JSON.stringify(implementation)}
+const signal = new AbortController().signal
+const folder = process.env.CLAUDE_CONFIG_DIR
+const file = join(folder, 'status.json')
+const good = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty',
+  apiKeySource: 'none', subscriptionType: 'max', email: 'fixture@example.invalid', orgId: 'org-a' }
+const write = (patch) => writeFileSync(file, JSON.stringify({ ...good, ...patch }))
+const authError = (error) => error.kind === 'auth' && !error.message.includes('fixture')
+for (const invalid of [
+  { loggedIn: false }, { authMethod: 'apiKey' }, { authMethod: 'oauthToken' },
+  { apiKeySource: 'apiKeyHelper' }, { apiProvider: 'gateway' },
+  { apiProvider: 'bedrock' }, { subscriptionType: null }, { subscriptionType: 'free' },
+  { email: '' }, { orgId: undefined },
+]) {
+  write(invalid)
+  await assert.rejects(verifyClaudeProfile(signal), authError)
+}
+for (const invalid of ['not-json', 'x'.repeat(20_000)]) {
+  writeFileSync(file, invalid)
+  await assert.rejects(verifyClaudeProfile(signal), authError)
+}
+write({})
+const account = await verifiedClaudeAccount(signal)
+assert.match(account, /^[a-f0-9]{64}$/)
+assert.equal(await verifiedClaudeAccount(signal), account)
+write({ orgId: 'org-b' })
+await assert.rejects(verifyClaudeProfile(signal), authError)
+const wait = join(folder, 'wait')
+writeFileSync(wait, '')
+await assert.rejects(verifyClaudeProfile(AbortSignal.timeout(100)), { name: 'TimeoutError' })
+rmSync(wait)
+renameSync(folder, folder + '-moved')
+symlinkSync(folder + '-moved', folder)
+await assert.rejects(verifyClaudeProfile(signal), authError)
+`,
+        )
+        const child = Bun.spawn([process.execPath, source], {
+          cwd: dir,
+          env: {
+            HOME: dir,
+            CLAUDE_CONFIG_DIR: profile,
+            PATH: `${dir}:/usr/bin:/bin`,
+            ANTHROPIC_API_KEY: 'synthetic',
+            CLAUDE_CODE_OAUTH_TOKEN: 'synthetic',
+            HTTPS_PROXY: 'https://proxy.example.invalid',
+          },
+          stdout: 'ignore',
+          stderr: 'inherit',
+        })
+        expect(await child.exited).toBe(0)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+    10_000,
+  )
+
   test('provider requests isolate environment keys, preserve nested model IDs and reject redirects', async () => {
     const input = {
       signal: new AbortController().signal,

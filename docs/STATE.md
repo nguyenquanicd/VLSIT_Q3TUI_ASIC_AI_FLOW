@@ -1,12 +1,12 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `9254401` (S09 local verification).
+Updated 2026-12-27. Tracked checkpoint: `8e1927d` (S09 version-tag workflow).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
 Resume from this checkpoint, the [roadmap](ROADMAP.md) and the
-[S09 plan](planning/S09-verification-delivery.md).
+[S06 feedback plan](planning/S06-integration-acceptance.md#outstanding-items).
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
@@ -35,11 +35,15 @@ verification tests and 1,896 product tests across 105 files. Local delivery only
 Independent QC accepted [Assistant Markdown](verification/reviews/S06.md#assistant-markdown)
 at `245eacf`. Both feedback changes are local, not a release.
 S09 delivered scoped selection and Linux CI locally at `9254401`.
-The follow-up replaces per-main drafts with version-tag drafts and reviewed
-changelog notes. Follow the [branch checklist](../CONTRIBUTING.md#branch-and-release-checklist)
+Independent QC accepted version-tag drafts and reviewed changelog notes
+locally at `8e1927d`. Follow the [branch checklist](../CONTRIBUTING.md#branch-and-release-checklist)
 and keep the staged hook until hosted checks and policy adoption are confirmed. Check the
 [verification record](verification/reviews/S09.md) before rollout. No hosted
 run, branch migration or release is established by local workflow tests.
+
+FB-005 is implementing [subscription sign-in choices](verification/reviews/S06.md#subscription-sign-in-choices).
+Verify private attempt handling, Claude profile routing and held request
+navigation with isolated fixtures. No live subscription trial is authorized.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

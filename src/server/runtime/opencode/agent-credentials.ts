@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
 import { ModelFailure } from '../models/types'
 import type { LoginStore } from './agent-login'
+import { verifiedClaudeAccount } from './claude-profile'
 import { integrationId } from './hosts'
 import { subscribe } from './subscriptions'
 
@@ -24,7 +23,7 @@ export type Credential = {
  */
 export type CredentialSource = {
   /** Identifies the account whose stored sessions may be continued. */
-  account(): Promise<string>
+  account(signal: AbortSignal): Promise<string>
   /** Store the stand-in the SDK needs to select the provider. */
   register(sdk: OpenCode.Interface, signal: AbortSignal): Promise<void>
   /** For one request. Nothing when the provider's own tool holds the login. */
@@ -136,27 +135,10 @@ function chatgpt(logins: LoginStore): CredentialSource {
   }
 }
 
-const unreadable = randomUUID()
-
-/** The Claude CLI holds the login; its own configuration names the account. */
+/** Claude Code keeps the login. Ask it for provenance without reading tokens. */
 function claudeAgent(): CredentialSource {
   return {
-    async account() {
-      try {
-        const { oauthAccount } = JSON.parse(
-          readFileSync(
-            join(process.env.CLAUDE_CONFIG_DIR as string, '.claude.json'),
-            'utf8',
-          ),
-        )
-        if (typeof oauthAccount?.accountUuid === 'string')
-          return digest(
-            `${oauthAccount.accountUuid} ${oauthAccount.organizationUuid}`,
-          )
-      } catch {}
-      // Unreadable: keep sessions only as long as this worker.
-      return unreadable
-    },
+    account: verifiedClaudeAccount,
     register: (sdk, signal) =>
       subscribe(sdk, 'claude-agent', signal, () => {}).then(
         () => {},

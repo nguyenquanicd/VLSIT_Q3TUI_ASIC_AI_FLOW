@@ -1,8 +1,17 @@
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import type { SettingDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
-import { useProjectSwitchGuard } from '@tui/features/project/lib/project-switch'
+import {
+  useProjectSwitch,
+  useProjectSwitchGuard,
+} from '@tui/features/project/lib/project-switch'
 import { ApiError } from '../../../../api/error'
 import type {
   AuthenticationResult,
@@ -19,11 +28,13 @@ import {
   key,
   type ProviderDraft,
   request,
+  type SubscriptionSignIn,
 } from '../utils/fields'
 
 type Group = (typeof groups)[number]
 export function useSettings(destination?: SettingDestination) {
   const client = useProject()
+  const project = useProjectSwitch()
   const terminal = useTerminalDimensions()
   const observer = client.info.access === 'read_only'
   const path = destination?.path
@@ -76,43 +87,132 @@ export function useSettings(destination?: SettingDestination) {
   const readGeneration = useRef(0)
   const user = views.find((v) => v.layer === 'user')
   const connectionIds = Object.keys(user?.connections ?? {})
-  const [login, setLogin] = useState<AuthenticationResult>()
-  const info = connections.find((c) => c.id === connection)
+  const [login, setLogin] = useState<{
+    result: AuthenticationResult
+    client: typeof client
+  }>()
+  const loginAttempt =
+    login?.client === client ? login.result.attemptId : undefined
+  const loginId = login?.client === client ? login.result.id : undefined
+  const waiting = loginId === connection && !!loginAttempt
   const signIn =
-    info?.status === 'connecting' && login?.id === connection
-      ? login.signIn
+    !observer &&
+    !busy &&
+    group === 'Connections' &&
+    layer === 'user' &&
+    login?.client === client &&
+    waiting
+      ? login.result.signIn
       : undefined
+  const launch = useRef<AbortController>(undefined)
+  const authScope = useRef<{
+    client: typeof client
+    connection: string
+    active: boolean
+  }>(undefined)
+  const activeLogin = useRef<typeof login>(undefined)
+  const pollGeneration = useRef(0)
+  const readAttempt = useRef<Promise<AuthenticationResult>>(undefined)
+  const setConnectionResult = useCallback((result: AuthenticationResult) => {
+    const { id, method, provider, status, reason } = result
+    setConnections((old) => [
+      ...old.filter((c) => c.id !== id),
+      { id, method, provider, status, reason },
+    ])
+  }, [])
+  useLayoutEffect(() => {
+    authScope.current = {
+      client,
+      connection,
+      active: !observer && group === 'Connections' && layer === 'user',
+    }
+  }, [client, connection, observer, group, layer])
   useEffect(() => {
-    if (
-      observer ||
-      group !== 'Connections' ||
-      info?.status !== 'connecting' ||
-      signIn ||
-      busy
-    )
-      return
-    let live = true
+    return () => {
+      launch.current?.abort()
+      const attempt = activeLogin.current
+      if (attempt?.client === client && attempt.result.attemptId) {
+        activeLogin.current = undefined
+        void client.connections
+          .cancelAuthentication(attempt.result.id, attempt.result.attemptId)
+          .catch(() => {})
+      }
+    }
+  }, [client])
+  useEffect(() => {
+    if (observer || !loginId || !loginAttempt || busy) return
+    const id = loginId
+    const attemptId = loginAttempt
+    const token = ++pollGeneration.current
+    const live = () => pollGeneration.current === token
+    const visible = () =>
+      authScope.current?.client === client &&
+      authScope.current.active &&
+      authScope.current.connection === id
     let timer: ReturnType<typeof setTimeout>
     async function check() {
       try {
-        const result = await client.connections.reconnect(connection)
-        if (!live) return
-        if (result.status !== 'connecting') reload((v) => v + 1)
-        else if (result.signIn) setLogin(result)
-        else timer = setTimeout(check, 800)
-      } catch {
-        if (live)
+        const request =
+          readAttempt.current ?? client.connections.reconnect(id, attemptId)
+        readAttempt.current = request
+        const result = await request.finally(() => {
+          if (readAttempt.current === request) readAttempt.current = undefined
+        })
+        if (!live()) return
+        if (
+          result.status === 'connecting' &&
+          result.attemptId === attemptId &&
+          result.id === id
+        ) {
+          const next = { client, result }
+          activeLogin.current = next
+          setLogin(next)
+          timer = setTimeout(check, 800)
+        } else {
+          activeLogin.current = undefined
+          setLogin(undefined)
+          if (result.status !== 'connecting' && result.id === id)
+            setConnectionResult(result)
+          if (visible())
+            setNotice(
+              result.reason ??
+                (result.status === 'connected'
+                  ? 'Connected.'
+                  : 'Sign-in ended. Try again.'),
+            )
+          reload((v) => v + 1)
+        }
+      } catch (cause) {
+        if (!live()) return
+        const ended =
+          cause instanceof ApiError &&
+          (cause.code === 'NOT_FOUND' || cause.code === 'CONFLICT')
+        if (ended) {
+          activeLogin.current = undefined
+          setLogin(undefined)
+          reload((v) => v + 1)
+        } else {
+          // Hide stale instructions, but keep the exact attempt available to cancel.
+          setLogin(
+            (old) =>
+              old && { ...old, result: { ...old.result, signIn: undefined } },
+          )
+          timer = setTimeout(check, 800)
+        }
+        if (visible())
           setNotice(
-            'Could not retrieve sign-in instructions. Cancel and try again.',
+            ended
+              ? 'Sign-in ended. Try again.'
+              : 'Could not retrieve sign-in instructions. Retrying…',
           )
       }
     }
     timer = setTimeout(check, 400)
     return () => {
-      live = false
+      pollGeneration.current++
       clearTimeout(timer)
     }
-  }, [observer, group, info?.status, signIn, busy, client, connection])
+  }, [observer, loginId, loginAttempt, busy, client, setConnectionResult])
   function tools(scope: SettingsLayer) {
     const fields = views.find((v) => v.layer === scope)?.fields ?? []
     return [
@@ -178,11 +278,6 @@ export function useSettings(destination?: SettingDestination) {
         const list = await client.connections.list(options)
         if (!live()) return
         setConnections(list)
-        setLogin((prev) =>
-          list.some((c) => c.id === prev?.id && c.status === 'connecting')
-            ? prev
-            : undefined,
-        )
         const targets = browseModels
           ? list
           : list.filter((c) => c.id === inspectConnection)
@@ -300,32 +395,57 @@ export function useSettings(destination?: SettingDestination) {
     setIssues([])
     setNotice('')
   }
+  function clearLogin() {
+    activeLogin.current = undefined
+    setLogin(undefined)
+  }
   async function manageConnection(
     id: string,
     action: 'connect' | 'cancel' | 'delete' | 'save',
     config?: ProviderDraft,
     apiKey?: string,
+    subscription?: SubscriptionSignIn,
   ) {
+    const current = activeLogin.current
+    const attempt = current?.client === client ? current.result : undefined
     if (
       !id ||
       !user ||
       observer ||
-      refreshRequired ||
-      savedRevision.current ||
-      conflict ||
       saving.current ||
-      layer !== 'user'
+      layer !== 'user' ||
+      (action === 'cancel'
+        ? !attempt?.attemptId || attempt.id !== id
+        : refreshRequired || savedRevision.current || conflict || attempt)
     )
       return
+    if (
+      subscription?.method === 'claude' &&
+      subscription.variant === 'isolated' &&
+      !project?.signInClaude
+    ) {
+      setNotice('Separate Claude sign-in is unavailable in this session.')
+      return
+    }
+    const controller = new AbortController()
+    launch.current = controller
+    pollGeneration.current++
     saving.current = true
     setBusy(true)
     setNotice(action === 'connect' ? 'Connecting...' : '')
-    setLogin(undefined)
     let saved = false
     try {
       const api = client.connections
       if (action === 'cancel') {
-        await api.cancelAuthentication(id)
+        if (!attempt?.attemptId) return
+        setLogin(
+          (old) =>
+            old && { ...old, result: { ...old.result, signIn: undefined } },
+        )
+        await api.cancelAuthentication(id, attempt.attemptId)
+        if (controller.signal.aborted) return
+        readAttempt.current = undefined
+        clearLogin()
         setNotice('Sign-in cancelled.')
         return
       }
@@ -343,6 +463,7 @@ export function useSettings(destination?: SettingDestination) {
           return
         }
         const result = await client.settings.apply(r)
+        if (controller.signal.aborted) return
         saved = true
         // All three layers share a revision. Only connection metadata changed.
         setViews((old) =>
@@ -360,8 +481,34 @@ export function useSettings(destination?: SettingDestination) {
           return true
         }
       }
-      const provider = config?.provider ?? user.connections[id]?.provider
       const authConfig = user.connections[id]
+      if (
+        subscription?.method === 'claude' &&
+        subscription.variant === 'isolated'
+      ) {
+        try {
+          await project?.signInClaude?.(id, controller.signal)
+        } catch (cause) {
+          if (controller.signal.aborted) return
+          // The launcher uses UNAVAILABLE for several distinct failures.
+          // Allow only its known, credential-free remediation messages.
+          const message =
+            cause instanceof ApiError && cause.code === 'UNAVAILABLE'
+              ? cause.message
+              : undefined
+          setNotice(
+            cause instanceof Error && cause.name === 'AbortError'
+              ? 'Claude Code sign-in was cancelled. Try again when ready.'
+              : message === 'Install Claude Code and try again.' ||
+                  message ===
+                    'Open an interactive terminal to sign in with Claude Code.'
+                ? message
+                : 'Claude Code sign-in failed. Try signing in separately again.',
+          )
+          return
+        }
+      }
+      if (controller.signal.aborted) return
       const result =
         !config &&
         authConfig &&
@@ -374,43 +521,62 @@ export function useSettings(destination?: SettingDestination) {
                 connectionId: id,
                 apiKey,
               })
-            : await api.authenticate({
-                method: provider === 'chatgpt' ? 'chatgpt' : 'claude',
-                connectionId: id,
-              })
-      if (result.signIn) setLogin(result)
-      setConnections((old) => [
-        ...old.filter((c) => c.id !== id),
-        {
-          id,
-          method: result.method,
-          provider: result.provider,
-          status: result.status,
-          reason: result.reason,
-        },
-      ])
+            : subscription
+              ? await api.authenticate({ ...subscription, connectionId: id })
+              : undefined
+      if (!result) return
+      if (controller.signal.aborted) {
+        if (result.attemptId)
+          await api.cancelAuthentication(id, result.attemptId).catch(() => {})
+        return
+      }
+      if (result.status === 'connecting' && result.attemptId) {
+        const next = { client, result }
+        readAttempt.current = undefined
+        activeLogin.current = next
+        setLogin(next)
+      }
+      setConnectionResult(result)
       setNotice(
-        result.status === 'unavailable'
-          ? (result.reason ?? 'Provider unavailable.')
-          : '',
+        result.status === 'connecting' && !result.attemptId
+          ? 'Sign-in did not return an attempt. Try again.'
+          : result.status === 'unavailable' ||
+              result.status === 'reconnect_required'
+            ? (result.reason ?? 'Provider unavailable.')
+            : '',
       )
       return true
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'CONFLICT') setConflict(true)
+      if (controller.signal.aborted) return
+      if (
+        action === 'cancel' &&
+        e instanceof ApiError &&
+        (e.code === 'NOT_FOUND' || e.code === 'CONFLICT')
+      ) {
+        readAttempt.current = undefined
+        clearLogin()
+        setNotice('Sign-in already ended.')
+      } else if (e instanceof ApiError && e.code === 'CONFLICT')
+        setConflict(true)
       else
         setNotice(
-          saved
-            ? 'Connection saved. Sign-in failed. Try again.'
-            : action === 'cancel'
-              ? 'Could not cancel sign-in.'
-              : action === 'connect' && !config
-                ? 'Authentication failed. Try again.'
-                : 'Could not save connection.',
+          e instanceof Error && e.name === 'AbortError'
+            ? 'Sign-in cancelled.'
+            : saved
+              ? 'Connection saved. Sign-in failed. Try again.'
+              : action === 'cancel'
+                ? 'Could not cancel sign-in.'
+                : action === 'connect' && !config
+                  ? 'Authentication failed. Try again.'
+                  : 'Could not save connection.',
         )
     } finally {
-      saving.current = false
-      setBusy(false)
-      reload((v) => v + 1)
+      if (launch.current === controller) {
+        launch.current = undefined
+        saving.current = false
+        setBusy(false)
+        reload((v) => v + 1)
+      }
     }
   }
   async function apply() {
@@ -480,6 +646,9 @@ export function useSettings(destination?: SettingDestination) {
     connectionIds,
     manageConnection,
     signIn,
+    waiting,
+    pendingSignIn: !observer && loginAttempt ? loginId : undefined,
+    canLaunchClaude: !!project?.signInClaude,
     tool: tools(layer).includes(tool) ? tool : '',
     selectTool,
     removeTool,

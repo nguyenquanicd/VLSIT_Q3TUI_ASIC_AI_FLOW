@@ -1,13 +1,9 @@
 import { mkdtemp, rm } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { connectProject } from '../src/api/transport/project-client'
+import { signInClaude } from '../src/cli/claude-login'
 import { serveProject } from '../src/server/ipc/server'
 import { ProjectState } from '../src/server/persistence/project-state'
-import {
-  connectionKey,
-  privateDirectory,
-} from '../src/server/runtime/opencode/hosts'
 import { initializeProject } from '../src/server/workspace/project'
 
 async function login(root: string) {
@@ -27,10 +23,10 @@ async function login(root: string) {
   const server = serveProject(socket, project, state, () => {})
   try {
     const client = await connectProject(socket)
-    let interrupted = false
-    const interrupt = () => {
-      interrupted = true
-    }
+    const controller = new AbortController()
+    const { signal } = controller
+    const interrupt = () => controller.abort()
+    let attemptId: string | undefined
     process.on('SIGINT', interrupt)
     try {
       const user = await client.settings.get('user')
@@ -47,9 +43,13 @@ async function login(root: string) {
         throw Error(
           'This name is already in use. Choose another connection name.',
         )
-      const cli = choice === 'claude' ? Bun.which('claude') : null
-      if (choice === 'claude' && !cli)
-        throw Error('Install Claude Code and try again.')
+      if (
+        config?.provider === 'claude-agent' &&
+        config.claude_profile === 'local'
+      )
+        throw Error(
+          'This connection uses a shared local Claude Code profile. Choose another name for isolated sign-in.',
+        )
       if (!config)
         await client.settings.apply({
           layer: 'user',
@@ -62,37 +62,23 @@ async function login(root: string) {
             },
           ],
         })
-      if (cli) {
-        const home = resolve(
-          process.env.Q3STUDIO_HOME || join(homedir(), '.q3studio'),
-        )
-        const dir = await privateDirectory(
-          home,
-          connectionKey(id, { provider }),
-        )
-        const child = Bun.spawn([cli, 'auth', 'login'], {
-          cwd: dir,
-          stdin: 'inherit',
-          stdout: 'inherit',
-          stderr: 'inherit',
-          env: {
-            HOME: dir,
-            CLAUDE_CONFIG_DIR: join(dir, '.claude'),
-            PATH: process.env.PATH,
-            TERM: process.env.TERM,
-            LANG: process.env.LANG,
-          },
-        })
-        if ((await child.exited) !== 0)
-          throw Error('Claude Code sign-in failed.')
+      if (choice === 'claude') await signInClaude(id, signal)
+      if (signal.aborted) return
+      let result = await client.connections.authenticate(
+        choice === 'claude'
+          ? { connectionId: id, method: 'claude', variant: 'isolated' }
+          : {
+              connectionId: id,
+              method: 'chatgpt',
+              variant: 'chatgpt-token-sharing',
+            },
+      )
+      if (result.status === 'connecting') {
+        attemptId = result.attemptId
+        if (!attemptId) throw Error('The server did not identify this sign-in.')
       }
-      if (interrupted) return
-      let result = await client.connections.authenticate({
-        connectionId: id,
-        method: choice,
-      })
       let shown = false
-      while (result.status === 'connecting' && !interrupted) {
+      while (result.status === 'connecting' && !signal.aborted) {
         if (result.signIn && !shown) {
           if (!process.stdout.isTTY)
             throw Error('Open an interactive terminal to sign in.')
@@ -103,12 +89,12 @@ async function login(root: string) {
           shown = true
         }
         await Bun.sleep(750)
-        result = await client.connections.reconnect(id)
+        // Never use legacy reconnect: it may begin a different sign-in.
+        if (!attemptId || signal.aborted) break
+        result = await client.connections.reconnect(id, attemptId)
       }
-      if (interrupted) {
-        await client.connections.cancelAuthentication(id)
-        return
-      }
+      if (result.status !== 'connecting') attemptId = undefined
+      if (signal.aborted) return
       if (result.status !== 'connected')
         throw Error(result.reason ?? 'Sign-in did not complete.')
       console.log('Connected', id)
@@ -117,9 +103,16 @@ async function login(root: string) {
           String.fromCharCode(10),
         ) || 'No models available yet.',
       )
+    } catch (error) {
+      if (!signal.aborted) throw error
     } finally {
-      process.off('SIGINT', interrupt)
-      await client.close()
+      try {
+        if (attemptId)
+          await client.connections.cancelAuthentication(id, attemptId)
+      } finally {
+        process.off('SIGINT', interrupt)
+        await client.close()
+      }
     }
   } finally {
     await server.stop(true)

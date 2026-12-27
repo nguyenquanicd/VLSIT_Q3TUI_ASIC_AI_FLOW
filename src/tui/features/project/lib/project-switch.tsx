@@ -102,6 +102,7 @@ export function createProjectSwitch(
   }
 
   return {
+    signInClaude: launcher.signInClaude,
     async prepare() {
       current = view(initial, (await initial.getSnapshot()).hasExecutionHistory)
     },

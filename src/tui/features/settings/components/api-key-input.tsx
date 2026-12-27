@@ -1,5 +1,5 @@
 import type { BoxRenderable } from '@opentui/core'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import { useFocusable } from '@tui/lib/ui/focus/use-focusable'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
@@ -8,17 +8,22 @@ export function ApiKeyInput({
   disabled,
   label,
 }: {
-  submit: (key: string) => void
+  submit: (key: string) => Promise<boolean>
   disabled: boolean
   label: string
 }) {
   const [secret, set] = useState('')
+  const sending = useRef(false)
   const focus = useFocusable<BoxRenderable>({ label: 'API key' })
   const theme = useTheme()
-  function send() {
-    if (!disabled && secret.trim()) {
-      submit(secret.trim())
-      set('')
+  async function send() {
+    if (disabled || sending.current || !secret.trim()) return
+    sending.current = true
+    try {
+      if (await submit(secret.trim()))
+        set((current) => (current === secret ? '' : current))
+    } finally {
+      sending.current = false
     }
   }
   return (
@@ -39,7 +44,7 @@ export function ApiKeyInput({
         onKeyDown={(e) => {
           if (e.ctrl || e.meta || e.eventType === 'release') return
           if (e.name === 'backspace') set((v) => v.slice(0, -1))
-          else if (e.name === 'return') send()
+          else if (e.name === 'return') void send()
           else if (e.name === 'escape') set('')
           else if (e.sequence.length === 1 && e.sequence > ' ')
             set((v) => v + e.sequence)

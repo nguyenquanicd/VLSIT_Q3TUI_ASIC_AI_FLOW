@@ -24,6 +24,7 @@ import type {
   ProjectSession,
 } from '../project'
 import type { ResultRef } from '../review'
+import { isAuthenticationAttempt } from '../settings'
 import type {
   ClientEvent,
   ConnectionState,
@@ -89,7 +90,11 @@ type WireInput<Path extends keyof Routes> = Path extends
               ? { id: string; read?: LogRead }
               : Path extends `workspace/${string}`
                 ? { source: string; revision: string }
-                : Parameters<Routes[Path]>[0]
+                : Path extends
+                      | 'connections/reconnect'
+                      | 'connections/cancelAuthentication'
+                  ? string | { connectionId: string; attemptId: string }
+                  : Parameters<Routes[Path]>[0]
 
 interface Hello {
   info: ClientInfo
@@ -1644,6 +1649,7 @@ const provider = oneOf(
 )
 const connectionConfig = shape({
   provider,
+  claude_profile: optional(oneOf('isolated', 'local')),
   models: optional(record),
   base_url: optional(string),
   credential_env: optional(string),
@@ -1693,8 +1699,13 @@ function trustedSignInUrl(value: unknown) {
 
 function authenticationResult(value: unknown) {
   if (!record(value)) return false
-  if (!Object.hasOwn(value, 'signIn')) return connectionInfo(value)
-  const { signIn, ...info } = value
+  const { attemptId, signIn, ...info } = value
+  if (
+    attemptId !== undefined &&
+    (!isAuthenticationAttempt(attemptId) || info.method === 'api_key')
+  )
+    return false
+  if (!Object.hasOwn(value, 'signIn')) return connectionInfo(info)
   return (
     connectionInfo(info) &&
     info.provider === 'chatgpt' &&
@@ -2823,7 +2834,11 @@ export async function connectProject(socket: string): Promise<Client> {
         const body =
           input.method === 'api_key'
             ? { connectionId, method: input.method, apiKey: input.apiKey }
-            : { connectionId, method: input.method }
+            : ({
+                connectionId,
+                method: input.method,
+                variant: input.variant,
+              } as typeof input)
         try {
           const result = await call(
             'connections/authenticate',
@@ -2834,9 +2849,14 @@ export async function connectProject(socket: string): Promise<Client> {
           if (
             result.id !== connectionId ||
             result.method !== method ||
-            (body.apiKey &&
-              (result.reason?.includes(body.apiKey) ||
-                result.id.includes(body.apiKey)))
+            (method !== 'api_key' &&
+              input.variant &&
+              result.status === 'connecting' &&
+              !result.attemptId) ||
+            (input.method === 'api_key' &&
+              input.apiKey &&
+              (result.reason?.includes(input.apiKey) ||
+                result.id.includes(input.apiKey)))
           )
             throw unavailable()
           return result
@@ -2847,18 +2867,24 @@ export async function connectProject(socket: string): Promise<Client> {
           throw error
         }
       },
-      reconnect: (connectionId) =>
+      reconnect: (connectionId, attemptId) =>
         call(
           'connections/reconnect',
           'POST',
-          connectionId,
+          attemptId === undefined ? connectionId : { connectionId, attemptId },
           (value) =>
             authenticationResult(value) &&
             record(value) &&
+            (attemptId === undefined || value.attemptId === attemptId) &&
             value.id === connectionId,
         ),
-      cancelAuthentication: (connectionId) =>
-        call('connections/cancelAuthentication', 'POST', connectionId, null),
+      cancelAuthentication: (connectionId, attemptId) =>
+        call(
+          'connections/cancelAuthentication',
+          'POST',
+          attemptId === undefined ? connectionId : { connectionId, attemptId },
+          null,
+        ),
     },
     settings: {
       get: (layer, options) =>

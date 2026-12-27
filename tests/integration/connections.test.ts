@@ -1,5 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
+import type { ChildProcess, fork } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import {
   mkdirSync,
   mkdtempSync,
@@ -14,6 +16,7 @@ import type {
   ConnectionInfo,
   SettingsApi,
 } from '../../src/api/settings'
+import { claudeConfigDir } from '../../src/server/runtime/opencode/claude-profile'
 import { connections } from '../../src/server/runtime/opencode/connections'
 import {
   connectionKey,
@@ -67,6 +70,257 @@ function fixture() {
     cleanup: () => rmSync(home, { recursive: true, force: true }),
   }
 }
+
+class FakeSubscription extends EventEmitter {
+  connected = true
+  messages: unknown[] = []
+
+  send(value: unknown, done?: (error: null) => void) {
+    this.messages.push(value)
+    done?.(null)
+    if (value === 'cancel') this.kill()
+    return true
+  }
+
+  kill() {
+    if (this.connected) {
+      this.connected = false
+      this.emit('close')
+    }
+    return true
+  }
+}
+
+function controlled(
+  f: ReturnType<typeof fixture>,
+  report?: (info: ConnectionInfo) => void,
+) {
+  const workers: { child: FakeSubscription; env?: NodeJS.ProcessEnv }[] = []
+  const spawn = ((
+    _path: string,
+    _args: string[],
+    options: { env?: NodeJS.ProcessEnv },
+  ) => {
+    const child = new FakeSubscription()
+    workers.push({ child, env: options.env })
+    return child as unknown as ChildProcess
+  }) as typeof fork
+  const sessions = subscriptions.subscriptionSessions
+  const watch = spyOn(subscriptions, 'subscriptionSessions').mockImplementation(
+    (home, settled) => sessions(home, settled, spawn),
+  )
+  try {
+    const api = f.open(undefined, report)
+    function worker(index: number) {
+      const found = workers[index]
+      if (!found) throw Error('Expected a synthetic worker')
+      return found
+    }
+    return { api, workers, worker }
+  } finally {
+    watch.mockRestore()
+  }
+}
+
+test('exact polling is private, non-starting and fenced against replacement or late completion', async () => {
+  const f = fixture()
+  const settlement = Promise.withResolvers<ConnectionInfo>()
+  const updates: ConnectionInfo[] = []
+  const { api, workers, worker } = controlled(f, (info) => {
+    updates.push(info)
+    settlement.resolve(info)
+  })
+  try {
+    await expect(
+      api.reconnect('sub', crypto.randomUUID()),
+    ).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+    expect(workers).toHaveLength(0)
+    const first = await api.authenticate({
+      connectionId: 'sub',
+      method: 'chatgpt',
+      variant: 'chatgpt-token-sharing',
+    })
+    expect(first.attemptId).toMatch(/^[0-9a-f-]{36}$/)
+    if (!first.attemptId) throw Error('Expected private attempt')
+    expect(worker(0).child.messages[0]).toMatchObject({
+      variant: 'chatgpt-token-sharing',
+      login: true,
+    })
+    expect(
+      await api.authenticate({
+        connectionId: 'sub',
+        method: 'chatgpt',
+        variant: 'chatgpt-token-sharing',
+      }),
+    ).toEqual(first)
+    const variant = 'chatgpt-headless'
+    const next = await api.authenticate({
+      connectionId: 'sub',
+      method: 'chatgpt',
+      variant,
+    })
+    if (!next.attemptId) throw Error('Expected replacement attempt')
+    expect(next.attemptId).not.toBe(first.attemptId)
+    expect(worker(0).child.messages.at(-1)).toBe('cancel')
+    expect(worker(1).child.messages[0]).toMatchObject({ variant, login: true })
+    await expect(api.reconnect('sub', first.attemptId)).rejects.toMatchObject({
+      code: 'CONFLICT',
+    })
+    await expect(
+      api.cancelAuthentication('sub', first.attemptId),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    worker(0).child.emit('message', { stored: true, models: ['stale'] })
+    const prompt = {
+      url: 'https://auth.openai.com/codex/device',
+      instructions: 'Enter code: AB12-CD34',
+    }
+    worker(1).child.emit('message', { prompt })
+    expect(await api.reconnect('sub', next.attemptId)).toEqual({
+      ...next,
+      signIn: prompt,
+    })
+    const { attemptId: _privateId, ...legacy } = next
+    expect(await api.reconnect('sub')).toEqual({ ...legacy, signIn: prompt })
+    expect(JSON.stringify(await api.list())).not.toContain(next.attemptId)
+    expect(JSON.stringify(await api.list())).not.toContain(prompt.instructions)
+    expect(updates).toEqual([])
+    worker(1).child.emit('message', { stored: true, models: ['current'] })
+    worker(1).child.emit('message', { stored: true, models: ['duplicate'] })
+    const connected = await settlement.promise
+    expect(connected).toEqual({
+      id: 'sub',
+      provider: 'chatgpt',
+      method: 'chatgpt',
+      status: 'connected',
+    })
+    expect(updates).toHaveLength(1)
+    const completed = { ...connected, attemptId: next.attemptId }
+    expect(await api.reconnect('sub', next.attemptId)).toEqual(completed)
+    expect(await api.reconnect('sub', next.attemptId)).toEqual(completed)
+    expect(await api.listModels('sub')).toEqual(['sub/current'])
+    expect(workers).toHaveLength(2)
+    await expect(
+      api.cancelAuthentication('sub', next.attemptId),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+  } finally {
+    await api.close()
+    f.cleanup()
+  }
+})
+
+test('Claude profile mismatch cannot start or settle an obsolete worker; cancellation is exact', async () => {
+  const f = fixture()
+  const updates: ConnectionInfo[] = []
+  const { api, workers, worker } = controlled(f, (info) => updates.push(info))
+  const which = spyOn(Bun, 'which').mockReturnValue(join(f.home, 'fake-claude'))
+  try {
+    f.configs.claude = { provider: 'claude-agent', claude_profile: 'local' }
+    await expect(
+      api.authenticate({ connectionId: 'claude', method: 'claude' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(workers).toHaveLength(0)
+    const local = await api.authenticate({
+      connectionId: 'claude',
+      method: 'claude',
+      variant: 'local',
+    })
+    if (!local.attemptId) throw Error('Expected a Claude attempt')
+    const localHome = worker(0).env?.HOME ?? ''
+    expect(worker(0).env?.CLAUDE_CONFIG_DIR).toBe(
+      claudeConfigDir('local', localHome),
+    )
+    expect(worker(0).child.messages[0]).toMatchObject({
+      config: { provider: 'claude-agent', claude_profile: 'local' },
+    })
+    f.configs.claude = { provider: 'claude-agent' }
+    worker(0).child.emit('message', { stored: true, models: ['stale'] })
+    await expect(
+      api.reconnect('claude', local.attemptId),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(updates).toEqual([])
+    expect(await api.listModels('claude')).toEqual([])
+    const next = await api.authenticate({
+      connectionId: 'claude',
+      method: 'claude',
+      variant: 'isolated',
+    })
+    if (!next.attemptId) throw Error('Expected an isolated attempt')
+    const isolatedHome = worker(1).env?.HOME ?? ''
+    expect(isolatedHome).not.toBe(localHome)
+    expect(worker(1).env?.CLAUDE_CONFIG_DIR).toBe(join(isolatedHome, '.claude'))
+    await expect(
+      api.cancelAuthentication('claude', local.attemptId),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await api.cancelAuthentication('claude', next.attemptId)
+    expect(worker(1).child.messages.at(-1)).toBe('cancel')
+    worker(1).child.emit('message', { stored: true, models: ['late'] })
+    expect(updates).toEqual([])
+    await expect(api.reconnect('claude', next.attemptId)).rejects.toMatchObject(
+      { code: 'CONFLICT' },
+    )
+  } finally {
+    which.mockRestore()
+    await api.close()
+    f.cleanup()
+  }
+})
+
+test('omitted variants preserve the legacy start shape before and after explicit reuse', async () => {
+  const f = fixture()
+  const { api, workers, worker } = controlled(f)
+  const which = spyOn(Bun, 'which').mockReturnValue(join(f.home, 'fake-claude'))
+  try {
+    f.configs.claude = { provider: 'claude-agent' }
+    const requests = [
+      {
+        connectionId: 'sub',
+        method: 'chatgpt',
+        variant: 'chatgpt-token-sharing',
+      },
+      { connectionId: 'claude', method: 'claude', variant: 'isolated' },
+    ] as const
+    for (const [index, request] of requests.entries()) {
+      const { connectionId, method } = request
+      const legacyRequest = { connectionId, method }
+      const legacy = {
+        id: connectionId,
+        provider: method === 'chatgpt' ? 'chatgpt' : 'claude-agent',
+        method,
+        status: 'connecting',
+      } as const
+      expect(await api.authenticate(legacyRequest)).toEqual(legacy)
+      expect(worker(index).child.messages[0]).toMatchObject({
+        login: true,
+        ...(method === 'chatgpt' ? { variant: request.variant } : {}),
+      })
+      const signIn =
+        method === 'chatgpt'
+          ? {
+              url: 'https://auth.openai.com/example?state=fixture',
+              instructions: 'Use your browser.',
+            }
+          : undefined
+      if (signIn) worker(index).child.emit('message', { prompt: signIn })
+      const pending = signIn ? { ...legacy, signIn } : legacy
+      const explicit = await api.authenticate(request)
+      expect(explicit).toMatchObject(pending)
+      if (!explicit.attemptId) throw Error('Expected private UUID')
+      expect(explicit.attemptId).toMatch(/^[0-9a-f-]{36}$/)
+      expect(await api.authenticate(legacyRequest)).toEqual(pending)
+      expect(await api.reconnect(connectionId, explicit.attemptId)).toEqual(
+        explicit,
+      )
+      expect(await api.authenticate(request)).toEqual(explicit)
+      expect(workers).toHaveLength(index + 1)
+    }
+  } finally {
+    which.mockRestore()
+    await api.close()
+    f.cleanup()
+  }
+})
 
 async function seedSubscriptions(home: string, accounts: [string, boolean][]) {
   const secret = crypto.randomUUID()
@@ -275,8 +529,8 @@ test.skipIf(process.platform !== 'linux')(
       const sessions = create(...args)
       return {
         ...sessions,
-        discover(info) {
-          const pending = sessions.discover(info)
+        discover(...input) {
+          const pending = sessions.discover(...input)
           // Signal after entering the real worker queue, before its IPC result.
           entered.resolve()
           return pending
@@ -344,7 +598,7 @@ test.skipIf(process.platform !== 'linux')(
       expect(await settled.promise).toMatchObject({
         id: 'sub',
         provider: 'claude-agent',
-        status: 'unauthenticated',
+        status: 'reconnect_required',
       })
       expect(await api.listModels('sub')).toEqual([])
       f.configs.sub = { provider: 'chatgpt' }

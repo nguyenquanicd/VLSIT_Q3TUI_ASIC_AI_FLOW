@@ -2341,9 +2341,17 @@ linux(
         },
         state(info) {
           const session = sessions.get(info.id)
-          return session?.info.provider === info.provider ? session : undefined
+          if (session?.info.provider !== info.provider) return
+          return {
+            ...session,
+            get attemptId(): never {
+              throw Error('Unexpected exact subscription status request')
+            },
+          }
         },
-        async cancel() {},
+        async cancel(_id, exact) {
+          if (exact) throw Error('Unexpected exact subscription cancellation')
+        },
         async close() {},
       }
     })

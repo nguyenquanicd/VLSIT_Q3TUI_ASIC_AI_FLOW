@@ -30,7 +30,12 @@ export type ConnectionConfig = { models?: Record<string, ModelOptions> } & (
       stream_usage?: boolean
     }
   | { provider: 'chatgpt' }
-  | { provider: 'claude-agent'; base_url?: string; credential_env?: string }
+  | {
+      provider: 'claude-agent'
+      claude_profile?: 'isolated' | 'local'
+      base_url?: string
+      credential_env?: string
+    }
 )
 
 export type SettingPath =
@@ -119,14 +124,25 @@ export interface ConnectionInfo {
   reason?: string
 }
 
+export type ChatGPTSignIn =
+  'chatgpt-token-sharing' | 'chatgpt-browser' | 'chatgpt-headless'
+export type ClaudeProfile = 'isolated' | 'local'
+export function isAuthenticationAttempt(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+  )
+}
 /** Write-only input. Never persist the request in settings or events. */
 export type AuthenticationRequest = { connectionId: string } & (
   | { method: 'api_key'; apiKey: string }
-  | { method: 'chatgpt' | 'claude'; apiKey?: never }
+  | { method: 'chatgpt'; variant?: ChatGPTSignIn; apiKey?: never }
+  | { method: 'claude'; variant?: ClaudeProfile; apiKey?: never }
 )
 
 // Private manager response. Never attach sign-in instructions to events or lists.
 export type AuthenticationResult = ConnectionInfo & {
+  attemptId?: string
   signIn?: { url: string; instructions?: string }
 }
 
@@ -145,14 +161,25 @@ export interface ConnectionApi {
   /** Full connection-id/model-id references. */
   listModels(connectionId: string, options?: RequestOptions): Promise<string[]>
   authenticate(request: AuthenticationRequest): Promise<AuthenticationResult>
-  reconnect(connectionId: string): Promise<AuthenticationResult>
-  cancelAuthentication(connectionId: string): Promise<void>
+  /** With an attempt ID, read only that attempt. Never start a new one. */
+  reconnect(
+    connectionId: string,
+    attemptId?: string,
+  ): Promise<AuthenticationResult>
+  cancelAuthentication(connectionId: string, attemptId?: string): Promise<void>
   retryRequest(requestId: ModelRequestId): Promise<void>
 }
 
 export function connectionProblem(
   config: ConnectionConfig,
 ): string | undefined {
+  if (
+    'claude_profile' in config &&
+    (config.provider !== 'claude-agent' ||
+      (config.claude_profile !== 'isolated' &&
+        config.claude_profile !== 'local'))
+  )
+    return 'Invalid Claude login profile.'
   const base = 'base_url' in config ? config.base_url : undefined
   const env = 'credential_env' in config ? config.credential_env : undefined
   if (config.provider === 'claude-agent' || config.provider === 'chatgpt')

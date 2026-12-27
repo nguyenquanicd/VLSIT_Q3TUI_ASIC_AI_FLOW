@@ -25,6 +25,7 @@ import {
   type WorkerEvent,
   type WorkerMessage,
 } from './agent-protocol'
+import { verifyClaudeProfile } from './claude-profile'
 import { integrationId } from './hosts'
 import {
   gatewayModel,
@@ -216,6 +217,13 @@ function runtime() {
           await caughtUp(turn, () => turn.unsettled === 0)
           await ask(turn, { method: 'beforeCall', data: kind })
           turn.controller.signal.throwIfAborted()
+          if (config.provider === 'claude-agent')
+            try {
+              await verifyClaudeProfile(turn.controller.signal)
+            } catch (error) {
+              if (error instanceof ModelFailure) turn.failure = error
+              throw error
+            }
           turn.unsettled++
           turn.reported = { input: false, output: false }
           turn.charge = undefined
@@ -433,7 +441,7 @@ function runtime() {
     await until(() => !preparing, signal)
     preparing = true
     try {
-      const account = await source.account()
+      const account = await source.account(signal)
       if (
         registered !== offered ||
         opened !== account ||

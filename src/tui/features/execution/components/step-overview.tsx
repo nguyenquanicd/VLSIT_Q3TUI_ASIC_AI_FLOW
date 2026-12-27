@@ -1,5 +1,7 @@
 import { useState } from 'react'
+import { useRouter } from 'tcn-router/navigation'
 import { Button } from '@tui/components/ui/button'
+import { rememberDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
 import { Pressable } from '@tui/lib/ui/pressable'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
@@ -41,19 +43,25 @@ export function StepOverview({
 }) {
   const theme = useTheme()
   const client = useProject()
+  const router = useRouter()
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   async function recover(request: NonNullable<TaskInvocation['heldRequest']>) {
-    if (busy) return
+    if (busy || client.info.access !== 'manager') return
+    if (request.action === 'reconnect') {
+      const token = rememberDestination(client, {
+        kind: 'setting',
+        layer: 'user',
+        path: ['llm', 'connections', request.connectionId],
+      })
+      router.push(`/settings?problem=${token}`)
+      return
+    }
+    if (request.action !== 'retry') return
     setBusy(true)
     setNotice('')
     try {
-      if (request.action === 'retry')
-        await client.connections.retryRequest(request.requestId)
-      else if (request.action === 'reconnect') {
-        const result = await client.connections.reconnect(request.connectionId)
-        setNotice(result.reason ?? result.status)
-      }
+      await client.connections.retryRequest(request.requestId)
     } catch (e) {
       setNotice(e instanceof Error ? e.message : 'Unable to recover request.')
     } finally {
@@ -130,6 +138,7 @@ export function StepOverview({
               {client.info.access === 'manager' &&
                 (r.action === 'retry' || r.action === 'reconnect') && (
                   <Button
+                    id={`step-recovery-${id}`}
                     variant="secondary"
                     disabled={busy}
                     onPress={() => void recover(r)}

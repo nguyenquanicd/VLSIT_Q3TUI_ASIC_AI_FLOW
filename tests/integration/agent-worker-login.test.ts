@@ -1,6 +1,14 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentTurn } from '../../src/server/assistant/agent'
 import { permissionPolicy } from '../../src/server/assistant/policy'
@@ -23,6 +31,102 @@ import {
 
 const linux = test.skipIf(process.platform !== 'linux')
 afterEach(disposeWorkers)
+
+linux(
+  'STEP and Assistant select the same Claude profile with private SDK homes',
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'q3-claude-routing-'))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    mkdirSync(join(dir, 'bin'))
+    const code = `
+import { strict as assert } from 'node:assert'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { agentRuntime, workerEnvironment, shellEnvironment } from ${module('../../src/server/runtime/opencode/agent')}
+import { connectionKey, privateDirectory } from ${module('../../src/server/runtime/opencode/hosts')}
+import { modelSender, modelWorkerEnvironment } from ${module('../../src/server/runtime/opencode/model')}
+const [dir] = process.argv.slice(2)
+const userHome = process.env.HOME
+const privateHome = join(dir, 'connection')
+const accounts = join(privateHome, 'accounts.db')
+const temp = join(dir, 'temp')
+const cli = join(dir, 'bin', 'claude')
+process.env.CLAUDE_CONFIG_DIR = join(dir, 'untrusted')
+process.env.ANTHROPIC_API_KEY = 'synthetic'
+process.env.CLAUDE_CODE_OAUTH_TOKEN = 'synthetic'
+for (const profile of [undefined, 'isolated', 'local']) {
+  const config = { provider: 'claude-agent', ...(profile && { claude_profile: profile }) }
+  const model = modelWorkerEnvironment(accounts, config, temp, cli)
+  const agent = workerEnvironment(accounts, config, temp, cli, dir)
+  for (const env of [model, agent]) {
+    assert.equal(env.HOME, privateHome)
+    assert.equal(env.CLAUDE_CONFIG_DIR, join(profile === 'local' ? userHome : privateHome, '.claude'))
+    assert.equal(env.XDG_STATE_HOME, join(temp, 'state'))
+    assert.equal(env.ANTHROPIC_API_KEY, undefined)
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined)
+  }
+}
+assert.deepEqual(
+  shellEnvironment({ HOME: userHome, CLAUDE_CODE_OAUTH_TOKEN: 'synthetic',
+    ANTHROPIC_API_KEY: 'synthetic', ANTHROPIC_BASE_URL: 'synthetic' }, {}),
+  { HOME: userHome },
+)
+mkdirSync(join(userHome, '.claude'), { recursive: true })
+const log = join(dir, 'probe.log')
+writeFileSync(cli, [
+  '#!/bin/sh',
+  'test "$*" = "auth status --json" || exit 11',
+  'test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" || exit 12',
+  'echo "$CLAUDE_CONFIG_DIR" >> ' + JSON.stringify(log),
+  'echo \\'{"loggedIn":true,"authMethod":"apiKey","apiProvider":"firstParty"}\\'',
+].join('\\n'), { mode: 0o700 })
+assert.equal(Bun.which('claude'), cli)
+const root = join(dir, 'project')
+mkdirSync(root)
+const q3Home = join(dir, 'q3')
+const connections = {}
+const settings = { get: async () => ({ layer: 'user', connections }) }
+const model = modelSender(q3Home, settings)
+const agent = agentRuntime(q3Home, root, settings)
+const input = {
+  connectionId: 'work', modelId: 'fixture', prompt: 'not dispatched',
+  signal: AbortSignal.timeout(8000), onText() { throw Error('unexpected text') },
+}
+const auth = (error) => error.kind === 'auth'
+try {
+  for (const profile of ['isolated', 'local']) {
+    const config = { provider: 'claude-agent', claude_profile: profile }
+    connections.work = config
+    const profileHome = await privateDirectory(q3Home, connectionKey('work', config))
+    if (profile === 'isolated') mkdirSync(join(profileHome, '.claude'))
+    await assert.rejects(model(input), auth)
+    await assert.rejects(agent.start(
+      { ...input, history: '', missed: '', instructions: '', tools: [] },
+      { scratch() {}, session() { throw Error('unexpected SDK session') } },
+    ).done, auth)
+    const routed = join(profile === 'local' ? userHome : profileHome, '.claude')
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\\n').slice(-2), [routed, routed])
+  }
+  assert.equal(readFileSync(log, 'utf8').trim().split('\\n').length, 4)
+  assert.ok(readdirSync(join(root, '.q3studio', 'state', 'assistant')).every(
+    (name) => !name.endsWith('.db') && !name.endsWith('.account'),
+  ))
+} finally {
+  await Promise.all([agent.close(), model.close()])
+}
+`
+    const script = join(dir, 'claude-routing.ts')
+    writeFileSync(script, code)
+    const child = Bun.spawn([process.execPath, script, dir], {
+      cwd: dir,
+      env: { HOME: join(dir, 'user'), PATH: join(dir, 'bin') },
+      stdout: 'ignore',
+      stderr: 'inherit',
+    })
+    expect(await child.exited).toBe(0)
+  },
+  15_000,
+)
 
 for (const decision of ['rejected', 'full', 'saved rule'] as const)
   linux(

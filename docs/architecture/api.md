@@ -523,8 +523,20 @@ a revision conflict until the user explicitly reloads.
 Create, replace or remove a connection with the User settings API. The Connections
 screen applies the edit directly from Connect, Save connection or confirmed Delete. A saved connection can
 remain unauthenticated. Authenticate only a saved connection and check that the
-method matches its provider. Reconnect resumes sign-in or reports that new input
-is required. Refresh the list after sign-in. Keep credentials out of configuration,
+method matches its provider. `authenticate` keeps API keys separate from
+subscriptions. For `chatgpt`, `variant` selects `chatgpt-token-sharing`,
+`chatgpt-browser` or `chatgpt-headless`. For `claude`, it matches the saved
+`claude_profile` (`isolated` or `local`, absent means isolated). The client
+cannot choose a filesystem path, callback endpoint or executable.
+
+An explicit pending login returns a private `attemptId`. Pass that UUID to
+`reconnect(connectionId, attemptId)` for a status read that never launches
+another worker, or to `cancelAuthentication(connectionId, attemptId)` to
+cancel that attempt only. Send the pair as an object. Legacy ID-only calls
+still accept a string; do not use them for polling a selected attempt.
+Only the manager may use these operations. Never put attempt IDs, private
+URLs or device instructions in connection lists or events.
+Refresh the list after sign-in. Keep credentials out of configuration,
 responses, events, fixtures, logs and diagnostics. Return only safe status details.
 
 An OpenAI-compatible connection takes a base URL and explicit model IDs. Keep the

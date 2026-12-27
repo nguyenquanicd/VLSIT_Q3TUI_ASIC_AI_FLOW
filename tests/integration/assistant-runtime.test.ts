@@ -994,10 +994,15 @@ linux(
           return {
             info: info.id === 'team' ? team : { ...info, status: 'connected' },
             models: ['vendor/model'],
+            get attemptId(): never {
+              throw Error('Unexpected exact subscription status request')
+            },
             async cancel() {},
           }
         },
-        async cancel() {},
+        async cancel(_id, exact) {
+          if (exact) throw Error('Unexpected exact subscription cancellation')
+        },
         async close() {},
       }
     })

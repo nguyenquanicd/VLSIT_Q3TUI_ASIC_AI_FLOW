@@ -79,10 +79,32 @@ server:
 connections:
   paths: [src/server/runtime/opencode/**]
   suites:
+    - tests/integration/claude-login.test.ts
     - tests/integration/connections.test.ts
     - tests/integration/opencode-hosts.test.ts
     - tests/integration/subscriptions.test.ts
     - tests/runtime/connection.test.tsx
+subscription-login:
+  paths:
+    - src/cli/claude-login.ts
+    - src/cli/launcher.ts
+    - src/tui/start.tsx
+    - src/api/settings.ts
+    - src/api/transport/project-client.ts
+    - src/server/application/operations.ts
+    - src/server/runtime/opencode/claude-profile.ts
+    - src/tui/features/settings/components/sign-in-picker.tsx
+    - scripts/sign-in.ts
+  suites:
+    - tests/integration/claude-login.test.ts
+    - tests/integration/connections.test.ts
+    - tests/integration/subscriptions.test.ts
+    - tests/integration/settings.test.ts
+    - tests/integration/opencode-hosts.test.ts
+    - tests/integration/agent-worker-login.test.ts
+    - tests/integration/opencode-model.test.ts
+    - tests/runtime/shell-settings.test.tsx
+    - tests/runtime/shell-project.test.tsx
 settings:
   paths:
     [

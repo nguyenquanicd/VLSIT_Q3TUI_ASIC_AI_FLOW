@@ -11,6 +11,7 @@ import type {
   SettingsLayer,
   SettingsRequest,
 } from '../../api/settings'
+import { isAuthenticationAttempt } from '../../api/settings'
 import type { ChangedArea, ProjectSnapshot } from '../../api/sync'
 import type { LogRead } from '../../api/tools'
 import type {
@@ -79,6 +80,16 @@ function record(v: unknown): v is Record<string, unknown> {
 function connectionId(v: unknown): string {
   return typeof v === 'string' && v.trim() ? v : invalid()
 }
+function attempt(input: unknown): [string, string?] {
+  if (typeof input === 'string') return [connectionId(input)]
+  if (
+    !record(input) ||
+    Object.keys(input).length !== 2 ||
+    !isAuthenticationAttempt(input.attemptId)
+  )
+    return invalid()
+  return [connectionId(input.connectionId), input.attemptId]
+}
 function authentication(v: unknown): AuthenticationRequest {
   if (!record(v)) return invalid()
   const id = connectionId(v.connectionId)
@@ -95,6 +106,18 @@ function authentication(v: unknown): AuthenticationRequest {
     Object.keys(v).length === 2
   )
     return { connectionId: id, method }
+  if (Object.keys(v).length === 3) {
+    const variant = v.variant
+    if (
+      method === 'chatgpt' &&
+      (variant === 'chatgpt-token-sharing' ||
+        variant === 'chatgpt-browser' ||
+        variant === 'chatgpt-headless')
+    )
+      return { connectionId: id, method, variant }
+    if (method === 'claude' && (variant === 'local' || variant === 'isolated'))
+      return { connectionId: id, method, variant }
+  }
   return invalid()
 }
 function kind(v: unknown): DefinitionKind {
@@ -583,7 +606,11 @@ export function createOperations(
       projectRoot: root,
       projectState,
       // User definitions beside it stay available.
-      credentialStores: [join(home, 'credentials')],
+      credentialStores: [
+        join(home, 'credentials'),
+        join(homedir(), '.claude'),
+        join(homedir(), '.claude.json'),
+      ],
       stepWorktrees:
         store
           .latest()
@@ -1138,12 +1165,13 @@ export function createOperations(
         }
       case 'POST /connections/cancelAuthentication':
         return {
-          value: await accounts.cancelAuthentication(connectionId(input)),
+          value: await accounts.cancelAuthentication(...attempt(input)),
           changed: ['connections'],
         }
       case 'POST /connections/reconnect': {
-        const value = await accounts.reconnect(connectionId(input))
-        return value.status === 'connecting'
+        const [id, attemptId] = attempt(input)
+        const value = await accounts.reconnect(id, attemptId)
+        return attemptId || value.status === 'connecting'
           ? { value }
           : { value, changed: ['connections'] }
       }

@@ -14,6 +14,11 @@ export const deleteConnectionFocus = {
   hints: [commonKeymap.focus, commonKeymap.close],
 }
 
+export const signInPickerFocus = {
+  path: ['Settings', 'Sign-in method'],
+  hints: [commonKeymap.navigate, commonKeymap.focus, commonKeymap.close],
+}
+
 export function permissionRuleFocus(pattern: string) {
   return {
     path: ['Settings', `Remove rule ${pattern}`],

@@ -59,10 +59,13 @@ connection. The helper uses an ephemeral project and the real socket API.
 A new connection remains in user settings if login is cancelled. No project
 credentials are written. The helper does not connect the fixture TUI.
 
-ChatGPT uses the SDK browser flow. Open the private link on a machine that
-can reach the SDK loopback callback. Only the manager receives the prompt
-through authenticate or reconnect. Keep it out of lists, events and logs.
-Poll reconnect while connecting and cancel on dismissal. The worker expires
+In Settings, ChatGPT offers two SDK browser methods and a legacy device
+method. Browser callbacks require access to the SDK loopback listener.
+For SSH or headless use, select device code and enter the displayed code on
+the provider page on another device. All three use automatic SDK completion.
+Only the manager receives the private prompt through authenticate or
+reconnect. Keep it out of lists, events and logs. Poll the
+[matching attempt](api.md) even after its prompt arrives. The worker expires
 after five minutes. The SDK handles OAuth state and credential storage.
 
 Listing saved connections does not open an SDK host. When Settings first
@@ -82,11 +85,25 @@ Linux server without externalizing that peer. Q3 Studio calls OpenCode only.
 A successful build verifies dependency resolution, not sign-in or inference.
 
 Claude Agent uses the external Claude Code login. Install Claude Code on
-the server PATH. The interactive helper runs claude auth login with the
-connection's isolated HOME and CLAUDE_CONFIG_DIR before asking the SDK to
-connect. The SDK must report usable models before the connection is ready.
+the server and launcher PATH. For separate login, the launcher temporarily
+returns the foreground terminal to `claude auth login` with the connection's
+isolated HOME and CLAUDE_CONFIG_DIR. The SDK external marker is not a login.
+The existing-login option points Claude Code at the server user's default
+`.claude` profile while keeping Q3 SDK storage separate. Claude Code may
+write its own session history there. Changes to that profile outside Q3
+can invalidate access. Do not copy credentials, log out or remove the
+shared profile. Require a verified first-party subscription at discovery
+and dispatch. The SDK must report usable models before the connection is ready.
 No gateway URL is needed. Custom endpoints and environment keys remain
 unavailable in this adapter.
+
+The worker checks `claude auth status --json` in a restricted environment.
+It requires a logged-in `claude.ai` account on `firstParty`, no API key
+source, a Pro, Max, Team or Enterprise subscription and enough identity
+information to distinguish the account and organization. An unsupported
+status format fails closed. Keep raw status and diagnostics out of the
+client and logs. This check does not lock the profile against changes by
+another process between verification and a request.
 
 Verify both providers' live sign-in and requests in the final live checks. Offline
 tests cover the SDK browser prompt, cancellation, manager access and adapter

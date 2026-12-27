@@ -1,15 +1,32 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { OpenCode } from '@opencode/sdk'
 import { ApiError } from '../../../api/error'
+import type { ChatGPTSignIn } from '../../../api/settings'
 
 type Provider = 'chatgpt' | 'claude-agent'
 type Prompt = (value: { url: string; instructions?: string }) => void
-const preferred = 'chatgpt-token-sharing'
-const chatMethods = [preferred, 'chatgpt-browser', 'chatgpt-headless']
+export const defaultChatGPTSignIn: ChatGPTSignIn = 'chatgpt-token-sharing'
+const chatMethods = [
+  defaultChatGPTSignIn,
+  'chatgpt-browser',
+  'chatgpt-headless',
+]
 const external = 'claude-login'
+
+export function isChatGPTSignIn(value: unknown): value is ChatGPTSignIn {
+  return typeof value === 'string' && chatMethods.includes(value)
+}
 
 function check(signal: AbortSignal) {
   if (signal.aborted) throw new DOMException('Sign-in cancelled.', 'AbortError')
+}
+
+function hasControls(value: string, includeSpace = false) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < (includeSpace ? 33 : 32) || code === 127) return true
+  }
+  return false
 }
 
 // Provider plugins register after the initial key/environment catalog.
@@ -17,6 +34,7 @@ async function method(
   host: OpenCode.Interface,
   provider: Provider,
   signal: AbortSignal,
+  variant: ChatGPTSignIn,
 ) {
   const id = provider === 'chatgpt' ? 'openai' : provider
   for (let poll = 0; poll < 120; poll++) {
@@ -27,13 +45,8 @@ async function method(
       if (methods.some((m) => m.type === 'external' && m.id === external))
         return external
     } else {
-      if (methods.some((m) => m.type === 'oauth' && m.id === preferred))
-        return preferred
-      if (
-        poll >= 20 &&
-        methods.some((m) => m.type === 'oauth' && m.id === 'chatgpt-browser')
-      )
-        return 'chatgpt-browser'
+      if (methods.some((m) => m.type === 'oauth' && m.id === variant))
+        return variant
     }
     await delay(250, undefined, { signal })
   }
@@ -42,7 +55,7 @@ async function method(
 
 async function chatgpt(
   host: OpenCode.Interface,
-  methodID: string,
+  methodID: ChatGPTSignIn,
   signal: AbortSignal,
   prompt: Prompt,
 ) {
@@ -55,14 +68,23 @@ async function chatgpt(
   const ref = { integrationID, attemptID: attempt.attemptID }
   try {
     check(signal)
-    // Both browser methods start the callback in connect(). complete() is
-    // for submitted codes, which the one-way prompt cannot collect.
+    // Browser and device methods start their callback in connect().
     const url = new URL(attempt.url)
+    const instructions = attempt.instructions ?? ''
     if (
       attempt.mode !== 'auto' ||
       url.origin !== 'https://auth.openai.com' ||
       url.username ||
-      url.password
+      url.password ||
+      attempt.url.length > 8192 ||
+      hasControls(attempt.url, true) ||
+      instructions.length > 512 ||
+      hasControls(instructions) ||
+      (methodID === 'chatgpt-headless' &&
+        (url.pathname !== '/codex/device' ||
+          url.search ||
+          url.hash ||
+          !/^Enter code: [A-Z0-9-]{1,64}$/.test(instructions)))
     )
       throw new Error('Unsupported authorization prompt.')
     prompt({ url: attempt.url, instructions: attempt.instructions })
@@ -140,12 +162,13 @@ export async function subscribe(
   provider: Provider,
   signal: AbortSignal,
   prompt: Prompt,
+  variant: ChatGPTSignIn = defaultChatGPTSignIn,
 ): Promise<void> {
   try {
-    const methodID = await method(host, provider, signal)
+    const methodID = await method(host, provider, signal, variant)
     check(signal)
     if (provider === 'chatgpt')
-      return await chatgpt(host, methodID, signal, prompt)
+      return await chatgpt(host, variant, signal, prompt)
     // External connection creation records a marker and triggers the SDK probe.
     // Claude Code authentication belongs to the caller's isolated environment.
     if (!(await active(host, provider))) {

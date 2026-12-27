@@ -46,6 +46,10 @@ export function connectionKey(connection: string, config: ConnectionConfig) {
         config.provider,
         'base_url' in config ? config.base_url : null,
         'credential_env' in config ? config.credential_env : null,
+        ...(config.provider === 'claude-agent' &&
+        config.claude_profile === 'local'
+          ? ['claude-local']
+          : []),
       ]),
     )
     .digest('hex')

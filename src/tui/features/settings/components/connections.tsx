@@ -1,6 +1,6 @@
 import { useTerminalDimensions } from '@opentui/react'
-import { useState } from 'react'
-import { Button } from '@tui/components/ui/button'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { Button, type ButtonHandle } from '@tui/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -20,8 +20,13 @@ import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import type { Settings } from '../hooks/use-settings'
 import { deleteConnectionFocus } from '../lib/focus-info'
-import { type ProviderDraft, providers } from '../utils/fields'
+import {
+  type ProviderDraft,
+  providers,
+  type SubscriptionSignIn,
+} from '../utils/fields'
 import { ApiKeyInput } from './api-key-input'
+import { SignInPicker } from './sign-in-picker'
 
 export function Connections({ state: s }: { state: Settings }) {
   const theme = useTheme()
@@ -30,9 +35,20 @@ export function Connections({ state: s }: { state: Settings }) {
   const [advanced, setAdvanced] = useState(false)
   const [replaceKey, setReplaceKey] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [choosing, setChoosing] = useState(false)
+  const signInButton = useRef<ButtonHandle>(null)
+  const restoreSignIn = useRef(false)
   const { width } = useTerminalDimensions()
   useOverlayFocus(deleting ? deleteConnectionFocus : null)
   const [draft, setDraft] = useState<ProviderDraft>()
+  const info = s.connections.find((c) => c.id === id)
+  const pending = s.waiting || info?.status === 'connecting'
+  useLayoutEffect(() => {
+    if (!pending && !s.disabled && restoreSignIn.current) {
+      restoreSignIn.current = false
+      signInButton.current?.focus()
+    }
+  }, [pending, s.disabled])
   if (s.view?.layer !== 'user') return null
   const saved = id ? s.view.connections[id] : undefined
   const config: ProviderDraft =
@@ -43,15 +59,17 @@ export function Connections({ state: s }: { state: Settings }) {
   const provider = config.provider
   const target = id || name.trim()
   const duplicate = !id && s.connectionIds.includes(target)
-  const info = s.connections.find((c) => c.id === id)
-  const pending = info?.status === 'connecting'
   const subscription = provider === 'chatgpt' || provider === 'claude-agent'
   const gateway = provider === 'openai-compatible'
   const environment = !!config.credential_env
   const custom = environment || (subscription && !!config.base_url)
   const disabled = s.disabled || pending
+  const actionsDisabled = disabled || !!s.pendingSignIn
   const invalid =
-    disabled || !target || duplicate || (gateway && !config.base_url?.trim())
+    actionsDisabled ||
+    !target ||
+    duplicate ||
+    (gateway && !config.base_url?.trim())
   const choices = s.models.filter((m) => m.startsWith(`${id}/`))
   function edit(patch: Partial<ProviderDraft>) {
     const next = { ...config, ...patch }
@@ -59,18 +77,21 @@ export function Connections({ state: s }: { state: Settings }) {
     if (!next.credential_env) delete next.credential_env
     setDraft(next)
   }
-  function connect(key?: string) {
-    if (!invalid)
-      void s
-        .manageConnection(
-          target,
-          'connect',
-          !saved || draft ? config : undefined,
-          key,
-        )
-        .then((ok) => {
-          if (ok) setDraft(undefined)
-        })
+  async function connect(key?: string, method?: SubscriptionSignIn) {
+    if (invalid) return false
+    const configured =
+      method?.method === 'claude' && config.claude_profile !== method.variant
+        ? { ...config, claude_profile: method.variant }
+        : undefined
+    const ok = await s.manageConnection(
+      target,
+      'connect',
+      configured ?? (!saved || draft ? config : undefined),
+      key,
+      method,
+    )
+    if (ok) setDraft(undefined)
+    return !!ok
   }
   const state = info?.status
   const status = s.busy
@@ -135,6 +156,11 @@ export function Connections({ state: s }: { state: Settings }) {
           </box>
         </>
       )}
+      {s.pendingSignIn && !s.waiting && (
+        <text fg={theme.mutedForeground}>
+          {`Sign-in is pending for "${s.pendingSignIn}". Finish it or return to that connection and choose Cancel sign-in.`}
+        </text>
+      )}
       {pending ? (
         <>
           {s.signIn && !s.observer && (
@@ -148,11 +174,14 @@ export function Connections({ state: s }: { state: Settings }) {
               </text>
             </box>
           )}
-          {!s.observer && (
+          {s.waiting && !s.observer && (
             <Button
-              disabled={s.disabled}
+              disabled={s.busy}
               variant="ghost"
-              onPress={() => void s.manageConnection(id, 'cancel')}
+              onPress={() => {
+                restoreSignIn.current = true
+                void s.manageConnection(id, 'cancel')
+              }}
             >
               Cancel sign-in
             </Button>
@@ -257,7 +286,7 @@ export function Connections({ state: s }: { state: Settings }) {
               {saved && environment && !draft && (
                 <box flexDirection="row" justifyContent="flex-end">
                   <Button
-                    disabled={disabled}
+                    disabled={actionsDisabled}
                     onPress={() => void s.manageConnection(id, 'connect')}
                   >
                     Reconnect
@@ -273,12 +302,37 @@ export function Connections({ state: s }: { state: Settings }) {
                         : 'Use your Claude subscription through Claude Code.'}
                     </text>
                     <box flexDirection="row" justifyContent="flex-end">
-                      <Button disabled={invalid} onPress={() => connect()}>
+                      <Button
+                        ref={signInButton}
+                        disabled={invalid}
+                        onPress={() => setChoosing(true)}
+                      >
                         {state === 'connected' || state === 'reconnect_required'
                           ? 'Reconnect'
                           : 'Sign in'}
                       </Button>
                     </box>
+                    {choosing && !actionsDisabled && (
+                      <SignInPicker
+                        initial={
+                          provider === 'chatgpt'
+                            ? {
+                                method: 'chatgpt',
+                                variant: 'chatgpt-token-sharing',
+                              }
+                            : {
+                                method: 'claude',
+                                variant: config.claude_profile ?? 'isolated',
+                              }
+                        }
+                        canLaunchClaude={s.canLaunchClaude}
+                        close={() => setChoosing(false)}
+                        submit={(choice) => {
+                          setChoosing(false)
+                          void connect(undefined, choice)
+                        }}
+                      />
+                    )}
                   </box>
                 ) : state === 'connected' &&
                   !replaceKey &&
@@ -287,7 +341,7 @@ export function Connections({ state: s }: { state: Settings }) {
                     : undefined) === config.base_url ? (
                   <box flexDirection="row" justifyContent="flex-end">
                     <Button
-                      disabled={disabled}
+                      disabled={actionsDisabled}
                       variant="secondary"
                       onPress={() => setReplaceKey(true)}
                     >
@@ -303,9 +357,10 @@ export function Connections({ state: s }: { state: Settings }) {
                         ? 'Reconnect'
                         : 'Connect'
                     }
-                    submit={(key) => {
-                      setReplaceKey(false)
-                      connect(key)
+                    submit={async (key) => {
+                      const ok = await connect(key)
+                      if (ok) setReplaceKey(false)
+                      return ok
                     }}
                   />
                 ))}
@@ -314,7 +369,7 @@ export function Connections({ state: s }: { state: Settings }) {
           {id && !s.observer && (
             <box flexDirection="row" gap={1} alignItems="center">
               <Button
-                disabled={disabled}
+                disabled={actionsDisabled}
                 variant="ghost"
                 onPress={() => setDeleting(true)}
               >
@@ -341,7 +396,7 @@ export function Connections({ state: s }: { state: Settings }) {
                         Cancel
                       </Button>
                       <Button
-                        disabled={disabled}
+                        disabled={actionsDisabled}
                         variant="destructive"
                         onPress={() => {
                           setDeleting(false)

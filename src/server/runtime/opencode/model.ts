@@ -14,6 +14,7 @@ import {
 } from '../models/types'
 import { type CredentialSource, credentialSource } from './agent-credentials'
 import { loginStore } from './agent-login'
+import { claudeConfigDir, verifyClaudeProfile } from './claude-profile'
 import {
   ConnectionHosts,
   connectionProblem,
@@ -98,6 +99,8 @@ export function runModelWorker() {
     const signal = controller.signal
     try {
       const source = credentialSource(message, logins)
+      if (message.config.provider === 'claude-agent')
+        await verifyClaudeProfile(signal)
       const sdk = await open(source)
       const registered = registering.then(() => source.register(sdk, signal))
       registering = registered.catch(() => {})
@@ -142,42 +145,54 @@ if (
 
 const workerEntry = compiled ? '--internal-model' : import.meta.path
 
+export function modelWorkerEnvironment(
+  database: string,
+  config: ConnectionConfig,
+  dir: string,
+  cli: string | null,
+) {
+  const claude = config.provider === 'claude-agent'
+  const home = claude ? dirname(resolve(database)) : dir
+  return {
+    Q3_MODEL_DATABASE: join(dir, 'sessions.db'),
+    Q3_MODEL_ACCOUNTS: resolve(database),
+    Q3_GATEWAY:
+      config.provider === 'openai-compatible' ? config.base_url : undefined,
+    HOME: home,
+    USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: claude
+      ? claudeConfigDir(config.claude_profile ?? 'isolated', home)
+      : undefined,
+    APPDATA: dir,
+    LOCALAPPDATA: dir,
+    TEMP: dir,
+    TMP: dir,
+    SystemRoot: process.env.SystemRoot,
+    TMPDIR: dir,
+    PATH: cli
+      ? [dirname(cli), '/usr/bin', '/bin'].join(delimiter)
+      : '/usr/bin:/bin',
+    XDG_CONFIG_HOME: join(dir, 'config'),
+    XDG_DATA_HOME: join(dir, 'data'),
+    XDG_CACHE_HOME: join(dir, 'cache'),
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
+    XDG_STATE_HOME: join(dir, 'state'),
+  }
+}
+
 function worker(database: string, config: ConnectionConfig, entry: string) {
   const claude = config.provider === 'claude-agent'
   const cli = claude ? Bun.which('claude') : null
   if (claude && !cli) throw new ModelFailure('auth')
   const env = 'credential_env' in config && config.credential_env
   const dir = mkdtempSync(join(tmpdir(), 'q3-inference-'))
-  const home = claude ? dirname(resolve(database)) : dir
   const cleanup = () => removeWorkerDirectory(dir)
   const launch = () =>
     fork(entry, [], {
       cwd: dir,
       silent: true,
       execArgv: compiled ? [] : ['--no-install'],
-      env: {
-        Q3_MODEL_DATABASE: join(dir, 'sessions.db'),
-        Q3_MODEL_ACCOUNTS: resolve(database),
-        Q3_GATEWAY:
-          config.provider === 'openai-compatible' ? config.base_url : undefined,
-        HOME: home,
-        USERPROFILE: home,
-        CLAUDE_CONFIG_DIR: claude ? join(home, '.claude') : undefined,
-        APPDATA: dir,
-        LOCALAPPDATA: dir,
-        TEMP: dir,
-        TMP: dir,
-        SystemRoot: process.env.SystemRoot,
-        TMPDIR: dir,
-        PATH: cli
-          ? [dirname(cli), '/usr/bin', '/bin'].join(delimiter)
-          : '/usr/bin:/bin',
-        XDG_CONFIG_HOME: join(dir, 'config'),
-        XDG_DATA_HOME: join(dir, 'data'),
-        XDG_CACHE_HOME: join(dir, 'cache'),
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
-        XDG_STATE_HOME: join(dir, 'state'),
-      },
+      env: modelWorkerEnvironment(database, config, dir, cli),
     })
   let child: ReturnType<typeof launch>
   try {
@@ -295,9 +310,19 @@ export function modelSender(
         !environmentKey(connection)
       )
         throw new ModelFailure('auth')
-      return await pool.use(connectionId, connection, (host) =>
-        host.send(connection, input),
-      )
+      return await pool.use(connectionId, connection, async (host) => {
+        try {
+          return await host.send(connection, input)
+        } catch (error) {
+          if (
+            connection.provider === 'claude-agent' &&
+            error instanceof ModelFailure &&
+            error.kind === 'auth'
+          )
+            pool.discard(connectionId, connection, host)
+          throw error
+        }
+      })
     } catch (error) {
       throw failure(error, signal)
     }

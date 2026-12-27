@@ -9,9 +9,9 @@ local evidence from hosted rollout. No product behavior changes.
 | S09-T | - | DEV_UI | Assistant test boundaries | Extract lightweight rendering cases without dropping integrated coverage. Diagnose expensive repair setup without weakening checks. | Delivered locally at `9254401` |
 | S09-C | - | DEV_BE | Linux CI and delivery | Cover scoped pushes, integration gates, tested artifacts and offline draft policy. | Delivered locally at `9254401` |
 | S09-D | - | LEAD | Delivery rules | Document selection, review, transition gates, branch ownership and rollout limits. | Delivered locally at `9254401` |
-| S09-N | S09-M | DEV_BE | Release notes | Extract one nonempty dated section for a stable version. Reject absent or ambiguous content. | In Progress |
-| S09-V | S09-C | DEV_BE | Tag workflow | Verify the tagged main revision and successful push run; rebuild, verify and draft only on a new version tag. | In Progress |
-| S09-G | S09-D | LEAD | Contributor policy | Align contributor and agent instructions, version preparation, QC and publication authority. | In Progress |
+| S09-N | S09-M | DEV_BE | Release notes | Extract one nonempty dated section for a stable version. Reject absent or ambiguous content. | Delivered locally at `8e1927d` |
+| S09-V | S09-C | DEV_BE | Tag workflow | Verify the tagged main revision and successful push run; rebuild, verify and draft only on a new version tag. | Delivered locally at `8e1927d` |
+| S09-G | S09-D | LEAD | Contributor policy | Align contributor and agent instructions, version preparation, QC and publication authority. | Delivered locally at `8e1927d` |
 | S09-R | S09-N, S09-V, S09-G, S09-T | LEAD | Hosted rollout | After authorization, confirm hosted permissions, actual branch runs and artifact integrity. Coordinate the shared branch with maintainers. | Pending |
 
 ## Assignment and handoff

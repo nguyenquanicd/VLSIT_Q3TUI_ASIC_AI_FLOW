@@ -3,7 +3,12 @@ import { join } from 'node:path'
 import { act } from 'react'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
-import type { ConnectionInfo } from '../../src/api/settings'
+import { ApiError } from '../../src/api/error'
+import type {
+  AuthenticationRequest,
+  ConnectionInfo,
+} from '../../src/api/settings'
+import { createProjectSwitch } from '../../src/tui/features/project/lib/project-switch'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import { projectRoutes } from '../../src/tui/start'
 import { openUartAuthoringProject } from '../fixtures/flows/uart/authoring'
@@ -13,7 +18,13 @@ import {
   fixtureModelCatalog,
   openSettingsProject,
 } from '../fixtures/settings'
-import { disposeShell, projectManifest, renderShell } from './shell-fixture'
+import {
+  disposeShell,
+  fixtureLauncher,
+  projectManifest,
+  renderProjectSwitch,
+  renderShell,
+} from './shell-fixture'
 
 afterEach(disposeShell)
 
@@ -600,40 +611,76 @@ test('Subscription login retrieves a delayed private link, cancels and confirms 
       (await list()).map((c) =>
         waiting && c.id === 'b' ? { ...c, status: 'connecting' as const } : c,
       )
+    const attemptId = '98632387-2fba-47e7-8e93-30238afca592'
+    const calls: AuthenticationRequest[] = []
+    const late = Promise.withResolvers<void>()
+    let polls = 0
     c.connections.authenticate = async (req) => {
-      expect(req.method).toBe('chatgpt')
+      calls.push(req)
       waiting = true
       const info = (await c.connections.list()).find(
         (c) => c.id === req.connectionId,
       )
       if (!info) throw Error('Missing saved connection')
-      return info
+      return { ...info, attemptId }
     }
-    c.connections.cancelAuthentication = async (id) => {
+    c.connections.cancelAuthentication = async (id, attempt) => {
       expect(id).toBe('b')
+      expect(attempt).toBe(attemptId)
       waiting = false
     }
-    c.connections.reconnect = async (id) => {
+    c.connections.reconnect = async (id, attempt) => {
+      expect(attempt).toBe(attemptId)
+      const count = ++polls
       const info = (await c.connections.list()).find((item) => item.id === id)
       if (!info) throw Error('Missing saved connection')
+      if (count > 1) await late.promise
       return {
         ...info,
+        attemptId,
         signIn: {
           url: 'https://auth.openai.com/example',
-          instructions: 'Continue in browser',
+          instructions:
+            count === 1 ? 'Continue in browser' : 'Stale private instructions',
         },
       }
     }
     await s.click('Sign in')
-    await act(async () => {
-      await Bun.sleep(550)
-    })
-    await s.frame()
+    await s.waitFor('Choose a sign-in method')
+    expect(s.screen()).toContain('Settings › Sign-in method')
+    await s.key('ESCAPE')
+    await s.waitFor('Choose a sign-in method', false)
+    expect(calls).toEqual([])
+    expect(await savedConnection(c, 'b')).toBeUndefined()
+    await s.key('RETURN')
+    await s.waitFor('Choose a sign-in method')
+    await s.click('Codex device code (legacy)')
+    await s.click('Continue')
+    await s.waitFor('Continue in browser')
+    expect(calls).toEqual([
+      {
+        connectionId: 'b',
+        method: 'chatgpt',
+        variant: 'chatgpt-headless',
+      },
+    ])
     expect(s.screen()).toContain('Continue in browser')
     expect(s.screen()).toContain('https://auth.openai.com/example')
-    await s.click('Cancel sign-in')
-    await s.frame()
+    await s.click('Execution')
     expect(s.screen()).not.toContain('https://auth.openai.com/example')
+    const row = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => /^\s+b\s+│/.test(line))
+    expect(row).toBeGreaterThan(0)
+    await s.click(' b ', 1, row)
+    await s.waitFor('https://auth.openai.com/example')
+    await s.waitFor(() => polls === 2)
+    await s.click('Cancel sign-in')
+    await act(async () => late.resolve())
+    await s.waitFor('Sign-in cancelled.')
+    expect(s.screen()).not.toContain('https://auth.openai.com/example')
+    expect(s.screen()).not.toContain('Stale private instructions')
     expect(
       (await c.connections.list()).find((item) => item.id === 'b')?.status,
     ).not.toBe('connecting')
@@ -670,6 +717,329 @@ test('Subscription login retrieves a delayed private link, cancels and confirms 
     await s.close()
   }
 })
+
+test('Pending subscription explains and blocks changes on another connection until cancellation', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const user = await client.settings.get('user')
+  await client.settings.apply({
+    layer: 'user',
+    revision: user.revision,
+    edits: [
+      {
+        op: 'set',
+        path: ['llm', 'connections', 'key-backup'],
+        value: { provider: 'openai' },
+      },
+    ],
+  })
+  const attemptId = 'ee473669-4b03-432f-99de-34b0657d1890'
+  const pending = {
+    id: 'b',
+    provider: 'chatgpt',
+    method: 'chatgpt',
+    status: 'connecting',
+    attemptId,
+  } as const
+  const authenticateKey = fixtureApiKeyProvider(client)
+  const calls: string[] = []
+  let tryKey = 0
+  client.connections.authenticate = async (req) => {
+    calls.push(req.connectionId)
+    if (req.method !== 'api_key') return pending
+    if (++tryKey === 1) throw new Error('Fixture authentication failure.')
+    return authenticateKey(req)
+  }
+  client.connections.reconnect = async () => pending
+  const cancel = spyOn(client.connections, 'cancelAuthentication')
+  cancel.mockImplementation(async () => {})
+  const apply = spyOn(client.settings, 'apply')
+  const s = await renderShell(projectManifest(client), 118, 40)
+  try {
+    await addSubscription(s, 'ChatGPT')
+    await s.click('Continue')
+    await s.waitFor('Cancel sign-in')
+    await s.click('key-backup')
+    await s.waitFor('Sign-in is pending for "b".')
+    expect(s.screen()).toContain('return to that connection')
+    expect(s.screen()).not.toContain('Waiting for sign-in')
+    const writes = apply.mock.calls.length
+    await s.click('Advanced')
+    await s.click('Stream usage')
+    await s.click('Save connection')
+    await s.click('Delete')
+    expect(s.screen()).not.toContain('Delete connection "key-backup"?')
+    await s.click('API key')
+    for (const ch of 'fixture') await s.key(ch)
+    await s.key('RETURN')
+    expect(s.screen()).toContain('•••••••')
+    expect(apply.mock.calls).toHaveLength(writes)
+    expect(calls).toEqual(['b'])
+    expect(await savedConnection(client, 'key-backup')).toEqual({
+      provider: 'openai',
+    })
+
+    const row = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => /^\s+b\s+│/.test(line))
+    expect(row).toBeGreaterThan(0)
+    await s.click(' b ', 1, row)
+    await s.click('Cancel sign-in')
+    await s.waitFor('Sign-in cancelled.')
+    expect(cancel).toHaveBeenCalledWith('b', attemptId)
+    await s.click('key-backup')
+    expect(s.screen()).not.toContain('Sign-in is pending for "b".')
+    await s.click('Advanced')
+    await s.click('Stream usage')
+    await s.click('Save connection')
+    await s.waitFor('Connection saved.')
+    expect(await savedConnection(client, 'key-backup')).toMatchObject({
+      stream_usage: true,
+    })
+    await s.click('API key')
+    for (const ch of 'fixture') await s.key(ch)
+    await s.key('RETURN')
+    await s.waitFor('Authentication failed. Try again.')
+    expect(s.screen()).toContain('•••••••')
+    await s.key('RETURN')
+    await s.waitFor('API key saved')
+    expect(calls).toEqual(['b', 'key-backup', 'key-backup'])
+    await s.click('Delete')
+    await s.waitFor('Delete connection "key-backup"?')
+    await s.key('TAB')
+    await s.key('RETURN')
+    await s.waitFor('Connection deleted.')
+    expect(await savedConnection(client, 'key-backup')).toBeUndefined()
+  } finally {
+    await s.close()
+  }
+})
+
+test('An observer sees a pending subscription but cannot read its private prompt or choose a method', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const user = await client.settings.get('user')
+  await client.settings.apply({
+    layer: 'user',
+    revision: user.revision,
+    edits: [
+      {
+        op: 'set',
+        path: ['llm', 'connections', 'private-chat'],
+        value: { provider: 'chatgpt' },
+      },
+    ],
+  })
+  const observer = await project.connect()
+  const list = observer.connections.list
+  observer.connections.list = async (options) =>
+    (await list(options)).map((info) =>
+      info.id === 'private-chat' ? { ...info, status: 'connecting' } : info,
+    )
+  const poll = spyOn(observer.connections, 'reconnect')
+  const auth = spyOn(observer.connections, 'authenticate')
+  const s = await renderShell(projectManifest(observer), 110, 36)
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.click('Connections')
+    await s.click('private-chat')
+    await s.waitFor('Waiting for sign-in')
+    expect(s.screen()).not.toContain('Choose a sign-in method')
+    expect(s.screen()).not.toContain('Cancel sign-in')
+    expect(s.screen()).not.toContain('https://')
+    expect(poll).not.toHaveBeenCalled()
+    expect(auth).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+for (const [label, variant] of [
+  [null, 'chatgpt-token-sharing'],
+  ['Codex browser (legacy)', 'chatgpt-browser'],
+] as const) {
+  test(`ChatGPT picker starts only ${variant} and clears the private prompt at expiry`, async () => {
+    await using project = await openSettingsProject()
+    const { client } = project
+    const calls: AuthenticationRequest[] = []
+    const attemptId = 'de3698ad-e525-4600-b56d-bf26ee426850'
+    const info = {
+      id: 'b',
+      method: 'chatgpt',
+      provider: 'chatgpt',
+      status: 'connecting',
+    } as const
+    client.connections.authenticate = async (request) => {
+      calls.push(request)
+      return {
+        ...info,
+        attemptId,
+        signIn: { url: 'https://auth.openai.com/example' },
+      }
+    }
+    client.connections.reconnect = async (id, attempt) => {
+      expect([id, attempt]).toEqual(['b', attemptId])
+      if (label) throw new ApiError('NOT_FOUND', 'Expired')
+      return {
+        ...info,
+        status: 'reconnect_required',
+        reason: 'Sign-in expired.',
+      }
+    }
+    const s = await renderShell(projectManifest(client), 100, 34)
+    try {
+      await addSubscription(s, 'ChatGPT')
+      expect(calls).toHaveLength(0)
+      if (!label) {
+        await act(() => s.ui.resize(58, 24))
+        await s.waitFor('Codex device code (legacy)')
+        expect(s.screen()).toContain('Settings › Sign-in method')
+        await s.key('ESCAPE')
+        await s.waitFor('Choose a sign-in method', false)
+        expect(calls).toHaveLength(0)
+        await s.key('RETURN')
+        await s.waitFor('Choose a sign-in method')
+        await act(() => s.ui.resize(100, 34))
+        await s.frame()
+      }
+      if (label) await s.click(label)
+      await s.click('Continue')
+      await s.waitFor('https://auth.openai.com/example')
+      await s.waitFor('https://auth.openai.com/example', false)
+      expect(calls).toEqual([{ connectionId: 'b', method: 'chatgpt', variant }])
+      await s.waitFor(label ? 'Sign-in ended. Try again.' : 'Sign-in expired.')
+    } finally {
+      await s.close()
+    }
+  })
+}
+
+async function addSubscription(
+  s: Awaited<ReturnType<typeof renderShell>>,
+  provider: 'ChatGPT' | 'Claude',
+) {
+  await s.click('Edit')
+  await s.click('Settings')
+  await s.click('Connections')
+  await s.click('New connection')
+  await s.click('Connection ID')
+  await s.key('b')
+  await s.click('OpenAI')
+  await s.click(provider)
+  expect(s.screen()).not.toContain('API key')
+  await s.click('Sign in')
+  await s.waitFor('Choose a sign-in method')
+}
+
+async function savedConnection(client: ProjectClient, id: string) {
+  const settings = await client.settings.get('user')
+  if (settings.layer !== 'user') throw Error('Expected user settings.')
+  return settings.connections[id]
+}
+
+test('Separate Claude login distinguishes safe launcher failures without authenticating', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const messages = [
+    'Install Claude Code and try again.',
+    'Open an interactive terminal to sign in with Claude Code.',
+    'Sensitive launcher detail',
+  ]
+  let launched = 0
+  const authenticate = spyOn(client.connections, 'authenticate')
+  const s = await renderProjectSwitch(
+    createProjectSwitch(
+      client,
+      fixtureLauncher({
+        async signInClaude() {
+          throw new ApiError('UNAVAILABLE', messages[launched++] ?? '')
+        },
+      }),
+    ),
+    118,
+  )
+  try {
+    await addSubscription(s, 'Claude')
+    await s.click('Continue')
+    await s.waitFor(messages[0] ?? '')
+    await s.click('Sign in')
+    await s.click('Continue')
+    await s.waitFor(messages[1] ?? '')
+    await s.click('Sign in')
+    await s.click('Continue')
+    await s.waitFor('Claude Code sign-in failed.')
+    expect(s.screen()).not.toContain('Sensitive launcher detail')
+    expect(launched).toBe(3)
+    expect(authenticate).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+for (const profile of ['isolated', 'local'] as const) {
+  test(`Claude ${profile} saves only the selected profile and opens the matching login path`, async () => {
+    await using project = await openSettingsProject()
+    const { client } = project
+    const events: string[] = []
+    const start = async (id: string, signal: AbortSignal) => {
+      expect(signal.aborted).toBe(false)
+      expect(await savedConnection(client, id)).toMatchObject({
+        provider: 'claude-agent',
+        claude_profile: 'isolated',
+      })
+      events.push(`launch:${id}`)
+    }
+    client.connections.authenticate = async (request) => {
+      expect(request).toEqual({
+        connectionId: 'b',
+        method: 'claude',
+        variant: profile,
+      })
+      expect(await savedConnection(client, 'b')).toMatchObject({
+        provider: 'claude-agent',
+        claude_profile: profile,
+      })
+      events.push(`authenticate:${request.connectionId}`)
+      return {
+        id: 'b',
+        provider: 'claude-agent',
+        method: 'claude',
+        status: 'connected',
+      }
+    }
+    const s = await renderProjectSwitch(
+      createProjectSwitch(client, fixtureLauncher({ signInClaude: start })),
+      118,
+    )
+    try {
+      await addSubscription(s, 'Claude')
+      expect(events).toEqual([])
+      if (profile === 'local') {
+        await s.click('Use existing Claude Code login')
+        await s.waitFor('Q3 Studio session history')
+      }
+      await s.click('Continue')
+      await s.waitFor(() => events.includes('authenticate:b'))
+      expect(events).toEqual(
+        profile === 'local'
+          ? ['authenticate:b']
+          : ['launch:b', 'authenticate:b'],
+      )
+      // A saved local profile should be selected again, without a launcher call.
+      if (profile === 'local') {
+        await s.waitFor('Reconnect')
+        await s.click('Reconnect')
+        await s.waitFor('Q3 Studio session history')
+        await s.key('ESCAPE')
+        expect(events).toEqual(['authenticate:b'])
+      }
+    } finally {
+      await s.close()
+    }
+  })
+}
 
 test('Failed connection authentication leaves a retryable record and no visible key', async () => {
   await using project = await openSettingsProject()

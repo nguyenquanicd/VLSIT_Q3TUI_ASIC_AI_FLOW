@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,6 +38,22 @@ test('connection identity includes destination and credential source but exclude
   expect(
     connectionProblem({ ...config, base_url: 'http://127.0.0.1:4000/v1' }),
   ).toBeUndefined()
+})
+
+test('local Claude changes the namespace without migrating old isolated connections', () => {
+  const config = { provider: 'claude-agent' } as const
+  const old = createHash('sha256')
+    .update(JSON.stringify(['work', config.provider, null, null]))
+    .digest('hex')
+  expect(connectionKey('work', config)).toBe(old)
+  expect(connectionKey('work', { ...config, claude_profile: 'isolated' })).toBe(
+    old,
+  )
+  const local = { ...config, claude_profile: 'local' } as const
+  const key = connectionKey('work', local)
+  expect(key).not.toBe(old)
+  expect(connectionKey('other', local)).not.toBe(key)
+  expect(connectionKey('work', { ...local, models: { opus: {} } })).toBe(key)
 })
 
 test.skipIf(process.platform !== 'linux')(

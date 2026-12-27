@@ -82,13 +82,15 @@ A tool call that the SDK records as interrupted is reported as failed, even when
 its command finished.
 
 SDK sessions belong to one account, identified by the API key digest, the ChatGPT
-account or the Claude account in its own configuration. Before a turn under
+account or the verified Claude Code profile and account. Before a turn under
 another account the worker deletes that project's session database, then seeds a
 new session from Q3 history; other projects do the same at their next turn. If
-the Claude
-account cannot be read, sessions last only as long as the worker. Removing a
+the Claude subscription or account cannot be verified, reject the request
+rather than continuing an unverified session. The shared Claude profile
+and its configuration are credential stores for the Assistant path policy.
+This is not a sandbox for arbitrary shell commands. Removing a
 connection refuses further turns and leaves its private directory; only the same
-name, provider and destination reach it again, under the same account check. Any
+name, provider, profile and destination reach it again, under the same account check. Any
 other replacement uses another directory.
 
 The policy reads `assistant.permissions` from the effective settings at each

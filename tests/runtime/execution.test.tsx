@@ -5863,9 +5863,10 @@ linux(
     const s = await renderExecution(project.c, 40)
     try {
       const list = s.client.execution.listInvocations
-      let retried = ''
+      const retried: string[] = []
       s.client.connections.retryRequest = async (id) => {
-        retried = id
+        retried.push(id)
+        if (retried.length === 1) throw Error('Fixture retry was rejected')
       }
       s.client.execution.listInvocations = async (request, options) => {
         const page = await list(request, options)
@@ -5886,9 +5887,89 @@ linux(
       await s.waitFor('Quota reset: 08:45')
       expect(s.screen()).toContain('Scheduled retry: 09:00')
       await s.click('Retry')
-      expect(retried).toBe('request-17')
+      await s.waitFor('Fixture retry was rejected')
+      expect(retried).toEqual(['request-17'])
+      await s.click('Retry')
+      await s.waitFor('Fixture retry was rejected', false)
+      expect(retried).toEqual(['request-17', 'request-17'])
     } finally {
       await s.close()
+    }
+  },
+)
+
+linux(
+  'Held STEP Reconnect opens only its User connection without starting sign-in',
+  async () => {
+    await using project = await openLiveToolProject()
+    const { c: manager, observer } = project
+    const connectionId = 'step-sign-in'
+    await manager.settings.apply({
+      layer: 'user',
+      revision: (await manager.settings.get('user')).revision,
+      edits: [
+        {
+          op: 'set',
+          path: ['llm', 'connections', connectionId],
+          value: { provider: 'openai', models: { uart: {} } },
+        },
+      ],
+    })
+    const attempted: string[] = []
+    for (const client of [observer, manager]) {
+      const list = client.execution.listInvocations
+      client.execution.listInvocations = async (request, options) => {
+        const page = await list(request, options)
+        return {
+          ...page,
+          items: page.items.map((task) => ({
+            ...task,
+            heldRequest: {
+              requestId: 'held-step-sign-in',
+              connectionId,
+              model: `${connectionId}/uart`,
+              reason: 'Fixture session expired',
+              action: 'reconnect',
+            },
+          })),
+        }
+      }
+      client.connections.reconnect = async () => {
+        attempted.push('reconnect')
+        throw Error('Unexpected reconnect call')
+      }
+      client.connections.authenticate = async () => {
+        attempted.push('authenticate')
+        throw Error('Unexpected authentication call')
+      }
+      client.connections.retryRequest = async () => {
+        attempted.push('retry')
+        throw Error('Unexpected retry call')
+      }
+
+      const [call] = project.state.tools.live()
+      if (!call) throw Error('Missing fixture tool invocation')
+      const controlId = `step-recovery-${call.taskInvocationId}`
+      const s = await renderExecution(client, 40, 150)
+      try {
+        await s.click('Simulation')
+        await s.waitFor('Fixture session expired')
+        if (client === observer) {
+          expect(s.screen()).not.toContain('Reconnect')
+          expect(s.control(controlId)).toBeUndefined()
+        } else {
+          await s.waitForEnabled(controlId)
+          for (let i = 0; i < 20 && s.focusedControl()?.id !== controlId; i++)
+            await s.key('TAB')
+          expect(s.focusedControl()?.id).toBe(controlId)
+          await s.key('RETURN')
+          await s.waitFor(`User / Connections / ${connectionId}`)
+          expect(s.screen()).not.toContain('User / Connections / demo')
+        }
+        expect(attempted).toEqual([])
+      } finally {
+        await s.close()
+      }
     }
   },
 )

@@ -3,6 +3,7 @@ import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
 import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
 import type { Credential } from './agent-credentials'
+import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
 import { subscriptionModels } from './subscriptions'
 
@@ -221,7 +222,7 @@ export function inference(transport: Transport, gateway?: string) {
       await ctx.session.hook('retry', (event) => {
         event.decision = { retry: false }
       })
-      await ctx.session.hook('context', (event) => {
+      await ctx.session.hook('context', async (event) => {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
         event.system = []
@@ -233,7 +234,15 @@ export function inference(transport: Transport, gateway?: string) {
           },
         ]
         // Claude Agent dispatches through the isolated external SDK, without HTTP hooks.
-        if (attempt.config.provider === 'claude-agent') attempt.sent = true
+        if (attempt.config.provider === 'claude-agent') {
+          try {
+            await verifyClaudeProfile(attempt.input.signal)
+          } catch (error) {
+            if (error instanceof ModelFailure) attempt.failure = error
+            throw error
+          }
+          attempt.sent = true
+        }
       })
       await ctx.session.hook('http.request', async (event) => {
         const attempt = attempts.get(event.sessionID)

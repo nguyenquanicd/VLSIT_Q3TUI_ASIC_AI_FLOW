@@ -29,6 +29,13 @@ required connection is missing or cannot authenticate, report its ID and the aff
 Assistant request so the user can configure or reconnect it. Provider sign-in and credential
 storage details belong in implementation documentation.
 
+Use the selected subscription method without falling back to a different
+account, API key or gateway. Claude connections without an explicit profile
+remain isolated. Only an explicit User connection choice may reuse the local
+Claude Code profile. Use the same profile for model discovery, Assistant
+and STEP requests. Do not import its tokens into Q3 Studio or sign the user
+out of Claude Code when cancelling or removing a connection.
+
 ## Selection order
 
 The first available value in this order takes precedence.

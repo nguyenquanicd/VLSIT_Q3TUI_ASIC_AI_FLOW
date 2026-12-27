@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { RequestOptions } from '../../../api/common'
 import { ApiError } from '../../../api/error'
 import type {
+  AuthenticationResult,
   ConnectionApi,
   ConnectionConfig,
   ConnectionInfo,
@@ -21,7 +22,12 @@ import {
   removeWorkerDirectory,
   shareRefreshLocks,
 } from './hosts'
-import { subscriptionSessions } from './subscription-worker'
+import {
+  authenticationResult,
+  staleAuthentication,
+  subscriptionSessions,
+} from './subscription-worker'
+import { defaultChatGPTSignIn, isChatGPTSignIn } from './subscriptions'
 
 type Accounts = Pick<
   ConnectionApi,
@@ -29,6 +35,17 @@ type Accounts = Pick<
 > & { close(): Promise<void> }
 type Query = { id: string; config: ConnectionConfig; key?: string }
 type Snapshot = { stored: boolean; models: string[] }
+
+function subscription(config: ConnectionConfig) {
+  return config.provider === 'chatgpt' || config.provider === 'claude-agent'
+    ? config
+    : undefined
+}
+
+function withoutAttemptId(result: AuthenticationResult): AuthenticationResult {
+  const { attemptId: _private, ...legacy } = result
+  return legacy
+}
 
 function unavailable() {
   return new ApiError('UNAVAILABLE', 'Connection storage is unavailable.')
@@ -200,11 +217,12 @@ export function connections(
     // A saved connection can be removed or replaced while the browser is open.
     void get(info.id).then(
       (current) => {
+        const config = subscription(current.config)
         if (
           !closed &&
-          current.info.provider === info.provider &&
+          config &&
           current.info.status === info.status &&
-          subscriptions.state(info)?.info === info
+          subscriptions.state(info, config)?.info === info
         )
           settled(info)
       },
@@ -290,9 +308,12 @@ export function connections(
             reason:
               'Set the configured credential environment variable and reconnect.',
           }
-    if (method !== 'api_key') {
+    const account = subscription(config)
+    if (account) {
       const local = provider === 'chatgpt' ? discovered(id, config) : undefined
-      return subscriptions.state(info)?.info ?? local?.ready?.info ?? info
+      return (
+        subscriptions.state(info, account)?.info ?? local?.ready?.info ?? info
+      )
     }
     const cached = known.get(connectionKey(id, config))
     return cached?.provider === provider ? { ...cached } : info
@@ -310,14 +331,18 @@ export function connections(
   function discover({ id, config, info }: Awaited<ReturnType<typeof get>>) {
     const cached = discovered(id, config)
     if (cached) return cached.pending
-    if (subscriptions.state(info) || !hasAccountStore(home, id, config)) return
+    if (config.provider !== 'chatgpt') return
+    if (subscriptions.state(info, config) || !hasAccountStore(home, id, config))
+      return
     const entry: NonNullable<ReturnType<typeof discovered>> = {
       config: structuredClone(config),
     }
     cold.set(id, entry)
     entry.pending = (async () => {
       try {
-        const result = await subscriptions.discover(info).catch(() => null)
+        const result = await subscriptions
+          .discover(info, config)
+          .catch(() => null)
         const current = await get(id)
         check()
         if (!isDeepStrictEqual(current.config, entry.config))
@@ -328,7 +353,7 @@ export function connections(
         if (
           result === undefined ||
           cold.get(id) !== entry ||
-          subscriptions.state(current.info)
+          subscriptions.state(current.info, config)
         )
           return
         const models = result?.models ?? []
@@ -363,11 +388,12 @@ export function connections(
     key?: string,
   ) {
     const models = new Set(Object.keys(config.models ?? {}))
-    if (info.method !== 'api_key') {
-      const subscription = subscriptions.state(info)
+    const account = subscription(config)
+    if (account) {
+      const session = subscriptions.state(info, account)
       const local =
         info.provider === 'chatgpt' ? discovered(id, config) : undefined
-      for (const model of subscription?.models ?? local?.ready?.models ?? [])
+      for (const model of session?.models ?? local?.ready?.models ?? [])
         models.add(model)
     } else if (
       info.status !== 'unavailable' &&
@@ -439,10 +465,49 @@ export function connections(
       if (target.info.method !== request.method)
         throw new ApiError('VALIDATION_ERROR', 'Wrong authentication method.')
       if (target.info.status === 'unavailable') return target.info
-      if (request.method !== 'api_key') {
+      if (
+        request.method === 'chatgpt' &&
+        target.config.provider === 'chatgpt'
+      ) {
+        const variant =
+          request.variant === undefined ? defaultChatGPTSignIn : request.variant
+        if (!isChatGPTSignIn(variant))
+          throw new ApiError(
+            'VALIDATION_ERROR',
+            'Unknown ChatGPT sign-in method.',
+          )
         cold.delete(request.connectionId)
-        return subscriptions.begin(target.info, true)
+        const result = await subscriptions.begin(
+          target.info,
+          target.config,
+          true,
+          variant,
+        )
+        // Older clients reject unknown response fields. The worker keeps its
+        // UUID so an explicit request can still reuse and poll this attempt.
+        return request.variant === undefined ? withoutAttemptId(result) : result
       }
+      if (
+        request.method === 'claude' &&
+        target.config.provider === 'claude-agent'
+      ) {
+        const profile =
+          request.variant === undefined ? 'isolated' : request.variant
+        if (profile !== (target.config.claude_profile ?? 'isolated'))
+          throw new ApiError(
+            'VALIDATION_ERROR',
+            'Claude sign-in method does not match the saved profile.',
+          )
+        cold.delete(request.connectionId)
+        const result = await subscriptions.begin(
+          target.info,
+          target.config,
+          true,
+        )
+        return request.variant === undefined ? withoutAttemptId(result) : result
+      }
+      if (request.method !== 'api_key')
+        throw new ApiError('VALIDATION_ERROR', 'Wrong authentication method.')
       if ('credential_env' in target.config && target.config.credential_env)
         throw new ApiError(
           'VALIDATION_ERROR',
@@ -456,27 +521,52 @@ export function connections(
         throw new ApiError('VALIDATION_ERROR', 'API key required.')
       return (await inspect(target, request.apiKey.trim())).info
     },
-    async reconnect(id) {
+    async reconnect(id, attemptId) {
       const target = await get(id)
+      const account = subscription(target.config)
+      if (attemptId !== undefined) {
+        if (!account || target.info.status === 'unavailable')
+          throw staleAuthentication()
+        // This path reads the current session only. No queued start or shared
+        // cold discovery is needed to answer an exact status request.
+        const session = subscriptions.state(target.info, account)
+        if (session?.attemptId !== attemptId) throw staleAuthentication()
+        if (session.info.status !== 'connecting') delivered.add(session.info)
+        return authenticationResult(session, attemptId)
+      }
       if (target.info.status === 'unavailable') return target.info
-      if (target.info.method !== 'api_key') {
-        const session = subscriptions.state(target.info)
+      if (account) {
+        const session = subscriptions.state(target.info, account)
         if (
           session &&
           (session.info.status === 'connecting' || !delivered.has(session.info))
         ) {
           if (session.info.status !== 'connecting') delivered.add(session.info)
-          return session.prompt
-            ? { ...session.info, signIn: session.prompt }
-            : session.info
+          return authenticationResult(session)
         }
         cold.delete(id)
-        return subscriptions.begin(target.info, false)
+        return subscriptions.begin(target.info, account, false)
       }
       return (await inspect(target)).info
     },
-    async cancelAuthentication(id) {
-      await get(id)
+    async cancelAuthentication(id, attemptId) {
+      const target = await get(id)
+      if (attemptId !== undefined) {
+        const account = subscription(target.config)
+        if (!account || target.info.status === 'unavailable')
+          throw staleAuthentication()
+        const current = subscriptions.state(target.info, account)
+        if (
+          current?.attemptId !== attemptId ||
+          current.info.status !== 'connecting'
+        )
+          throw staleAuthentication()
+        return subscriptions.cancel(id, {
+          info: target.info,
+          config: account,
+          attemptId,
+        })
+      }
       cold.delete(id)
       await subscriptions.cancel(id)
     },

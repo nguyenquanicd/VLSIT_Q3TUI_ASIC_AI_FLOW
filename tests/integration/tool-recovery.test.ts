@@ -184,10 +184,18 @@ linux.each(['interrupted', 'auth'] as const)(
                     ? {
                         info: connected,
                         models: ['vendor/model'],
+                        get attemptId(): never {
+                          throw Error(
+                            'Unexpected exact subscription status request',
+                          )
+                        },
                         async cancel() {},
                       }
                     : undefined,
-                async cancel() {},
+                async cancel(_id, exact) {
+                  if (exact)
+                    throw Error('Unexpected exact subscription cancellation')
+                },
                 async close() {},
               }
             },
@@ -379,6 +387,9 @@ linux.each(['auth', 'quota'] as const)(
       const session = {
         info,
         models: ['vendor/model'],
+        get attemptId(): never {
+          throw Error('Unexpected exact subscription status request')
+        },
         async cancel() {},
       }
       let restored = false
@@ -398,7 +409,9 @@ linux.each(['auth', 'quota'] as const)(
           state(candidate) {
             return restored && candidate.id === info.id ? session : undefined
           },
-          async cancel() {},
+          async cancel(_id, exact) {
+            if (exact) throw Error('Unexpected exact subscription cancellation')
+          },
           async close() {},
         }
       })

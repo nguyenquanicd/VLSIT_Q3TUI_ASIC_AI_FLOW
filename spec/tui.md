@@ -584,6 +584,25 @@ in User. Let the user configure API key authentication or sign in to a supported
 Show each connection's authentication status and let the user reconnect when needed. Model
 settings in other scopes can reference those connection IDs.
 
+For subscriptions, **Sign in** and **Reconnect** open a method picker before
+starting authentication. Cancel or Escape closes the picker without saving or
+starting a request. Restore focus to the invoking control. Do not change the
+selected method silently. API keys do not use this picker.
+
+- ChatGPT offers **Sign in with ChatGPT** by default, **Codex browser (legacy)**
+  and **Codex device code (legacy)**. Display the private authorization link
+  and any device code to the initiating manager only. The user enters the
+  code on the provider's site, not in Q3 Studio.
+- Claude defaults to **Sign in separately** for a new connection. Hand the
+  terminal to Claude Code for isolated login and return to Settings when
+  it finishes. **Use existing Claude Code login** requires an explicit choice.
+  Warn that it shares the local Claude Code profile and that Claude Code may
+  store session history there. Reconnect reflects the saved profile.
+
+While waiting, check only the selected attempt. Cancel must not start another
+login. Clear private instructions on completion, cancellation or loss of the
+relevant view. Show an actionable failure if the method is unavailable.
+
 In each tab, show the value set at that [configuration layer](configuration.md#configuration-layers).
 When a higher-priority layer wins, keep the local value visible and label the field
 with the overriding layer and the effective value. If the current layer has no value,

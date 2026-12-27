@@ -129,6 +129,7 @@
       "required": ["provider"],
       "properties": {
         "provider": { "type": "string", "enum": ["openai", "anthropic", "openai-compatible", "chatgpt", "claude-agent"] },
+        "claude_profile": { "enum": ["isolated", "local"] },
         "base_url": { "type": "string", "pattern": "\\S" },
         "credential_env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
         "stream_usage": { "type": "boolean" },
@@ -147,7 +148,8 @@
         },
         {
           "if": { "properties": { "provider": { "const": "claude-agent" } }, "required": ["provider"] },
-          "then": { "properties": { "stream_usage": false } }
+          "then": { "properties": { "stream_usage": false } },
+          "else": { "properties": { "claude_profile": false } }
         }
       ]
     },

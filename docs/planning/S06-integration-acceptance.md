@@ -140,6 +140,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G61 | S06-G60 | LEAD, DEV_UI | Scoped acceptance record | Separate live ChatGPT evidence from offline checks and retain unverified providers. | Delivered at `62abccb` |
 | S06-FB-001 | S06-G61 | DEV_UI, DEV_BE | Flow Manager refresh and draft conflicts | Refresh lists, clean documents and dependent views on workflow changes. Preserve dirty drafts and require an explicit, revision-safe conflict decision. | Delivered locally at `a2c19d1` |
 | S06-FB-002 | S06-FB-001 | DEV_UI | Assistant Markdown | Verify compact tables, rich text, streaming transitions and offline code highlighting. | Delivered locally at `245eacf` |
+| S06-FB-005 | S06-FB-002 | LEAD | Subscription sign-in | Verify three ChatGPT choices, two Claude profiles, private cancellation, isolated foreground login and held navigation. | In Progress |
 
 ## Exit criteria
 
@@ -170,6 +171,12 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 
 The [Assistant Markdown follow-up](../verification/reviews/S06.md#assistant-markdown)
 is complete for the scoped Linux source checks.
+
+For [subscription sign-in](../verification/reviews/S06.md#subscription-sign-in-choices),
+LEAD owns the API, schema, IPC, settings tests and documentation. DEV_BE
+owns subscription attempts, profile routing and CLI login in distinct
+modules. DEV_UI owns Settings and the STEP and terminal handoff paths.
+Review these together; do not infer live provider access from fixtures.
 
 The API-key and Claude subscription parts of
 [LLM lines 222–223](../../spec/llm.md#L222) remain Live and do not block

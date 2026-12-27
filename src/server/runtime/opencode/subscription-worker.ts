@@ -1,9 +1,14 @@
 import { fork } from 'node:child_process'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { ApiError } from '../../../api/error'
 import type {
   AuthenticationResult,
+  ChatGPTSignIn,
+  ConnectionConfig,
   ConnectionInfo,
 } from '../../../api/settings'
+import { claudeConfigDir, verifyClaudeProfile } from './claude-profile'
 import {
   connectionKey,
   embeddedHosts,
@@ -11,11 +16,46 @@ import {
   shareRefreshLocks,
 } from './hosts'
 
-type Provider = 'chatgpt' | 'claude-agent'
+type Subscription = Extract<
+  ConnectionConfig,
+  { provider: 'chatgpt' | 'claude-agent' }
+>
 type Prompt = NonNullable<AuthenticationResult['signIn']>
 type Result = { stored: boolean; models: string[] }
 type Message = { prompt: Prompt } | Result
-type Input = { provider: Provider; id: string; login: boolean; passive?: true }
+type Input = {
+  config: Subscription
+  id: string
+  login: boolean
+  variant?: ChatGPTSignIn
+  passive?: true
+}
+
+export function staleAuthentication() {
+  return new ApiError('CONFLICT', 'Sign-in attempt is no longer current.')
+}
+
+type SessionView = {
+  info: ConnectionInfo
+  models: string[]
+  prompt?: Prompt
+  attemptId?: string
+  cancel: () => Promise<void>
+}
+
+export function authenticationResult(
+  session: SessionView,
+  privateId?: string,
+): AuthenticationResult {
+  if (!privateId && session.info.status !== 'connecting') return session.info
+  return {
+    ...session.info,
+    ...(privateId ? { attemptId: privateId } : {}),
+    ...(session.info.status === 'connecting' && session.prompt
+      ? { signIn: session.prompt }
+      : {}),
+  }
+}
 
 const compiled = Bun.main.includes('$bunfs') || Bun.main.includes('~BUN')
 if (!compiled && import.meta.main && process.send && process.env.Q3_SUB_HOME)
@@ -23,10 +63,13 @@ if (!compiled && import.meta.main && process.send && process.env.Q3_SUB_HOME)
 export function runSubscriptionWorker() {
   const home = process.env.Q3_SUB_HOME
   if (!process.send || !home) throw Error('Missing private worker environment.')
+  const privateHome = home
   const controller = new AbortController()
   process.on('disconnect', () => controller.abort())
-  process.once('message', async ({ id, provider, login, passive }: Input) => {
-    const hosts = embeddedHosts(home, {
+  process.once('message', run)
+  async function run({ id, config, login, variant, passive }: Input) {
+    const { provider } = config
+    const hosts = embeddedHosts(privateHome, {
       models: { fetch: false, snapshot: true },
       config: { project: false, claude: false },
       log: { emit: () => {} },
@@ -37,10 +80,16 @@ export function runSubscriptionWorker() {
     process.once('message', () => controller.abort())
     try {
       const { subscribe, subscriptionModels } = await import('./subscriptions')
-      const result = await hosts.use(id, { provider }, async (host) => {
+      if (provider === 'claude-agent')
+        await verifyClaudeProfile(controller.signal)
+      const result = await hosts.use(id, config, async (host) => {
         if (login && !passive)
-          await subscribe(host, provider, controller.signal, (prompt) =>
-            process.send?.({ prompt }),
+          await subscribe(
+            host,
+            provider,
+            controller.signal,
+            (prompt) => process.send?.({ prompt }),
+            variant,
           )
         return subscriptionModels(host, provider, controller.signal)
       })
@@ -51,18 +100,18 @@ export function runSubscriptionWorker() {
       await hosts.close()
       if (process.connected) process.disconnect?.()
     }
-  })
+  }
 }
 
 export function subscriptionSessions(
   home: string,
   settled?: (info: ConnectionInfo) => void,
+  spawn: typeof fork = fork,
 ) {
-  type Session = {
-    info: ConnectionInfo
-    prompt?: Prompt
-    models: string[]
-    cancel: () => Promise<void>
+  type Session = SessionView & {
+    config: Subscription
+    login: boolean
+    variant?: ChatGPTSignIn
     discovery?: Promise<Result | null | undefined>
   }
   const sessions = new Map<string, Session>()
@@ -92,24 +141,39 @@ export function subscriptionSessions(
       reason: 'Connection storage is unavailable.',
     }
   }
-  async function launch(info: ConnectionInfo, login: boolean, passive?: true) {
-    const { provider, id } = info
-    if (closed || (provider !== 'chatgpt' && provider !== 'claude-agent'))
-      return
-    const dir = await privateDirectory(home, connectionKey(id, { provider }))
+  async function launch(
+    info: ConnectionInfo,
+    config: Subscription,
+    login: boolean,
+    variant?: ChatGPTSignIn,
+    passive?: true,
+  ) {
+    const { id } = info
+    const saved = structuredClone(config)
+    const { provider } = saved
+    if (closed) return
+    const dir = await privateDirectory(home, connectionKey(id, saved))
     if (closed) return
     const cli = provider === 'claude-agent' ? Bun.which('claude') : null
     if (provider === 'claude-agent' && !cli) return
+    const claudeDir =
+      saved.provider === 'claude-agent'
+        ? claudeConfigDir(saved.claude_profile ?? 'isolated', dir)
+        : undefined
     const discovery = Promise.withResolvers<Result | null | undefined>()
     const session: Session = {
       info: { id, provider, method: info.method, status: 'connecting' },
+      config: saved,
+      login,
+      variant,
+      attemptId: passive ? undefined : crypto.randomUUID(),
       models: [],
       cancel: async () => {},
       ...(passive ? { discovery: discovery.promise } : {}),
     }
     // Fail before registering, so a refused directory leaves no pending sign-in.
     shareRefreshLocks(home, join(dir, 'state'))
-    const child = fork(
+    const child = spawn(
       compiled ? '--internal-subscription' : import.meta.path,
       [],
       {
@@ -123,7 +187,7 @@ export function subscriptionSessions(
           APPDATA: dir,
           LOCALAPPDATA: dir,
           SystemRoot: process.env.SystemRoot,
-          CLAUDE_CONFIG_DIR: join(dir, '.claude'),
+          CLAUDE_CONFIG_DIR: claudeDir,
           PATH: cli
             ? [dirname(cli), '/usr/bin', '/bin'].join(delimiter)
             : '/usr/bin:/bin',
@@ -203,26 +267,44 @@ export function subscriptionSessions(
       }
       settled?.(session.info)
     })
-    child.send({ id, provider, login, passive }, (error) => {
+    child.send({ id, config: saved, login, variant, passive }, (error) => {
       if (error) failed()
     })
     return session
   }
+  function state(info: ConnectionInfo, config: Subscription) {
+    const current = sessions.get(info.id)
+    return current &&
+      !current.discovery &&
+      current.info.provider === info.provider &&
+      isDeepStrictEqual(current.config, config)
+      ? current
+      : undefined
+  }
   return {
-    begin(info: ConnectionInfo, login: boolean): Promise<AuthenticationResult> {
+    begin(
+      info: ConnectionInfo,
+      config: Subscription,
+      login: boolean,
+      variant?: ChatGPTSignIn,
+    ): Promise<AuthenticationResult> {
       return serialize(info.id, async () => {
-        const previous = sessions.get(info.id)
+        const previous = state(info, config)
         if (
-          !previous?.discovery &&
-          previous?.info.provider === info.provider &&
-          previous.info.status === 'connecting'
+          previous?.info.status === 'connecting' &&
+          (!login || (previous.login && previous.variant === variant))
         )
-          return previous.prompt
-            ? { ...previous.info, signIn: previous.prompt }
-            : previous.info
+          return authenticationResult(
+            previous,
+            login ? previous.attemptId : undefined,
+          )
         await cancelCurrent(info.id)
-        const session = await launch(info, login)
-        if (session) return session.info
+        const session = await launch(info, config, login, variant)
+        if (session)
+          return authenticationResult(
+            session,
+            login ? session.attemptId : undefined,
+          )
         if (info.provider === 'claude-agent' && !closed)
           return {
             ...info,
@@ -232,7 +314,7 @@ export function subscriptionSessions(
         return closedInfo(info)
       })
     },
-    async discover(info: ConnectionInfo) {
+    async discover(info: ConnectionInfo, config: Subscription) {
       const session = await serialize(info.id, async () => {
         if (closed || info.provider !== 'chatgpt') return
         const previous = sessions.get(info.id)
@@ -240,22 +322,28 @@ export function subscriptionSessions(
           return previous.discovery ? previous : undefined
         // Reusing the ID for another provider never reuses its worker or store.
         if (previous) await cancelCurrent(info.id)
-        return launch(info, false, true)
+        return launch(info, config, false, undefined, true)
       })
       return session?.discovery
     },
-    cancel(id: string) {
-      return serialize(id, () => cancelCurrent(id))
+    cancel(
+      id: string,
+      exact?: { info: ConnectionInfo; config: Subscription; attemptId: string },
+    ) {
+      return serialize(id, async () => {
+        if (exact) {
+          const current = state(exact.info, exact.config)
+          if (
+            current?.attemptId !== exact.attemptId ||
+            current.info.status !== 'connecting'
+          )
+            throw staleAuthentication()
+        }
+        await cancelCurrent(id)
+      })
     },
-    state(info: ConnectionInfo) {
-      const current = sessions.get(info.id)
-      if (
-        !current ||
-        current.discovery ||
-        current.info.provider !== info.provider
-      )
-        return
-      return current
+    state(info: ConnectionInfo, config: Subscription): SessionView | undefined {
+      return state(info, config)
     },
     async close() {
       closed = true

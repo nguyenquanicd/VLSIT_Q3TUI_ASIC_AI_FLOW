@@ -8,6 +8,8 @@ import {
 const url = 'https://auth.openai.com/api/accounts/authorize?state=fixture'
 const methodID = 'chatgpt-token-sharing'
 const oauth = { type: 'oauth', id: methodID }
+const legacyBrowser = { type: 'oauth', id: 'chatgpt-browser' }
+const device = { type: 'oauth', id: 'chatgpt-headless' }
 const external = { type: 'external', id: 'claude-login' }
 const ref = { integrationID: 'openai', attemptID: 'attempt' }
 
@@ -16,8 +18,11 @@ function fixture() {
   const state = {
     mode: 'auto',
     url,
+    instructions: 'Use your browser.',
     statuses: ['complete'],
     initial: true,
+    headlessAvailable: true,
+    listed: () => {},
     needsAuth: false,
     credentials: [] as {
       active: boolean
@@ -44,9 +49,11 @@ function fixture() {
             ? { status: 'needs_auth', message: 'private detail' }
             : undefined,
         }))
-        const methods = [{ type: 'oauth', id: 'chatgpt-browser' }]
+        const methods = [legacyBrowser]
+        if (state.headlessAvailable) methods.push(device)
         if (!state.initial) methods.push(oauth)
         state.initial = false
+        state.listed()
         return {
           data: [
             { id: 'openai', methods, connections },
@@ -63,7 +70,7 @@ function fixture() {
               mode: state.mode,
               paste: true,
               url: state.url,
-              instructions: 'Use your browser.',
+              instructions: state.instructions,
               time: { expires: Date.now() + 60000 },
             },
           }
@@ -144,6 +151,62 @@ test('aborting the browser prompt cancels the exact attempt without exposing the
     ),
   ).rejects.toMatchObject({ name: 'AbortError', message: 'Sign-in cancelled.' })
   expect(calls.at(-1)).toEqual({ cancel: ref })
+})
+
+test('legacy browser and device start only the selected method and use SDK completion', async () => {
+  for (const variant of ['chatgpt-browser', 'chatgpt-headless'] as const) {
+    const { host, state, calls, controller, prompt } = fixture()
+    if (variant === 'chatgpt-headless') {
+      state.url = 'https://auth.openai.com/codex/device'
+      state.instructions = 'Enter code: AB12-CD34'
+    }
+    await subscribe(host, 'chatgpt', controller.signal, prompt, variant)
+    expect(calls).toEqual([
+      { integrationID: 'openai', methodID: variant },
+      { url: state.url, instructions: state.instructions },
+      ref,
+    ])
+  }
+})
+
+test('awaiting an unavailable explicit method never opens a different method', async () => {
+  const { host, state, calls, controller, prompt } = fixture()
+  const listed = Promise.withResolvers<void>()
+  state.headlessAvailable = false
+  state.listed = listed.resolve
+  const pending = subscribe(
+    host,
+    'chatgpt',
+    controller.signal,
+    prompt,
+    'chatgpt-headless',
+  )
+  await listed.promise
+  controller.abort()
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  expect(calls).toEqual([])
+})
+
+test('rejects malformed device prompts privately and cancels their exact attempt', async () => {
+  for (const [link, instructions] of [
+    ['https://auth.openai.com/codex/device?other=1', 'Enter code: ABCD'],
+    ['https://auth.openai.com/codex/device', 'Enter code: ABCD\nraw details'],
+    ['https://auth.openai.com/api/accounts/authorize', 'Enter code: ABCD'],
+  ] as const) {
+    const { host, state, calls, controller, prompt } = fixture()
+    state.url = link
+    state.instructions = instructions
+    await expect(
+      subscribe(host, 'chatgpt', controller.signal, prompt, 'chatgpt-headless'),
+    ).rejects.toMatchObject({
+      code: 'UNAVAILABLE',
+      message: 'Subscription sign-in unavailable.',
+    })
+    expect(calls).toEqual([
+      { integrationID: 'openai', methodID: 'chatgpt-headless' },
+      { cancel: ref },
+    ])
+  }
 })
 
 for (const failure of ['failed', 'expired', 'code', 'unsafe URL']) {

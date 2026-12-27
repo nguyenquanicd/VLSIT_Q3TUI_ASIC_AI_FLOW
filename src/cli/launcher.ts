@@ -11,6 +11,7 @@ import {
   discoverProject,
   initializeProject,
 } from '../server/workspace/project'
+import { signInClaude } from './claude-login'
 
 export async function projectEndpoint(root: string) {
   const uid = process.getuid?.()
@@ -89,6 +90,7 @@ async function openProject(path: string) {
   )
 }
 export const launcher: ProjectLauncher = {
+  signInClaude: (id, signal) => signInClaude(id, signal),
   createProject,
   initializeProject,
   discoverProject,

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import {
   mkdirSync,
   mkdtempSync,
@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
+  ConnectionConfig,
   SettingPath,
   SettingsApi,
   SettingsRequest,
@@ -19,6 +20,8 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { createOperations } from '../../src/server/application/operations'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import * as accounts from '../../src/server/runtime/opencode/connections'
+import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { initializeProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
 import { restoreUserHome } from '../fixtures/home'
@@ -460,6 +463,241 @@ test('rejects malformed or invalid lower layers during open', () => {
     )
   }
 })
+
+test('Claude profile is explicit user metadata, never inferred for old connections', async () => {
+  const revision = (await api.get('user')).revision
+  const request = (value: unknown): SettingsRequest => ({
+    layer: 'user',
+    revision,
+    edits: [
+      {
+        op: 'set',
+        path: ['llm', 'connections', 'claude'],
+        value: value as ConnectionConfig,
+      },
+    ],
+  })
+  for (const value of [
+    { provider: 'claude-agent', claude_profile: 'path' },
+    { provider: 'chatgpt', claude_profile: 'local' },
+    { provider: 'anthropic', claude_profile: 'local' },
+  ])
+    await expect(api.apply(request(value))).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+  const local = { provider: 'claude-agent', claude_profile: 'local' } as const
+  const update = request(local)
+  await api.apply({
+    ...update,
+    edits: [
+      ...update.edits,
+      {
+        op: 'set',
+        path: ['llm', 'connections', 'legacy'],
+        value: { provider: 'claude-agent' },
+      },
+    ],
+  } as SettingsRequest)
+  const saved = await api.get('user')
+  if (saved.layer !== 'user') throw new Error('Expected user settings')
+  expect(saved.connections).toEqual({
+    claude: local,
+    legacy: { provider: 'claude-agent' },
+  })
+})
+
+test.skipIf(process.platform !== 'linux')(
+  'subscription attempts reject malformed or unauthorized socket requests before starting a worker',
+  async () => {
+    const t = await setup('/bin/echo hello')
+    try {
+      const id = 'missing'
+      const attemptId = crypto.randomUUID()
+      const manager = t.c.connections
+      const observer = t.observer.connections
+      const request = {
+        connectionId: id,
+        method: 'chatgpt',
+        variant: 'chatgpt-headless',
+      } as const
+      for (const action of [
+        () => observer.authenticate(request),
+        () => observer.reconnect(id, attemptId),
+        () => observer.cancelAuthentication(id, attemptId),
+      ])
+        await expect(action()).rejects.toMatchObject({
+          code: 'PERMISSION_DENIED',
+        })
+      for (const action of [
+        () => manager.reconnect(id, ''),
+        () => manager.cancelAuthentication(id, 'not-an-attempt'),
+        () =>
+          manager.authenticate({
+            ...request,
+            variant: 'local',
+          } as unknown as typeof request),
+      ])
+        await expect(action()).rejects.toMatchObject({
+          code: 'VALIDATION_ERROR',
+        })
+      for (const action of [
+        () => manager.authenticate(request),
+        () =>
+          manager.authenticate({
+            connectionId: id,
+            method: 'claude',
+            variant: 'local',
+          }),
+        () => manager.reconnect(id, attemptId),
+        () => manager.cancelAuthentication(id, attemptId),
+      ])
+        await expect(action()).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    } finally {
+      await t.close()
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'manager socket keeps omitted variants wire-compatible without dropping the explicit attempt on reuse',
+  async () => {
+    const attemptId = crypto.randomUUID()
+    const signIn = {
+      url: 'https://auth.openai.com/example?state=fixture',
+      instructions: 'Use your browser.',
+    }
+    const factory = subscriptions.subscriptionSessions
+    const worker = spyOn(
+      subscriptions,
+      'subscriptionSessions',
+    ).mockImplementation((...args) => ({
+      ...factory(...args),
+      async begin(info, _config, login) {
+        expect(login).toBe(true)
+        return {
+          ...info,
+          status: 'connecting',
+          attemptId,
+          ...(info.method === 'chatgpt' ? { signIn } : {}),
+        }
+      },
+    }))
+    try {
+      const t = await setup('/bin/echo hello')
+      try {
+        await t.c.settings.apply({
+          layer: 'user',
+          revision: (await t.c.settings.get('user')).revision,
+          edits: [
+            {
+              op: 'set',
+              path: ['llm', 'connections', 'chat'],
+              value: { provider: 'chatgpt' },
+            },
+            {
+              op: 'set',
+              path: ['llm', 'connections', 'claude'],
+              value: { provider: 'claude-agent' },
+            },
+          ],
+        })
+        for (const request of [
+          {
+            connectionId: 'chat',
+            method: 'chatgpt',
+            variant: 'chatgpt-token-sharing',
+          },
+          { connectionId: 'claude', method: 'claude', variant: 'isolated' },
+        ] as const) {
+          const { connectionId, method } = request
+          const legacy = {
+            id: connectionId,
+            provider: method === 'chatgpt' ? 'chatgpt' : 'claude-agent',
+            method,
+            status: 'connecting',
+            ...(method === 'chatgpt' ? { signIn } : {}),
+          } as const
+          const authenticate = t.c.connections.authenticate
+          const legacyRequest = { connectionId, method }
+          expect(await authenticate(legacyRequest)).toEqual(legacy)
+          expect(await authenticate(request)).toEqual({ ...legacy, attemptId })
+          expect(await authenticate(legacyRequest)).toEqual(legacy)
+        }
+      } finally {
+        await t.close()
+      }
+    } finally {
+      worker.mockRestore()
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'the manager socket preserves an exact private device attempt and refuses mismatched replies',
+  async () => {
+    const attemptId = crypto.randomUUID()
+    const connectionId = 'private'
+    const request = {
+      connectionId,
+      method: 'chatgpt',
+      variant: 'chatgpt-headless',
+    } as const
+    const pending = {
+      id: connectionId,
+      provider: 'chatgpt',
+      method: 'chatgpt',
+      status: 'connecting',
+      attemptId,
+    } as const
+    const signIn = {
+      url: 'https://auth.openai.com/codex/device',
+      instructions: 'Enter code: TEST-ONLY',
+    }
+    const calls: unknown[] = []
+    const mock = spyOn(accounts, 'connections').mockImplementation(() => ({
+      list: async () => [],
+      listModels: async () => [],
+      close: async () => {},
+      authenticate: async (input) => {
+        calls.push(input)
+        return pending
+      },
+      reconnect: async (id, attempt) => {
+        calls.push([id, attempt])
+        return { ...pending, signIn }
+      },
+      cancelAuthentication: async (id, attempt) => {
+        calls.push([id, attempt])
+      },
+    }))
+    try {
+      const t = await setup('/bin/echo hello')
+      try {
+        const client = t.c.connections
+        expect(await client.authenticate(request)).toEqual(pending)
+        expect(await client.reconnect(connectionId, attemptId)).toEqual({
+          ...pending,
+          signIn,
+        })
+        const other = crypto.randomUUID()
+        await expect(
+          client.reconnect(connectionId, other),
+        ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+        await client.cancelAuthentication(connectionId, attemptId)
+        expect(calls).toEqual([
+          request,
+          [connectionId, attemptId],
+          [connectionId, other],
+          [connectionId, attemptId],
+        ])
+      } finally {
+        await t.close()
+      }
+    } finally {
+      mock.mockRestore()
+    }
+  },
+)
 
 test('only user connections persist and unknown connection properties are filtered', async () => {
   const request: SettingsRequest = {

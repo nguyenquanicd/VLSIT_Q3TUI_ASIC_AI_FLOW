@@ -20,6 +20,7 @@ import {
   type TurnSetup,
   type WorkerMessage,
 } from './agent-protocol'
+import { claudeConfigDir } from './claude-profile'
 import {
   ConnectionHosts,
   connectionProblem,
@@ -57,7 +58,9 @@ export function workerEnvironment(
     Q3_AGENT_ACCOUNTS: resolve(accounts),
     HOME: home,
     USERPROFILE: home,
-    CLAUDE_CONFIG_DIR: claude ? join(home, '.claude') : undefined,
+    CLAUDE_CONFIG_DIR: claude
+      ? claudeConfigDir(config.claude_profile ?? 'isolated', home)
+      : undefined,
     APPDATA: temporary,
     LOCALAPPDATA: temporary,
     TEMP: scratch,
@@ -68,7 +71,7 @@ export function workerEnvironment(
     LANG: process.env.LANG,
     PATH: [
       ...(cli ? [dirname(cli)] : []),
-      process.env.PATH ?? '/usr/bin:/bin',
+      claude ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/bin:/bin'),
     ].join(delimiter),
     XDG_CONFIG_HOME: join(temporary, 'config'),
     XDG_DATA_HOME: join(temporary, 'data'),
@@ -84,7 +87,7 @@ export function shellEnvironment(
   source: Record<string, string | undefined>,
   connections: Record<string, ConnectionConfig>,
 ): Record<string, string> {
-  const hidden = new Set(['CLAUDE_CONFIG_DIR'])
+  const hidden = new Set<string>()
   for (const connection of Object.values(connections))
     if ('credential_env' in connection && connection.credential_env)
       hidden.add(connection.credential_env)
@@ -93,7 +96,7 @@ export function shellEnvironment(
       (entry): entry is [string, string] =>
         entry[1] !== undefined &&
         !hidden.has(entry[0]) &&
-        !entry[0].startsWith('Q3_'),
+        !/^(?:Q3_|CLAUDE_|ANTHROPIC_|OPENCODE_CLAUDE_)/i.test(entry[0]),
     ),
   )
   env.HOME ??= homedir()
