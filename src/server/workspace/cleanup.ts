@@ -51,6 +51,7 @@ function publishedFiles(root: string, results: StoredResult[]) {
 }
 
 function plan(state: ProjectState, executionId: string, workId: string) {
+  if (state.tickets.retainsWork(workId)) return
   const owners = state.executions.workOwners(workId)
   const owner = owners.find((r) => r.state.execution.id === executionId)
   const work = owner?.runs.find(
@@ -192,13 +193,27 @@ function recordCleanup(
 export async function cleanupMerged(
   root: string,
   state: ProjectState,
+  onlyWork?: string,
 ): Promise<void> {
   if (
     state.integration.pending() ||
     realpathSync(root) !== realpathSync(state.root)
   )
     return
-  for (const { executionId, workId } of state.executions.cleanupCandidates()) {
+  // Ticket completion retries only its assigned Work, even if its checkout
+  // was shared across executions. Recovery still discovers all publications.
+  const candidates =
+    onlyWork === undefined
+      ? state.executions.cleanupCandidates()
+      : state.executions.workOwners(onlyWork).flatMap((record) => {
+          if (record.cleanup?.[onlyWork]?.status === 'done') return []
+          const published = record.runs.some(
+            (run) => run.workId === onlyWork && result(state, run)?.commit,
+          )
+          if (!published) return []
+          return [{ executionId: record.state.execution.id, workId: onlyWork }]
+        })
+  for (const { executionId, workId } of candidates) {
     const save = (entry: Cleanup) =>
       recordCleanup(state, executionId, workId, entry)
     try {
@@ -222,6 +237,10 @@ export async function cleanupMerged(
         generated,
         job.checkoutHead,
       )
+      if (state.tickets.retainsWork(workId)) {
+        save({ status: 'pending' })
+        continue
+      }
       for (const call of job.calls) removeToolWork(root, call)
       save({ status: 'done' })
     } catch (error) {

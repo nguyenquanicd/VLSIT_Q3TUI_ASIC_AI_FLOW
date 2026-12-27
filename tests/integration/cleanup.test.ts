@@ -76,6 +76,141 @@ async function prepare() {
   }
 }
 
+function discuss(t: Awaited<ReturnType<typeof prepare>>, content: string) {
+  const { id: stepRunId, workId, revision } = t.run
+  return t.c.tickets.createFeedback({
+    context: { stepRunId, workId, revision },
+    target: { kind: 'step' },
+    intent: 'discuss',
+    content,
+  })
+}
+
+linux(
+  'closing the last nonblocking ticket retires merged work without a restart',
+  async () => {
+    const t = await prepare()
+    try {
+      const first = await discuss(t, 'Inspect the report')
+      const last = await discuss(t, 'Keep the checkout for a second review')
+      const close = (ticket: typeof first) =>
+        t.c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: ticket.context,
+          outcome: 'no_change',
+          reason: 'No change needed.',
+        })
+      expect(first.blocking).toBe(false)
+      expect(last.blocking).toBe(false)
+      const approval = await t.c.review.approve(t.ref)
+      const commit = t.state.results.get(t.run.id).commit
+      expect(commit).toBe(t.git('rev-parse', 'HEAD').toString().trim())
+      expect(t.status()).toBe('pending')
+      expect((await close(first)).status).toBe('done')
+      expect((await t.c.tickets.getTicket(last.id)).status).toBe('open')
+      expect(existsSync(t.run.worktree)).toBe(true)
+      expect(existsSync(join(t.scratch, 'scratch.txt'))).toBe(true)
+
+      // A rolled-back final decision is not a cleanup release.
+      expect(() =>
+        t.state.tickets.atomic(() => {
+          const thread = t.state.tickets.get(last.id)
+          thread.ticket.status = 'done'
+          t.state.tickets.put(thread)
+          throw Error('Roll back ticket completion.')
+        }),
+      ).toThrow('Roll back ticket completion.')
+      expect((await t.c.tickets.getTicket(last.id)).status).toBe('open')
+      expect(t.status()).toBe('pending')
+      expect(existsSync(t.run.worktree)).toBe(true)
+      expect(existsSync(t.scratch)).toBe(true)
+
+      expect((await close(last)).status).toBe('done')
+      await until(() => t.status() === 'done')
+      expect(existsSync(t.run.worktree)).toBe(false)
+      expect(existsSync(t.scratch)).toBe(false)
+      expect((await t.c.review.getResult(t.ref)).approval).toEqual(approval)
+      expect((await t.c.tools.readLog(t.call.id)).text).toContain('log-entry')
+      expect(
+        (
+          await t.c.artifacts.getFileContent({
+            ...t.output,
+            path: 'report.txt',
+          })
+        ).content,
+      ).toBe('approved\n')
+      const later = await discuss(t, 'A historical review after cleanup')
+      expect(later.status).toBe('open')
+      expect(existsSync(t.run.worktree)).toBe(false)
+      expect(existsSync(t.scratch)).toBe(false)
+      expect((await close(later)).status).toBe('done')
+      expect(t.status()).toBe('done')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'cleanup uses the original Work across executions for every non-done status',
+  async () => {
+    const t = await prepare()
+    try {
+      const seed = await discuss(t, 'Original Work review')
+      const original = t.state.tickets.get(seed.id)
+      const statuses = ['open', 'in-progress', 'resolved', 're-open'] as const
+      const store = t.state.tickets
+      const unrelated = 'another-work'
+      function historical(
+        id: string,
+        workId: string,
+        status: typeof seed.status,
+      ) {
+        store.put({
+          ...original,
+          ticket: {
+            ...original.ticket,
+            id,
+            status,
+            executionId: 'historical-execution',
+            context: { ...original.ticket.context, workId },
+          },
+          messages: [],
+        })
+      }
+      historical('unrelated-thread', unrelated, 'open')
+      historical('history-open', t.run.workId, 'open')
+      await t.c.tickets.decideFeedback({
+        ticketId: seed.id,
+        context: seed.context,
+        outcome: 'no_change',
+        reason: 'Only the historical tickets remain.',
+      })
+      await t.c.review.approve(t.ref)
+      for (const [index, status] of statuses.entries()) {
+        // Each iteration has exactly one retaining ticket on this Work.
+        await cleanupMerged(t.root, t.state)
+        expect(t.status()).toBe('pending')
+        expect(existsSync(t.run.worktree)).toBe(true)
+        expect(existsSync(t.scratch)).toBe(true)
+        const next = statuses[index + 1]
+        if (next) historical(`history-${next}`, t.run.workId, next)
+        const thread = store.get(`history-${status}`)
+        thread.ticket.status = 'done'
+        store.put(thread)
+      }
+      await until(() => t.status() === 'done')
+      expect(existsSync(t.run.worktree)).toBe(false)
+      expect(existsSync(t.scratch)).toBe(false)
+      expect(store.get('unrelated-thread').ticket.status).toBe('open')
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
 linux(
   'durable publication retires the checkout and scratch while retaining evidence and logs',
   async () => {

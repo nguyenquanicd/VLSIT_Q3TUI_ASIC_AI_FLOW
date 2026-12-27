@@ -195,9 +195,11 @@ linux(
       db.close()
     }
 
-    const inspect = async (reopened: ProjectClient) => {
+    const inspect = async (reopened: ProjectClient, retained = true) => {
       await waitForExecution(reopened, id, 'completed')
-      await until(() => !existsSync(run.worktree) && !existsSync(scratch))
+      expect(existsSync(run.worktree)).toBe(retained)
+      expect(existsSync(scratch)).toBe(retained)
+      if (retained) expect(existsSync(join(scratch, 'scratch.txt'))).toBe(true)
       expect(project.state.integration.pending()).toBeNull()
       expect(project.state.results.get(run.id)).toMatchObject({
         commit: published,
@@ -225,6 +227,7 @@ linux(
       expect(await reopened.tickets.getTicket(ticket.id)).toMatchObject({
         id: ticket.id,
         context: ticket.context,
+        status: retained ? 'open' : 'done',
       })
       const thread = await reopened.tickets.listMessages({
         ticketId: ticket.id,
@@ -248,6 +251,27 @@ linux(
     const first = await inspect(await project.reopen())
     const current = await project.reopen()
     expect(await inspect(current)).toEqual(first)
+    expect(
+      (
+        await current.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: ticket.context,
+          outcome: 'no_change',
+          reason: 'The recovered report is correct.',
+        })
+      ).status,
+    ).toBe('done')
+    await until(
+      () =>
+        project.state.executions.get(id).cleanup?.[run.workId]?.status ===
+        'done',
+    )
+    const cleaned = await inspect(current, false)
+    expect(cleaned.approval).toEqual(first.approval)
+    expect(cleaned.activities).toEqual(first.activities)
+    expect(cleaned.thread.items).toEqual(
+      expect.arrayContaining(first.thread.items),
+    )
     writeFileSync(join(root, 'later.txt'), 'current target marker\n')
     git('add', 'later.txt')
     git('commit', '-qm', 'Advance target before follow-on work')

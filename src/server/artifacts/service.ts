@@ -303,9 +303,12 @@ export function resultService(
   const store = state.results
   const publishing = new Set<string>()
   let cleanup = Promise.resolve()
-  function collect() {
-    cleanup = cleanup.then(() => cleanupMerged(root, state))
-    return cleanup
+  function collect(workId?: string) {
+    const current = cleanup.then(() => cleanupMerged(root, state, workId))
+    // A cleanup error must not prevent previously or subsequently queued work
+    // from being retried. Explicit callers still receive their own rejection.
+    cleanup = current.catch(() => {})
+    return current
   }
   function reason(run: StepRun, message: string) {
     const latest = state.executions.get(run.executionId)

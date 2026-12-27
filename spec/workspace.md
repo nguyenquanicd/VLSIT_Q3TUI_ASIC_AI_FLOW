@@ -262,13 +262,13 @@ result. If the target advanced and does not contain that commit, retain the work
 integration against the new target. Show recovered and interrupted work. Wait for explicit
 [Resume](engine.md#pause-and-resume) before continuing pending tasks or merges.
 
-After a successful merge, retain the commit references, results, evidence, logs, tickets, and
-approvals in local history. Remove the managed worktree and default tool working directories
-for the merged work after that history is durable. Apply the same cleanup when recovery
-confirms a merge. Unmerged work retains its worktree and its tool working directories.
-Subsequent work that continues from the merged result checks out the current target commit
-in a new worktree. Earlier committed file versions remain available through the project's
-Git history.
+After a successful merge, retain commit references, results, evidence, logs, tickets and approvals in local history.
+Once that history is durable, remove the merged Work's managed checkout and default tool scratch only when safe
+and every ticket assigned to its Work ID (`ticket.context.workId`), across executions, is `done`. This includes
+non-blocking tickets and does not gate the merge. Retry cleanup automatically when the last ticket becomes `done`
+and on recovery, preserving existing safety guards. Tickets created after cleanup do not recreate the checkout.
+Unmerged work retains its checkout and tool working directories. Follow-on work from a merged result checks out
+the current target commit in a new worktree. Earlier committed versions remain available in Git history.
 
 ### Tool process recovery
 
@@ -333,9 +333,15 @@ when their results are required for its goal.
   call and worktree, and independent work can continue.
 - If Git advanced the target before interruption but the merge was not recorded, reopening
   records it once. A pending merge resumes only on request and uses the current target.
-- A successful merge removes the worktree. Its commit, evidence, ticket, and approval remain
-  available in local history. Follow-on work uses a new checkout.
+- A successful merge allows cleanup when safe and no assigned ticket remains unfinished.
+  Local history remains available after cleanup; follow-on work uses a new checkout.
 - A change to a previously used definition is detected even if its version string is unchanged.
   Choosing Later retains the result in history and suppresses the prompt for that change.
   A new Execute that requires the affected step runs it with the updated definition.
   An unrelated Execute leaves that work deferred. A later definition change can prompt again.
+- A durable merge with an `open`, `in-progress`, `resolved` or `re-open` ticket retains the
+  managed checkout and default tool scratch, even for a non-blocking ticket from another
+  execution on the same Work ID. Restart preserves the hold. The last assigned ticket
+  becoming `done` triggers cleanup without another request if the guards permit it.
+  An unfinished ticket for a different Work ID does not hold cleanup. Unsafe and unmerged
+  work is preserved, and a later ticket does not recreate a removed checkout.

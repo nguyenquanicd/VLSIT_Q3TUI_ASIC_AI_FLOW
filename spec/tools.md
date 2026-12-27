@@ -100,8 +100,8 @@ Create a separate working directory for each tool call under the execution's
 default. Tools can write call-local intermediate files there. Resolve declared artifact
 arguments from the assigned worktree regardless of the working directory. A file that
 another task needs is written to the worktree as a declared artifact.
-Preserve call working directories for inspection until their owning work is merged. Apply
-[workspace cleanup](workspace.md#recovery-and-cleanup) to remove them after merge.
+Preserve default call working directories until their owning Work is eligible for
+[post-merge cleanup](workspace.md#recovery-and-cleanup), including any ticket hold.
 
 The optional `tools.<tool-id>.cwd` is a directory path relative to the assigned worktree.
 An omitted or `null` value uses the call's managed directory. Use `.` to select the worktree

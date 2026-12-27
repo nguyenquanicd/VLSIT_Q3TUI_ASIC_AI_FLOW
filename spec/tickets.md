@@ -35,11 +35,11 @@ range as applicable. Preserve the original selection against its revision when t
 file changes. A log selection identifies the invocation or tool call it came from.
 Feedback is available independently of item review.
 
-Both intents follow the same lifecycle. A blocking ticket holds approval of the
-affected result until the requester accepts the resolution. A non-blocking ticket
-does not by itself hold approval. Neither intent authorizes a repair. A discussion
-can lead to a repair, and a proposed change can end with an accepted explanation
-that no edit is needed. Record the decision and evidence in the same thread.
+Both intents follow the same lifecycle. A blocking ticket holds approval of the affected result until the requester accepts the resolution.
+A non-blocking ticket does not by itself hold approval. Neither intent authorizes repair; a discussion can lead to
+repair, and an accepted explanation can resolve a proposed change. Record the decision and evidence in the same thread.
+Any ticket not `done`, even a non-blocking discussion, holds [cleanup of its assigned Work](workspace.md#recovery-and-cleanup).
+This is not a merge or approval gate, changes no repair or mention eligibility, and does not recreate a removed checkout.
 
 ## Lifecycle
 

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-26. Tracked checkpoint: `3b9e103` (S06-G53).
+Updated 2026-12-27. Tracked checkpoint: `d5f2fc9` (S06-G54).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -13,7 +13,7 @@ Confirm the checkout and current diff against the assignment before editing.
 
 S01–S05 delivered their scoped work locally. S06-G5a retains its accepted
 Linux offline product baseline of 900/900 tests across 82 files. Independent
-QC accepted S06-DOCS, S06-WF and scoped G6–G53 work. The S06-G53 Linux
+QC accepted S06-DOCS, S06-WF and scoped G6–G54 work. The S06-G54 Linux
 staged hook passed 5 verification tests and 1,862/1,862 product tests across 103
 product test files. See the
 [S06 review](verification/reviews/S06.md)
@@ -21,7 +21,7 @@ and the [backend evidence and release checks](verification/backend.md). This is
 not release acceptance; integration and release checks remain open.
 
 The [conformance inventory](verification/conformance.md) has 80 Covered,
-2 Partial and 2 Live numbered entries, plus a separate Covered File menu
+3 Partial and 2 Live numbered entries, plus a separate Covered File menu
 entry. Current evidence is Linux-only. After applicable Linux offline
 candidate checks, follow the [live AI trial](verification/backend.md#live-ai-trial)
 through the Q3 backend with isolated tester-supplied accounts and no credentials
@@ -31,6 +31,9 @@ gate Linux acceptance or live checks. Native Windows and macOS are deferred,
 not dropped. No private flow migration, push or release.
 
 ## Next checkpoint
+
+G55 ticket-aware post-merge cleanup is pending verification. See
+[Workspace recovery and cleanup](../spec/workspace.md#recovery-and-cleanup).
 
 [S07 · Assistant agent](planning/S07-assistant-agent.md) was delivered
 at `3eba15a` after independent QC, the packaged live S07-H journey and staged
@@ -78,8 +81,8 @@ Follow the
 
 The [accepted G25 and G53 evidence](verification/reviews/S06.md#shared-step-credential-routing)
 covers [LLM lines 224–234](../spec/llm.md#L224) offline. The remaining Partial
-cases are the unresolved public STEP mention and the Assistant's live blocker
-report ([lines 316–318](../spec/assistant.md#L316)). Full stage migration
+cases are [G55 ticket-aware cleanup](../spec/workspace.md#L342), the unresolved public STEP mention,
+and the Assistant's live blocker report ([lines 316–318](../spec/assistant.md#L316)). Full stage migration
 ([line 304](../spec/assistant.md#L304)) and live connection cases
 ([LLM line 222](../spec/llm.md#L222)) remain Live.
 The revised [STEP lines 477–482](../spec/step.md#L477) are Covered under

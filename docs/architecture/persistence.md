@@ -46,3 +46,11 @@ compare the target with the prepared commit and recorded base. Record a confirme
 integration once. Preserve unresolved work for inspection if the result is ambiguous.
 Apply the [recovery and cleanup rules](../../spec/workspace.md#recovery-and-cleanup)
 before deleting a worktree or releasing a reference.
+
+After durable publication, use persisted ticket assignments to hold cleanup of
+the managed checkout and default tool scratch. Query by the ticket's original
+`context.workId` across executions, not by current execution, recipient or
+blocking flag. All statuses except `done` hold cleanup. Recheck the persisted
+state after the last assigned ticket becomes `done` and during recovery; apply
+the existing removal guards. Publication does not wait for this cleanup, and
+a later ticket does not recreate a removed checkout.

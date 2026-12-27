@@ -419,6 +419,13 @@ export function createOperations(
     await engine.checkStale()
     if (recovered) await results.collect()
   })
+  let ticketCleanup: Promise<void> | undefined
+  const stopWatchingDone = state.tickets.watchDone((workId) => {
+    if (closing || state.tickets.retainsWork(workId)) return
+    // The write is already durable. Do not turn a cleanup failure into a
+    // failed ticket decision. Startup will retry unfinished cleanup.
+    ticketCleanup = results.collect(workId).catch(() => {})
+  })
   const ticketService = tickets(root, state)
   const conversations = {
     tickets: {
@@ -930,14 +937,14 @@ export function createOperations(
       store.saveSelection({ flow: key, stepIds })
       return { value: undefined }
     }
-    if (
-      state.integration.pending() &&
-      (results.publishing() || !recoverIntegration(root, state))
-    )
-      throw new ApiError(
-        'CONFLICT',
-        'Unfinished integration. Resolve the conflicting Git checkout or index first.',
-      )
+    if (state.integration.pending()) {
+      if (results.publishing() || !recoverIntegration(root, state))
+        throw new ApiError(
+          'CONFLICT',
+          'Unfinished integration. Resolve the conflicting Git checkout or index first.',
+        )
+      await results.collect()
+    }
     if (
       route.startsWith('POST /tickets/') ||
       route === 'POST /review/confirmRepair'
@@ -1284,8 +1291,9 @@ export function createOperations(
     engine,
     async close() {
       closing = true
+      stopWatchingDone()
       clearTimeout(checkoutRetry)
-      await Promise.all([startup, merging])
+      await Promise.all([startup, merging, ticketCleanup])
       const pending = delegated
       delegated = undefined
       // Abort scheduler-owned ticket turns before shutting down their responder.

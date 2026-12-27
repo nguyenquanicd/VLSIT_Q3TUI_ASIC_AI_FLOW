@@ -236,7 +236,16 @@ function preserveHistory(old: Thread, next: Thread) {
 }
 
 export class TicketStore {
+  private onDone?: (workId: string) => void
+
   constructor(private readonly db: Database) {}
+
+  watchDone(listener: (workId: string) => void) {
+    this.onDone = listener
+    return () => {
+      if (this.onDone === listener) this.onDone = undefined
+    }
+  }
 
   atomic<T>(fn: () => T): T {
     return this.db
@@ -275,6 +284,17 @@ export class TicketStore {
           )
           .all()
     return rows.map((row) => JSON.parse(row.record))
+  }
+
+  retainsWork(workId: string): boolean {
+    return !!this.db
+      .query<{ found: number }, [string]>(
+        `SELECT 1 AS found FROM ticket_threads
+         WHERE json_extract(record,'$.ticket.context.workId')=?
+           AND json_extract(record,'$.ticket.status') IS NOT 'done'
+         LIMIT 1`,
+      )
+      .get(workId)
   }
 
   // Queue order is independent of the Group Chat feed's last update time.
@@ -317,7 +337,7 @@ export class TicketStore {
   }
 
   put(thread: Thread): void {
-    this.atomic(() => {
+    const done = this.atomic(() => {
       const record = JSON.stringify(thread)
       const next: Thread = JSON.parse(record)
       const { id, flow, createdAt } = next.ticket
@@ -340,6 +360,22 @@ export class TicketStore {
           if (!inserted.changes) conflict()
         }
       }
+      return previous &&
+        previous.ticket.status !== 'done' &&
+        next.ticket.status === 'done'
+        ? { id, workId: next.ticket.context.workId }
+        : undefined
     })
+    const listener = this.onDone
+    if (done && listener)
+      queueMicrotask(() => {
+        // put can run in a savepoint inside another transaction. Re-read
+        // after the synchronous outer transaction has committed or rolled back.
+        if (
+          this.onDone === listener &&
+          this.find(done.id)?.ticket.status === 'done'
+        )
+          listener(done.workId)
+      })
   }
 }

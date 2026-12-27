@@ -197,7 +197,7 @@ unrelated edits. If an overlapping edit or another local Git condition blocks th
 keep the result in its worktree, report the blocking paths or condition, and retry when the
 blocker is resolved. Other independent work can proceed. A successful merge triggers
 [freshness and scheduling](#freshness-and-execution-outcomes) for the resulting revision
-and [worktree cleanup](workspace.md#recovery-and-cleanup).
+and schedules [worktree cleanup](workspace.md#recovery-and-cleanup), which waits for unfinished tickets assigned to that Work.
 
 ### Merge decisions while another revision is in progress
 

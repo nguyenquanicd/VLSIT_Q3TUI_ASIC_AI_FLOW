@@ -130,7 +130,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-G51 | S06-G50 | DEV_BE, LEAD | Linux offline standalone verification | Record the isolated source fixture separately. Recheck the packaged CLI, automated PTY and server worker using a local temporary directory. | Delivered at `d70588b`; [accepted Linux evidence](../verification/reviews/S06.md#linux-offline-standalone-verification) |
 | S06-G52 | S06-G51 | DEV_BE, LEAD | Platform handoff | Record G51 acceptance and the Linux-first verification order; document a supplementary WSL 2 rerun. | Delivered at `7cfafbc`; [WSL 2 rerun remains optional and unverified](../verification/backend.md#wsl-2-handoff) |
 | S06-G53 | S06-G25, S06-G52 | DEV_BE | Shared STEP credential routing | Verify [LLM lines 233–234](../../spec/llm.md#L233) through the default STEP worker, with two sequential isolated homes and one loopback gateway using synthetic credentials. | Delivered at `3b9e103`; [accepted offline evidence](../verification/reviews/S06.md#shared-step-credential-routing) completes the G25 row |
-| S06-G54 | S06-G53 | DEV_BE, DEV_UI | Conformance reconciliation and live trial procedure | Record G53 acceptance, reconcile the open S06 cases, and document the [Linux live AI trial](../verification/backend.md#live-ai-trial) without running it. | Documentation pending review; no live trial run |
+| S06-G54 | S06-G53 | DEV_BE, DEV_UI | Conformance reconciliation and live trial procedure | Record G53 acceptance, reconcile the open S06 cases, and document the [Linux live AI trial](../verification/backend.md#live-ai-trial) without running it. | Delivered at `d5f2fc9`; [accepted documentation and separate offline evidence](../verification/reviews/S06.md#live-trial-procedure-and-offline-recheck); no live trial run |
+| S06-G55 | S06-G49, S06-G54 | DEV_BE, DEV_UI | Ticket-aware post-merge cleanup | Retain the managed checkout and default tool scratch while any ticket assigned to that Work is not `done`, without delaying publication. Verify the last-ticket trigger, restart, Work isolation and preservation of removal guards. | Pending verification |
 
 ## Exit criteria
 
@@ -178,7 +179,7 @@ G6–G8 cover the scoped fork, handback, continuation and queue journeys
    no credentials in evidence.
 
 The current [conformance inventory](../verification/conformance.md) has
-80 Covered, 2 Partial and 2 Live numbered entries, plus the separate
+80 Covered, 3 Partial and 2 Live numbered entries, plus the separate
 Covered File menu entry. See the remaining [release checks](../verification/backend.md).
 
 Current delivery evidence is Linux-only. A later
