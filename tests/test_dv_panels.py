@@ -141,17 +141,19 @@ async def test_the_plain_testbench_has_its_plan_its_coverage_and_its_compile_res
         assert panels._case_hint(app) == 1
 
 
-async def test_the_simulate_step_lists_every_test_with_its_status_while_the_tests_run(plain):
+async def test_the_simulate_step_lists_every_test_with_its_status_while_the_tests_run(plain, monkeypatch):
     import os
     import time
 
     from q3tui.flows.dv import panels
 
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)  # (the clock stands still: on a busy machine the TUI needs many seconds to open, and they would count as test time)
     (plain.root / "schemas" / "selected_testplan.json").write_text(json.dumps({"test_cases": [
         {"tc_id": f"TC-00{i}", "name": f"t{i}", "req_ids": [], "selected": True} for i in range(1, 5)]}))
     live = {"pid": os.getpid(), "ended": None, "jobs": 1, "order": ["TC-001", "TC-002", "TC-003"], "tests": [
         {"tc_id": "TC-001", "name": "t1", "status": "PASS", "duration_s": 75.0, "last": "FAIL", "log": "build/sim/tb/run_TC-001.log", "est_s": 70.0},
-        {"tc_id": "TC-002", "name": "t2", "status": "RUNNING", "t0": time.time() - 30, "last": "PASS", "est_s": 90.0},
+        {"tc_id": "TC-002", "name": "t2", "status": "RUNNING", "t0": now - 30, "last": "PASS", "est_s": 90.0},
         {"tc_id": "TC-003", "name": "t3", "status": "PENDING", "last": None, "est_s": 120.0}]}
     (plain.root / "schemas" / "dv_test_results.json").write_text(json.dumps(live))
     app = Q3TUIApp(plain)
@@ -161,7 +163,7 @@ async def test_the_simulate_step_lists_every_test_with_its_status_while_the_test
         await pilot.pause()
         assert list(tabs)[0] == "tests"
         rows = _rows(tabs["tests"])
-        assert rows["TC-001"][2:6] == ["PASS", "1:15", "1:10", "FAIL"] and rows["TC-002"][2] == "RUNNING" and rows["TC-002"][3].startswith("0:3")
+        assert rows["TC-001"][2:6] == ["PASS", "1:15", "1:10", "FAIL"] and rows["TC-002"][2] == "RUNNING" and rows["TC-002"][3] == "0:30"
         assert rows["TC-002"][4] == "1:30" and rows["TC-003"][2] == "PENDING" and rows["TC-004"][2] == "–"     # (TC-004: in the plan, not in this run)
         # time left: TC-002 has 1 min to go, then TC-003 2 min, on the one slot
         assert panels._run_summary(app) == "4 tests: 1 PASS · 1 RUNNING · 1 PENDING · 1 not run yet · ≈ 3 min left" and panels._run_urgent(app) == 0
