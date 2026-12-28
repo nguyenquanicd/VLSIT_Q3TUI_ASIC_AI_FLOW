@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Removed repeated IDs from Task Details in Flow Manager. Invocations
+  with a different task ID still show both names.
 - Added Files in Flow Manager to create, edit and delete supporting text
   files beside a saved flow, stage or step, including in subdirectories.
 - Added conditional step routes in stages and flow overrides. Inspect

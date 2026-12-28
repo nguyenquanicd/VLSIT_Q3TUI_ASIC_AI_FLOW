@@ -28,7 +28,8 @@ is active from `784d1ca`.
 [FB-006 STEP resource paths](verification/reviews/S06.md#step-resource-paths)
 delivered locally at `91387f5` and [FB-007 step branching](verification/reviews/S06.md#step-branching)
 at `347b37e`. [FB-011 Assistant continuity](verification/reviews/S06.md#active-assistant-selection-changes)
-verified locally at `dba21fb`. Next: deliver [FB-008 companion text files](verification/reviews/S06.md#companion-text-files), FB-009 Task Details
+verified locally at `dba21fb`. [FB-008 companion text files](verification/reviews/S06.md#companion-text-files)
+delivered locally at `4d5f50c`. Next: deliver [FB-009 Task Details](verification/reviews/S06.md#task-details)
 and FB-010 editor wrapping as separate [feedback units](planning/S06-integration-acceptance.md#outstanding-items).
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)

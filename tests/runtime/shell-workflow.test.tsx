@@ -1655,11 +1655,11 @@ test('Flow Manager selects diagram nodes independently of the open definition', 
     '\npass:',
     `
   - route: {type: llm, output_format: text}
-  - verify: {type: tool, tool: generate}
+  - verify: {type: tool, tool: generate, with: {default_mode: verify}}
 run:
   - generate
   - route: {next: [revise, finish]}
-  - verify: {as: revise, next: generate}
+  - verify: {as: revise, next: generate, with: {mode: generate}}
   - verify: {as: finish}
 pass:`,
   )
@@ -1688,7 +1688,40 @@ pass:`,
     'rtl.spec',
     'rtl.generate',
   ])
+  const extensionKey = { ...stepKey, id: 'addon-check' } as const
+  await client.workflow.createDefinition({
+    key: extensionKey,
+    content: definition(`display_name: Addon Check
+runner: extension
+tasks:
+  - inspect-addon: {type: tool, tool: inspect-addon}`),
+  })
   const s = await renderShell(projectManifest(client), 160, 50)
+  function details() {
+    const panel = s.ui.renderer.root.findDescendantById('BottomPanel')
+    if (!panel) throw Error('Missing Task Details panel')
+    return s
+      .screen()
+      .split('\n')
+      .slice(panel.screenY, panel.screenY + panel.height)
+      .map((row) =>
+        Bun.sliceAnsi(row, panel.screenX, panel.screenX + panel.width),
+      )
+      .join('\n')
+  }
+  function taskDetails(name: string, task?: string) {
+    const rows = details()
+    expect(rows).toMatch(/Type +Task\b/)
+    expect([...rows.matchAll(/^ +Name +(\S+)/gm)].map((m) => m[1])).toEqual([
+      name,
+    ])
+    expect([...rows.matchAll(/^ +Task +(\S+)/gm)].map((m) => m[1])).toEqual(
+      task ? [task] : [],
+    )
+    expect(rows).not.toMatch(/^ +(?:Invocation|id) +\S/m)
+    expect(rows).toMatch(/Declaration +.+\d+ propert(?:y|ies)/)
+    return rows
+  }
   try {
     await s.click('View')
     await s.click('Flow Manager')
@@ -1737,10 +1770,16 @@ pass:`,
     await s.waitFor(/Type +Step.*\n.*Name +RTL Generation/)
     await s.waitFor('Task Flow')
     await s.click(' generate ')
-    expect(s.screen()).toMatch(/Invocation +generate/)
-    expect(s.screen()).toMatch(/Type +Task.*\n.*Name +generate/)
+    const sameId = taskDetails('generate')
+    expect(sameId).toMatch(/tool +generate\b/)
+    expect(sameId).toMatch(/Next +route\b/)
     await s.click('revise (verify)')
-    expect(s.screen()).toMatch(/Invocation +revise\b/)
+    const alias = taskDetails('revise', 'verify')
+    expect(alias).toMatch(/Next +generate\b/)
+    expect(alias).toMatch(/tool +generate\b/)
+    expect(alias).toMatch(/Arguments +.+1 property/)
+    expect(alias).toMatch(/mode +generate\b/)
+    expect(alias).toMatch(/arguments +.+1 property/)
     const returnEdge = /Name +revise → generate/
     for (let edge = 0; edge < 2 && !returnEdge.test(s.screen()); edge++)
       await s.key('e')
@@ -1750,9 +1789,43 @@ pass:`,
     expect(s.screen()).toMatch(/To +generate\b/)
     expect(s.screen()).toMatch(/Reason +Next\b/)
     expect(s.screen()).toContain('generate/STEP.md')
+
+    await s.click('Addon Check')
+    await s.waitFor('addon-check/STEP.md')
+    await s.click(' inspect-addon ')
+    const extension = taskDetails('inspect-addon')
+    expect(extension).toMatch(/Runner +Extension\b/)
+    expect(extension).toMatch(/tool +inspect-addon\b/)
+    expect(extension).not.toMatch(/^ +Next +\S/m)
   } finally {
     s.close()
   }
+})
+
+test('Task diagram keeps an aliased invocation without a declaration to display', () => {
+  const diagram = dependencyDiagram({
+    tasks: [],
+    taskFlow: {
+      runner: 'builtin',
+      invocations: [
+        { id: 'skipped', taskId: 'missing', arguments: {}, next: null },
+      ],
+    },
+  })
+  expect(diagram.error).toBeUndefined()
+  expect(diagram.source).toContain('skipped (missing)')
+  expect(diagram.targets?.map(({ node }) => node)).toEqual([
+    {
+      id: 'skipped',
+      label: 'skipped (missing)',
+      fields: {
+        Task: 'missing',
+        Arguments: {},
+        Next: 'End',
+        Declaration: undefined,
+      },
+    },
+  ])
 })
 
 test('Invalid flow keeps its source and ignores a late preview', async () => {

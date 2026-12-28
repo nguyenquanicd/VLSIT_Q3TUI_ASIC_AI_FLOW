@@ -124,26 +124,28 @@ function standalone(data: StageDeclaration | StepDeclaration) {
         })
     }
   } else {
-    const tasks = new Map(data.tasks.map((t) => [t.id, t]))
     if (data.taskFlow.runner === 'extension') {
-      for (const t of data.tasks)
+      for (const { id, ...declaration } of data.tasks)
         blocks.push({
-          id: t.id,
-          label: t.id,
-          fields: { Task: t.id, Runner: 'Extension', Declaration: t },
+          id,
+          label: id,
+          fields: { Runner: 'Extension', Declaration: declaration },
         })
-    } else
+    } else {
+      // Details already shows the invocation ID as Name and a distinct task ID as Task.
+      const declarations = new Map(
+        data.tasks.map(({ id, ...declaration }) => [id, declaration]),
+      )
       for (const item of data.taskFlow.invocations) {
         const { id, taskId, next } = item
         blocks.push({
           id,
           label: id === taskId ? id : `${id} (${taskId})`,
           fields: {
-            Invocation: id,
-            Task: taskId,
+            ...(id === taskId ? {} : { Task: taskId }),
             Arguments: item.arguments,
             Next: next ?? 'End',
-            Declaration: tasks.get(taskId),
+            Declaration: declarations.get(taskId),
           },
         })
         if (next)
@@ -154,6 +156,7 @@ function standalone(data: StageDeclaration | StepDeclaration) {
               reason: typeof next === 'string' ? 'Next' : 'Choice',
             })
       }
+    }
   }
   const ids = new Map(blocks.map((b, i) => [b.id, `n${i}`]))
   const lines = [

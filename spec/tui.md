@@ -511,6 +511,10 @@ Allow resizing. Selecting a node or edge updates BottomPanel Details and keeps
 the same file open. Details starts with Type and Name for the selected definition
 or diagram item. Show Flow, Stage, Step or Task for nodes, Dependency for step
 links and Transition for task links. Name an edge by its source and destination.
+For a Task, Name shows the invocation ID or, for an extension runner, the
+task ID. Show Task only when its ID differs from Name. Do not repeat these
+IDs in Invocation or Declaration. Keep other declaration fields, arguments,
+runner and transition information even when their values match an ID.
 Without a diagram selection, show the definition open in Explorer.
 BottomPanel also provides Problems.
 
