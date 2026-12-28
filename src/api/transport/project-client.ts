@@ -8,6 +8,7 @@ import {
 } from '../assistant'
 import type { ProjectClient as Client } from '../client'
 import type { FlowKey, PageRequest, RequestOptions } from '../common'
+import { isCompanionContent, isCompanionPath } from '../definition-companion'
 import { ApiError, type ApiErrorCode, type ApiErrorDetails } from '../error'
 import type {
   ExecuteRequest,
@@ -36,6 +37,7 @@ import type {
 import { isTicketIntervention } from '../tickets'
 import { isToolDiagnostic, type LogRead, type ToolCall } from '../tools'
 import type { BudgetScope, CallFilter } from '../usage'
+import type { CompanionRef } from '../workflow'
 
 type Routes = {
   [K in keyof Client['problems'] as `problems/${K}`]: Client['problems'][K]
@@ -553,6 +555,37 @@ function matchesFlow({ id, source: origin }: FlowKey): Check {
     source(value.source) &&
     value.source.kind === kind &&
     value.source.siteId === siteId
+}
+
+function companionPaths(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (path, i) => isCompanionPath(path) && (i === 0 || value[i - 1] < path),
+    )
+  )
+}
+
+function companionDocument(ref: CompanionRef, content?: string): Check {
+  const sameFlow = matchesFlow(ref.key)
+  return (value) =>
+    record(value) &&
+    Object.keys(value).length === 5 &&
+    record(value.key) &&
+    Object.keys(value.key).length === 3 &&
+    record(value.key.source) &&
+    Object.keys(value.key.source).length ===
+      (ref.key.source.kind === 'site' ? 2 : 1) &&
+    sameFlow(value.key) &&
+    value.key.kind === ref.key.kind &&
+    isCompanionPath(value.path) &&
+    value.path === ref.path &&
+    isCompanionContent(value.content) &&
+    nonempty(value.revision) &&
+    boolean(value.readOnly) &&
+    (ref.key.source.kind !== 'site' || value.readOnly === true) &&
+    (content === undefined ||
+      (value.content === content && value.readOnly === false))
 }
 
 const natural: Check = (value) =>
@@ -2888,6 +2921,25 @@ export async function connectProject(socket: string): Promise<Client> {
         call('workflow/getDefinitionTemplate', 'GET', kind, string, options),
       getDefinition: (key, options) =>
         call('workflow/getDefinition', 'GET', key, document, options),
+      listCompanions: (key, options) =>
+        call('workflow/listCompanions', 'GET', key, companionPaths, options),
+      getCompanion: (ref, options) =>
+        call(
+          'workflow/getCompanion',
+          'GET',
+          ref,
+          companionDocument(ref),
+          options,
+        ),
+      saveCompanion: (input) =>
+        call(
+          'workflow/saveCompanion',
+          'POST',
+          input,
+          companionDocument(input, input.content),
+        ),
+      deleteCompanion: (input) =>
+        call('workflow/deleteCompanion', 'POST', input, null),
       createDefinition: (input) =>
         call('workflow/createDefinition', 'POST', input, document),
       saveDefinition: (input) =>

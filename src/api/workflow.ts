@@ -39,6 +39,26 @@ export interface DefinitionDocument extends DefinitionSummary {
   content: string
 }
 
+/** A file beside an existing definition, not a separate workflow definition. */
+export interface CompanionRef {
+  key: DefinitionKey
+  /** Slash-separated path relative to the definition directory. */
+  path: string
+}
+
+export interface CompanionDocument extends CompanionRef {
+  content: string
+  revision: Revision
+  readOnly: boolean
+}
+
+export interface CompanionWrite extends CompanionRef {
+  key: WritableDefinitionKey
+  /** Null creates a new file exclusively. */
+  revision: Revision | null
+  content: string
+}
+
 export interface DefinitionDraft {
   key: DefinitionKey
   content: string
@@ -282,6 +302,20 @@ export interface WorkflowApi {
     key: DefinitionKey,
     options?: RequestOptions,
   ): Promise<DefinitionDocument>
+  listCompanions(
+    key: DefinitionKey,
+    options?: RequestOptions,
+  ): Promise<string[]>
+  getCompanion(
+    ref: CompanionRef,
+    options?: RequestOptions,
+  ): Promise<CompanionDocument>
+  saveCompanion(request: CompanionWrite): Promise<CompanionDocument>
+  deleteCompanion(request: {
+    key: WritableDefinitionKey
+    path: string
+    revision: Revision
+  }): Promise<void>
   createDefinition(
     request: CreateDefinitionRequest,
   ): Promise<DefinitionDocument>

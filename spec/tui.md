@@ -529,6 +529,16 @@ Open `FLOW.md`, `STAGE.md`, and `STEP.md` in the Markdown editor. [Refresh on wo
 [site definitions](workspace.md#sites-and-symbolic-links) read-only and support
 [copying a shared flow into an editable definition](flow.md#local-customization).
 
+Open **Files** from the editor toolbar of a saved definition to browse
+[companion text files](workspace.md#companion-text-files) by relative path.
+Keep the main definition and its unsaved edits in place. Managers can create
+a file by entering a relative path, edit text and save explicitly with Save
+or Ctrl+S. Confirm deletion with the file path and Cancel focused first.
+Protect unsaved text when leaving the editor. Keep the draft and explain
+errors on failed saves, including conflicts. Observers and users inspecting
+site files can read but cannot write. Support mouse and keyboard access and
+restore focus on dismissal.
+
 Open Sites beside New in Flow Manager. Switch between Project and User to see names,
 versions, commit pins and installation status. Install suggests an editable site ID from
 the Git source. Update accepts a revision. Confirm Uninstall in a dialog. Report missing

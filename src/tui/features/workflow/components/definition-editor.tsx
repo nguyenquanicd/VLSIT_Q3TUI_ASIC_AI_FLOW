@@ -38,6 +38,7 @@ import { useEditorSyntax } from '../hooks/use-editor-syntax'
 import { workflowFocus } from '../lib/focus-info'
 import { editorComplete, editorIndent, editorSave } from '../lib/keymap'
 import { definitionWrites, editorDrafts } from '../utils/editor-drafts'
+import { CompanionDialog } from './companion-dialog'
 import { CompletionPopup } from './completion-popup'
 import { DefinitionConflictDialog } from './definition-conflict-dialog'
 import { DefinitionDialog } from './definition-dialog'
@@ -75,6 +76,7 @@ export function DefinitionEditor({
   const disk = useRef(doc)
   const write = useRef(writes.get(doc.path))
   const writable = useRef(!readOnly)
+  const [files, setFiles] = useState(false)
   const [actions, setActions] = useState(false)
   const [action, setAction] = useState<{
     kind: 'Duplicate' | 'Delete'
@@ -522,60 +524,108 @@ export function DefinitionEditor({
     ).join('\n')
     highlights.viewport(top, node.height)
   }
+  const hasFiles = !!doc.revision && !browser.deletedOnDisk
+  const title = `${readOnly ? `${cod.lock} ` : dirty ? '* ' : ''}${doc.key.id}/${doc.key.kind.toUpperCase()}.md`
   return (
     <>
-      <box height={1} flexShrink={0} flexDirection="row" gap={1}>
-        <text flexGrow={1} minWidth={0} truncate wrapMode="none">
-          <strong>{`${readOnly ? `${cod.lock} ` : dirty ? '* ' : ''}${doc.key.id}/${doc.key.kind.toUpperCase()}.md`}</strong>
+      <box
+        flexShrink={0}
+        flexDirection="row"
+        flexWrap="wrap"
+        columnGap={1}
+        justifyContent="flex-end"
+      >
+        <text
+          height={1}
+          flexGrow={1}
+          flexBasis={Math.min(Bun.stringWidth(title), 20)}
+          maxWidth="100%"
+          minWidth={0}
+          truncate
+          wrapMode="none"
+        >
+          <strong>{title}</strong>
         </text>
-        {!readOnly && (
-          <Button
-            icon={cod.save}
-            variant="ghost"
-            disabled={
-              !dirty || saving || browser.attachingDraft || writes.has(doc.path)
-            }
-            onPress={save}
-          >
-            {saving ? 'Saving...' : 'Save'}
-          </Button>
-        )}
-        {!browser.observer && (
-          <DropdownMenu open={actions} onOpenChange={setActions}>
-            <DropdownMenuTrigger
-              label="Definition actions"
-              disabled={saving || writes.has(doc.path)}
+        <box
+          height={1}
+          flexShrink={0}
+          maxWidth="100%"
+          flexDirection="row"
+          gap={1}
+        >
+          {hasFiles && (
+            <Button
+              id="definition-files"
+              variant="ghost"
+              paddingX={0}
+              onFocus={() => setFocusInfo(workflowFocus.filesTrigger)}
+              onPress={() => {
+                completion.cancel()
+                setFiles(true)
+              }}
             >
-              {cod.ellipsis}
-            </DropdownMenuTrigger>
-            <DropdownMenuContent>
-              {!!doc.revision && (
-                <DropdownMenuItem
-                  onSelect={() => setAction({ kind: 'Duplicate' })}
-                >
-                  Duplicate
-                </DropdownMenuItem>
-              )}
-              {!readOnly && (
-                <DropdownMenuItem
-                  onSelect={() =>
-                    setAction({
-                      kind: 'Delete',
-                      discard: doc.revision ? undefined : doc,
-                    })
-                  }
-                >
-                  {doc.revision ? 'Delete' : 'Discard draft'}
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+              Files
+            </Button>
+          )}
+          {!readOnly && (
+            <Button
+              icon={cod.save}
+              variant="ghost"
+              disabled={
+                !dirty ||
+                saving ||
+                browser.attachingDraft ||
+                writes.has(doc.path)
+              }
+              onPress={save}
+            >
+              {saving ? 'Saving...' : 'Save'}
+            </Button>
+          )}
+          {!browser.observer && (
+            <DropdownMenu open={actions} onOpenChange={setActions}>
+              <DropdownMenuTrigger
+                label="Definition actions"
+                disabled={saving || writes.has(doc.path)}
+              >
+                {cod.ellipsis}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent>
+                {!!doc.revision && (
+                  <DropdownMenuItem
+                    onSelect={() => setAction({ kind: 'Duplicate' })}
+                  >
+                    Duplicate
+                  </DropdownMenuItem>
+                )}
+                {!readOnly && (
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      setAction({
+                        kind: 'Delete',
+                        discard: doc.revision ? undefined : doc,
+                      })
+                    }
+                  >
+                    {doc.revision ? 'Delete' : 'Discard draft'}
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </box>
       </box>
       {(browser.deletedOnDisk || changedOnDisk) && (
         <text fg={theme.destructive} height={1} flexShrink={0} wrapMode="none">
           {browser.deletedOnDisk ? 'Deleted on disk' : 'Changed on disk'}
         </text>
+      )}
+      {files && (
+        <CompanionDialog
+          definition={doc}
+          readOnly={readOnly || !hasFiles}
+          close={() => setFiles(false)}
+        />
       )}
       {!readOnly && conflict && (
         <DefinitionConflictDialog

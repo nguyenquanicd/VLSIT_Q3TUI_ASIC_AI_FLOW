@@ -6,6 +6,15 @@ can implement the same client interface without changing feature code.
 
 ## Client boundary
 
+Flow Manager uses `workflow.listCompanions` and `getCompanion` to read
+[supporting files](../../spec/workspace.md#companion-text-files). The server
+resolves a definition key and relative path, never a client-supplied root.
+`saveCompanion` takes `revision: null` for exclusive creation or the opened
+revision for replacement and returns the saved document. `deleteCompanion`
+requires the opened revision. Reject stale writes with `CONFLICT` and
+publish a workflow change only after successful mutation. These operations
+do not add Assistant tools.
+
 Step routing uses existing definition, execution and review requests.
 Stage previews retain authored `next` values. Resolved steps expose ordered
 choices with qualified targets, plus `feedbackFrom` on inferred return inputs.

@@ -27,6 +27,24 @@ export const workflowFocus = {
     path: ['Flow Manager', 'Definition source'],
     hints: readOnly ? [keys.focus] : [editorSave, editorComplete, editorIndent],
   }),
+  filesTrigger: {
+    path: ['Flow Manager', 'Definition source', 'Files'],
+    hints: [keys.select, keys.focus],
+  },
+  files: {
+    path: ['Flow Manager', 'Files'],
+    hints: [keys.focus, keys.select, keys.close],
+  },
+  companion: (canSave: boolean) => ({
+    path: ['Flow Manager', 'Files', 'File editor'],
+    hints: canSave
+      ? [editorSave, keys.focus, keys.close]
+      : [keys.focus, keys.close],
+  }),
+  confirmCompanion: (action: string) => ({
+    path: ['Flow Manager', 'Files', action],
+    hints: [keys.focus, keys.select, keys.close],
+  }),
   definitionType: {
     path: ['SidePanel', 'Explorer', 'Definition type'],
     hints: [keys.navigate, keys.select, keys.close],

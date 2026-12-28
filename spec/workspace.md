@@ -101,6 +101,31 @@ and leave the files on disk unchanged.
 Before deleting a definition, check for references using the [lookup rules](#reference-lookup).
 If any definition still references it, reject deletion and identify the dependent definitions.
 
+### Companion text files
+
+A saved flow, stage or step can have supporting text files in its directory
+and subdirectories. For example, `notes/checks.md` belongs to the selected
+definition, not to the workspace root. Editing it does not declare a STEP
+resource, grant task access, change the active flow or rewrite the definition.
+
+List and open regular UTF-8 text files up to 1 MiB without NUL bytes. Use
+relative paths separated by `/`. Reject absolute paths, empty, `.` or `..`
+segments, backslashes, control characters, Unicode line and paragraph
+separators, globs and private or protected names under the
+[resource path rules](#paths-and-resources). Reserve
+`FLOW.md`, `STAGE.md` and `STEP.md` for definition authoring and names
+starting with `.q3studio-companion-` for internal operations. Allow up to
+16 path components of at most 255 UTF-8 bytes each. Report a scan limit
+instead of a partial list beyond 4,096 entries or 64 MiB of scanned content.
+Never follow companion links, expose linked external directories or edit
+hard-linked files.
+
+Only a manager can write to a local Project or User definition. Site content
+is read-only. Create missing subdirectories only on explicit creation and
+never replace a file on create. Updates and single-file deletions must match
+the revision that was opened. Reject stale edits without overwriting the
+newer contents. Never delete a directory or other supporting files.
+
 ## Sites and symbolic links
 
 A site is a read-only source directory with definitions under the same layout. Q3 Studio records

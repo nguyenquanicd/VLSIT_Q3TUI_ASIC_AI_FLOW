@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Files in Flow Manager to create, edit and delete supporting text
+  files beside a saved flow, stage or step, including in subdirectories.
 - Added conditional step routes in stages and flow overrides. Inspect
   decisions before approval, follow returns across stages and configure
   loop limits and parallel work in Execution settings.

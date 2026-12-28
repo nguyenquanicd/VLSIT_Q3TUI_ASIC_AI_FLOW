@@ -33,6 +33,7 @@ import type {
   ResolvedFlow,
   WorkflowApi,
 } from '../../api/workflow'
+import { companions } from './companions'
 import { type CapturedDocument, captureResources } from './resources'
 import { registeredSites, sites } from './sites'
 
@@ -256,6 +257,7 @@ export function workflow(
   toolConfig: () => Record<string, { parser: string | null }> = () => ({}),
 ): DefinitionStore {
   const roots = { project: join(root, '.q3studio'), user: home }
+  const files = companions(roots)
   // Recheck paths, ownership and file bytes on every read. Only reuse parsed labels.
   const labels = new Map<string, Metadata>()
   function folder(
@@ -634,6 +636,18 @@ export function workflow(
       ),
     listDefinitions: async (kind) => io(() => list(kind).map(summary)),
     getDefinition: async (key) => io(() => get(key)),
+    listCompanions: async (key) => edit(key, () => files.list(key)),
+    getCompanion: async (ref) => edit(ref?.key, () => files.get(ref)),
+    saveCompanion: async (draft) =>
+      edit(draft?.key, () => {
+        checked(draft.key, true)
+        return files.save(draft, draft.content, draft.revision)
+      }),
+    deleteCompanion: async (request) =>
+      edit(request?.key, () => {
+        checked(request.key, true)
+        files.delete(request, request.revision)
+      }),
     getDefinitionTemplate: async (kind) =>
       io(() => {
         checkKind(kind)

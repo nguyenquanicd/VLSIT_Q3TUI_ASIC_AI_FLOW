@@ -148,6 +148,7 @@ workflow:
       src/api/definition*.ts,
       src/api/branch-condition.ts,
       src/api/stage-condition.ts,
+      src/server/definitions/companions.ts,
       src/server/definitions/resources.ts,
       src/server/definitions/workflow.ts,
       src/tui/features/workflow/**,
@@ -157,6 +158,9 @@ workflow:
     ]
   suites:
     - tests/integration/workflow.test.ts
+    - tests/integration/companions.test.ts
+    - tests/integration/companion-transport.test.ts
+    - tests/runtime/companion-files.test.tsx
     - tests/integration/edit-errors.test.ts
     - tests/integration/definition-resources.test.ts
     - tests/integration/sites.test.ts

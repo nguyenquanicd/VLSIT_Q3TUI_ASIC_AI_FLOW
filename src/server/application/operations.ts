@@ -2,6 +2,10 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { AssistantEvent } from '../../api/assistant'
 import type { FlowKey } from '../../api/common'
+import {
+  isCompanionContent,
+  isCompanionPath,
+} from '../../api/definition-companion'
 import { same } from '../../api/definition-preview'
 import { ApiError } from '../../api/error'
 import type { ExecuteRequest, ExecutionScope } from '../../api/execution'
@@ -15,6 +19,7 @@ import { isAuthenticationAttempt } from '../../api/settings'
 import type { ChangedArea, ProjectSnapshot } from '../../api/sync'
 import type { LogRead } from '../../api/tools'
 import type {
+  CompanionRef,
   DefinitionDraft,
   DefinitionKey,
   DefinitionKind,
@@ -178,6 +183,42 @@ function key(v: unknown): DefinitionKey {
   if (!record(v)) return invalid()
   return { ...flowKey(v), kind: kind(v.kind) }
 }
+function companionKey(value: unknown): DefinitionKey {
+  if (
+    !record(value) ||
+    Object.keys(value).length !== 3 ||
+    !record(value.source) ||
+    Object.keys(value.source).length !== (value.source.kind === 'site' ? 2 : 1)
+  )
+    return invalid()
+  const target = key(value)
+  if (
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(target.id) ||
+    target.id.endsWith('.') ||
+    (target.source.kind === 'site' && !target.source.siteId.trim())
+  )
+    return invalid()
+  return target
+}
+function companionRef(value: unknown, fields: number): CompanionRef {
+  if (
+    !record(value) ||
+    Object.keys(value).length !== fields ||
+    !isCompanionPath(value.path)
+  )
+    return invalid()
+  return { key: companionKey(value.key), path: value.path }
+}
+function companionWritable(
+  key: DefinitionKey,
+  revision: string | null,
+): WritableDefinitionKey {
+  if (key.source.kind === 'site')
+    throw new ApiError('PERMISSION_DENIED', 'Site definitions are read-only.', {
+      target: definitionTarget(key, revision ?? undefined),
+    })
+  return { ...key, source: key.source }
+}
 function editTarget(
   route: string,
   input: unknown,
@@ -193,6 +234,9 @@ function editTarget(
     case 'POST /workflow/saveDefinition':
     case 'POST /workflow/createDefinition':
       return definitionTarget(key(obj.key), revision)
+    case 'POST /workflow/saveCompanion':
+    case 'POST /workflow/deleteCompanion':
+      return definitionTarget(companionKey(obj.key), revision)
     case 'POST /workflow/changeSite':
       if (obj.scope !== 'user' && obj.scope !== 'project') return invalid()
       return {
@@ -532,6 +576,15 @@ export function createOperations(
     review: repairs(root, state, engine, definitions),
   }
   const call: Call = async (route, input, authorization, expectedRevision) => {
+    if (
+      /^[A-Z]+ \/workflow\/(?:listCompanions|getCompanion|saveCompanion|deleteCompanion)$/.test(
+        route,
+      )
+    )
+      throw new ApiError(
+        'PERMISSION_DENIED',
+        'Companions are managed in Flow Manager.',
+      )
     if (
       [
         'POST /workflow/changeSite',
@@ -955,6 +1008,14 @@ export function createOperations(
         return { value: await definitions.getDefinitionTemplate(kind(input)) }
       case 'GET /workflow/getDefinition':
         return { value: await definitions.getDefinition(key(input)) }
+      case 'GET /workflow/listCompanions':
+        return { value: await definitions.listCompanions(companionKey(input)) }
+      case 'GET /workflow/getCompanion': {
+        const value = await definitions.getCompanion(companionRef(input, 2))
+        return {
+          value: access === 'manager' ? value : { ...value, readOnly: true },
+        }
+      }
       case 'GET /workflow/getDefinitionDependents':
         return { value: await definitions.getDefinitionDependents(key(input)) }
       case 'POST /workflow/validateDefinition':
@@ -1290,6 +1351,38 @@ export function createOperations(
           }),
           changed,
         }
+      case 'POST /workflow/saveCompanion': {
+        const ref = companionRef(input, 4)
+        const { content, revision } = obj
+        if (
+          !isCompanionContent(content) ||
+          (revision !== null &&
+            (typeof revision !== 'string' || !revision.trim()))
+        )
+          return invalid()
+        return {
+          value: await definitions.saveCompanion({
+            ...ref,
+            key: companionWritable(ref.key, revision),
+            content,
+            revision,
+          }),
+          changed,
+        }
+      }
+      case 'POST /workflow/deleteCompanion': {
+        const ref = companionRef(input, 3)
+        const { revision } = obj
+        if (typeof revision !== 'string' || !revision.trim()) return invalid()
+        return {
+          value: await definitions.deleteCompanion({
+            ...ref,
+            key: companionWritable(ref.key, revision),
+            revision,
+          }),
+          changed,
+        }
+      }
       case 'POST /workflow/deleteDefinition': {
         const target = writable(input)
         if (
