@@ -244,6 +244,7 @@ assistant:
     - src/tui/features/assistant/components/model-selector.tsx
     - src/tui/features/assistant/hooks/use-assistant-prompt.ts
     - src/tui/features/assistant/lib/message-code.ts
+    - src/tui/features/assistant/lib/message-layout.ts
     - src/tui/features/assistant/lib/message-markdown.ts
   suites:
     - tests/integration/agent-operations.test.ts
@@ -263,6 +264,7 @@ assistant:
     - tests/runtime/assistant-activity.test.tsx
     - tests/runtime/assistant-code.test.ts
     - tests/runtime/assistant-markdown.test.tsx
+    - tests/runtime/assistant-prose.test.tsx
     - tests/runtime/shell-assistant-controls.test.tsx
     - tests/runtime/shell-assistant-uart.test.tsx
     - tests/runtime/shell-assistant.test.tsx
@@ -277,16 +279,19 @@ assistant:
     - tests/runtime/shell.test.tsx
 assistant-rendering:
   paths:
+    - benchmarks/assistant/markdown.tsx
     - src/tui/features/assistant/components/assistant-markdown.tsx
     - src/tui/features/assistant/components/assistant-message.tsx
     - src/tui/features/assistant/components/assistant-table.tsx
     - src/tui/features/assistant/lib/message-code.ts
+    - src/tui/features/assistant/lib/message-layout.ts
     - src/tui/features/assistant/lib/message-markdown.ts
     - src/tui/features/execution/utils/markdown.ts
   suites:
     - tests/runtime/assistant-activity.test.tsx
     - tests/runtime/assistant-code.test.ts
     - tests/runtime/assistant-markdown.test.tsx
+    - tests/runtime/assistant-prose.test.tsx
     - tests/runtime/shell-assistant-controls.test.tsx
 assistant-prompt:
   paths:

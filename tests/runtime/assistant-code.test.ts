@@ -21,8 +21,8 @@ const examples = [
   },
   {
     language: 'Tcl',
-    source: `set lanes 4; # comment\nputs "\${lanes} # text"\nputs value#tag`,
-    keyword: 'set',
+    source: `set lanes 4; # comment\nreport_timing -max_paths 5 -delay_type max\nputs "\${lanes} # text"\nputs value#tag`,
+    keyword: 'report_timing',
     number: '4',
     comment: '# comment',
     string: `"\${lanes} # text"`,
@@ -103,6 +103,13 @@ for (const [mode, theme] of Object.entries(themes)) {
               ({ fg, text }) => !fg && text.includes('# literal body'),
             ),
           ).toBe(true)
+        if (example.language === 'Tcl') {
+          expect(token('-max_paths')?.fg).toBeDefined()
+          expect(token('-delay_type')?.fg).toEqual(token('-max_paths')?.fg)
+          expect(token('-max_paths')?.fg).not.toEqual(
+            token('report_timing')?.fg,
+          )
+        }
       })
     }
 
@@ -133,6 +140,14 @@ for (const [mode, theme] of Object.entries(themes)) {
       expect(color('+++ added line starting with two pluses')).toEqual(
         RGBA.fromHex(light ? '#16733B' : '#4ADE80'),
       )
+      const background = (text: string) =>
+        chunks.find((chunk) => chunk.text === text)?.bg
+      expect(background('--- a/first')).toBeUndefined()
+      const removed = background('--- removed line starting with two minuses')
+      const added = background('+++ added line starting with two pluses')
+      expect(removed).toBeDefined()
+      expect(added).toBeDefined()
+      expect(removed).not.toEqual(added)
       expect(
         chunks.some(({ fg, text }) => !fg && text.includes(' context\t ')),
       ).toBe(true)

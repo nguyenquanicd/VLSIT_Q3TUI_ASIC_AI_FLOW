@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-27. Tracked checkpoint: `8e1927d` (S09 version-tag workflow).
+Updated 2026-12-28. Tracked checkpoint: `35c18bc` (FB-005).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -41,9 +41,11 @@ and keep the staged hook until hosted checks and policy adoption are confirmed. 
 [verification record](verification/reviews/S09.md) before rollout. No hosted
 run, branch migration or release is established by local workflow tests.
 
-FB-005 is implementing [subscription sign-in choices](verification/reviews/S06.md#subscription-sign-in-choices).
-Verify private attempt handling, Claude profile routing and held request
-navigation with isolated fixtures. No live subscription trial is authorized.
+Independent QC accepted [subscription sign-in choices](verification/reviews/S06.md#subscription-sign-in-choices)
+offline at `35c18bc`. No live subscription trial is authorized.
+FB-002-1 revises [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability).
+Compare narrow and wide replies, streaming transitions and headless render
+cost against `35c18bc`. Keep the Execution viewer and diagram components unchanged.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

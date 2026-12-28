@@ -78,10 +78,12 @@ test('workflow sites dialog changes select sites and workflow suites', () => {
 test('Assistant rendering is narrow; shared Markdown also checks its viewer consumers', () => {
   const assistant = 'src/tui/features/assistant'
   const rendering = [
+    'benchmarks/assistant/markdown.tsx',
     `${assistant}/components/assistant-markdown.tsx`,
     `${assistant}/components/assistant-message.tsx`,
     `${assistant}/components/assistant-table.tsx`,
     `${assistant}/lib/message-code.ts`,
+    `${assistant}/lib/message-layout.ts`,
     `${assistant}/lib/message-markdown.ts`,
   ]
   for (const path of rendering)
@@ -97,6 +99,7 @@ test('Assistant rendering is narrow; shared Markdown also checks its viewer cons
       './tests/runtime/assistant-activity.test.tsx',
       './tests/runtime/assistant-code.test.ts',
       './tests/runtime/assistant-markdown.test.tsx',
+      './tests/runtime/assistant-prose.test.tsx',
       './tests/runtime/execution.test.tsx',
       './tests/runtime/shell-assistant-controls.test.tsx',
       './tests/runtime/shell-chat.test.tsx',

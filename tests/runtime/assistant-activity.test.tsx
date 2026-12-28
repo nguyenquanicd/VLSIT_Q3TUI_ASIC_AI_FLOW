@@ -1,4 +1,5 @@
 import { expect, mock, setDefaultTimeout, test } from 'bun:test'
+import { TextAttributes } from '@opentui/core'
 import type { PropsWithChildren } from 'react'
 import { act } from 'react'
 import { createNavigationStore, RouterView } from 'tcn-router'
@@ -13,6 +14,7 @@ import {
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
 import { replyParts } from '../../src/tui/features/assistant/lib/activity'
+import { messageReferences } from '../../src/tui/features/assistant/lib/message-markdown'
 import { stepStatus } from '../../src/tui/features/execution/lib/step-status'
 import { AppShell } from '../../src/tui/features/shell/components/app-shell'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
@@ -665,8 +667,8 @@ test('Assistant references resolve across activity while streaming and after set
       offset: before.length,
       text: after,
     })
-    const uart = 'UART (https://example.invalid/uart)'
-    const board = 'Board (https://example.invalid/board)'
+    const uart = 'Before UART.'
+    const board = 'After Board.'
     const verify = async () => {
       await s.waitFor(uart)
       await s.waitFor(board)
@@ -676,13 +678,29 @@ test('Assistant references resolve across activity while streaming and after set
       expect(frame).not.toContain('[ref]:')
       expect(frame).not.toContain('[back]:')
       expect(frame).not.toContain('example.invalid/wrong')
+      expect(frame).not.toContain('https://example.invalid/uart')
+      expect(frame).not.toContain('https://example.invalid/board')
       expect(frame).toContain('[Unresolved][fake]')
       expect(frame).toContain('[fake]: https://example.invalid/example')
       expect(frame.indexOf('Read fixture')).toBeGreaterThan(frame.indexOf(uart))
       expect(frame.indexOf(board)).toBeGreaterThan(
         frame.indexOf('Read fixture'),
       )
+      const spans = s.ui.captureSpans().lines.flatMap((line) => line.spans)
+      for (const name of ['UART', 'Board']) {
+        expect(
+          spans.some(
+            ({ text, attributes }) =>
+              text === name && Boolean(attributes & TextAttributes.UNDERLINE),
+          ),
+        ).toBe(true)
+      }
     }
+    // Correct resolution matters even though destinations are not rendered.
+    const references = messageReferences(before + after)
+    expect(references?.ref?.href).toBe('https://example.invalid/uart')
+    expect(references?.back?.href).toBe('https://example.invalid/board')
+    expect(references?.fake).toBeUndefined()
     await verify()
     s.server.state = { status: 'completed' }
     project.state.assistant.put({

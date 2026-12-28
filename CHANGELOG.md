@@ -7,6 +7,9 @@
 - Preserved unsaved Flow Manager edits when files change on disk and added
   recovery choices for conflicting edits.
 - Improved Assistant Markdown tables, links and offline code highlighting.
+- Made Assistant replies easier to scan with visible heading markers,
+  bordered tables, aligned list and quote continuations, and labeled code
+  blocks. Named links now show the label without repeating the destination.
 - Added scoped development checks and Linux integration builds with checksums.
 - Added release drafts from verified version tags and matching changelog notes.
 - Added ChatGPT browser and device sign-in choices, and a choice between

@@ -241,17 +241,31 @@ replies without a background. Render Markdown in replies,
 including code and tables. Show Mermaid and WaveDrom fences as code while a
 reply streams and render the diagrams when it settles.
 
-In Assistant replies, use compact Markdown tables with a single horizontal
-rule below the header, not between body rows. Keep columns aligned as the
-reply streams and the panel resizes. Honor column alignment, retain inline
-styles and wrap long cell contents without losing data. Keep incomplete
-input readable and never interpret a fenced table example as a table.
+In Assistant replies, surround Markdown tables with muted Unicode borders,
+rounded outer corners and aligned separators between columns and between
+each pair of logical rows. Use bold headers without a background fill.
+Respect column alignment, wrap styled cell contents without losing data
+and reduce padding on narrow panels. Display each tab inside a table cell
+as one space before measuring and wrapping. Keep the grid during streaming and
+resize when it fits; use labeled fields if columns cannot fit even minimal
+content. Keep incomplete input readable. Never render a fenced example
+as a table.
 
-Distinguish heading levels, inline code, quotations, task states and
-thematic breaks. Resolve reference links without printing their definitions.
-Respect Markdown escapes and character references; do not execute HTML or
-fetch linked resources. Highlight recognized code and diff fences locally
-when the reply settles. Keep unknown languages readable as literal code.
+Keep headings left-aligned within their container. Show the level as one
+to six `#` marks before a bold title. Use one blank row between distinct
+groups, keeping a heading close to its content. Align wrapped list lines
+with the item text and continue quote bars on wrapped lines. Distinguish
+inline code, emphasis, task states, nested lists and thematic breaks.
+Underline resolved link labels without appending the destination; preserve
+bare URLs and unresolved references. Resolve definitions across activities
+without printing the definitions. Respect Markdown escapes and character
+references; do not execute HTML or fetch linked resources.
+
+Use a subtle background for code blocks, with a language label for fenced
+code. Keep source readable during streaming. Highlight recognized code and
+diff fences locally when the reply settles; distinguish added and removed
+lines without dropping their signs. Keep unknown languages readable as
+literal code. Reuse the existing diagram viewer for settled diagrams.
 
 Show stopped, held, rejected and failed replies.
 Include the reported reason when available. Follow new output at the bottom

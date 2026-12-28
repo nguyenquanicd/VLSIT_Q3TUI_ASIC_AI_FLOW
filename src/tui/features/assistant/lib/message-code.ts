@@ -38,7 +38,7 @@ const keywords = {
   json: words('true false null'),
   yaml: words('true false null True False Null TRUE FALSE NULL'),
   tcl: words(
-    'proc set unset variable global if elseif else for foreach while switch return break continue expr puts source package namespace lappend dict list string',
+    'proc set unset variable global if elseif else for foreach while switch return break continue expr puts source package namespace lappend dict list string report_timing report_clock create_clock create_generated_clock set_input_delay set_output_delay get_clocks get_ports get_pins get_cells',
   ),
   python: words(
     'False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield',
@@ -48,7 +48,8 @@ const keywords = {
   ),
 }
 type CodeLanguage = keyof typeof keywords
-type Shade = 'keyword' | 'string' | 'number' | 'comment' | 'added' | 'removed'
+type Shade =
+  'keyword' | 'string' | 'number' | 'comment' | 'option' | 'added' | 'removed'
 type Paint = (start: number, end: number, shade: Shade) => void
 
 // Highlight synchronously only within a bounded input and chunk budget.
@@ -106,6 +107,7 @@ function paintCode(source: string, language: CodeLanguage, paint: Paint) {
       ? /[$A-Za-z_][\w$-]*/y
       : /[$A-Za-z_][\w$]*/y
   const variable = /\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/y
+  const option = /-[A-Za-z_][\w-]*/y
   const number =
     language === 'rtl'
       ? /(?:\d[\d_]*)?'(?:[sS]?[bBoOdDhH][\da-fA-FxXzZ?_]+|[01xXzZ])|\d[\d_]*(?:\.\d[\d_]*)?/y
@@ -148,9 +150,18 @@ function paintCode(source: string, language: CodeLanguage, paint: Paint) {
     } else {
       number.lastIndex = i
       name.lastIndex = i
+      option.lastIndex = i
       if (number.test(source)) {
         end = number.lastIndex
         shade = 'number'
+      } else if (
+        language === 'tcl' &&
+        char === '-' &&
+        (i === 0 || /\s/.test(source[i - 1] ?? '')) &&
+        option.test(source)
+      ) {
+        end = option.lastIndex
+        shade = 'option'
       } else if (name.test(source)) {
         end = name.lastIndex
         const token = source.slice(i, end)
@@ -259,9 +270,12 @@ export function messageCode(
       string: RGBA.fromHex(light ? theme.chart5 : theme.chart2),
       number: RGBA.fromHex(light ? theme.chart3 : theme.foreground),
       comment: RGBA.fromHex(theme.mutedForeground),
+      option: RGBA.fromHex(light ? '#006279' : '#7DD3FC'),
       added: RGBA.fromHex(light ? '#16733B' : '#4ADE80'),
       removed: RGBA.fromHex(theme.destructive),
     }
+    const addedBg = RGBA.fromHex(light ? '#E4F5E9' : '#142C22')
+    const removedBg = RGBA.fromHex(light ? '#FCE7E9' : '#351D23')
     const paint: Paint = (start, end, shade) => {
       if (chunks.length >= chunkLimit || start === end) return
       if (start > offset)
@@ -270,6 +284,8 @@ export function messageCode(
         __isChunk: true,
         text: source.slice(start, end),
         fg: palette[shade],
+        ...(shade === 'added' ? { bg: addedBg } : {}),
+        ...(shade === 'removed' ? { bg: removedBg } : {}),
         attributes:
           shade === 'number' && !light ? TextAttributes.BOLD : undefined,
       })

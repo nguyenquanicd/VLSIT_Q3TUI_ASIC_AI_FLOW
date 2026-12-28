@@ -19,7 +19,8 @@ they do not constitute whole-product or release acceptance.
 [Post-acceptance follow-ups](planning/S06-integration-acceptance.md#outstanding-items):
 S06-FB-001 delivered Flow Manager refresh and draft recovery locally at
 `a2c19d1`. S06-FB-002 delivered Assistant Markdown locally at `245eacf`.
-S06-FB-005 covers subscription sign-in choices and reconnection.
+S06-FB-005 delivered subscription sign-in choices and reconnection locally
+at `35c18bc`. S06-FB-002-1 targets [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability).
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.

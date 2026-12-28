@@ -18,10 +18,21 @@ export type MessageTable = {
   prefix: string
 }
 type Block =
-  | { kind: 'text'; content: StyledText }
+  | { kind: 'text'; content: StyledText; position: MessagePosition }
+  | {
+      kind: 'code'
+      label: string
+      content: StyledText
+      position: MessagePosition
+    }
   | { kind: 'rule'; prefix: string }
   | { kind: 'table'; table: MessageTable }
   | { kind: 'diagram'; diagram: Diagram }
+
+export type MessagePosition = { first: string; rest: string }
+type PositionedBlock = Block & { spaceBefore: boolean }
+type Prefix = { take(): string; rest: string; quoted: boolean; depth: number }
+const root: Prefix = { take: () => '', rest: '', quoted: false, depth: 0 }
 
 export function textChunk(text: string, attributes = 0, fg?: RGBA): TextChunk {
   return { __isChunk: true, text, attributes, fg }
@@ -78,63 +89,41 @@ export function messageMarkdown(
   running: boolean,
   references?: Readonly<Links>,
 ) {
-  const blocks: Block[] = []
-  let chunks: TextChunk[] = []
-  let lineStart = true
-  const accent = RGBA.fromHex(theme.chart2)
-  const heading = RGBA.fromHex(theme.primary)
+  const blocks: PositionedBlock[] = []
+  const light = theme.background === '#FFFFFF'
+  const accent = RGBA.fromHex(light ? theme.chart4 : theme.chart1)
+  const foreground = RGBA.fromHex(theme.foreground)
   const subdued = RGBA.fromHex(theme.mutedForeground)
-  function write(text: string, prefix: string, attributes = 0, fg?: RGBA) {
-    let start = 0
-    while (start < text.length) {
-      if (lineStart && prefix) chunks.push(textChunk(prefix, 0, subdued))
-      const end = text.indexOf('\n', start)
-      if (end < 0) {
-        chunks.push(textChunk(text.slice(start), attributes, fg))
-        lineStart = false
-        return
-      }
-      if (end > start)
-        chunks.push(textChunk(text.slice(start, end), attributes, fg))
-      chunks.push(textChunk('\n'))
-      lineStart = true
-      start = end + 1
-    }
-  }
-  function newline() {
-    if (!lineStart) write('\n', '')
-  }
-  function flush() {
-    while (chunks.at(-1)?.text === '\n') chunks.pop()
-    if (chunks.length)
-      blocks.push({ kind: 'text', content: new StyledText(chunks) })
-    chunks = []
-    lineStart = true
-  }
+  const codeColor = RGBA.fromHex(light ? '#006279' : '#7DD3FC')
+  const linkColor = RGBA.fromHex(light ? '#005B9F' : '#93C5FD')
+
   function inline(tokens: Token[], attributes: number, fg?: RGBA): TextChunk[] {
     const parts: TextChunk[] = []
     for (const token of tokens as MarkedToken[]) {
       switch (token.type) {
         case 'strong':
         case 'em':
-        case 'del':
-        case 'link': {
+        case 'del': {
           const attr = {
             strong: A.BOLD,
             em: A.ITALIC,
             del: A.STRIKETHROUGH,
-            link: A.UNDERLINE,
           }[token.type]
           parts.push(...inline(token.tokens, attributes | attr, fg))
-          if (token.type === 'link' && token.href !== token.text)
-            parts.push(textChunk(` (${entities(token.href)})`, attributes, fg))
           break
         }
+        case 'link':
+          // The lexer resolves the destination; the terminal gets styled
+          // label text only, not a hyperlink or an action.
+          parts.push(
+            ...inline(token.tokens, attributes | A.UNDERLINE, linkColor),
+          )
+          break
         case 'br':
-          parts.push(textChunk('\n'))
+          parts.push(textChunk('\n', attributes, fg))
           break
         case 'codespan':
-          parts.push(textChunk(token.text, attributes, accent))
+          parts.push(textChunk(token.text, attributes, codeColor))
           break
         case 'text':
           if (token.tokens) parts.push(...inline(token.tokens, attributes, fg))
@@ -154,47 +143,87 @@ export function messageMarkdown(
     }
     return parts
   }
-  function writeInline(
-    tokens: Token[],
-    prefix: string,
-    attributes = 0,
-    fg?: RGBA,
-  ) {
-    for (const chunk of inline(tokens, attributes, fg))
-      write(chunk.text, prefix, chunk.attributes, chunk.fg)
+  function emit(block: Block, spaced: boolean) {
+    blocks.push({ ...block, spaceBefore: spaced && blocks.length > 0 })
   }
-  function visit(tokens: Token[], prefix = '') {
+  function text(chunks: TextChunk[], prefix: Prefix, spaced: boolean) {
+    if (!chunks.some((chunk) => chunk.text)) return
+    emit(
+      {
+        kind: 'text',
+        content: new StyledText(chunks),
+        position: { first: prefix.take(), rest: prefix.rest },
+      },
+      spaced,
+    )
+  }
+  function uniformPrefix(prefix: Prefix, spaced: boolean) {
+    const first = prefix.take()
+    if (first === prefix.rest) return spaced
+    text([textChunk(' ')], { ...prefix, take: () => first }, spaced)
+    return false
+  }
+  function visit(tokens: Token[], prefix = root, firstSpace = false) {
+    const start = blocks.length
+    let previous = ''
+    let blank = false
+    const attrs = prefix.quoted ? A.ITALIC : 0
+    const color = prefix.quoted ? subdued : undefined
     for (const token of tokens as MarkedToken[]) {
+      const groupBoundary =
+        token.type === 'table' ||
+        token.type === 'code' ||
+        token.type === 'hr' ||
+        previous === 'table' ||
+        previous === 'code' ||
+        previous === 'hr'
+      const attached =
+        previous === 'heading' &&
+        (token.type === 'list' ||
+          token.type === 'blockquote' ||
+          token.type === 'table')
+      const spaced =
+        blocks.length === start
+          ? firstSpace
+          : !attached && (groupBoundary || prefix === root || blank)
+      const before = blocks.length
       switch (token.type) {
         case 'space':
-          newline()
-          if (chunks.length && token.raw.includes('\n\n')) write('\n', prefix)
-          break
+          blank ||= token.raw.includes('\n\n')
+          continue
         case 'def':
-          break
+          continue
         case 'heading': {
-          newline()
-          const inset = `${prefix}${'  '.repeat(token.depth - 1)}`
-          writeInline(
-            token.tokens,
-            inset,
-            A.BOLD,
-            token.depth === 1 ? heading : accent,
+          text(
+            [
+              textChunk(`${'#'.repeat(token.depth)} `, A.BOLD, accent),
+              ...inline(
+                token.tokens,
+                A.BOLD | attrs,
+                token.depth <= 2 ? foreground : accent,
+              ),
+            ],
+            prefix,
+            spaced,
           )
-          newline()
           break
         }
         case 'paragraph':
-          writeInline(token.tokens, prefix)
-          newline()
+          text(inline(token.tokens, attrs, color), prefix, spaced)
           break
         case 'blockquote':
-          newline()
-          visit(token.tokens, `${prefix}│ `)
-          newline()
+          visit(
+            token.tokens,
+            {
+              ...prefix,
+              take: () => `${prefix.take()}│ `,
+              rest: `${prefix.rest}│ `,
+              quoted: true,
+            },
+            spaced,
+          )
           break
         case 'list':
-          newline()
           for (const [index, item] of token.items.entries()) {
             const marker = item.task
               ? item.checked
@@ -202,66 +231,92 @@ export function messageMarkdown(
                 : '☐ '
               : token.ordered
                 ? `${Number(token.start) + index}. `
-                : '• '
-            write(marker, prefix, 0, item.task ? accent : undefined)
-            const continuation = prefix + ' '.repeat(Bun.stringWidth(marker))
-            visit(item.tokens, continuation)
-            newline()
+                : prefix.depth % 2
+                  ? '◦ '
+                  : '• '
+            const rest = prefix.rest + ' '.repeat(Bun.stringWidth(marker))
+            let used = false
+            const child: Prefix = {
+              ...prefix,
+              rest,
+              depth: prefix.depth + 1,
+              take() {
+                if (used) return rest
+                used = true
+                return prefix.take() + marker
+              },
+            }
+            const itemSpace = index === 0 ? spaced : token.loose
+            visit(item.tokens, child, itemSpace)
+            if (!used) text([textChunk(' ')], child, itemSpace)
           }
           break
         case 'table':
-          flush()
-          blocks.push({
-            kind: 'table',
-            table: {
-              align: token.align,
-              prefix,
-              rows: [token.header, ...token.rows].map((row) =>
-                row.map((cell) =>
-                  inline(cell.tokens, cell.header ? A.BOLD : 0),
-                ),
-              ),
-            },
-          })
-          break
-        case 'hr':
-          flush()
-          blocks.push({ kind: 'rule', prefix })
-          break
-        case 'code': {
-          const language = token.lang?.trim().toLowerCase() ?? ''
-          if (!running && (language === 'mermaid' || language === 'wavedrom')) {
-            flush()
-            blocks.push({
-              kind: 'diagram',
-              diagram: renderMarkdownDiagram(token.text, language),
-            })
-            break
-          }
-          newline()
-          if (running || token.codeBlockStyle === 'indented') {
-            write(token.text, prefix, 0, accent)
-            newline()
-          } else if (prefix) {
-            for (const chunk of messageCode(token.text, language, theme).chunks)
-              write(chunk.text, prefix, chunk.attributes, chunk.fg)
-            newline()
-          } else {
-            flush()
-            blocks.push({
-              kind: 'text',
-              content: messageCode(token.text, language, theme),
-            })
-          }
+        case 'hr': {
+          // The existing table/rule contracts take a uniform prefix. Retain
+          // a list marker on its own line if it cannot share that prefix.
+          const spaceBefore = uniformPrefix(prefix, spaced)
+          if (token.type === 'hr')
+            emit({ kind: 'rule', prefix: prefix.rest }, spaceBefore)
+          else
+            emit(
+              {
+                kind: 'table',
+                table: {
+                  align: token.align,
+                  prefix: prefix.rest,
+                  rows: [token.header, ...token.rows].map((row) =>
+                    row.map((cell) =>
+                      inline(cell.tokens, cell.header ? A.BOLD : 0),
+                    ),
+                  ),
+                },
+              },
+              spaceBefore,
+            )
           break
         }
-        case 'text':
-          writeInline([token], prefix)
-          if (token.tokens) newline()
+        case 'code': {
+          const info = token.lang?.trim() ?? ''
+          const [name = '', ...details] = info.split(/\s+/)
+          const language = name.toLowerCase()
+          if (!running && (language === 'mermaid' || language === 'wavedrom')) {
+            const spaceBefore = uniformPrefix(prefix, spaced)
+            emit(
+              {
+                kind: 'diagram',
+                diagram: renderMarkdownDiagram(token.text, language),
+              },
+              spaceBefore,
+            )
+            break
+          }
+          const label = [
+            language === 'tcl' ? 'Tcl' : name || 'text',
+            details.join(' '),
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .replace(/\p{Cc}/gu, '')
+          emit(
+            {
+              kind: 'code',
+              label,
+              position: { first: prefix.take(), rest: prefix.rest },
+              content: running
+                ? new StyledText([textChunk(token.text)])
+                : messageCode(token.text, language, theme),
+            },
+            spaced,
+          )
           break
+        }
         default:
-          writeInline([token], prefix)
-          if (token.type === 'html' && token.block) newline()
+          text(inline([token], attrs, color), prefix, spaced)
+      }
+      if (blocks.length > before) {
+        previous = token.type
+        blank = false
       }
     }
   }
@@ -272,6 +327,5 @@ export function messageMarkdown(
       visit(reader.lex(source))
     } else visit(lexer(source))
   }
-  flush()
   return blocks
 }
