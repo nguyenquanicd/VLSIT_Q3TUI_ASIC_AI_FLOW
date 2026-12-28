@@ -49,7 +49,12 @@ export const AssistantMessage = memo(function AssistantMessage({
   if (user)
     return (
       <box flexShrink={0} alignItems="flex-end" marginBottom={1}>
-        <box maxWidth="85%" paddingX={1} backgroundColor={theme.muted}>
+        <box
+          maxWidth="85%"
+          paddingX={1}
+          paddingY={1}
+          backgroundColor={theme.muted}
+        >
           <text selectable>{text}</text>
         </box>
         {state.status === 'queued' && (

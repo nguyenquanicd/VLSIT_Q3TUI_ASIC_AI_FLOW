@@ -70,12 +70,14 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
     const lines = s.screen().split('\n')
     expect(lines[sidebar.screenY]).toStartWith('  Flow Tree   Assistant')
     expect(lines[bottom.screenY]).toEndWith(`${cod.close}  `)
-    const row = sidebar.screenY + 4
+    const row = sidebar.screenY + 5
     const left = lines[row]?.indexOf('uart')
+    expect(lines[row - 1]?.slice(0, sidebar.width).trim()).toBe('')
     expect(left).toBe(sidebar.width - 6)
     expect(lines[row + 1]?.indexOf('a')).toBe(left)
     expect(lines[row + 2]?.slice(0, sidebar.width).trim()).toBe('')
-    expect(lines[row + 3]).toStartWith(' Ready now')
+    expect(lines[row + 3]?.slice(0, sidebar.width).trim()).toBe('')
+    expect(lines[row + 4]).toStartWith(' Ready now')
     await act(async () => {
       await s.ui.mockMouse.click(sidebar.width - 3, sidebar.screenY)
     })
@@ -350,9 +352,10 @@ test('Home restores a running turn and SidePanel steers, queues and stops it', a
     const rows = s.screen().split('\n')
     const queued = rows.findIndex((line) => line.includes('Queued'))
     const width = s.ui.renderer.root.findDescendantById('SidePanel')?.width ?? 0
-    expect(queued).toBeGreaterThan(0)
+    expect(queued).toBeGreaterThan(1)
     expect(rows[queued]?.indexOf('Queued')).toBe(width - 7)
-    expect(rows[queued - 1]?.indexOf('b')).toBe(width - 3)
+    expect(rows[queued - 1]?.slice(0, width).trim()).toBe('')
+    expect(rows[queued - 2]?.indexOf('b')).toBe(width - 3)
     await s.key('c')
     await s.click('Stop ')
     expect((await messages()).map((m) => m.state.status)).toEqual([
@@ -414,14 +417,16 @@ test('Assistant wraps long user text inside a right-aligned bubble', async () =>
       .map((row) => row.slice(0, width))
     const first = rows.findIndex((row) => row.includes('Which'))
     const last = rows.findIndex((row) => row.includes('error?'))
-    expect(first).toBeGreaterThan(0)
+    expect(first).toBeGreaterThan(1)
     expect(last).toBeGreaterThan(first)
     const wrapped = rows.slice(first, last + 1)
     expect(wrapped.map((row) => row.trim()).join(' ')).toBe(message)
     const left = width - 1 - Math.round((width - 2) * 0.85) + 1
     for (const row of wrapped) expect(row.search(/\S/)).toBe(left)
-    expect(rows[first - 1]?.trim()).toMatch(/^\u2500+$/)
+    expect(rows[first - 2]?.trim()).toMatch(/^\u2500+$/)
+    expect(rows[first - 1]?.trim()).toBe('')
     expect(rows[last + 1]?.trim()).toBe('')
+    expect(rows[last + 2]?.trim()).toBe('')
   } finally {
     s.close()
     await client.close()

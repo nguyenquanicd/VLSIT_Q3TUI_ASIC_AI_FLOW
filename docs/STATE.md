@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `35c18bc` (FB-005).
+Updated 2026-12-28. Tracked checkpoint: `30d5f2e` (FB-002-1).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -43,9 +43,10 @@ run, branch migration or release is established by local workflow tests.
 
 Independent QC accepted [subscription sign-in choices](verification/reviews/S06.md#subscription-sign-in-choices)
 offline at `35c18bc`. No live subscription trial is authorized.
-FB-002-1 revises [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability).
-Compare narrow and wide replies, streaming transitions and headless render
-cost against `35c18bc`. Keep the Execution viewer and diagram components unchanged.
+Independent QC accepted [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability)
+at `30d5f2e`. FB-003 adds [user message padding](verification/reviews/S06.md#assistant-user-message-padding).
+Check the bubble separately from the prompt and the reply. FB-004 is in
+planning for conversation-specific reasoning levels, separate from FB-003.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

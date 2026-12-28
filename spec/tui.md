@@ -234,8 +234,9 @@ draft. New conversation and /new start a fresh conversation.
 
 Separate messages with one blank row and omit sender labels. Right-align each
 user message on a muted background sized to its content, at most 85% of the
-available width including one cell of padding on each side. Use no vertical
-padding. Keep user text literal and left-aligned inside the bubble. Right-align
+available width including one cell of padding on each side. Include one row
+of the same muted background above and below the text inside each bubble.
+Keep user text literal and left-aligned inside the bubble. Right-align
 Queued immediately below it. Use the full width for left-aligned Assistant
 replies without a background. Render Markdown in replies,
 including code and tables. Show Mermaid and WaveDrom fences as code while a

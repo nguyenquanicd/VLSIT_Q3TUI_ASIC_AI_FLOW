@@ -1,12 +1,20 @@
 import { expect, test } from 'bun:test'
-import { TextAttributes } from '@opentui/core'
-import { act, createRef, type Ref, useImperativeHandle, useState } from 'react'
+import { RGBA, TextAttributes } from '@opentui/core'
+import {
+  act,
+  type ComponentProps,
+  createRef,
+  type Ref,
+  useImperativeHandle,
+  useState,
+} from 'react'
 import { AssistantMessage as Message } from '../../src/tui/features/assistant/components/assistant-message'
 import { AssistantTable } from '../../src/tui/features/assistant/components/assistant-table'
 import {
   type MessageTable,
   textChunk,
 } from '../../src/tui/features/assistant/lib/message-markdown'
+import { themes } from '../../src/tui/lib/ui/styles'
 import { ThemeProvider } from '../../src/tui/lib/ui/theme/provider'
 import { renderTui } from './render-tui'
 
@@ -29,6 +37,100 @@ async function renderReply(text: string, width: number) {
   }
   return { ui, frame, close: () => act(() => ui.dispose()) }
 }
+
+function bubbleRows(ui: Awaited<ReturnType<typeof renderTui>>, height: number) {
+  const muted = RGBA.fromHex(themes.dark.muted).toInts().join(',')
+  const lines = ui.captureCharFrame().split('\n')
+  return ui
+    .captureSpans()
+    .lines.slice(0, height)
+    .map(({ spans }, row) => ({
+      text: lines[row]?.trimEnd(),
+      background: spans
+        .map(({ bg, width }) =>
+          (bg.toInts().join(',') === muted ? '#' : '.').repeat(width),
+        )
+        .join(''),
+    }))
+}
+
+function renderConversation(
+  messages: ComponentProps<typeof Message>[],
+  width: number,
+) {
+  return renderTui(
+    <ThemeProvider theme="dark">
+      {messages.map((message) => (
+        <Message key={message.text} {...message} />
+      ))}
+    </ThemeProvider>,
+    { width, height: 12 },
+  )
+}
+
+test('Assistant pads a short literal user bubble without coloring the message gaps', async () => {
+  const width = 24
+  const text = '**UART** &amp;'
+  const bubbleWidth = text.length + 2
+  const outside = '.'.repeat(width)
+  const bubble = '.'.repeat(width - bubbleWidth) + '#'.repeat(bubbleWidth)
+  const ui = await renderConversation(
+    [
+      { role: 'assistant', text: 'Before', state: { status: 'completed' } },
+      { role: 'user', text, state: { status: 'completed' } },
+      { role: 'assistant', text: 'After', state: { status: 'completed' } },
+    ],
+    width,
+  )
+  try {
+    expect(bubbleRows(ui, 7)).toEqual([
+      { text: 'Before', background: outside },
+      { text: '', background: outside },
+      { text: '', background: bubble },
+      { text: text.padStart(width - 1), background: bubble },
+      { text: '', background: bubble },
+      { text: '', background: outside },
+      { text: 'After', background: outside },
+    ])
+  } finally {
+    await act(() => ui.dispose())
+  }
+})
+
+test('Assistant keeps multiline queued bubbles within the width cap and the label below the padding', async () => {
+  const ui = await renderConversation(
+    [
+      {
+        role: 'user',
+        text: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\n- final',
+        state: { status: 'queued' },
+      },
+      { role: 'assistant', text: 'Next', state: { status: 'completed' } },
+    ],
+    20,
+  )
+  try {
+    function expectBubble(width: number, bubbleWidth: number, body: string[]) {
+      const outside = '.'.repeat(width)
+      const left = ' '.repeat(width - bubbleWidth + 1)
+      const bubble = '.'.repeat(width - bubbleWidth) + '#'.repeat(bubbleWidth)
+      expect(bubbleRows(ui, body.length + 5)).toEqual([
+        { text: '', background: bubble },
+        ...body.map((text) => ({ text: left + text, background: bubble })),
+        { text: '', background: bubble },
+        { text: 'Queued'.padStart(width), background: outside },
+        { text: '', background: outside },
+        { text: 'Next', background: outside },
+      ])
+    }
+    expectBubble(20, 17, ['ABCDEFGHIJKLMNO', 'PQRSTUVWXYZ', '- final'])
+    await act(() => ui.resize(40, 12))
+    await act(() => ui.renderOnce())
+    expectBubble(40, 28, ['ABCDEFGHIJKLMNOPQRSTUVWXYZ', '- final'])
+  } finally {
+    await act(() => ui.dispose())
+  }
+})
 
 test('Assistant tables keep a muted aligned grid through wrapping and resize', async () => {
   const content = [

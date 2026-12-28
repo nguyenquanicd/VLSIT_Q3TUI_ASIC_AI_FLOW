@@ -10,6 +10,8 @@
 - Made Assistant replies easier to scan with visible heading markers,
   bordered tables, aligned list and quote continuations, and labeled code
   blocks. Named links now show the label without repeating the destination.
+- Added one row of space above and below the text inside each Assistant
+  user message, without changing the input area.
 - Added scoped development checks and Linux integration builds with checksums.
 - Added release drafts from verified version tags and matching changelog notes.
 - Added ChatGPT browser and device sign-in choices, and a choice between
