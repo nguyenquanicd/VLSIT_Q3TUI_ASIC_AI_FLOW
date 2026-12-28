@@ -9,7 +9,10 @@ import {
   type AgentTool,
   type PermissionPolicy,
 } from '../../src/server/assistant/agent'
-import { outputBound } from '../../src/server/assistant/agent-format'
+import {
+  continuation,
+  outputBound,
+} from '../../src/server/assistant/agent-format'
 import type { AgentMeter } from '../../src/server/assistant/model'
 import { operationTools } from '../../src/server/assistant/operation-tools'
 import { permissionPolicy } from '../../src/server/assistant/policy'
@@ -807,6 +810,158 @@ test('reasoning pins at execution through a budget hold and retry, not when queu
     await t.close()
   }
 })
+
+test('changing reasoning mid-stream keeps the steered turn and retry pinned', () =>
+  checkActiveReasoningChange('team', 'first'))
+
+test('switching connection, model and reasoning mid-stream only affects the queued turn', () =>
+  checkActiveReasoningChange('other', 'second'))
+
+async function checkActiveReasoningChange(
+  connectionId: string,
+  modelId: string,
+) {
+  const release = Promise.withResolvers<void>()
+  const model = 'team/first'
+  const nextModel = `${connectionId}/${modelId}`
+  const progress = 'Initial progress.'
+  const finished = `${progress}\n\nFinished the original answer.`
+  let deliveredSteers: string[] = []
+  let retrySteers: string[] | undefined
+  const t = fixture([
+    async ({ host, steers, step }) => {
+      await host.beforeCall('primary')
+      deliveredSteers = steers
+      host.text(progress)
+      await release.promise
+      await step('Unfinished follow-up after steering.')
+      throw new AgentFailure('interrupted')
+    },
+    async ({ step, steers }) => {
+      retrySteers = steers
+      await step('Finished the original answer.')
+    },
+    async ({ step }) => step('Finished the queued answer.'),
+  ])
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    await t.api.setReasoning({ sessionId, model, variant: 'high' })
+    const first = await t.send('Start the original request')
+    await until(() => t.messages().some((item) => item.text === progress))
+    const partial = t.reply(first)
+    expect(partial).toMatchObject({
+      text: progress,
+      state: { status: 'running' },
+    })
+
+    const queued = await t.send('Run the queued request', 'queue')
+    expect(queued.state.status).toBe('queued')
+    await t.api.setReasoning({ sessionId, model, variant: 'low' })
+    if (nextModel !== model) {
+      await t.api.setModel(nextModel)
+      await t.api.setReasoning({
+        sessionId,
+        model: nextModel,
+        variant: 'low',
+      })
+    }
+    expect(await t.api.getReasoning(sessionId)).toMatchObject({
+      model: nextModel,
+      variant: 'low',
+    })
+
+    const steer = await t.send('Include this steering detail', 'steer')
+    expect(steer).toMatchObject({
+      sessionId,
+      turnId: first.turnId,
+      state: { status: 'running' },
+    })
+    await until(() => deliveredSteers.length > 0)
+    expect(deliveredSteers).toEqual([
+      expect.stringContaining('Include this steering detail'),
+    ])
+    expect(t.scripted.turns).toHaveLength(1)
+    expect(t.scripted.turns[0]?.signal.aborted).toBe(false)
+    expect(t.reply(first)).toEqual(partial)
+    expect(t.stateOf(queued)?.status).toBe('queued')
+
+    release.resolve()
+    const held = await t.wait(first, 'held')
+    expect(held.request).toMatchObject({
+      action: 'retry',
+      connectionId: 'team',
+      model,
+    })
+    expect(t.stateOf(queued)?.status).toBe('queued')
+    expect(t.scripted.turns).toHaveLength(1)
+    expect(t.reply(first).text).toBe(
+      `${progress}\n\nUnfinished follow-up after steering.`,
+    )
+    expect(t.service.retry(held.request.requestId)).toBe(true)
+    await t.wait(first, 'completed')
+    await t.wait(queued, 'completed')
+
+    expect(t.scripted.turns).toMatchObject([
+      {
+        connectionId: 'team',
+        modelId: 'first',
+        variant: 'high',
+        prompt: expect.stringContaining('Start the original request'),
+      },
+      {
+        connectionId: 'team',
+        modelId: 'first',
+        variant: 'high',
+        agentSessionId: 'sdk-1',
+        prompt: continuation,
+      },
+      {
+        connectionId,
+        modelId,
+        variant: 'low',
+        prompt: expect.stringContaining('Run the queued request'),
+      },
+    ])
+    expect(t.dispatched).toEqual([
+      { connectionId: 'team', modelId: 'first' },
+      { connectionId: 'team', modelId: 'first' },
+      { connectionId: 'team', modelId: 'first' },
+      { connectionId, modelId },
+    ])
+    expect(deliveredSteers).toHaveLength(1)
+    expect(retrySteers).toEqual([])
+    expect(t.reply(first)).toMatchObject({
+      id: partial.id,
+      text: finished,
+    })
+    const { items } = await t.api.listMessages(sessionId)
+    expect(items).toHaveLength(5)
+    const history = (turn: AssistantTurn) =>
+      items
+        .filter((item) => item.turnId === turn.turnId)
+        .map((item) => item.text)
+    const firstHistory = history(first)
+    expect(firstHistory.toSorted()).toEqual([
+      'Include this steering detail',
+      finished,
+      'Start the original request',
+    ])
+    expect(history(queued)).toEqual([
+      'Run the queued request',
+      'Finished the queued answer.',
+    ])
+    const next = t.scripted.turns[2]
+    if (nextModel === model) {
+      expect(next?.agentSessionId).toBe('sdk-1')
+    } else {
+      expect(next?.agentSessionId).toBeUndefined()
+      for (const entry of firstHistory) expect(next?.history).toContain(entry)
+    }
+  } finally {
+    release.resolve()
+    await t.close()
+  }
+}
 
 test('select_model recovery refreshes a held turn using the replacement preference', async () => {
   const t = fixture([

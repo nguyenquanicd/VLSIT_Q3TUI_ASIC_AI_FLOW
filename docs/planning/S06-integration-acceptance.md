@@ -146,7 +146,11 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-FB-004 | S06-FB-005 | DEV_BE, DEV_UI | Assistant reasoning | Check supported levels, session persistence and isolation from running turns, STEP and automatic decisions. | Delivered locally at `7cef40d` |
 | S06-FB-004-1 | S06-FB-004 | DEV_BE, DEV_UI | Assistant model switching | Verify cached catalogs, independent refresh, per-model preferences, fallback notices, connection recovery and observer updates. | Delivered locally at `7cef40d` |
 | S06-FB-006 | S06-G46 | DEV_BE | [STEP resource paths](../verification/reviews/S06.md#step-resource-paths) | Check relative assets, strict skill layout, protected paths, precedence and pinned inputs. | Delivered locally at `91387f5` |
-| S06-FB-007 | S06-FB-006 | DEV_BE, DEV_UI | [Step branching](../verification/reviews/S06.md#step-branching) | Resolve routes, evaluate evidence, enforce gates, feedback, parallel policies and limits, and expose choices in the TUI. | In progress |
+| S06-FB-007 | S06-FB-006 | DEV_BE, DEV_UI | [Step branching](../verification/reviews/S06.md#step-branching) | Resolve routes, evaluate evidence, enforce gates, feedback, parallel policies and limits, and expose choices in the TUI. | Delivered locally at `347b37e` |
+| S06-FB-011 | S06-FB-007 | DEV_BE | [Active Assistant selection changes](../verification/reviews/S06.md#active-assistant-selection-changes) | Check active and queued turns with local IPC and simulated providers. | In progress |
+| S06-FB-008 | S06-FB-011 | DEV_BE, DEV_UI | Companion text files | Create, edit and confirm deletion in definition directories and subdirectories in Flow Manager. Protect primary files, read-only sources and paths outside the definition. | Planned |
+| S06-FB-009 | S06-FB-008 | DEV_UI | Task Details | Remove repeated information from Flow Manager Task Details without losing distinct values. | Planned |
+| S06-FB-010 | S06-FB-009 | DEV_BE, DEV_UI | Editor wrapping | Default off, toggle in the editor, remember per user and preserve file contents. | Planned |
 
 ## Exit criteria
 

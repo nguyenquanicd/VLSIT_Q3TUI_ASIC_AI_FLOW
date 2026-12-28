@@ -9,9 +9,13 @@ import {
 } from '../../src/api/assistant'
 import { ApiError } from '../../src/api/error'
 import type { ConnectionInfo } from '../../src/api/settings'
+import { connectProject } from '../../src/api/transport/project-client'
+import { AgentFailure } from '../../src/server/assistant/agent'
+import { continuation } from '../../src/server/assistant/agent-format'
 import { operationTools } from '../../src/server/assistant/operation-tools'
 import { assistant } from '../../src/server/assistant/service'
 import type { Call } from '../../src/server/assistant/types'
+import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { modelHold } from '../../src/server/runtime/models/requests'
 import {
@@ -20,8 +24,11 @@ import {
   type ModelSend,
 } from '../../src/server/runtime/models/types'
 import * as agentModule from '../../src/server/runtime/opencode/agent'
+import { connectionKey } from '../../src/server/runtime/opencode/hosts'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
-import { q3, replyingAgent } from '../fixtures/agent'
+import { initializeProject } from '../../src/server/workspace/project'
+import { q3, replyingAgent, scriptedAgent } from '../fixtures/agent'
+import { restoreUserHome } from '../fixtures/home'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -1131,6 +1138,252 @@ linux(
   },
   45000,
 )
+linux.each([
+  ['model only', 'team', 'vendor/second'],
+  ['connection only', 'other', 'vendor/first'],
+])(
+  'Assistant IPC pins an active turn through a %s switch and resolves the queued turn at start',
+  async (_change, connectionId, modelId) => {
+    const root = mkdtempSync(join(tmpdir(), 'q3-assistant-selection-'))
+    const user = join(root, 'user')
+    const previous = process.env.Q3STUDIO_HOME
+    process.env.Q3STUDIO_HOME = user
+    const release = Promise.withResolvers<void>()
+    const initialModel = 'team/vendor/first'
+    const nextModel = `${connectionId}/${modelId}`
+    const question = 'Review the design.'
+    const guidance = 'Include timing constraints.'
+    const queuedQuestion = 'Summarize the findings.'
+    const progress = 'Initial findings.'
+    const resumed = 'Timing constraints included.'
+    const summary = 'Summary complete.'
+    let deliveredSteers: string[] | undefined
+    let retrySteers: string[] | undefined
+    const { agent, turns } = scriptedAgent([
+      async ({ host, step, steers }) => {
+        await step(progress)
+        deliveredSteers = steers
+        await release.promise
+        await host.beforeCall('primary')
+        throw new AgentFailure('quota')
+      },
+      async ({ step, steers }) => {
+        retrySteers = steers
+        await step(resumed)
+      },
+      async ({ step }) => step(summary),
+    ])
+    const clients: Awaited<ReturnType<typeof connectProject>>[] = []
+    let state: ProjectState | undefined
+    let server: ReturnType<typeof serveProject> | undefined
+    try {
+      mkdirSync(user, { recursive: true })
+      writeFileSync(
+        join(user, 'config.yaml'),
+        'llm: {connections: {team: {provider: openai}, other: {provider: openai}}}\n',
+      )
+      const project = await initializeProject(root)
+      state = ProjectState.open(root)
+      state.assistantCatalog.write(
+        connectionKey('team', { provider: 'openai' }),
+        [
+          ['vendor/first', ['high']],
+          ['vendor/second', ['low']],
+        ],
+      )
+      state.assistantCatalog.write(
+        connectionKey('other', { provider: 'openai' }),
+        [['vendor/first', ['low']]],
+      )
+      const socket = join(root, 'test.sock')
+      server = serveProject(
+        socket,
+        project,
+        state,
+        () => {},
+        15000,
+        async () => {
+          throw Error('Unexpected non-Assistant model call')
+        },
+        agent,
+      )
+      const manager = await connectProject(socket)
+      clients.push(manager)
+      const observer = await connectProject(socket)
+      clients.push(observer)
+      const chat = manager.assistant
+      const { id: sessionId } = await chat.getSession()
+      const messages = async () =>
+        (await observer.assistant.listMessages(sessionId)).items
+      const events: AssistantTurn[] = []
+      observer.subscribe((event) => {
+        if (event.type === 'assistant.updated') events.push(event.turn)
+      })
+      const statuses = (turn: AssistantTurn) =>
+        events
+          .filter((event) => event.turnId === turn.turnId)
+          .map(({ state }) => state.status)
+
+      await chat.setModel(initialModel)
+      await chat.setReasoning({
+        sessionId,
+        model: initialModel,
+        variant: 'high',
+      })
+      const active = await chat.send({
+        sessionId,
+        message: question,
+        context: home,
+      })
+      await until(() => deliveredSteers !== undefined)
+      const queued = await chat.send({
+        sessionId,
+        message: queuedQuestion,
+        context: home,
+        delivery: 'queue',
+      })
+      expect(queued.state.status).toBe('queued')
+      expect((await chat.setModel(nextModel)).id).toBe(sessionId)
+      await chat.setReasoning({ sessionId, model: nextModel, variant: 'low' })
+      expect(await observer.assistant.getReasoning(sessionId)).toEqual({
+        sessionId,
+        model: nextModel,
+        variants: ['low'],
+        variant: 'low',
+      })
+      const steered = await chat.send({
+        sessionId,
+        message: guidance,
+        context: home,
+        delivery: 'steer',
+      })
+      expect(steered).toMatchObject({
+        turnId: active.turnId,
+        state: { status: 'running' },
+      })
+      await until(() => !!deliveredSteers?.length)
+      expect(deliveredSteers).toEqual([expect.stringContaining(guidance)])
+      expect(turns).toHaveLength(1)
+      expect(turns[0]?.signal.aborted).toBe(false)
+      release.resolve()
+
+      await until(() => statuses(active).includes('held'))
+      const beforeRetry = await messages()
+      const held = beforeRetry.find(
+        (m) => m.turnId === active.turnId && m.text === question,
+      )?.state
+      expect(held).toMatchObject({
+        status: 'held',
+        request: { action: 'retry', connectionId: 'team', model: initialModel },
+      })
+      if (held?.status !== 'held') throw Error('Missing active request hold.')
+      expect(
+        beforeRetry.find((m) => m.turnId === queued.turnId)?.state.status,
+      ).toBe('queued')
+      expect(turns).toHaveLength(1)
+      await manager.connections.retryRequest(held.request.requestId)
+      await until(() => statuses(queued).includes('completed'))
+      expect(statuses(active)).toEqual([
+        'running',
+        'held',
+        'running',
+        'completed',
+      ])
+      expect(statuses(queued)).toEqual(['queued', 'running', 'completed'])
+      expect(
+        turns.map(({ connectionId, modelId, variant }) => [
+          connectionId,
+          modelId,
+          variant,
+        ]),
+      ).toEqual([
+        ['team', 'vendor/first', 'high'],
+        ['team', 'vendor/first', 'high'],
+        [connectionId, modelId, 'low'],
+      ])
+      expect(turns[0]?.prompt).toEndWith(question)
+      expect(turns[1]?.prompt).toBe(continuation)
+      expect(turns[1]?.agentSessionId).toBe('sdk-1')
+      expect(retrySteers).toEqual([])
+      expect(deliveredSteers).toHaveLength(1)
+      expect(turns[2]?.prompt).toEndWith(queuedQuestion)
+      expect(turns[2]?.agentSessionId).toBe(
+        connectionId === 'team' ? 'sdk-1' : undefined,
+      )
+      expect(
+        turns[2]?.history
+          .split('\n')
+          .filter((line) => /^(User|Assistant): /.test(line)),
+      ).toEqual([
+        `User: ${question}`,
+        `Assistant: ${progress}`,
+        `User: ${guidance}`,
+      ])
+      expect(turns[2]?.history).toContain(resumed)
+
+      const { items: calls } = await observer.usage.listCalls({
+        scope: 'project',
+      })
+      expect(calls).toHaveLength(4)
+      const activeCalls = calls.filter(
+        (call) => call.requestId === held.request.requestId,
+      )
+      expect(activeCalls).toHaveLength(3)
+      expect(activeCalls).toMatchObject(
+        Array.from({ length: 3 }, () => ({
+          connectionId: 'team',
+          modelId: 'vendor/first',
+        })),
+      )
+      expect(calls.find((call) => !activeCalls.includes(call))).toMatchObject({
+        connectionId,
+        modelId,
+      })
+
+      const history = await messages()
+      expect(history).toHaveLength(5)
+      expect(
+        history.every(
+          (m) => m.sessionId === sessionId && m.state.status === 'completed',
+        ),
+      ).toBe(true)
+      for (const { id } of beforeRetry) {
+        expect(history.filter((m) => m.id === id)).toHaveLength(1)
+      }
+      expect(
+        history.filter((m) => m.role === 'user').map((m) => [m.turnId, m.text]),
+      ).toEqual([
+        [active.turnId, question],
+        [queued.turnId, queuedQuestion],
+        [active.turnId, guidance],
+      ])
+      expect(
+        history
+          .filter((m) => m.role === 'assistant')
+          .map((m) => [m.turnId, m.text]),
+      ).toEqual([
+        [active.turnId, `${progress}\n\n${resumed}`],
+        [queued.turnId, summary],
+      ])
+      expect(await observer.assistant.getSession()).toMatchObject({
+        id: sessionId,
+        modelOverride: nextModel,
+      })
+      await expect(
+        manager.connections.retryRequest(held.request.requestId),
+      ).rejects.toThrow()
+    } finally {
+      release.resolve()
+      await Promise.allSettled(clients.map((client) => client.close()))
+      await server?.stop(true)
+      state?.close()
+      restoreUserHome(previous)
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+  45000,
+)
+
 linux(
   'a late response stays with the prior session and stopping an assistant turn leaves the execution intact',
   async () => {

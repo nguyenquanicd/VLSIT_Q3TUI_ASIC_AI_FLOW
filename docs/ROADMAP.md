@@ -26,8 +26,10 @@ S06-FB-004 and FB-004-1 delivered [Assistant selection](verification/reviews/S06
 at `7cef40d`. [S09 scoped delivery](planning/S09-verification-delivery.md#activation-checklist)
 is active from `784d1ca`.
 [FB-006 STEP resource paths](verification/reviews/S06.md#step-resource-paths)
-delivered locally at `91387f5`. Next: verify [FB-007 step branching](verification/reviews/S06.md#step-branching)
-and its execution controls together.
+delivered locally at `91387f5` and [FB-007 step branching](verification/reviews/S06.md#step-branching)
+at `347b37e`. Next: verify [FB-011 Assistant continuity](verification/reviews/S06.md#active-assistant-selection-changes)
+offline, then deliver FB-008 companion text files, FB-009 Task Details
+and FB-010 editor wrapping as separate [feedback units](planning/S06-integration-acceptance.md#outstanding-items).
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.
