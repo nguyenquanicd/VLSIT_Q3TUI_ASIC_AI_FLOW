@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { OpenCode } from '@opencode/sdk'
 import { ApiError } from '../../../api/error'
 import type { ChatGPTSignIn } from '../../../api/settings'
+import { modelSnapshot, type ReasoningCatalog } from './reasoning'
 
 type Provider = 'chatgpt' | 'claude-agent'
 type Prompt = (value: { url: string; instructions?: string }) => void
@@ -123,7 +124,11 @@ async function discover(
   signal: AbortSignal,
 ) {
   const credential = await active(host, provider)
-  const empty = { stored: false, models: [] }
+  const empty: {
+    stored: boolean
+    models: string[]
+    reasoning: ReasoningCatalog
+  } = { stored: false, models: [], reasoning: [] }
   if (!credential) return empty
   const id = credential.integrationID
   for (let poll = 0; poll < (provider === 'claude-agent' ? 140 : 40); poll++) {
@@ -143,13 +148,11 @@ async function discover(
           m.id === credential.value.methodID,
       )
     ) {
-      const models = (await host.model.list(undefined, { signal })).data
-        .filter(
-          (m) =>
-            m.providerID === id && m.enabled && (!m.type || m.type === 'chat'),
-        )
-        .map((m) => m.id)
-      if (models.length) return { stored: true, models }
+      const catalog = modelSnapshot(
+        (await host.model.list(undefined, { signal })).data,
+        id,
+      )
+      if (catalog.models.length) return { stored: true, ...catalog }
     }
     await delay(250, undefined, { signal })
   }
@@ -188,15 +191,24 @@ export async function subscribe(
   throw new ApiError('BLOCKED', 'Claude Code login required.')
 }
 
-export async function subscriptionModels(
+export async function subscriptionCatalog(
   host: OpenCode.Interface,
   provider: Provider,
   signal = new AbortController().signal,
-): Promise<{ stored: boolean; models: string[] }> {
+) {
   try {
     return await discover(host, provider, signal)
   } catch {
     check(signal)
     throw new ApiError('UNAVAILABLE', 'Subscription models unavailable.')
   }
+}
+
+export async function subscriptionModels(
+  host: OpenCode.Interface,
+  provider: Provider,
+  signal?: AbortSignal,
+): Promise<{ stored: boolean; models: string[] }> {
+  const { stored, models } = await subscriptionCatalog(host, provider, signal)
+  return { stored, models }
 }

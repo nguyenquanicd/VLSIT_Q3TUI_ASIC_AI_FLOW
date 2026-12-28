@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApiError } from '../../api/error'
 import type { ProjectSession } from '../../api/project'
+import { AssistantCatalog } from './assistant-catalog'
 import { AssistantStore } from './assistant-store'
 import { ExecutionStore } from './execution-store'
 import { IntegrationStore } from './integration-store'
@@ -201,6 +202,34 @@ const migrations = [
     flow_key TEXT PRIMARY KEY,
     step_ids TEXT NOT NULL CHECK (json_valid(step_ids) AND json_type(step_ids) = 'array')
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS assistant_reasoning (
+    session_id TEXT PRIMARY KEY REFERENCES assistant_sessions(id),
+    model TEXT NOT NULL,
+    variant TEXT NOT NULL
+  ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS assistant_catalog (
+    fingerprint TEXT PRIMARY KEY,
+    entries TEXT NOT NULL CHECK (json_valid(entries) AND json_type(entries) = 'array')
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS assistant_reasoning_preferences (
+    model TEXT PRIMARY KEY,
+    variant TEXT,
+    revision TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS assistant_reasoning_selections (
+    session_id TEXT PRIMARY KEY REFERENCES assistant_sessions(id),
+    model TEXT,
+    variant TEXT,
+    revision TEXT NOT NULL,
+    preference_revision TEXT,
+    notice TEXT
+  ) STRICT;
+  INSERT OR IGNORE INTO assistant_reasoning_selections(session_id,model,variant,revision)
+    SELECT session_id,model,variant,lower(hex(randomblob(16))) FROM assistant_reasoning;
+  INSERT OR IGNORE INTO assistant_reasoning_selections(session_id,model,revision)
+    SELECT id,model_override,lower(hex(randomblob(16))) FROM assistant_sessions
+      WHERE model_override IS NOT NULL;
+  DROP TABLE assistant_reasoning;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {
@@ -239,6 +268,7 @@ function restoreSession(db: Database): ProjectSession {
 
 export class ProjectState {
   readonly assistant: AssistantStore
+  readonly assistantCatalog: AssistantCatalog
   readonly executions: ExecutionStore
   readonly integration: IntegrationStore
   readonly models: ModelStore
@@ -253,6 +283,7 @@ export class ProjectState {
     private current: ProjectSession,
   ) {
     this.assistant = new AssistantStore(db)
+    this.assistantCatalog = new AssistantCatalog(db)
     this.executions = new ExecutionStore(db)
     this.integration = new IntegrationStore(db)
     this.models = new ModelStore(db)

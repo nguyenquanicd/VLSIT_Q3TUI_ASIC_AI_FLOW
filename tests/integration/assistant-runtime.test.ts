@@ -63,8 +63,6 @@ function serviceFixture(responses: string[], call: Call = async () => []) {
     {
       agent,
       meter: {
-        model: async (id) =>
-          state.assistant.session(id).modelOverride ?? 'team/model',
         held: async () => false,
         dispatch: () => () => {},
         failed: (attempt, error) => modelHold(attempt, error),
@@ -84,6 +82,7 @@ function serviceFixture(responses: string[], call: Call = async () => []) {
         reply?.role === 'assistant' ? reply.operations?.at(-1) : null,
       )
     },
+    { inherited: () => 'team/model', variants: async () => [] },
   )
   const { api } = service
   async function reply() {
@@ -994,6 +993,7 @@ linux(
           return {
             info: info.id === 'team' ? team : { ...info, status: 'connected' },
             models: ['vendor/model'],
+            reasoning: [],
             get attemptId(): never {
               throw Error('Unexpected exact subscription status request')
             },

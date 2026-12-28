@@ -21,8 +21,9 @@ S06-FB-001 delivered Flow Manager refresh and draft recovery locally at
 `a2c19d1`. S06-FB-002 delivered Assistant Markdown locally at `245eacf`.
 S06-FB-005 delivered subscription sign-in choices and reconnection locally
 at `35c18bc`. S06-FB-002-1 delivered [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability)
-at `30d5f2e`. Next: S06-FB-003 user message padding and S06-FB-004
-conversation-specific reasoning levels.
+at `30d5f2e`. S06-FB-003 delivered user message padding at `ecd142e`.
+Next: review S06-FB-004 and FB-004-1 together for Assistant connection,
+model and reasoning selection.
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.

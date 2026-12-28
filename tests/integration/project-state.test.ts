@@ -135,7 +135,7 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
 })
 
 test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
@@ -159,7 +159,7 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   const state = open()
   expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
   expect(state.session.id).toBe(oldSession)
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
   const flow = { source: { kind: 'project' }, id: 'chip' } as const
   const id = state.models.stepSession(flow, 'design.rtl')
   expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
@@ -226,7 +226,7 @@ test('v14 preserves legacy tool calls without reconstructing their evidence', ()
   const db = inspect()
   db.run('DROP TABLE tool_evidence; PRAGMA user_version = 13;')
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
   expect(upgraded.tools.call(call.id)).toEqual(call)
   expect(upgraded.tools.evidence(call.id)).toBeUndefined()
 
@@ -259,12 +259,77 @@ test('selective migration preserves project state and differentiates absent and 
   db.run('DROP TABLE execution_selections; PRAGMA user_version = 16;')
 
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
   expect(upgraded.session).toEqual(session)
   expect(upgraded.executions.deferred(flow)).toBe('saved-definition')
   expect(upgraded.executions.selection(flow)).toBeNull()
   upgraded.executions.saveSelection({ flow, stepIds: [] })
   expect(open().executions.selection(flow)).toEqual({ flow, stepIds: [] })
+})
+
+test('legacy conversation reasoning, Default, model and draft survive the catalog and preference migration', () => {
+  const state = open()
+  const model = 'team/vendor/model'
+  const conversation = state.assistant.model(model)
+  state.assistant.saveDraft('Old draft')
+  const fallback = state.assistant.create()
+  state.assistant.model(model)
+  state.assistant.switchSession(conversation.id)
+  const db = inspect()
+  db.run(`DROP TABLE assistant_reasoning_selections;
+    DROP TABLE assistant_reasoning_preferences;
+    DROP TABLE assistant_catalog;
+    CREATE TABLE assistant_reasoning (
+      session_id TEXT PRIMARY KEY REFERENCES assistant_sessions(id),
+      model TEXT NOT NULL,
+      variant TEXT NOT NULL
+    ) STRICT;
+    PRAGMA user_version = 18;`)
+  db.run('INSERT INTO assistant_reasoning VALUES (?,?,?)', [
+    conversation.id,
+    model,
+    'high',
+  ])
+  const migrated = open()
+  expect(migrated.assistant.session()).toEqual(conversation)
+  expect(migrated.assistant.draft()).toBe('Old draft')
+  expect(migrated.assistant.reasoning(conversation.id)).toMatchObject({
+    model,
+    variant: 'high',
+  })
+  expect(migrated.assistant.reasoning(fallback.id)).toMatchObject({
+    model,
+    variant: null,
+  })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+})
+
+test('assistant catalog persists identifier pairs by fingerprint and never crosses project state', () => {
+  const state = open()
+  const key = 'a'.repeat(64)
+  const another = 'b'.repeat(64)
+  state.assistantCatalog.write(key, [
+    ['vendor/model', ['high', 'high', 'Default', 'has space']],
+    ['no-overlay', []],
+    ['vendor/model', ['duplicate model']],
+    ['invalid\0', ['discard']],
+  ])
+  state.assistantCatalog.write(another, [])
+  state.assistantCatalog.write('not a fingerprint', [['another', []]])
+  const restored = open()
+  expect(restored.assistantCatalog.read(key)).toEqual([
+    ['vendor/model', ['high']],
+    ['no-overlay', []],
+  ])
+  expect(restored.assistantCatalog.read(another)).toEqual([])
+  expect(restored.assistantCatalog.read('not a fingerprint')).toBeUndefined()
+  expect(restored.assistantCatalog.read('c'.repeat(64))).toBeUndefined()
+  const separate = ProjectState.open(join(root, 'separate'))
+  try {
+    expect(separate.assistantCatalog.read(key)).toBeUndefined()
+  } finally {
+    separate.close()
+  }
 })
 
 test('refuses future schemas without overwriting their version', () => {

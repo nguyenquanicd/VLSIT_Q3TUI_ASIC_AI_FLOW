@@ -84,6 +84,62 @@ test('first open creates one empty conversation, independent of the project spen
   expect(state.eventRevision).toBe(0)
 })
 
+test('reasoning preferences initialize new selections without overwriting existing conversation choices', () => {
+  const model = 'team/vendor/model'
+  const first = state.assistant.model(model)
+  state.assistant.saveReasoning(first.id, model, 'high')
+  const second = state.assistant.create(model)
+  expect(state.assistant.reasoning(second.id)?.variant).toBe('high')
+  state.assistant.saveReasoning(second.id, model, null)
+  const third = state.assistant.create(model)
+  reopen()
+  const store = state.assistant
+  expect(store.reasoning(first.id)?.variant).toBe('high')
+  expect(store.reasoning(second.id)).toMatchObject({ model, variant: null })
+  expect(store.reasoning(third.id)).toMatchObject({ model, variant: null })
+  store.saveReasoning(third.id, 'other/vendor/model', 'low')
+  store.updateInheritedReasoning('other/vendor/model')
+  expect(store.reasoning(first.id)?.variant).toBe('high')
+  expect(store.reasoning(second.id)).toMatchObject({
+    model: 'other/vendor/model',
+    variant: 'low',
+  })
+  store.switchSession(first.id)
+  store.model(null, model)
+  expect(store.reasoning(first.id)?.variant).toBe('high')
+  store.model('team/other')
+  store.model(model)
+  expect(store.reasoning(first.id)?.variant).toBeNull()
+})
+
+test('fallback updates only the original selection and never reverts a newer project preference', () => {
+  const store = state.assistant
+  const model = 'team/vendor/model'
+  const first = store.model(model)
+  store.saveReasoning(first.id, model, 'high')
+  const pinned = store.reasoning(first.id)
+  const next = store.create(model)
+  store.saveReasoning(next.id, model, 'low')
+  expect(store.resetReasoning(first.id, model, 'high', 'wrong', 'Notice')).toBe(
+    false,
+  )
+  expect(
+    store.resetReasoning(
+      first.id,
+      model,
+      'high',
+      pinned?.revision ?? '',
+      'Notice',
+    ),
+  ).toBe(true)
+  expect(store.reasoning(first.id)).toMatchObject({
+    variant: null,
+    notice: 'Notice',
+  })
+  expect(store.reasoning(next.id)?.variant).toBe('low')
+  expect(store.reasoning(store.create(model).id)?.variant).toBe('low')
+})
+
 test('another handle sees a new active session and late replies stay with the submitted context', () => {
   const store = state.assistant
   const old = store.model('team/vendor/model')

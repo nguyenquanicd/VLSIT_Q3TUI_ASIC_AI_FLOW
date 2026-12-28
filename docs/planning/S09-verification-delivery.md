@@ -30,3 +30,15 @@ changelog and progress records. Freeze and review N/V/G together.
 Do not rename `develop`, change remote settings, push or publish as part of
 local preparation. Coordinate `dev/candidate` separately. The transition
 itself must pass the existing staged regression.
+
+## Activation checklist
+
+- [x] Owner approved affected verification and independent QC for local
+  commits, with full regression reserved for integration after activation.
+- [ ] Maintainers confirm the hosted checks with links to the relevant runs
+  in the [S09 review](../verification/reviews/S09.md).
+- [ ] Review the governing instructions and migration diff independently.
+  Verify the staged migration under the existing gate and record the commit.
+
+Until activation, a missing required hook blocks commits, not development
+or affected verification. Push, merge and release remain separate decisions.

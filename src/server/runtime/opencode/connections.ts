@@ -3,6 +3,8 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import type { OpenCode } from '@opencode/sdk'
+import { isAssistantModelRef, isReasoningVariant } from '../../../api/assistant'
 import type { RequestOptions } from '../../../api/common'
 import { ApiError } from '../../../api/error'
 import type {
@@ -23,6 +25,11 @@ import {
   shareRefreshLocks,
 } from './hosts'
 import {
+  allowsReasoning,
+  modelSnapshot,
+  type ReasoningCatalog,
+} from './reasoning'
+import {
   authenticationResult,
   staleAuthentication,
   subscriptionSessions,
@@ -32,9 +39,32 @@ import { defaultChatGPTSignIn, isChatGPTSignIn } from './subscriptions'
 type Accounts = Pick<
   ConnectionApi,
   'list' | 'listModels' | 'authenticate' | 'reconnect' | 'cancelAuthentication'
-> & { close(): Promise<void> }
-type Query = { id: string; config: ConnectionConfig; key?: string }
-type Snapshot = { stored: boolean; models: string[] }
+> & {
+  cachedModels(id: string, options?: RequestOptions): Promise<string[]>
+  reasoningVariants(model: string, options?: RequestOptions): Promise<string[]>
+  withdrawReasoning(key: string, modelId: string, variant: string): void
+  close(): Promise<void>
+}
+type CatalogCache = {
+  read(key: string): ReasoningCatalog | undefined
+  write(key: string, entries: ReasoningCatalog): void
+}
+type Query = {
+  id: string
+  config: ConnectionConfig
+  key?: string
+  environmentCatalog?: true
+}
+type Snapshot = {
+  stored: boolean
+  models: string[]
+  reasoning: ReasoningCatalog
+}
+const emptySnapshot = (stored: boolean): Snapshot => ({
+  stored,
+  models: [],
+  reasoning: [],
+})
 
 function subscription(config: ConnectionConfig) {
   return config.provider === 'chatgpt' || config.provider === 'claude-agent'
@@ -51,9 +81,23 @@ function unavailable() {
   return new ApiError('UNAVAILABLE', 'Connection storage is unavailable.')
 }
 
+/** Cancel just this waiter; other callers may still need the shared result. */
+async function waitFor<T>(pending: Promise<T>, signal?: AbortSignal) {
+  if (!signal) return pending
+  const aborted = Promise.withResolvers<never>()
+  const abort = () => aborted.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) abort()
+  try {
+    return await Promise.race([pending, aborted.promise])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 // SDK migrations can import global auth.json. Isolate the entire runtime before
 // importing the SDK, including its environment, config search and working directory.
-function start(home: string) {
+async function start(home: string) {
   const dir = mkdtempSync(join(tmpdir(), 'q3-accounts-'))
   function launch() {
     return fork(compiled ? '--internal-accounts' : import.meta.path, [], {
@@ -85,56 +129,87 @@ function start(home: string) {
     shareRefreshLocks(home, join(dir, 'state'))
     child = launch()
   } catch {
-    void cleanup()
+    await cleanup()
     throw unavailable()
   }
   child.stdout?.resume()
   child.stderr?.resume()
+  let usable = true
+  const kill = () => {
+    usable = false
+    child.kill('SIGKILL')
+  }
   const exited = new Promise<void>((done) =>
     child.once('close', () => {
+      usable = false
       void cleanup().then(done)
     }),
   )
-  child.on('error', () => child.kill())
-  // Only one operation at a time so replacement and discovery cannot interleave.
-  let queue = Promise.resolve()
+  child.on('error', kill)
+  let closing: Promise<void> | undefined
   return {
-    run(query: Query) {
-      const request = queue.then(
-        () =>
-          new Promise<Snapshot>((accept, reject) => {
-            if (!child.connected) return reject(unavailable())
-            const timer = setTimeout(() => {
-              child.kill()
-              finish(null)
-            }, 60000)
-            function finish(value: Snapshot | null) {
-              clearTimeout(timer)
-              child.off('message', finish)
-              child.off('close', failed)
-              if (value) accept(value)
-              else reject(unavailable())
-            }
-            function failed() {
-              finish(null)
-            }
-            child.once('message', finish)
-            child.once('close', failed)
-            child.send(query, (err) => {
-              if (err) failed()
-            })
-          }),
-      )
-      queue = request.then(
-        () => {},
-        () => {},
-      )
-      return request
+    get alive() {
+      return usable && child.connected
     },
-    async close() {
-      await queue
-      if (child.connected) child.disconnect()
-      await exited
+    run(query: Query, signal?: AbortSignal) {
+      return new Promise<Snapshot>((accept, reject) => {
+        if (!usable || !child.connected) return reject(unavailable())
+        signal?.throwIfAborted()
+        const timer = setTimeout(failed, 60000)
+        let active = true
+        function detach() {
+          active = false
+          clearTimeout(timer)
+          child.off('message', finish)
+          child.off('close', ended)
+          signal?.removeEventListener('abort', abort)
+        }
+        function ended() {
+          detach()
+          reject(unavailable())
+        }
+        function failed() {
+          ended()
+          kill()
+        }
+        function finish(value: Snapshot | null) {
+          if (!value) return failed()
+          detach()
+          accept(value)
+        }
+        function abort() {
+          detach()
+          reject(signal?.reason)
+          // The only running operation is a read. Never reuse its IPC reply
+          // channel or let a successor open this database before it closes.
+          kill()
+        }
+        child.once('message', finish)
+        child.once('close', ended)
+        signal?.addEventListener('abort', abort, { once: true })
+        try {
+          child.send(query, (err) => {
+            if (err && active) failed()
+          })
+        } catch {
+          failed()
+        }
+      })
+    },
+    close() {
+      closing ??= (async () => {
+        const deadline = setTimeout(kill, 5000)
+        try {
+          if (usable && child.connected) {
+            usable = false
+            child.disconnect()
+          }
+          await exited
+        } finally {
+          clearTimeout(deadline)
+        }
+      })()
+      return closing
     },
   }
 }
@@ -150,53 +225,71 @@ if (
 export function runAccountWorker() {
   if (!process.send || !process.env.Q3_ACCOUNTS_HOME)
     throw Error('Missing private worker environment.')
-  const hosts = embeddedHosts(process.env.Q3_ACCOUNTS_HOME, {
+  const options = {
     models: { fetch: false, snapshot: true },
     config: { project: false, claude: false },
     fetch: async () => new Response(null, { status: 403 }),
     log: { emit: () => {} },
-  })
-  process.on('message', ({ id, config, key }: Query) => {
-    void hosts
-      .use(id, config, async (host) => {
-        const integrationID = integrationId(config)
-        const entries = async () =>
-          (await host.credential.list()).filter(
-            (c) => c.integrationID === integrationID && c.value.type === 'key',
-          )
-        if (key) {
-          const previous = await entries()
-          const added = await host.credential.create({
-            integrationID,
-            value: { type: 'key', key },
-            activate: true,
-          })
-          if (!added.active) throw unavailable()
-          for (const old of previous)
-            await host.credential.remove({ credentialID: old.id })
-        }
-        const stored = (await entries()).some((c) => c.active)
-        if (!stored || config.provider === 'openai-compatible')
-          return { stored, models: [] }
-        // Catalog and provider plugins register asynchronously after create().
-        for (let i = 0; i < 100; i++) {
-          const models = (await host.model.list()).data
-            .filter(
-              (m) =>
-                m.enabled &&
-                m.providerID === integrationID &&
-                (!m.type || m.type === 'chat'),
-            )
-            .map((m) => m.id)
-          if (models.length) return { stored, models }
-          await Bun.sleep(100)
-        }
-        return { stored, models: [] }
+  } satisfies OpenCode.CreateOptions
+  const hosts = embeddedHosts(process.env.Q3_ACCOUNTS_HOME, options)
+  async function snapshot(host: OpenCode.Interface, providerID: string) {
+    // Catalog and provider plugins register asynchronously after create().
+    for (let i = 0; i < 100; i++) {
+      const catalog = modelSnapshot((await host.model.list()).data, providerID)
+      if (catalog.models.length) return { stored: true, ...catalog }
+      await Bun.sleep(100)
+    }
+    return emptySnapshot(true)
+  }
+  async function run({ id, config, key, environmentCatalog }: Query) {
+    const integrationID = integrationId(config)
+    if (environmentCatalog) {
+      const { OpenCode } = await import('@opencode/sdk')
+      const host = await OpenCode.create({
+        ...options,
+        database: { path: ':memory:' },
       })
-      .then(
-        (result) => process.send?.(result),
-        () => process.send?.(null),
-      )
+      try {
+        // Only enable the provider in memory. No user key crosses this path.
+        const active = await host.credential.create({
+          integrationID,
+          value: { type: 'key', key: 'q3-runtime-placeholder' },
+          activate: true,
+        })
+        return active.active
+          ? await snapshot(host, integrationID)
+          : emptySnapshot(false)
+      } finally {
+        await host.close()
+      }
+    }
+    return hosts.use(id, config, async (host) => {
+      const entries = async () =>
+        (await host.credential.list()).filter(
+          (c) => c.integrationID === integrationID && c.value.type === 'key',
+        )
+      if (key) {
+        const previous = await entries()
+        const added = await host.credential.create({
+          integrationID,
+          value: { type: 'key', key },
+          activate: true,
+        })
+        if (!added.active) throw unavailable()
+        for (const old of previous)
+          await host.credential.remove({ credentialID: old.id })
+      }
+      const stored = (await entries()).some((c) => c.active)
+      return stored && config.provider !== 'openai-compatible'
+        ? snapshot(host, integrationID)
+        : emptySnapshot(stored)
+    })
+  }
+  process.on('message', (input: Query) => {
+    void run(input).then(
+      (result) => process.send?.(result),
+      () => process.send?.(null),
+    )
   })
   process.on('disconnect', async () => {
     await hosts.close()
@@ -209,62 +302,97 @@ export function connections(
   settings: SettingsApi,
   idleMs = 60000,
   settled?: (info: ConnectionInfo) => void,
+  cache?: CatalogCache,
 ): Accounts {
   // A polling client must receive the completed login once before a new probe starts.
   const delivered = new WeakSet<ConnectionInfo>()
   const subscriptions = subscriptionSessions(home, (info) => {
-    if (!settled || closed) return
+    if ((!settled && !cache && !withdrawn.size) || closed) return
+    const observed = catalogVersion
     // A saved connection can be removed or replaced while the browser is open.
     void get(info.id).then(
       (current) => {
         const config = subscription(current.config)
-        if (
-          !closed &&
-          config &&
-          current.info.status === info.status &&
-          subscriptions.state(info, config)?.info === info
-        )
-          settled(info)
+        const session = config && subscriptions.state(info, config)
+        if (closed || !config || session?.info !== info) return
+        if (info.status === 'connected')
+          remember(info.id, config, session.reasoning, observed)
+        settled?.(info)
       },
       () => {
         /* Removed or no longer readable. */
       },
     )
   })
-  let runtime: ReturnType<typeof start> | undefined
   let closed = false
-  let idle: ReturnType<typeof setTimeout> | undefined
-  let stopping = Promise.resolve()
-  let requests = 0
-  function retire() {
-    clearTimeout(idle)
-    if (runtime) {
-      stopping = runtime.close()
-      runtime = undefined
-    }
-    return stopping
+  let closing: Promise<void> | undefined
+  type Runtime = {
+    worker?: Awaited<ReturnType<typeof start>>
+    tail: Promise<void>
+    users: number
+    idle?: ReturnType<typeof setTimeout>
   }
-  async function query(input: Query) {
-    clearTimeout(idle)
-    requests++
+  const runtimes = new Map<string, Runtime>()
+  async function retire(runtime: Runtime) {
+    await runtime.worker?.close()
+    runtime.worker = undefined
+  }
+  async function query(input: Query, options?: RequestOptions) {
+    check()
+    // A read may be abandoned; a credential replacement must finish in order.
+    const signal = input.key === undefined ? options?.signal : undefined
+    signal?.throwIfAborted()
+    const key = connectionKey(input.id, input.config)
+    let runtime = runtimes.get(key)
+    if (!runtime) {
+      runtime = { users: 0, tail: Promise.resolve() }
+      runtimes.set(key, runtime)
+    }
+    const slot = runtime
+    clearTimeout(slot.idle)
+    slot.users++
+    const request = slot.tail.then(async () => {
+      signal?.throwIfAborted()
+      if (slot.worker && !slot.worker.alive) await retire(slot)
+      signal?.throwIfAborted()
+      slot.worker ??= await start(home)
+      return slot.worker.run(input, signal)
+    })
+    slot.tail = request.then(
+      () => {},
+      () => {},
+    )
     try {
-      await stopping
-      check()
-      runtime ??= start(home)
-      return await runtime.run(input)
+      return await waitFor(request, signal)
     } finally {
-      if (--requests === 0 && !closed) {
-        idle = setTimeout(retire, idleMs)
-        idle.unref()
+      if (--slot.users === 0 && !closed) {
+        slot.idle = setTimeout(() => {
+          slot.tail = slot.tail.then(async () => {
+            await retire(slot)
+            if (!slot.users && runtimes.get(key) === slot) runtimes.delete(key)
+          })
+        }, idleMs)
+        slot.idle.unref()
       }
     }
   }
   const known = new Map<string, ConnectionInfo>()
+  // Keep an older session snapshot from re-offering a withdrawn variant.
+  // A fresh, nonempty discovery for that fingerprint supersedes this filter.
+  const withdrawn = new Map<
+    string,
+    { version: number; models: Map<string, Set<string>> }
+  >()
+  let catalogVersion = 0
   const cold = new Map<
     string,
     {
       config: ConnectionConfig
-      ready?: { info: ConnectionInfo; models: string[] }
+      ready?: {
+        info: ConnectionInfo
+        models: string[]
+        reasoning: ReasoningCatalog
+      }
       pending?: Promise<void>
     }
   >()
@@ -273,10 +401,57 @@ export function connections(
   }
   async function saved(options?: RequestOptions) {
     check()
-    const view = await settings.get('user', options)
+    options?.signal?.throwIfAborted()
+    const view = await waitFor(settings.get('user', options), options?.signal)
     check()
+    options?.signal?.throwIfAborted()
     if (view.layer !== 'user') throw unavailable()
     return view.connections
+  }
+  function catalogFor(
+    id: string,
+    config: ConnectionConfig,
+    entries: ReasoningCatalog,
+  ): ReasoningCatalog {
+    const reasoning = allowsReasoning(config)
+    const key = connectionKey(id, config)
+    return entries
+      .filter(([model]) => isAssistantModelRef(`${id}/${model}`))
+      .map(([model, variants]) => [
+        model,
+        reasoning ? available(key, model, variants) : [],
+      ])
+  }
+  function available(key: string, modelId: string, variants: string[]) {
+    const hidden = withdrawn.get(key)?.models.get(modelId)
+    return [
+      ...new Set(
+        variants.filter((v) => isReasoningVariant(v) && !hidden?.has(v)),
+      ),
+    ]
+  }
+  function cached(id: string, config: ConnectionConfig) {
+    if (connectionProblem(config)) return
+    const entries = cache?.read(connectionKey(id, config))
+    return entries ? catalogFor(id, config, entries) : undefined
+  }
+  function remember(
+    id: string,
+    config: ConnectionConfig,
+    entries: ReasoningCatalog,
+    observed: number,
+  ) {
+    if (!entries.length) return
+    const key = connectionKey(id, config)
+    if ((withdrawn.get(key)?.version ?? 0) <= observed) withdrawn.delete(key)
+    if (!cache) return
+    const snapshot = catalogFor(id, config, entries)
+    if (!snapshot.length) return
+    try {
+      cache.write(key, snapshot)
+    } catch {
+      // An advisory snapshot must not turn completed authentication into a failure.
+    }
   }
   function describe(id: string, config: ConnectionConfig): ConnectionInfo {
     const provider = config.provider
@@ -338,6 +513,7 @@ export function connections(
       config: structuredClone(config),
     }
     cold.set(id, entry)
+    const observed = catalogVersion
     entry.pending = (async () => {
       try {
         const result = await subscriptions
@@ -373,7 +549,9 @@ export function connections(
                   'Stored sign-in could not be checked. Try reconnecting.',
               },
           models: result?.stored ? models : [],
+          reasoning: result?.stored ? result.reasoning : [],
         }
+        if (result?.stored) remember(id, config, result.reasoning, observed)
         // Passive discovery only updates list(); it must not publish the
         // interactive authentication notification that retries held turns.
       } finally {
@@ -386,6 +564,7 @@ export function connections(
   async function inspect(
     { id, config, info }: Awaited<ReturnType<typeof get>>,
     key?: string,
+    options?: RequestOptions,
   ) {
     const models = new Set(Object.keys(config.models ?? {}))
     const account = subscription(config)
@@ -393,16 +572,20 @@ export function connections(
       const session = subscriptions.state(info, account)
       const local =
         info.provider === 'chatgpt' ? discovered(id, config) : undefined
-      for (const model of session?.models ?? local?.ready?.models ?? [])
-        models.add(model)
+      const current = session?.models ?? local?.ready?.models
+      for (const model of current ?? []) models.add(model)
+      if (!current?.length)
+        for (const [model] of cached(id, config) ?? []) models.add(model)
     } else if (
       info.status !== 'unavailable' &&
       !('credential_env' in config && config.credential_env)
     ) {
       check()
-      const result = await query({ id, config, key })
+      const observed = catalogVersion
+      const result = await query({ id, config, key }, options)
       // Settings can change while the SDK stores a key or discovers models.
-      const current = await get(id)
+      options?.signal?.throwIfAborted()
+      const current = await get(id, options)
       if (
         connectionKey(id, current.config) !== connectionKey(id, config) ||
         current.info.status === 'unavailable'
@@ -412,7 +595,10 @@ export function connections(
           'Connection changed. Refresh and try again.',
         )
       for (const model of result.models) models.add(model)
+      if (!result.models.length)
+        for (const [model] of cached(id, config) ?? []) models.add(model)
       if (result.stored) {
+        remember(id, config, result.reasoning, observed)
         info.status = 'connected'
         info.reason =
           'API key stored in the SDK. Provider access has not been verified.'
@@ -424,12 +610,36 @@ export function connections(
     }
     return { info, models: Array.from(models, (m) => `${id}/${m}`) }
   }
+  async function environmentCatalog(
+    id: string,
+    config: ConnectionConfig,
+    options?: RequestOptions,
+  ) {
+    if (!environmentKey(config)) return
+    const expected = structuredClone(config)
+    const observed = catalogVersion
+    const result = await query(
+      { id, config, environmentCatalog: true },
+      options,
+    )
+    options?.signal?.throwIfAborted()
+    const latest = await saved(options)
+    options?.signal?.throwIfAborted()
+    if (!isDeepStrictEqual(latest[id], expected) || !environmentKey(config))
+      throw new ApiError(
+        'CONFLICT',
+        'Connection changed. Refresh and try again.',
+      )
+    if (result.stored) remember(id, config, result.reasoning, observed)
+    return result.reasoning
+  }
   return {
     async list(options) {
       const configs = await saved(options)
       return Object.entries(configs).map(([id, config]) => describe(id, config))
     },
     async listModels(id, options) {
+      options?.signal?.throwIfAborted()
       let target = await get(id, options)
       if (
         target.config.provider === 'chatgpt' &&
@@ -438,7 +648,7 @@ export function connections(
         const pending = discover(target)
         if (pending) {
           const expected = structuredClone(target.config)
-          await pending
+          await waitFor(pending, options?.signal)
           options?.signal?.throwIfAborted()
           target = await get(id, options)
           if (!isDeepStrictEqual(target.config, expected))
@@ -458,7 +668,111 @@ export function connections(
         return Object.keys(target.config.models ?? {}).map(
           (model) => `${id}/${model}`,
         )
-      return (await inspect(target)).models
+      if (
+        target.info.status !== 'unavailable' &&
+        'credential_env' in target.config &&
+        target.config.credential_env
+      ) {
+        const entries = await environmentCatalog(id, target.config, options)
+        return [
+          ...new Set([
+            ...Object.keys(target.config.models ?? {}),
+            ...(entries?.length
+              ? entries
+              : (cached(id, target.config) ?? [])
+            ).map(([model]) => model),
+          ]),
+        ].map((model) => `${id}/${model}`)
+      }
+      return (await inspect(target, undefined, options)).models
+    },
+    async cachedModels(id, options) {
+      options?.signal?.throwIfAborted()
+      const configs = await saved(options)
+      options?.signal?.throwIfAborted()
+      const config = Object.hasOwn(configs, id) ? configs[id] : undefined
+      if (!config) throw new ApiError('NOT_FOUND', 'Connection not found.')
+      if (connectionProblem(config)) return []
+      return (cached(id, config) ?? []).map(([model]) => `${id}/${model}`)
+    },
+    async reasoningVariants(model, options) {
+      options?.signal?.throwIfAborted()
+      if (!isAssistantModelRef(model)) return []
+      const slash = model.indexOf('/')
+      const id = model.slice(0, slash)
+      const modelId = model.slice(slash + 1)
+      const configs = await saved(options)
+      options?.signal?.throwIfAborted()
+      const config = Object.hasOwn(configs, id) ? configs[id] : undefined
+      if (!config || connectionProblem(config) || !allowsReasoning(config))
+        return []
+      const account = subscription(config)
+      let catalog: ReasoningCatalog | undefined
+      if (account) {
+        // Use only an already discovered catalog. This read must not start an
+        // OAuth attempt, run Claude, or inspect its profile.
+        const session = subscriptions.state(describe(id, config), account)
+        if (session) {
+          if (session.info.status === 'connected') catalog = session.reasoning
+        } else if (config.provider === 'chatgpt') {
+          catalog = discovered(id, config)?.ready?.reasoning
+        }
+      } else {
+        const snapshot = cached(id, config)
+        const environment = 'credential_env' in config && config.credential_env
+        if (snapshot?.length) catalog = snapshot
+        else if (environment) {
+          catalog = await environmentCatalog(id, config, options)
+        } else if (hasAccountStore(home, id, config)) {
+          const expected = structuredClone(config)
+          const observed = catalogVersion
+          const result = await query({ id, config }, options)
+          options?.signal?.throwIfAborted()
+          const latest = await saved(options)
+          options?.signal?.throwIfAborted()
+          if (!isDeepStrictEqual(latest[id], expected)) return []
+          if (result.stored) remember(id, config, result.reasoning, observed)
+          catalog = result.reasoning
+        }
+      }
+      if (!catalog?.length) catalog = cached(id, config)
+      return available(
+        connectionKey(id, config),
+        modelId,
+        catalog?.find(([name]) => name === modelId)?.[1] ?? [],
+      )
+    },
+    withdrawReasoning(key, modelId, variant) {
+      if (
+        closed ||
+        !/^[a-f0-9]{64}$/.test(key) ||
+        !isAssistantModelRef(`connection/${modelId}`) ||
+        !isReasoningVariant(variant)
+      )
+        return
+      const current = withdrawn.get(key)
+      const models = current?.models ?? new Map<string, Set<string>>()
+      withdrawn.set(key, { version: ++catalogVersion, models })
+      const variants = models.get(modelId) ?? new Set<string>()
+      variants.add(variant)
+      models.set(modelId, variants)
+      try {
+        const entries = cache?.read(key)
+        if (
+          entries?.some(
+            ([model, ids]) => model === modelId && ids.includes(variant),
+          )
+        )
+          cache?.write(
+            key,
+            entries.map(([model, ids]) => [
+              model,
+              model === modelId ? ids.filter((id) => id !== variant) : ids,
+            ]),
+          )
+      } catch {
+        // Dispatch has already chosen Default; cache I/O must not interrupt it.
+      }
     },
     async authenticate(request) {
       const target = await get(request.connectionId)
@@ -570,10 +884,19 @@ export function connections(
       cold.delete(id)
       await subscriptions.cancel(id)
     },
-    async close() {
+    close() {
+      if (closing) return closing
       closed = true
       cold.clear()
-      await Promise.all([subscriptions.close(), retire()])
+      withdrawn.clear()
+      const stopping = [...runtimes.values()].map((slot) => {
+        clearTimeout(slot.idle)
+        return slot.tail.then(() => retire(slot))
+      })
+      closing = Promise.all([subscriptions.close(), ...stopping]).then(() => {
+        runtimes.clear()
+      })
+      return closing
     },
   }
 }

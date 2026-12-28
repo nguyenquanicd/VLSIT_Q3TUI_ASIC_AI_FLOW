@@ -29,6 +29,7 @@ export type ParentMessage =
 export type WorkerEvent =
   | { name: 'session'; data: string }
   | { name: 'delivered'; data: null }
+  | { name: 'reasoningReset'; data: null }
   | { name: 'text'; data: string }
   | { name: 'usage'; data: { kind: CallKind; usage: CallUsage } }
   | { name: 'toolStart'; data: ToolStart }
@@ -115,6 +116,7 @@ const turn = object(
   {
     connectionId: id,
     modelId: id,
+    variant: string,
     agentSessionId: id,
     prompt: string,
     history: string,
@@ -137,7 +139,7 @@ const turn = object(
     root: id,
     shellEnv: { type: 'object', additionalProperties: string },
   },
-  ['agentSessionId', 'key'],
+  ['agentSessionId', 'key', 'variant'],
 )
 
 const ajv = new Ajv({ strict: false })
@@ -153,6 +155,7 @@ const fromWorker = ajv.compile({
   anyOf: [
     event('session', id),
     event('delivered', { type: 'null' }),
+    event('reasoningReset', { type: 'null' }),
     event('text', string),
     event('usage', object({ kind: callKind, usage })),
     event('toolStart', object({ id, name: string, input: {} })),

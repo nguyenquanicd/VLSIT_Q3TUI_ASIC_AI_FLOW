@@ -115,11 +115,24 @@ test('Assistant rendering is narrow; shared Markdown also checks its viewer cons
     affected(features, ['src/server/persistence/assistant-store.ts']),
   ).toEqual(['assistant-persistence'])
   expect(
+    affected(features, ['src/server/persistence/assistant-catalog.ts']),
+  ).toEqual(['assistant-persistence'])
+  expect(
     affected(features, [`${assistant}/components/assistant-panel.tsx`]),
   ).toEqual(['assistant'])
   expect(commands(features, ['assistant'])[0]).toContain(
     './tests/runtime/assistant-markdown.test.tsx',
   )
+})
+
+test('changes to project events select the background subscription consumer', () => {
+  for (const path of [
+    'src/api/sync.ts',
+    'src/server/application/operations.ts',
+  ])
+    expect(commands(features, affected(features, [path])).flat()).toContain(
+      './tests/integration/background.test.ts',
+    )
 })
 
 test('test changes select only the owned file, not its parent globs or owner groups', () => {

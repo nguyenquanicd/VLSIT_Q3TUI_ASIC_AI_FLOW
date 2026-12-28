@@ -13,7 +13,7 @@ import {
   TabsTrigger,
 } from '@tui/components/ui/tabs'
 import { AssistantPrompt } from '@tui/features/assistant/components/assistant-prompt'
-import { ModelSelector } from '@tui/features/assistant/components/model-selector'
+import { AssistantToolbar } from '@tui/features/assistant/components/assistant-toolbar'
 import { useAssistantPrompt } from '@tui/features/assistant/hooks/use-assistant-prompt'
 import { ProblemList } from '@tui/features/problems/components/problem-list'
 import {
@@ -35,9 +35,12 @@ export default function Home() {
   const terminal = useTerminalDimensions()
   const width = Math.min(76, Math.max(1, (box.width || terminal.width) - 6))
   // Before the first panel measurement, reserve the bars and content padding.
-  const height = (box.height || terminal.height - 4) - (prompt.error ? 2 : 0)
-  // Five branding rows, three blank rows, six prompt rows and two for its ring.
-  const compact = width < brandingWidth || height < 16
+  const height =
+    (box.height || terminal.height - 4) -
+    (prompt.error ? 2 : 0) -
+    (prompt.reasoning.value?.notice ? 2 : 0)
+  // Five branding rows, three blank rows, the controls and eight prompt rows.
+  const compact = width < brandingWidth || height < 17
   return (
     <ResizablePanelGroup
       height="100%"
@@ -66,21 +69,14 @@ export default function Home() {
             flexShrink={0}
           >
             <Branding compact={compact} />
-            {prompt.modelOpen && (
-              <ModelSelector
-                home
-                override={prompt.session?.modelOverride ?? null}
-                open={prompt.modelOpen}
-                onOpenChange={prompt.setModelOpen}
-                select={prompt.selectModel}
-                disabled={prompt.readOnly}
+            <box width="100%" flexDirection="column">
+              <AssistantToolbar {...prompt} />
+              <AssistantPrompt
+                height={compact ? 4 : 6}
+                promptRef={panels.prompt}
+                {...prompt}
               />
-            )}
-            <AssistantPrompt
-              height={compact ? 4 : 6}
-              promptRef={panels.prompt}
-              {...prompt}
-            />
+            </box>
           </box>
         </box>
       </ResizablePanel>

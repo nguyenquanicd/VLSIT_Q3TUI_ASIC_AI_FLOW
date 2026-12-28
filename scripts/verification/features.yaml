@@ -305,7 +305,9 @@ assistant-prompt:
     - tests/runtime/shell-assistant-uart.test.tsx
     - tests/runtime/shell-assistant.test.tsx
 assistant-persistence:
-  paths: [src/server/persistence/assistant-store.ts]
+  paths:
+    - src/server/persistence/assistant-store.ts
+    - src/server/persistence/assistant-catalog.ts
   suites:
     - tests/integration/assistant-store.test.ts
     - tests/integration/assistant-runtime.test.ts
@@ -438,6 +440,7 @@ api:
     ]
   suites:
     - src/api/error.test.ts
+    - tests/integration/background.test.ts
     - tests/integration/server.test.ts
     - tests/integration/phase-exit.test.ts
 viewers:

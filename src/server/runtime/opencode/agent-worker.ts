@@ -34,6 +34,7 @@ import {
   providerRequest,
   rejection,
 } from './inference'
+import { allowsReasoning, chatModels, reasoningIds } from './reasoning'
 import { subscriptionModels } from './subscriptions'
 
 const agentName = 'q3-assistant'
@@ -138,7 +139,10 @@ function diffOf(metadata: unknown): AssistantConfirmationDiff | undefined {
   }
 }
 
-function runtime() {
+const createSDK: typeof OpenCode.create = async (options) =>
+  (await import('@opencode/sdk')).OpenCode.create(options)
+
+function runtime(create: typeof OpenCode.create) {
   const turns = new Map<string, Active>()
   const bySession = new Map<string, Active>()
   let host: Promise<OpenCode.Interface> | undefined
@@ -474,9 +478,8 @@ function runtime() {
   }
 
   async function open(setup: TurnSetup, source: CredentialSource) {
-    const { OpenCode } = await import('@opencode/sdk')
     provider = setup.config.provider
-    const sdk = await OpenCode.create({
+    const sdk = await create({
       ...quiet,
       database: { path: process.env.Q3_AGENT_DATABASE },
       config: {
@@ -497,7 +500,7 @@ function runtime() {
   }
 
   async function model(sdk: OpenCode.Interface, turn: Active) {
-    const { config, modelId } = turn.setup
+    const { config, modelId, variant } = turn.setup
     const signal = turn.controller.signal
     if (provider === 'claude-agent' || provider === 'chatgpt') {
       const account = await subscriptionModels(sdk, provider, signal)
@@ -508,19 +511,20 @@ function runtime() {
     const selectedId =
       config.provider === 'openai-compatible' ? gatewayModel : modelId
     const find = async () =>
-      (await sdk.model.list(undefined, { signal })).data.find(
-        (m) =>
-          m.enabled &&
-          m.id === selectedId &&
-          m.providerID === providerID &&
-          (!m.type || m.type === 'chat'),
-      )
+      chatModels(
+        (await sdk.model.list(undefined, { signal })).data,
+        providerID,
+      ).find((m) => m.id === selectedId)
     let selected = await find()
     for (let i = 0; !selected && i < 60; i++) {
       await Bun.sleep(100)
       selected = await find()
     }
     if (!selected) throw new ModelFailure('invalid')
+    const supported =
+      variant !== undefined &&
+      allowsReasoning(config) &&
+      reasoningIds(selected).includes(variant)
     const price = selected.cost.find((c) => !c.tier)
     turn.rates =
       config.models?.[modelId]?.pricing ??
@@ -536,13 +540,17 @@ function runtime() {
             cache_write: price.cache.write,
           }
         : undefined)
-    return { providerID, id: selectedId }
+    return {
+      providerID,
+      id: selectedId,
+      ...(supported && { variant }),
+    }
   }
 
   async function session(
     sdk: OpenCode.Interface,
     turn: Active,
-    ref: { providerID: string; id: string },
+    ref: { providerID: string; id: string; variant?: string },
   ) {
     const { agentSessionId, root } = turn.setup
     if (agentSessionId) {
@@ -692,6 +700,8 @@ function runtime() {
           if (started) break
           started = true
           const context = resumed ? setup.missed : setup.history
+          if (setup.variant !== undefined && ref.variant === undefined)
+            emit(turn, { name: 'reasoningReset', data: null })
           turn.queued++
           await sdk.sessions.prompt(
             {
@@ -842,6 +852,8 @@ function runtime() {
         kind: aborted ? 'interrupted' : (failure?.kind ?? 'invalid'),
         ...(failure instanceof ModelFailure &&
           failure.retryAt && { retryAt: failure.retryAt }),
+        ...(failure instanceof AgentFailure &&
+          failure.options.reason && { reason: failure.options.reason }),
       })
     } finally {
       turns.delete(id)
@@ -894,10 +906,10 @@ function runtime() {
   }
 }
 
-export function runAgentWorker() {
+export function runAgentWorker(create = createSDK) {
   if (!process.send || !process.env.Q3_AGENT_DATABASE)
     throw new ModelFailure('invalid')
-  const worker = runtime()
+  const worker = runtime(create)
   process.on('message', (message: unknown) => {
     // Ignore anything that is not part of the protocol.
     if (isParentMessage(message)) void worker.message(message)

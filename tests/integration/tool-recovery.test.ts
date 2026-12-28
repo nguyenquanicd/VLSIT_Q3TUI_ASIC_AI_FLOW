@@ -184,6 +184,7 @@ linux.each(['interrupted', 'auth'] as const)(
                     ? {
                         info: connected,
                         models: ['vendor/model'],
+                        reasoning: [],
                         get attemptId(): never {
                           throw Error(
                             'Unexpected exact subscription status request',
@@ -387,6 +388,7 @@ linux.each(['auth', 'quota'] as const)(
       const session = {
         info,
         models: ['vendor/model'],
+        reasoning: [],
         get attemptId(): never {
           throw Error('Unexpected exact subscription status request')
         },

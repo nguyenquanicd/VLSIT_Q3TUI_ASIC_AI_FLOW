@@ -7,13 +7,15 @@ import {
   type AssistantTurn,
   assistantMessageLimit,
   assistantOutputLimit,
+  isAssistantModelRef,
 } from '../../api/assistant'
-import type { PageRequest } from '../../api/common'
+import type { PageRequest, RequestOptions } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { ProjectState } from '../persistence/project-state'
 import { type AgentBrain, agentTurns, type TurnJob } from './agent-turn'
 import { context, sanitize } from './context'
 import { Hold } from './model'
+import { assistantReasoning, type ReasoningCatalog } from './reasoning'
 import type { Call } from './types'
 
 type Job = TurnJob
@@ -39,14 +41,30 @@ export function assistant(
   call: Call,
   brain: AgentBrain,
   emit: (event: AssistantEvent) => void,
+  models: {
+    inherited: () => string | null | undefined
+    variants: ReasoningCatalog
+    cachedModels?: (id: string, options?: RequestOptions) => Promise<string[]>
+    reasoningChanged?: () => void
+  },
 ) {
   const store = state.assistant
   store.interrupt()
   const queues = new Map<string, Job[]>()
   const running = new Set<Promise<void>>()
   let closed = false
+  const reasoning = assistantReasoning(
+    store,
+    models.inherited,
+    models.variants,
+    () => closed,
+  )
   const turns = agentTurns(brain, {
     store,
+    selection: reasoning.snapshot,
+    resetReasoning: (sessionId, selection) => {
+      if (reasoning.reset(sessionId, selection)) models.reasoningChanged?.()
+    },
     transition: (job, next) => void transition(job, next),
     publish,
     flush,
@@ -130,7 +148,7 @@ export function assistant(
     if (job.controller.signal.aborted) return
     if (error instanceof Hold) {
       job.requestId = error.request.requestId
-      job.continuation = { model: error.request.model, retries: error.retries }
+      job.retries = error.retries
       transition(job, { status: 'held', request: error.request })
       return
     }
@@ -249,26 +267,42 @@ export function assistant(
     async saveDraft(value, sessionId) {
       store.saveDraft(value, sessionId)
     },
-    async newSession() {
-      return store.create()
-    },
+    newSession: async () => reasoning.create(),
     async switchSession(sessionId) {
-      return store.switchSession(sessionId)
+      const previous = store.session().id
+      const session = store.switchSession(sessionId)
+      if (previous !== sessionId) reasoning.changedSession()
+      return session
     },
     async setModel(model) {
-      if (model !== null && !/^[^/\\\s]+\/\S+$/.test(model))
+      if (model !== null && !isAssistantModelRef(model))
         throw new ApiError('VALIDATION_ERROR', 'Invalid model reference.')
-      const session = store.model(model)
+      const session = reasoning.setModel(model)
       const current = queues.get(session.id)?.[0]
       if (
         current?.user.state.status === 'held' &&
         current.user.state.request.action === 'select_model'
       ) {
         delete current.requestId
-        delete current.continuation
+        delete current.selection
+        delete current.retries
         start(current)
       }
       return session
+    },
+    getReasoning: reasoning.get,
+    setReasoning: reasoning.set,
+    async cachedModels(id, options) {
+      options?.signal?.throwIfAborted()
+      const refs = (await models.cachedModels?.(id, options)) ?? []
+      options?.signal?.throwIfAborted()
+      return [
+        ...new Set(
+          refs.filter(
+            (ref) => isAssistantModelRef(ref) && ref.startsWith(`${id}/`),
+          ),
+        ),
+      ]
     },
     send: submit,
     async stop(id) {
@@ -338,6 +372,8 @@ export function assistant(
   }
   return {
     api,
+    setReasoning: reasoning.set,
+    settingsChanged: reasoning.settingsChanged,
     // A turn waiting for the user does not keep the server busy.
     background: () =>
       [...queues.values()].some(([job]) => {

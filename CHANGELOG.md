@@ -12,6 +12,10 @@
   blocks. Named links now show the label without repeating the destination.
 - Added one row of space above and below the text inside each Assistant
   user message, without changing the input area.
+- Added connection, model and reasoning controls on Home and in the
+  Assistant SidePanel. Previously discovered models are available while
+  connections refresh. Each project remembers the last reasoning choice
+  per connection and model without changing other conversations.
 - Added scoped development checks and Linux integration builds with checksums.
 - Added release drafts from verified version tags and matching changelog notes.
 - Added ChatGPT browser and device sign-in choices, and a choice between

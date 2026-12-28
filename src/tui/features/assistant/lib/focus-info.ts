@@ -6,6 +6,14 @@ export const assistantFocus = {
     hints: [commonKeymap.focus, assistantKeymap.activate],
   }),
   model: { path: ['Assistant', 'Model'], hints: assistantKeymap.picker },
+  connection: {
+    path: ['Assistant', 'Connection'],
+    hints: assistantKeymap.picker,
+  },
+  reasoning: {
+    path: ['Assistant', 'Reasoning'],
+    hints: assistantKeymap.picker,
+  },
   history: { path: ['Assistant', 'History'], hints: assistantKeymap.picker },
   diff: {
     path: ['Assistant', 'View diff'],

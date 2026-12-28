@@ -15,13 +15,14 @@ import {
   privateDirectory,
   shareRefreshLocks,
 } from './hosts'
+import type { ReasoningCatalog } from './reasoning'
 
 type Subscription = Extract<
   ConnectionConfig,
   { provider: 'chatgpt' | 'claude-agent' }
 >
 type Prompt = NonNullable<AuthenticationResult['signIn']>
-type Result = { stored: boolean; models: string[] }
+type Result = { stored: boolean; models: string[]; reasoning: ReasoningCatalog }
 type Message = { prompt: Prompt } | Result
 type Input = {
   config: Subscription
@@ -38,6 +39,7 @@ export function staleAuthentication() {
 type SessionView = {
   info: ConnectionInfo
   models: string[]
+  reasoning: ReasoningCatalog
   prompt?: Prompt
   attemptId?: string
   cancel: () => Promise<void>
@@ -79,7 +81,7 @@ export function runSubscriptionWorker() {
     })
     process.once('message', () => controller.abort())
     try {
-      const { subscribe, subscriptionModels } = await import('./subscriptions')
+      const { subscribe, subscriptionCatalog } = await import('./subscriptions')
       if (provider === 'claude-agent')
         await verifyClaudeProfile(controller.signal)
       const result = await hosts.use(id, config, async (host) => {
@@ -91,7 +93,7 @@ export function runSubscriptionWorker() {
             (prompt) => process.send?.({ prompt }),
             variant,
           )
-        return subscriptionModels(host, provider, controller.signal)
+        return subscriptionCatalog(host, provider, controller.signal)
       })
       if (process.connected) process.send?.(result)
     } catch {
@@ -168,6 +170,7 @@ export function subscriptionSessions(
       variant,
       attemptId: passive ? undefined : crypto.randomUUID(),
       models: [],
+      reasoning: [],
       cancel: async () => {},
       ...(passive ? { discovery: discovery.promise } : {}),
     }
@@ -259,6 +262,7 @@ export function subscriptionSessions(
       }
       session.prompt = undefined
       session.models = value.models
+      session.reasoning = value.stored ? (value.reasoning ?? []) : []
       session.info = {
         id,
         provider,

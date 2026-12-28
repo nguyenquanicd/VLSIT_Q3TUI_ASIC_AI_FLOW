@@ -1,6 +1,9 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { act } from 'react'
-import type { AssistantSubmission } from '../../src/api/assistant'
+import type {
+  AssistantReasoning,
+  AssistantSubmission,
+} from '../../src/api/assistant'
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
 import type { StepRun } from '../../src/api/execution'
@@ -12,6 +15,95 @@ import { definition } from '../fixtures/workflow'
 import { disposeShell, projectManifest, renderShell } from './shell-fixture'
 
 afterEach(disposeShell)
+
+test('Narrow SidePanel keeps model, reasoning, History and New usable and ignores obsolete reasoning reads', async () => {
+  await using project = await openSettingsProject()
+  const { client } = project
+  const first = await client.assistant.getSession()
+  const model = 'demo/uart'
+  const unavailable = 'old'
+  const version = { model, variants: [] as string[], variant: unavailable }
+  const late = Promise.withResolvers<AssistantReasoning>()
+  let heldId: string | undefined
+  let delayNextConversation = true
+  const getReasoning = mock<typeof client.assistant.getReasoning>(
+    async (sessionId) => {
+      if (sessionId === first.id) return { ...version, sessionId }
+      if (delayNextConversation) {
+        heldId = sessionId
+        delayNextConversation = false
+        return late.promise
+      }
+      return { sessionId, model, variants: [], variant: null }
+    },
+  )
+  const setReasoning = mock<typeof client.assistant.setReasoning>(async () => {
+    // Simulate only the operation allowed by this fixture: clearing stale state.
+    late.resolve({
+      sessionId: heldId ?? '',
+      model,
+      variants: ['late'],
+      variant: 'late',
+    })
+  })
+  const listModels = mock(async () => [])
+  const s = await renderShell(
+    projectManifest({
+      ...client,
+      connections: { ...client.connections, listModels },
+      assistant: { ...client.assistant, getReasoning, setReasoning },
+    }),
+    80,
+    28,
+  )
+  try {
+    await s.click('View')
+    await s.click('Task Manager')
+    await s.key('F7')
+    await s.waitFor(`${unavailable} ${cod.chevron_down}`)
+    await act(async () => s.ui.resize(64, 24))
+    await s.frame()
+    expect(
+      s
+        .screen()
+        .split('\n')
+        .some(
+          (row) =>
+            row.includes(`demo ${cod.chevron_down}`) &&
+            row.includes(`uart ${cod.chevron_down}`),
+        ),
+    ).toBe(true)
+    await s.waitFor(cod.history)
+    await s.click(cod.add, 0)
+    await s.waitFor(() => heldId !== undefined)
+    expect(heldId).not.toBe(first.id)
+    expect(s.screen()).not.toContain(unavailable)
+
+    await s.click(cod.history, 0)
+    await s.waitFor('Search conversations')
+    await act(async () => s.ui.mockInput.pressArrow('down'))
+    await s.key('RETURN')
+    await s.waitFor(`${unavailable} ${cod.chevron_down}`)
+    expect((await client.assistant.getSession()).id).toBe(first.id)
+    const nextRead = getReasoning.mock.calls.find(([id]) => id === heldId)
+    expect(nextRead?.[1]?.signal?.aborted).toBe(true)
+    await s.click(unavailable)
+    await s.waitFor('Saved level unavailable.')
+    await s.key('RETURN')
+    await s.waitFor(unavailable, false)
+    await s.waitFor(`Default ${cod.chevron_down}`)
+    expect(s.screen()).not.toContain(`late ${cod.chevron_down}`)
+    expect(setReasoning.mock.calls).toEqual([
+      [{ sessionId: first.id, model, variant: null }],
+    ])
+    expect(s.ui.renderer.currentFocusedEditor?.id).toBe('assistant-prompt')
+    expect(s.screen()).toContain(cod.history)
+    expect(listModels).not.toHaveBeenCalled()
+  } finally {
+    late.resolve({ sessionId: '', model, variants: [], variant: null })
+    await s.close()
+  }
+})
 
 test('Assistant toolbar restores drafts, model and background replies by conversation', async () => {
   const stream = modelStream()

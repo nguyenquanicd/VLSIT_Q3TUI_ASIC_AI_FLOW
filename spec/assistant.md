@@ -195,6 +195,29 @@ Retain conversation history when changing models. A fresh session started with
 unavailable, report the affected model or connection and leave the request waiting
 for a usable choice.
 
+The Assistant can use a reasoning level advertised by the active connection
+for the exact chat model. **Default** sends no explicit level. Remember the
+last choice, including Default, for each connection and model in this
+project. Use it when starting a conversation or switching to that model.
+Without a preference, use Default. Reopening an existing conversation
+restores its own choice, even if another conversation changed the preference.
+
+Cache only model identifiers and supported level identifiers for each
+connection in project state. Do not store credentials or provider settings
+in the catalog. Restore previously discovered choices without another login
+or profile inspection. A cached entry is not proof of current availability.
+Check the actual connection and model before dispatch. If either is
+unavailable, preserve the existing recovery path. Only when the available
+model is confirmed to no longer support the saved level, return to Default
+and notify the user. Do not clear a selection just because discovery is
+pending or failed. Never replay a message or silently switch accounts or models.
+
+Apply the selection when a chat turn starts, including when a queued message
+begins running. Changing the selection does not alter a turn in progress,
+its steering messages or its retries. Selecting a replacement model for a
+held request uses the replacement's settings. The level does not apply to
+STEP calls or delegated gate decisions.
+
 ## User requests and confirmations
 
 An explicit user request can authorize a shared operation once its target and scope

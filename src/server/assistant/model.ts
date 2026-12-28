@@ -1,4 +1,9 @@
-import type { HeldModelRequest, SettingsApi } from '../../api/settings'
+import { isAssistantModelRef } from '../../api/assistant'
+import type {
+  HeldModelRequest,
+  SettingField,
+  SettingsApi,
+} from '../../api/settings'
 import type { UsageApi, UsageCall } from '../../api/usage'
 import type { ProjectState } from '../persistence/project-state'
 import { modelHold, waitUntil } from '../runtime/models/requests'
@@ -198,22 +203,21 @@ export function modelDispatch(
 }
 export type AssistantModel = ReturnType<typeof assistantModel>
 
+export function configuredAssistantModel(
+  fields: SettingField[],
+): string | null {
+  const value = fields.find((x) => x.path[0] === 'llm' && x.path[1] === 'model')
+    ?.effective?.value
+  return isAssistantModelRef(value) ? value : null
+}
+
 /** Accounting of an agent turn: one record and budget check per model call. */
 export function agentMeter(
   state: ProjectState,
-  settings: SettingsApi,
   usage: UsageApi,
   notify: () => void,
 ) {
   return {
-    async model(sessionId: string, signal: AbortSignal) {
-      const ref =
-        state.assistant.session(sessionId).modelOverride ??
-        (await settings.get('user', { signal })).fields.find(
-          (x) => x.path[0] === 'llm' && x.path[1] === 'model',
-        )?.effective?.value
-      return typeof ref === 'string' ? ref : ''
-    },
     async held(signal: AbortSignal) {
       return !!(await usage.getBudget({ owner: 'assistant' }, { signal }))?.held
     },

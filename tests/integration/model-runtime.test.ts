@@ -2344,6 +2344,7 @@ linux(
           if (session?.info.provider !== info.provider) return
           return {
             ...session,
+            reasoning: [],
             get attemptId(): never {
               throw Error('Unexpected exact subscription status request')
             },

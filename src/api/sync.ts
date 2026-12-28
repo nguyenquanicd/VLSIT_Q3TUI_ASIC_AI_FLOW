@@ -59,6 +59,7 @@ export type ChangedArea =
   | 'connections'
   | 'usage'
   | 'assistant'
+  | 'assistant_selection'
 
 export type ProjectUpdate = { revision: ProjectRevision } & (
   | { type: 'project.changed'; areas: ChangedArea[] }

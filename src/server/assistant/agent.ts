@@ -122,6 +122,8 @@ export type AgentHost = {
   scratch(directory: string): void
   /** The submitted prompt is now part of that session. */
   delivered(): void
+  /** The available model no longer supports the explicit level; using Default. */
+  reasoningReset?(): void
   /** Resolves when a model call may be dispatched. */
   beforeCall(kind: CallKind): Promise<void>
   usage(kind: CallKind, usage: CallUsage): void
@@ -144,6 +146,8 @@ export type AgentHost = {
 export type AgentTurn = {
   connectionId: string
   modelId: string
+  /** Explicit catalog variant for this chat turn; omitted for provider default. */
+  variant?: string
   /** Resume this SDK session. A missing one is replaced and seeded. */
   agentSessionId?: string
   prompt: string

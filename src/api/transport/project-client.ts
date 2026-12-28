@@ -3,6 +3,8 @@ import {
   type AssistantDecision,
   type AssistantOutputRange,
   assistantOutputLimit,
+  isAssistantModelRef,
+  isReasoningVariant,
 } from '../assistant'
 import type { ProjectClient as Client } from '../client'
 import type { FlowKey, PageRequest, RequestOptions } from '../common'
@@ -1929,6 +1931,7 @@ function isUpdate(value: unknown): value is ProjectUpdate {
             'connections',
             'usage',
             'assistant',
+            'assistant_selection',
           ),
         )
       )
@@ -2263,6 +2266,43 @@ export async function connectProject(socket: string): Promise<Client> {
             record(value) &&
             assistantSession(value) &&
             value.modelOverride === model,
+        ),
+      getReasoning: (sessionId, options) =>
+        call(
+          'assistant/getReasoning',
+          'GET',
+          sessionId,
+          (value) => {
+            if (!record(value) || value.sessionId !== sessionId) return false
+            const { model, variants, variant, notice } = value
+            return (
+              Array.isArray(variants) &&
+              variants.every(isReasoningVariant) &&
+              variants.length === new Set(variants).size &&
+              (notice === undefined ||
+                (model !== null && variant === null && nonempty(notice))) &&
+              (model === null
+                ? variants.length === 0 && variant === null
+                : isAssistantModelRef(model) &&
+                  (variant === null || isReasoningVariant(variant)))
+            )
+          },
+          options,
+        ),
+      setReasoning: (input) =>
+        call('assistant/setReasoning', 'POST', input, null),
+      cachedModels: (id, options) =>
+        call(
+          'assistant/cachedModels',
+          'GET',
+          id,
+          (value) =>
+            Array.isArray(value) &&
+            new Set(value).size === value.length &&
+            value.every(
+              (ref) => isAssistantModelRef(ref) && ref.startsWith(`${id}/`),
+            ),
+          options,
         ),
       getDraft: (options) =>
         call('assistant/getDraft', 'GET', undefined, string, options),

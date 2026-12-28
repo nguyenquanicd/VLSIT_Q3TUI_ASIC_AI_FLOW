@@ -14,6 +14,14 @@ const sessionFields =
   'id, created_at AS createdAt, model_override AS modelOverride'
 const ruleFields = 'id, action, pattern, created_at AS createdAt'
 
+type ReasoningSelection = {
+  model: string | null
+  variant: string | null
+  revision: string
+  notice: string | null
+  preferenceRevision: string | null
+}
+
 /** Values for operations stored before tool activity was recorded. */
 const operationDefaults = {
   kind: 'operation',
@@ -99,7 +107,7 @@ export class AssistantStore {
     })
   }
 
-  create(): AssistantSession {
+  create(model?: string | null): AssistantSession {
     return this.atomic(() => {
       const session = {
         id: crypto.randomUUID(),
@@ -115,18 +123,172 @@ export class AssistantStore {
          ON CONFLICT(slot) DO UPDATE SET active_session=excluded.active_session`,
         [session.id],
       )
+      if (model !== undefined) this.applyReasoningModel(session.id, model, true)
       return session
     })
   }
 
-  model(value: string | null): AssistantSession {
+  model(
+    value: string | null,
+    inheritedModel: string | null = null,
+  ): AssistantSession {
     return this.atomic(() => {
       const session = this.session()
       this.db.run('UPDATE assistant_sessions SET model_override=? WHERE id=?', [
         value,
         session.id,
       ])
+      this.applyReasoningModel(session.id, value ?? inheritedModel, true)
       return { ...session, modelOverride: value }
+    })
+  }
+
+  reasoning(sessionId: string): ReasoningSelection | null {
+    return this.db
+      .query<ReasoningSelection, [string]>(
+        `SELECT model,variant,revision,notice,preference_revision AS preferenceRevision
+         FROM assistant_reasoning_selections WHERE session_id=?`,
+      )
+      .get(sessionId)
+  }
+
+  private putReasoning(sessionId: string, selection: ReasoningSelection) {
+    this.db.run(
+      `INSERT INTO assistant_reasoning_selections
+       (session_id,model,variant,revision,preference_revision,notice)
+       VALUES (?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+       model=excluded.model, variant=excluded.variant, revision=excluded.revision,
+       preference_revision=excluded.preference_revision, notice=excluded.notice`,
+      [
+        sessionId,
+        selection.model,
+        selection.variant,
+        selection.revision,
+        selection.preferenceRevision,
+        selection.notice,
+      ],
+    )
+  }
+
+  private preference(model: string) {
+    return this.db
+      .query<{ variant: string | null; revision: string }, [string]>(
+        'SELECT variant,revision FROM assistant_reasoning_preferences WHERE model=?',
+      )
+      .get(model)
+  }
+
+  private savePreference(
+    model: string,
+    variant: string | null,
+    revision: string,
+  ) {
+    this.db.run(
+      `INSERT INTO assistant_reasoning_preferences(model,variant,revision)
+       VALUES (?,?,?) ON CONFLICT(model) DO UPDATE SET
+       variant=excluded.variant, revision=excluded.revision`,
+      [model, variant, revision],
+    )
+  }
+
+  private previewModel(
+    current: ReasoningSelection | null,
+    model: string | null,
+    fresh = false,
+  ): Omit<ReasoningSelection, 'revision'> {
+    if (current?.model === model) return current
+    // Existing conversations with no legacy choice start at Default.
+    const preferred =
+      model !== null && (fresh || current) ? this.preference(model) : null
+    return {
+      model,
+      variant: preferred?.variant ?? null,
+      preferenceRevision: preferred?.revision ?? null,
+      notice: null,
+    }
+  }
+
+  previewReasoning(sessionId: string, model: string) {
+    return this.previewModel(this.reasoning(sessionId), model)
+  }
+
+  private applyReasoningModel(
+    sessionId: string,
+    model: string | null,
+    fresh = false,
+  ) {
+    const current = this.reasoning(sessionId)
+    if (current?.model === model) return
+    this.putReasoning(sessionId, {
+      ...this.previewModel(current, model, fresh),
+      revision: crypto.randomUUID(),
+    })
+  }
+
+  saveReasoning(
+    sessionId: string,
+    model: string,
+    variant: string | null,
+  ): void {
+    this.atomic(() => {
+      const revision = crypto.randomUUID()
+      this.savePreference(model, variant, revision)
+      this.putReasoning(sessionId, {
+        model,
+        variant,
+        revision,
+        preferenceRevision: revision,
+        notice: null,
+      })
+    })
+  }
+
+  resetReasoning(
+    sessionId: string,
+    model: string,
+    variant: string,
+    revision: string,
+    notice: string,
+  ): boolean {
+    return this.atomic(() => {
+      const current = this.reasoning(sessionId)
+      if (
+        current?.model !== model ||
+        current.variant !== variant ||
+        current.revision !== revision
+      )
+        return false
+      const next = crypto.randomUUID()
+      const preferred = this.preference(model)
+      let preferenceRevision = current.preferenceRevision
+      if (
+        preferred?.variant === variant &&
+        preferred.revision === preferenceRevision
+      ) {
+        this.savePreference(model, null, next)
+        preferenceRevision = next
+      }
+      this.putReasoning(sessionId, {
+        model,
+        variant: null,
+        revision: next,
+        preferenceRevision,
+        notice,
+      })
+      return true
+    })
+  }
+
+  updateInheritedReasoning(model: string | null): void {
+    this.atomic(() => {
+      const sessions = this.db
+        .query<{ id: string }, [string | null]>(
+          `SELECT s.id FROM assistant_sessions s
+           LEFT JOIN assistant_reasoning_selections r ON r.session_id=s.id
+           WHERE s.model_override IS NULL AND (r.session_id IS NULL OR r.model IS NOT ?)`,
+        )
+        .all(model)
+      for (const { id } of sessions) this.applyReasoningModel(id, model)
     })
   }
 

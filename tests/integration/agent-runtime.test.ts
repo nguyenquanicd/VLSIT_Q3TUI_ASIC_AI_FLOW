@@ -13,6 +13,7 @@ import { outputBound } from '../../src/server/assistant/agent-format'
 import type { AgentMeter } from '../../src/server/assistant/model'
 import { operationTools } from '../../src/server/assistant/operation-tools'
 import { permissionPolicy } from '../../src/server/assistant/policy'
+import type { ReasoningCatalog } from '../../src/server/assistant/reasoning'
 import { assistant } from '../../src/server/assistant/service'
 import type { Call } from '../../src/server/assistant/types'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -34,6 +35,7 @@ function fixture(
     tools?: AgentTool[]
     mode?: 'ask' | 'full'
     agent?: Agent
+    variants?: ReasoningCatalog
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), 'q3-agent-service-'))
@@ -41,9 +43,9 @@ function fixture(
   const budget = { held: false }
   const dispatched: { connectionId: string; modelId: string }[] = []
   const reported: unknown[] = []
+  const reasoningUpdates: string[] = []
   let model = 'team/first'
   const meter: AgentMeter = {
-    model: async (id) => state.assistant.session(id).modelOverride ?? model,
     held: async () => budget.held,
     dispatch(connectionId, modelId) {
       dispatched.push({ connectionId, modelId })
@@ -70,6 +72,11 @@ function fixture(
         tools: options.tools ?? operationTools(call, decisions, () => 'REF'),
       },
       () => {},
+      {
+        inherited: () => model || null,
+        variants: options.variants ?? (async () => ['low', 'high']),
+        reasoningChanged: () => reasoningUpdates.push('changed'),
+      },
     )
   let service = start()
   const sessionId = () => state.assistant.session().id
@@ -81,6 +88,7 @@ function fixture(
     budget,
     dispatched,
     reported,
+    reasoningUpdates,
     messages,
     stateOf,
     get api() {
@@ -92,8 +100,9 @@ function fixture(
     get state() {
       return state
     },
-    setModel: (value: string) => {
+    setModel: (value: string, notify = true) => {
       model = value
+      if (notify) service.settingsChanged()
     },
     send: (message: string, delivery?: 'steer' | 'queue') =>
       service.api.send({
@@ -755,6 +764,313 @@ test('the budget holds the next call inside the turn and resumes it', async () =
     expect(t.scripted.turns).toHaveLength(1)
     expect(t.dispatched).toHaveLength(2)
   } finally {
+    await t.close()
+  }
+})
+
+test('reasoning pins at execution through a budget hold and retry, not when queued', async () => {
+  const t = fixture([
+    async ({ step }) => {
+      await step('Partial.')
+      throw new AgentFailure('interrupted')
+    },
+    async ({ step }) => step('First completes.'),
+    async ({ step }) => step('Queued completes.'),
+  ])
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const model = 'team/first'
+    await t.api.setReasoning({ sessionId, model, variant: 'high' })
+    t.budget.held = true
+    const first = await t.send('First')
+    await t.wait(first, 'held')
+    const queued = await t.send('Next', 'queue')
+    expect(queued.state.status).toBe('queued')
+    expect(t.scripted.turns).toHaveLength(0)
+    await t.api.setReasoning({ sessionId, model, variant: 'low' })
+    t.budget.held = false
+    t.service.resumeBudget()
+    await until(() => {
+      const state = t.stateOf(first)
+      return state?.status === 'held' && state.request.action === 'retry'
+    })
+    const retry = await t.wait(first, 'held')
+    expect(t.service.retry(retry.request.requestId)).toBe(true)
+    await t.wait(first, 'completed')
+    await t.wait(queued, 'completed')
+    expect(t.scripted.turns.map((turn) => turn.variant)).toEqual([
+      'high',
+      'high',
+      'low',
+    ])
+  } finally {
+    await t.close()
+  }
+})
+
+test('select_model recovery refreshes a held turn using the replacement preference', async () => {
+  const t = fixture([
+    async () => {
+      throw new AgentFailure('invalid')
+    },
+    async ({ step }) => step('Recovered.'),
+  ])
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    await t.api.setModel('team/second')
+    await t.api.setReasoning({
+      sessionId,
+      model: 'team/second',
+      variant: 'low',
+    })
+    await t.api.setModel(null)
+    await t.api.setReasoning({
+      sessionId,
+      model: 'team/first',
+      variant: 'high',
+    })
+    const turn = await t.send('Try model')
+    const held = await t.wait(turn, 'held')
+    expect(held.request.action).toBe('select_model')
+    await t.api.setModel('team/second')
+    await t.wait(turn, 'completed')
+    const [first, second] = t.scripted.turns
+    expect(first).toMatchObject({ modelId: 'first', variant: 'high' })
+    expect(second).toMatchObject({ modelId: 'second', variant: 'low' })
+  } finally {
+    await t.close()
+  }
+})
+
+test('confirmed withdrawal uses Default in the current dispatch once and persists a notice and preference reset', async () => {
+  let listed = ['high']
+  const t = fixture(
+    [
+      async ({ turn, host, step }) => {
+        expect(turn.variant).toBe('high')
+        host.reasoningReset?.()
+        host.reasoningReset?.()
+        await step('Done with Default.')
+      },
+      async ({ step }) => step('Done with Default.'),
+    ],
+    { variants: async () => listed },
+  )
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const model = 'team/first'
+    await t.api.setReasoning({ sessionId, model, variant: 'high' })
+    listed = []
+    expect((await t.api.getReasoning(sessionId)).variant).toBe('high')
+    const turn = await t.send('Use the saved level')
+    await t.wait(turn, 'completed')
+    expect(t.dispatched).toHaveLength(1)
+    expect(t.scripted.turns).toHaveLength(1)
+    expect(t.reasoningUpdates).toEqual(['changed'])
+    await t.reopen()
+    expect(await t.api.getReasoning(sessionId)).toEqual({
+      sessionId,
+      model,
+      variants: [],
+      variant: null,
+      notice: expect.stringContaining('Using Default'),
+    })
+    const next = await t.api.newSession()
+    expect((await t.api.getReasoning(next.id)).variant).toBeNull()
+    await t.wait(await t.send('Use Default now'), 'completed')
+    expect(t.scripted.turns[1]).not.toHaveProperty('variant')
+    expect(t.dispatched).toHaveLength(2)
+  } finally {
+    await t.close()
+  }
+})
+
+test('a late fallback cannot overwrite a same-level reselection or another conversation', async () => {
+  const release = Promise.withResolvers<void>()
+  const t = fixture([
+    async ({ host, step }) => {
+      await release.promise
+      host.reasoningReset?.()
+      await step('Original turn finished.')
+    },
+  ])
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const model = 'team/first'
+    const set = (variant: string | null) =>
+      t.api.setReasoning({ sessionId, model, variant })
+    await set('high')
+    const turn = await t.send('Pin high')
+    await until(() => t.scripted.turns.length === 1)
+    await set(null)
+    await set('high')
+    const next = await t.api.newSession()
+    await t.api.setReasoning({ sessionId: next.id, model, variant: 'low' })
+    release.resolve()
+    await t.wait(turn, 'completed')
+    expect(await t.api.getReasoning(next.id)).toMatchObject({ variant: 'low' })
+    await t.api.switchSession(sessionId)
+    const restored = await t.api.getReasoning(sessionId)
+    expect(restored.variant).toBe('high')
+    expect(restored).not.toHaveProperty('notice')
+    expect(t.reasoningUpdates).toEqual([])
+  } finally {
+    release.resolve()
+    await t.close()
+  }
+})
+
+test('reasoning catalog replies cannot cross a session, model, abort or detached write', async () => {
+  let deferred: ReturnType<typeof Promise.withResolvers<string[]>> | undefined
+  const t = fixture([], { variants: async () => deferred?.promise ?? ['low'] })
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const model = 'team/first'
+    const input = { sessionId, model, variant: 'low' }
+    const conflict = { code: 'CONFLICT' }
+    deferred = Promise.withResolvers<string[]>()
+    const reading = t.api.getReasoning(sessionId)
+    await t.api.newSession()
+    await t.api.switchSession(sessionId)
+    deferred.resolve(['low'])
+    await expect(reading).rejects.toMatchObject(conflict)
+    deferred = Promise.withResolvers<string[]>()
+    const writing = t.api.setReasoning(input)
+    t.setModel('team/second')
+    t.setModel(model)
+    deferred.resolve(['low'])
+    await expect(writing).rejects.toMatchObject(conflict)
+    deferred = Promise.withResolvers<string[]>()
+    const abort = new AbortController()
+    const aborted = t.api.getReasoning(sessionId, { signal: abort.signal })
+    abort.abort()
+    deferred.resolve(['low'])
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(
+      t.service.setReasoning(input, undefined, () => {
+        throw new Error('Detached')
+      }),
+    ).rejects.toThrow('Detached')
+    deferred = Promise.withResolvers<string[]>()
+    const late = t.api.setReasoning(input)
+    await t.api.setReasoning({ ...input, variant: null })
+    deferred.resolve(['low'])
+    await expect(late).rejects.toMatchObject(conflict)
+    expect((await t.api.getReasoning(sessionId)).variant).toBeNull()
+  } finally {
+    await t.close()
+  }
+})
+
+test('reasoning survives reopen and stale catalog entries can clear without lookup', async () => {
+  const boundary = 'x'.repeat(128)
+  let catalog = [
+    'high',
+    'high',
+    'High',
+    boundary,
+    'Default',
+    '',
+    'a b',
+    'x\u009f',
+  ]
+  let fail = false
+  let calls = 0
+  const t = fixture([], {
+    variants: async () => {
+      calls++
+      if (fail) throw new Error('Catalog unavailable')
+      return catalog
+    },
+  })
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const model = 'team/first'
+    const set = (variant: string | null) =>
+      t.api.setReasoning({ sessionId, model, variant })
+    expect(await t.api.getReasoning(sessionId)).toEqual({
+      sessionId,
+      model,
+      variants: ['high', 'High', boundary],
+      variant: null,
+    })
+    for (const variant of ['default', 'a b', 'x'.repeat(129), 'missing'])
+      await expect(set(variant)).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      })
+    await set(boundary)
+    const next = await t.api.newSession()
+    expect((await t.api.getReasoning(next.id)).variant).toBe(boundary)
+    await t.api.switchSession(sessionId)
+    await t.reopen()
+    fail = true
+    expect(await t.api.getReasoning(sessionId)).toEqual({
+      sessionId,
+      model,
+      variants: [],
+      variant: boundary,
+    })
+    const requests = calls
+    await set(null)
+    expect(calls).toBe(requests)
+    expect((await t.api.getReasoning(sessionId)).variant).toBeNull()
+    await t.api.switchSession(next.id)
+    expect((await t.api.getReasoning(next.id)).variant).toBe(boundary)
+    const defaulted = await t.api.newSession()
+    expect((await t.api.getReasoning(defaulted.id)).variant).toBeNull()
+    await t.api.switchSession(sessionId)
+    fail = false
+    catalog = ['low']
+    await set('low')
+    await t.api.switchSession(next.id)
+    t.setModel('team/second')
+    t.setModel(model)
+    await t.api.switchSession(sessionId)
+    expect((await t.api.getReasoning(sessionId)).variant).toBe('low')
+  } finally {
+    await t.close()
+  }
+})
+
+test('reasoning reads preview inherited changes without advancing the durable selection', async () => {
+  const delayed = Promise.withResolvers<string[]>()
+  let delay = false
+  const t = fixture([], {
+    variants: async () => (delay ? delayed.promise : ['high', 'low']),
+  })
+  try {
+    const { id: sessionId } = await t.api.getSession()
+    const first = 'team/first'
+    const second = 'team/second'
+    await t.api.setModel(second)
+    await t.api.setReasoning({ sessionId, model: second, variant: 'low' })
+    await t.api.setModel(null)
+    await t.api.setReasoning({ sessionId, model: first, variant: 'high' })
+    const original = t.state.assistant.reasoning(sessionId)
+
+    delay = true
+    const pending = t.api.getReasoning(sessionId).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    t.setModel(second, false)
+    delayed.resolve(['high'])
+    expect(await pending).toMatchObject({ code: 'CONFLICT' })
+    expect(t.state.assistant.reasoning(sessionId)).toEqual(original)
+
+    delay = false
+    expect(await t.api.getReasoning(sessionId)).toMatchObject({
+      model: second,
+      variant: 'low',
+    })
+    expect(t.state.assistant.reasoning(sessionId)).toEqual(original)
+    t.service.settingsChanged()
+    expect(t.state.assistant.reasoning(sessionId)).toMatchObject({
+      model: second,
+      variant: 'low',
+    })
+  } finally {
+    delayed.resolve([])
     await t.close()
   }
 })

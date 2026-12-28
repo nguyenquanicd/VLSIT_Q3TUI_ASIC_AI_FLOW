@@ -216,6 +216,66 @@ export function isolated(
 export const module = (path: string) =>
   JSON.stringify(Bun.resolveSync(path, import.meta.dir))
 
+/** An SDK-shaped test double: record model refs without running inference. */
+export function catalogWorker(dir: string) {
+  const entry = join(dir, 'catalog-worker.ts')
+  const log = join(dir, 'catalog-worker.jsonl')
+  writeFileSync(
+    entry,
+    `import { appendFileSync } from 'node:fs'
+import { runAgentWorker } from ${module('../../src/server/runtime/opencode/agent-worker')}
+const record = (method, model) => appendFileSync(
+  ${JSON.stringify(log)}, JSON.stringify({ method, model }) + '\\n'
+)
+let session
+let credentials = []
+const model = (providerID, id, variants) => ({
+  providerID, id, variants, type: 'chat', enabled: true, cost: []
+})
+const variant = (id, reasoningEffort = id) => ({ id, settings: { reasoningEffort } })
+runAgentWorker(async () => ({
+  credential: {
+    async list() { return credentials },
+    async create({ integrationID, value }) {
+      credentials = [{ active: true, integrationID, value }]
+    },
+  },
+  model: {
+    async list() {
+      return { data: [
+        model('anthropic', 'fixture', [variant('stale')]),
+        model('openai', 'other', [variant('stale')]),
+        model('openai', 'fixture', [
+          variant('low'), variant('high'), { id: 'old-tier' },
+        ]),
+      ] }
+    },
+  },
+  sessions: {
+    async get() { return session },
+    async interrupt() {},
+    async create({ location, model }) {
+      record('create', model)
+      session = { id: 'fixture-session', location }
+      return session
+    },
+    async switchModel({ model }) { record('switchModel', model) },
+    async prompt() { record('prompt') },
+  },
+  events: {
+    async *subscribe() {
+      yield { type: 'server.connected' }
+      yield { type: 'session.inbox.delivered', data: { sessionID: session.id } }
+      yield { type: 'session.execution.succeeded', data: { sessionID: session.id } }
+    },
+  },
+  async close() {},
+}))
+`,
+  )
+  return { entry, log }
+}
+
 export const sessionFiles = (root: string) => {
   const directory = join(root, '.q3studio', 'state', 'assistant')
   return readdirSync(directory).map((name) => join(directory, name))

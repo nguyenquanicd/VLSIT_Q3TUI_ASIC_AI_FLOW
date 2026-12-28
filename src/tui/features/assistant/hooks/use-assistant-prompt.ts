@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { usePathname, useRouter } from 'tcn-router/navigation'
 import { rememberDestination } from '@tui/features/problems/lib/destination'
 import { useProject } from '@tui/features/project/lib/client'
@@ -13,6 +13,8 @@ import type { StepRun } from '../../../../api/execution'
 import type { HeldModelRequest } from '../../../../api/settings'
 import type { ProjectSnapshot } from '../../../../api/sync'
 import { useAssistantSubmissionScope } from './assistant-submission-scope'
+import type { ModelPickerTarget } from './use-model-catalog'
+import { useReasoning } from './use-reasoning'
 
 type DraftEdit = { text: string }
 const draftSaveError = 'Could not save draft. Edit the prompt to save it again.'
@@ -101,6 +103,8 @@ export function useAssistantPrompt(
   const [value, setValue] = useState('')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
+  const [savingModel, setSavingModel] = useState(false)
+  const [savingReasoning, setSavingReasoning] = useState(false)
   type BoundSession = { client: ProjectClient; session: AssistantSession }
   const [resolvedSession, setResolvedSession] = useState<BoundSession>()
   const session =
@@ -109,7 +113,11 @@ export function useAssistantPrompt(
     client: ProjectClient
     id: string
   }>()
-  type Picker = { id: string; authorized: () => boolean }
+  type Picker = {
+    id: string
+    authorized: () => boolean
+    target: ModelPickerTarget
+  }
   const pickerRef = useRef<Picker>(null)
   const [picker, setPicker] = useState<Picker | null>(null)
   const [selection, setSelection] = useState<BoundSession>()
@@ -129,7 +137,20 @@ export function useAssistantPrompt(
   const [messages, setMessages] = useState<AssistantMessage[]>([])
   const [historyError, setHistoryError] = useState('')
   const active = messages.find((m) => m.state.status === 'running')
-  function setModelOpen(open: boolean) {
+  const [reasoningRevision, refreshReasoning] = useReducer(
+    (n: number) => n + 1,
+    0,
+  )
+  const reasoning = useReasoning(
+    client,
+    session,
+    reasoningRevision,
+    changeReasoning,
+  )
+  function setModelOpen(
+    open: boolean,
+    target: ModelPickerTarget = { kind: 'all' },
+  ) {
     if (!open) {
       pickerRef.current = null
       setPicker(null)
@@ -139,7 +160,7 @@ export function useAssistantPrompt(
       return
     const authorized = reserve(client)
     if (!authorized || !ownsSession()) return
-    const opened = { id, authorized }
+    const opened = { id, authorized, target }
     pickerRef.current = opened
     setPicker(opened)
   }
@@ -250,10 +271,13 @@ export function useAssistantPrompt(
         if (!sessionId || sessionId === event.turn.sessionId) void refresh()
       } else if (
         event.type === 'project.changed' &&
-        event.areas.includes('assistant')
+        (event.areas.includes('assistant') ||
+          event.areas.includes('assistant_selection'))
       ) {
         // Draft writes invalidate the Assistant area without changing history.
-        void refresh(home || work.saving > 0)
+        void refresh(
+          home || work.saving > 0 || !event.areas.includes('assistant'),
+        )
       } else if (
         !home &&
         (event.type === 'assistant.delta' ||
@@ -277,6 +301,8 @@ export function useAssistantPrompt(
     setPicker(null)
     busy.current = false
     setPending(false)
+    setSavingModel(false)
+    setSavingReasoning(false)
     setError('')
     setHistoryError('')
     const stop = client.subscribe((event) => {
@@ -473,6 +499,9 @@ export function useAssistantPrompt(
       !opened ||
       opened !== picker ||
       opened.id !== id ||
+      opened.target.kind === 'connections' ||
+      (opened.target.kind === 'connection' &&
+        !model?.startsWith(`${opened.target.connection.id}/`)) ||
       work.reserved.has(id) ||
       restoring ||
       !ownsSession() ||
@@ -483,6 +512,7 @@ export function useAssistantPrompt(
     work.reserved.add(id)
     const finish = submitting(work)
     busy.current = true
+    setSavingModel(true)
     setPending(true)
     setError('')
     try {
@@ -491,8 +521,11 @@ export function useAssistantPrompt(
       setModelOpen(false)
       if (active.id !== id) return
       const selected = await client.assistant.setModel(model)
-      if (current() && selected.id === id)
+      if (current() && selected.id === id) {
         setResolvedSession({ client, session: selected })
+        if (selected.modelOverride === session?.modelOverride)
+          refreshReasoning()
+      }
     } catch (cause) {
       if (!current()) return
       setError(
@@ -502,6 +535,61 @@ export function useAssistantPrompt(
       work.reserved.delete(id)
       if (ownsClient()) {
         busy.current = false
+        setSavingModel(false)
+        setPending(false)
+      }
+      finish()
+    }
+  }
+  async function changeReasoning(
+    request: Parameters<ProjectClient['assistant']['setReasoning']>[0],
+    hasChoice: () => boolean,
+  ) {
+    if (
+      !id ||
+      request.sessionId !== id ||
+      observer ||
+      busy.current ||
+      restoring ||
+      work.reserved.has(id) ||
+      !ownsSession()
+    )
+      return false
+    const authorized = reserve(client)
+    if (!authorized) return false
+    const current = () => authorized() && ownsSession() && hasChoice()
+    work.reserved.add(id)
+    const finish = submitting(work)
+    busy.current = true
+    setSavingReasoning(true)
+    setPending(true)
+    setError('')
+    try {
+      const active = await client.assistant.getSession()
+      if (
+        !current() ||
+        active.id !== id ||
+        active.modelOverride !== session?.modelOverride
+      )
+        return false
+      await client.assistant.setReasoning(request)
+      if (!authorized() || !ownsSession()) return false
+      // A capability refresh may have read before the write committed.
+      if (!hasChoice()) refreshReasoning()
+      return true
+    } catch (cause) {
+      if (current())
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : 'Could not change reasoning.',
+        )
+      return false
+    } finally {
+      work.reserved.delete(id)
+      if (ownsClient()) {
+        busy.current = false
+        setSavingReasoning(false)
         setPending(false)
       }
       finish()
@@ -675,9 +763,16 @@ export function useAssistantPrompt(
     home,
     session,
     changeSession,
-    modelOpen: !!id && picker?.id === id && picker.authorized(),
+    modelTarget:
+      id && picker?.id === id && picker.authorized()
+        ? picker.target
+        : undefined,
     setModelOpen,
     selectModel,
+    modelDisabled: observer || restoring || (pending && !savingModel),
+    refreshReasoning,
+    reasoning,
+    reasoningDisabled: observer || restoring || (pending && !savingReasoning),
     recover,
     messages: session ? messages : [],
     historyError,

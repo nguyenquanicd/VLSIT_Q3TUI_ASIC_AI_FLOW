@@ -59,7 +59,11 @@ During the [S09 transition](../decisions/ADR-0006-scoped-delivery.md#transition)
 the pre-commit hook must run full regression on the unchanged staged tree.
 Stop if a required hook is missing or any hook fails. Never bypass a hook.
 After migration, full regression belongs to integration CI rather than
-each local commit. A changed candidate requires
+each local commit. The [activation checklist](../planning/S09-verification-delivery.md#activation-checklist)
+tracks the cutover. Under the scoped policy, inspect the affected plan,
+verify coverage of every changed path, and recheck the accepted reports
+against the exact staged candidate. Do not repeat passing suites merely
+because files moved into the index. A changed candidate requires
 fresh affected evidence and QC acceptance before retrying. Push and release
 each require separate explicit owner authorization.
 

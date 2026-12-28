@@ -29,7 +29,17 @@ import { summary } from '../runtime/usage'
 interface Client {
   info: ClientInfo
   stream: ReadableStreamDefaultController<Uint8Array>
+  lifetime: AbortController
 }
+
+// These reads do not need the project mutation queue. A slow model catalog
+// must not hold up another connection or a user command.
+const independentReads = new Set([
+  'GET /connections/list',
+  'GET /connections/listModels',
+  'GET /assistant/cachedModels',
+  'GET /assistant/getReasoning',
+])
 
 const statuses: Record<ApiErrorCode, number> = {
   VALIDATION_ERROR: 400,
@@ -211,6 +221,8 @@ export function serveProject(
 
   let busy = 0
   let stopping = false
+  const stoppingSignal = new AbortController()
+  const reads = new Set<Promise<Response>>()
   function serialize<T>(run: () => Promise<T>) {
     busy++
     const result = queue.then(run)
@@ -325,13 +337,15 @@ export function serveProject(
   }
   function idleCheck() {
     if (clients.size || stopping) return
-    if (busy || active?.background()) idle = setTimeout(idleCheck, idleMs)
+    if (busy || reads.size || active?.background())
+      idle = setTimeout(idleCheck, idleMs)
     else onIdle()
   }
   function detach(token: string, event?: ClientEvent) {
     const client = clients.get(token)
     if (!client) return
     clients.delete(token)
+    client.lifetime.abort()
     if (!clients.size && !stopping) idle = setTimeout(idleCheck, idleMs)
     try {
       if (event) client.stream.enqueue(frame(event))
@@ -359,7 +373,7 @@ export function serveProject(
       start(stream) {
         stream.enqueue(frame({ info, project, session, token }))
         clearTimeout(idle)
-        clients.set(token, { info, stream })
+        clients.set(token, { info, stream, lifetime: new AbortController() })
         request.signal.addEventListener('abort', () => detach(token), {
           once: true,
         })
@@ -420,6 +434,31 @@ export function serveProject(
           'This operation requires manager access.',
         )
       const stillAttached = () => clients.has(token)
+      if (independentReads.has(route)) {
+        const owner = session
+        const attached = () => !stopping && owner === session && stillAttached()
+        if (!attached())
+          return failure(401, 'PERMISSION_DENIED', 'Client disconnected')
+        const signal = AbortSignal.any([
+          request.signal,
+          client.lifetime.signal,
+          stoppingSignal.signal,
+        ])
+        const pending = operations()
+          .dispatch(request, client.info.access, attached, undefined, signal)
+          .then(({ value }) => {
+            if (!attached())
+              return failure(401, 'PERMISSION_DENIED', 'Client disconnected')
+            signal.throwIfAborted()
+            return Response.json(value)
+          })
+        reads.add(pending)
+        try {
+          return await pending
+        } finally {
+          reads.delete(pending)
+        }
+      }
       return serialize(async () => {
         if (!stillAttached() || !session)
           return failure(401, 'PERMISSION_DENIED', 'Client disconnected')
@@ -521,6 +560,7 @@ export function serveProject(
         const ended = active
         active = undefined
         for (const key of clients.keys()) detach(key, event)
+        await Promise.allSettled(reads)
         await ended?.close().catch(() => {})
         return new Response(null, { status: 204 })
       })
@@ -547,10 +587,12 @@ export function serveProject(
       clearInterval(sharedFiles)
       clearTimeout(idle)
       stopping = true
+      stoppingSignal.abort()
       cancelRefresh()
       if (force) for (const key of clients.keys()) detach(key)
       await server.stop(force)
       await queue
+      await Promise.allSettled(reads)
       clearTimeout(idle)
       await active?.close()
     },

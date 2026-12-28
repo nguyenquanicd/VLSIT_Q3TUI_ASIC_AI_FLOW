@@ -70,7 +70,15 @@ test('Home restores a draft, keeps failed input and sends to the same Assistant 
     const lines = s.screen().split('\n')
     expect(lines[sidebar.screenY]).toStartWith('  Flow Tree   Assistant')
     expect(lines[bottom.screenY]).toEndWith(`${cod.close}  `)
-    const row = sidebar.screenY + 5
+    const panelRow = (offset: number) =>
+      lines[sidebar.screenY + offset]?.slice(0, sidebar.width).trim()
+    expect(panelRow(2)).toContain(`demo ${cod.chevron_down}`)
+    expect(panelRow(2)).toContain(`uart ${cod.chevron_down}`)
+    expect(panelRow(3)).toContain(`Default ${cod.chevron_down}`)
+    expect(panelRow(3)).toContain(cod.history)
+    expect(panelRow(3)).toContain(cod.add)
+    expect(panelRow(4)).toBe('─'.repeat(sidebar.width - 2))
+    const row = sidebar.screenY + 6
     const left = lines[row]?.indexOf('uart')
     expect(lines[row - 1]?.slice(0, sidebar.width).trim()).toBe('')
     expect(left).toBe(sidebar.width - 6)

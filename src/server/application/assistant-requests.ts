@@ -3,6 +3,8 @@ import {
   type AssistantContext,
   assistantMessageLimit,
   assistantOutputLimit,
+  isAssistantModelRef,
+  isReasoningVariant,
 } from '../../api/assistant'
 import type { DefinitionSource, FlowKey, PageRequest } from '../../api/common'
 import { ApiError } from '../../api/error'
@@ -172,6 +174,10 @@ export async function assistantRequest(
   route: string,
   input: unknown,
   api: AssistantApi,
+  transport?: {
+    signal?: AbortSignal
+    setReasoning?: AssistantApi['setReasoning']
+  },
 ): Promise<unknown> {
   switch (route) {
     case 'GET /assistant/getSession':
@@ -180,6 +186,17 @@ export async function assistantRequest(
     case 'GET /assistant/getDraft':
       if (input !== undefined) invalid()
       return api.getDraft()
+    case 'GET /assistant/getReasoning':
+      return api.getReasoning(id(input), { signal: transport?.signal })
+    case 'GET /assistant/cachedModels': {
+      const connectionId = id(input)
+      if (
+        connectionId.includes('/') ||
+        !isAssistantModelRef(`${connectionId}/model`)
+      )
+        invalid()
+      return api.cachedModels(connectionId, { signal: transport?.signal })
+    }
     case 'GET /assistant/getConfirmationDiff':
       return api.getConfirmationDiff(id(input))
     case 'GET /assistant/listSessions':
@@ -195,9 +212,26 @@ export async function assistantRequest(
       return api.switchSession(id(input))
     case 'POST /assistant/setModel': {
       if (input === null) return api.setModel(null)
-      const model = id(input)
-      if (!/^[^/\\\s]+\/\S+$/.test(model)) invalid()
-      return api.setModel(model)
+      if (!isAssistantModelRef(input)) invalid()
+      return api.setModel(input)
+    }
+    case 'POST /assistant/setReasoning': {
+      const { sessionId, model, variant } = fields(
+        input,
+        'sessionId',
+        'model',
+        'variant',
+      )
+      if (
+        !isAssistantModelRef(model) ||
+        (variant !== null && !isReasoningVariant(variant))
+      )
+        invalid()
+      return (transport?.setReasoning ?? api.setReasoning)({
+        sessionId: id(sessionId),
+        model,
+        variant,
+      })
     }
     case 'POST /assistant/saveDraft': {
       if (typeof input === 'string') return api.saveDraft(text(input))

@@ -31,6 +31,7 @@ import {
 } from '../../src/server/runtime/opencode/hosts'
 import type { settings } from '../../src/server/workspace/settings'
 import {
+  catalogWorker,
   cleanup,
   disposeWorkers,
   eventually,
@@ -74,6 +75,114 @@ test('shell commands get the user environment without credentials', () => {
   )
   expect(env).toEqual({ HOME: '/home/user', PATH: '/usr/bin' })
 })
+
+linux(
+  'reasoning uses exact SDK variants and resets only for an otherwise available model',
+  async () => {
+    const t = harness('https://example.invalid')
+    const { entry, log } = catalogWorker(t.dir)
+    t.connections.team = {
+      provider: 'openai',
+      credential_env: 'TEST_AGENT_KEY',
+    }
+    const events: string[] = []
+    const withdrawals: string[][] = []
+    const agent = agentRuntime(
+      join(t.dir, 'user'),
+      t.root,
+      {
+        async get() {
+          return { layer: 'user', connections: t.connections }
+        },
+      } as unknown as ReturnType<typeof settings>,
+      entry,
+      (key, model, variant) => {
+        withdrawals.push([key, model, variant])
+        events.push(`withdraw:${variant}`)
+        if (variant === 'old-tier') throw Error('Fixture cache write failed')
+      },
+    )
+    cleanup.push(() => agent.close())
+    const turn = t.turn('new')
+    const host = {
+      ...t.host,
+      reasoningReset() {
+        events.push('reset')
+      },
+      delivered() {
+        events.push('delivered')
+      },
+    }
+    const key = process.env.TEST_AGENT_KEY
+    delete process.env.TEST_AGENT_KEY
+    try {
+      await expect(
+        agent.start({ ...turn, variant: 'stale' }, host).done,
+      ).rejects.toMatchObject({ kind: 'auth' })
+    } finally {
+      if (key !== undefined) process.env.TEST_AGENT_KEY = key
+    }
+    await expect(
+      agent.start({ ...turn, modelId: 'missing', variant: 'stale' }, host).done,
+    ).rejects.toMatchObject({ kind: 'invalid', options: {} })
+    expect(events).toEqual([])
+    expect(withdrawals).toEqual([])
+    expect(existsSync(log)).toBe(false)
+    await agent.start({ ...turn, variant: 'high' }, host).done
+    const [session] = t.log.sessions
+    if (!session) throw Error('No session')
+    const resume = t.turn('resume', session)
+    await agent.start({ ...resume, variant: 'stale' }, host).done
+    await agent.start({ ...resume, variant: 'low' }, host).done
+    await agent.start({ ...turn, variant: 'old-tier' }, host).done
+    await agent.start(resume, host).done
+    expect(t.log.sessions).toEqual([
+      session,
+      session,
+      session,
+      session,
+      session,
+    ])
+    expect(events).toEqual([
+      'delivered',
+      'withdraw:stale',
+      'reset',
+      'delivered',
+      'delivered',
+      'withdraw:old-tier',
+      'reset',
+      'delivered',
+      'delivered',
+    ])
+    const keyForDispatch = connectionKey('team', {
+      provider: 'openai',
+      credential_env: 'TEST_AGENT_KEY',
+    })
+    expect(withdrawals).toEqual([
+      [keyForDispatch, 'fixture', 'stale'],
+      [keyForDispatch, 'fixture', 'old-tier'],
+    ])
+    const model = { providerID: 'openai', id: 'fixture' }
+    expect(
+      readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    ).toEqual([
+      { method: 'create', model: { ...model, variant: 'high' } },
+      { method: 'prompt' },
+      { method: 'switchModel', model },
+      { method: 'prompt' },
+      { method: 'switchModel', model: { ...model, variant: 'low' } },
+      { method: 'prompt' },
+      { method: 'create', model },
+      { method: 'prompt' },
+      { method: 'switchModel', model },
+      { method: 'prompt' },
+    ])
+  },
+  90000,
+)
 
 linux(
   'the worker runs working and Q3 tools under server permissions and resumes its session',

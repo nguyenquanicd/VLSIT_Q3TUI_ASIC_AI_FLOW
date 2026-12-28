@@ -28,6 +28,11 @@ See the [release checklist](../../CONTRIBUTING.md#branch-and-release-checklist).
 
 ## Transition
 
+The owner approved scoped local commits on 2026-12-28, independently of
+permission to push. This approval sets the target policy; it is not evidence
+that hosted checks have run. Record activation separately in the
+[S09 plan](../planning/S09-verification-delivery.md#activation-checklist).
+
 Apply the existing staged full regression to the migration itself. Do not
 disable or bypass installed hooks. Before retiring the mandatory local
 regression, maintainers must confirm hosted checks and adopt the new policy

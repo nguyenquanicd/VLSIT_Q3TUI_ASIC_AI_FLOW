@@ -9,6 +9,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { RequestOptions } from '../../src/api/common'
 import type {
   ConnectionConfig,
   SettingPath,
@@ -657,6 +658,9 @@ test.skipIf(process.platform !== 'linux')(
     const mock = spyOn(accounts, 'connections').mockImplementation(() => ({
       list: async () => [],
       listModels: async () => [],
+      cachedModels: async () => [],
+      reasoningVariants: async () => [],
+      withdrawReasoning() {},
       close: async () => {},
       authenticate: async (input) => {
         calls.push(input)
@@ -695,6 +699,150 @@ test.skipIf(process.platform !== 'linux')(
       }
     } finally {
       mock.mockRestore()
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'connection catalog requests over the project socket are independent and cancellable',
+  async () => {
+    const previous = process.env.Q3STUDIO_HOME
+    process.env.Q3STUDIO_HOME = home
+    const calls = new Map<
+      string,
+      {
+        started: PromiseWithResolvers<AbortSignal | undefined>
+        cancelled: PromiseWithResolvers<void>
+      }
+    >()
+    for (const route of ['list', 'slow', 'detached'])
+      calls.set(route, {
+        started: Promise.withResolvers(),
+        cancelled: Promise.withResolvers(),
+      })
+    const stop = new AbortController()
+    const waitForAbort = async (route: string, options?: RequestOptions) => {
+      const call = calls.get(route)
+      if (!call) throw Error('Unexpected catalog request')
+      call.started.resolve(options?.signal)
+      const signal = AbortSignal.any([
+        stop.signal,
+        ...(options?.signal ? [options.signal] : []),
+      ])
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve()
+        else signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      if (options?.signal?.aborted) call.cancelled.resolve()
+      signal.throwIfAborted()
+    }
+    function bounded<T>(promise: Promise<T>, message: string): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error(message)), 2000)
+        promise.then(resolve, reject).finally(() => clearTimeout(deadline))
+      })
+    }
+    const unexpected = async () => {
+      throw new Error('Unexpected account mutation')
+    }
+    const mock = spyOn(accounts, 'connections').mockImplementation(() => ({
+      list: async (options) => {
+        if (options) await waitForAbort('list', options)
+        return []
+      },
+      listModels: async (id, options) => {
+        if (id === 'fast') return ['fast/model']
+        await waitForAbort(id, options)
+        return []
+      },
+      cachedModels: async () => ['fast/cached'],
+      reasoningVariants: async () => [],
+      withdrawReasoning() {},
+      close: async () => {},
+      authenticate: unexpected,
+      reconnect: unexpected,
+      cancelAuthentication: unexpected,
+    }))
+    try {
+      const socket = join(dir, 's')
+      const project = await initializeProject(root)
+      const server = serveProject(socket, project, state, () => {}, 15000)
+      try {
+        const client = await connectProject(socket)
+        try {
+          for (const [route, call] of calls) {
+            const controller = new AbortController()
+            const options = { signal: controller.signal }
+            const response =
+              route === 'list'
+                ? client.connections.list(options)
+                : client.connections.listModels(route, options)
+            const settled = response.then(
+              () => null,
+              (error: unknown) => error,
+            )
+            try {
+              const signal = await bounded(
+                call.started.promise,
+                `${route} did not reach accounts`,
+              )
+              expect(signal?.aborted).toBe(false)
+              if (route === 'slow') {
+                expect(
+                  await bounded(
+                    client.connections.listModels('fast'),
+                    'Fast catalog was blocked by a pending slow catalog',
+                  ),
+                ).toEqual(['fast/model'])
+                expect(
+                  await bounded(
+                    client.assistant.cachedModels('fast'),
+                    'Cached catalog was blocked by a pending slow catalog',
+                  ),
+                ).toEqual(['fast/cached'])
+                const { id } = await bounded(
+                  client.assistant.setModel('fast/model'),
+                  'Model selection was blocked by a pending slow catalog',
+                )
+                expect(
+                  await bounded(
+                    client.assistant.getReasoning(id),
+                    'Reasoning read was blocked by a pending slow catalog',
+                  ),
+                ).toMatchObject({ model: 'fast/model', variant: null })
+              }
+              if (route === 'detached') {
+                const peerClose = client.close()
+                await bounded(
+                  call.cancelled.promise,
+                  'Client close did not cancel catalog',
+                )
+                await bounded(peerClose, 'Client close stalled')
+              } else {
+                controller.abort()
+                expect(
+                  await bounded(settled, `${route} client abort stalled`),
+                ).toMatchObject({ name: 'AbortError' })
+                await bounded(
+                  call.cancelled.promise,
+                  `${route} server did not abort`,
+                )
+              }
+            } finally {
+              controller.abort()
+            }
+          }
+        } finally {
+          stop.abort()
+          await client.close()
+        }
+      } finally {
+        stop.abort()
+        await server.stop(true)
+      }
+    } finally {
+      mock.mockRestore()
+      restoreUserHome(previous)
     }
   },
 )

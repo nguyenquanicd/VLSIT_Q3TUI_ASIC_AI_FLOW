@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
 import type { OpenCode } from '@opencode/sdk'
+import { modelSnapshot } from '../../src/server/runtime/opencode/reasoning'
 import {
   subscribe,
+  subscriptionCatalog,
   subscriptionModels,
 } from '../../src/server/runtime/opencode/subscriptions'
 
@@ -109,15 +111,62 @@ function fixture() {
               id: 'vendor/model',
               enabled: true,
               type: 'chat',
+              variants: [
+                { id: 'low', settings: { reasoningEffort: 'low' } },
+                { id: 'low', settings: { reasoningEffort: 'low' } },
+                { id: 'none', settings: { reasoningEffort: 'none' } },
+                { id: 'high', settings: { serviceTier: 'priority' } },
+                { id: 'speed' },
+                ...[
+                  '',
+                  'default',
+                  'Default',
+                  'x y',
+                  'x\n',
+                  'x\u001b',
+                  'x\u0085',
+                  'x'.repeat(129),
+                  'x'.repeat(128),
+                ].map((id) => ({
+                  id,
+                  settings: { reasoningEffort: 'low' },
+                })),
+              ],
             },
-            { providerID: 'openai', id: 'disabled', enabled: false },
+            {
+              providerID: 'openai',
+              id: 'disabled',
+              enabled: false,
+              variants: [{ id: 'low', settings: { reasoningEffort: 'low' } }],
+            },
             {
               providerID: 'openai',
               id: 'embedding',
               enabled: true,
               type: 'embedding',
+              variants: [{ id: 'low', settings: { reasoningEffort: 'low' } }],
             },
-            { providerID: 'claude-agent', id: 'claude', enabled: true },
+            {
+              providerID: 'claude-agent',
+              id: 'claude',
+              enabled: true,
+              variants: [
+                { id: 'medium', settings: { effort: 'medium' } },
+                { id: 'fast', settings: { serviceTier: 'priority' } },
+              ],
+            },
+            { providerID: 'claude-agent', id: 'simple', enabled: true },
+            {
+              providerID: 'anthropic',
+              id: 'direct',
+              enabled: true,
+              type: 'chat',
+              variants: [
+                { id: 'thinking', settings: { thinking: { type: 'enabled' } } },
+                { id: 'none', settings: { thinking: { type: 'disabled' } } },
+                { id: 'speed', settings: { thinking: { speed: 'fast' } } },
+              ],
+            },
           ],
         }
       },
@@ -185,6 +234,14 @@ test('awaiting an unavailable explicit method never opens a different method', a
   controller.abort()
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
   expect(calls).toEqual([])
+})
+
+test('native Anthropic thinking overlays remain distinct from external Claude efforts', async () => {
+  const { host } = fixture()
+  expect(modelSnapshot((await host.model.list()).data, 'anthropic')).toEqual({
+    models: ['direct'],
+    reasoning: [['direct', ['thinking', 'none']]],
+  })
 })
 
 test('rejects malformed device prompts privately and cancels their exact attempt', async () => {
@@ -267,6 +324,33 @@ test('Claude external credentials require a usable login and do not start an OAu
   ])
   expect(await subscriptionModels(host, 'claude-agent')).toEqual({
     stored: true,
-    models: ['claude'],
+    models: ['claude', 'simple'],
   })
+})
+
+test('subscription catalogs expose only safe reasoning variants of enabled chat entries', async () => {
+  const { host, state, add, calls } = fixture()
+  state.initial = false
+  add('openai', oauth)
+  add('claude-agent', external)
+  expect(await subscriptionCatalog(host, 'chatgpt')).toEqual({
+    stored: true,
+    models: ['vendor/model'],
+    reasoning: [['vendor/model', ['low', 'none', 'x'.repeat(128)]]],
+  })
+  expect(await subscriptionCatalog(host, 'claude-agent')).toEqual({
+    stored: true,
+    models: ['claude', 'simple'],
+    reasoning: [
+      ['claude', ['medium']],
+      ['simple', []],
+    ],
+  })
+  state.needsAuth = true
+  expect(await subscriptionCatalog(host, 'claude-agent')).toEqual({
+    stored: false,
+    models: [],
+    reasoning: [],
+  })
+  expect(calls).toEqual([])
 })

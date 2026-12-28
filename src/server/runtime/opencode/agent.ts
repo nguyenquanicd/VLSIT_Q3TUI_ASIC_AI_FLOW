@@ -23,6 +23,7 @@ import {
 import { claudeConfigDir } from './claude-profile'
 import {
   ConnectionHosts,
+  connectionKey,
   connectionProblem,
   environmentKey,
   removeWorkerDirectory,
@@ -196,10 +197,12 @@ function drive(
   signal: AbortSignal,
   host: AgentHost,
   steering: (send: (text: string) => Promise<boolean>) => void,
+  withdraw?: () => void,
 ) {
   const id = randomUUID()
   const steers = new Map<number, (ok: boolean) => void>()
   let seq = 0
+  let reasoningReset = false
   return new Promise<void>((resolve, reject) => {
     let broken: unknown
     function finish(error?: unknown) {
@@ -247,7 +250,16 @@ function drive(
           if (signal.aborted) return
           if (message.name === 'session') host.session(message.data)
           else if (message.name === 'delivered') host.delivered()
-          else if (message.name === 'text') host.text(message.data)
+          else if (message.name === 'reasoningReset') {
+            if (reasoningReset || setup.variant === undefined) return
+            reasoningReset = true
+            try {
+              withdraw?.()
+            } catch {
+              // A cache write cannot prevent the worker from using Default.
+            }
+            host.reasoningReset?.()
+          } else if (message.name === 'text') host.text(message.data)
           else if (message.name === 'usage')
             host.usage(message.data.kind, message.data.usage)
           else if (message.name === 'toolStart') host.toolStart(message.data)
@@ -304,6 +316,7 @@ export function agentRuntime(
   root: string,
   config: ReturnType<typeof settings>,
   entry?: string,
+  withdrawReasoning?: (key: string, modelId: string, variant: string) => void,
 ): Agent & { close(): Promise<void> } {
   const pool = new ConnectionHosts<Worker>(
     home,
@@ -320,6 +333,7 @@ export function agentRuntime(
     steering: (send: (text: string) => Promise<boolean>) => void,
   ) {
     const { signal, ...rest } = turn
+    const { variant, modelId, connectionId } = rest
     signal.throwIfAborted()
     const view = await config.get('user', { signal })
     if (
@@ -347,6 +361,14 @@ export function agentRuntime(
           signal,
           host,
           steering,
+          variant === undefined || !withdrawReasoning
+            ? undefined
+            : () =>
+                withdrawReasoning(
+                  connectionKey(connectionId, connection),
+                  modelId,
+                  variant,
+                ),
         )
       } catch (error) {
         // The next attempt reloads a changed login in a new worker.

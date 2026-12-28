@@ -35,6 +35,7 @@ import {
   userPrompt,
 } from './agent-format'
 import { type AgentMeter, Hold } from './model'
+import type { ReasoningSnapshot } from './reasoning'
 
 export type AgentBrain = {
   agent: Agent
@@ -55,7 +56,8 @@ export type TurnJob = {
   steers: { message: AssistantMessage; binding: unknown }[]
   controller: AbortController
   requestId?: string
-  continuation?: { model: string; retries: number }
+  selection?: ReasoningSnapshot
+  retries?: number
   run?: Run
 }
 
@@ -121,6 +123,8 @@ export function agentTurns(
   brain: AgentBrain,
   io: {
     store: AssistantStore
+    selection(sessionId: string): ReasoningSnapshot
+    resetReasoning(sessionId: string, selection: ReasoningSnapshot): void
     transition(job: TurnJob, next: AssistantState): void
     publish(job: TurnJob, operation: AssistantOperation): void
     flush(job: TurnJob, text: string): void
@@ -322,6 +326,13 @@ export function agentTurns(
       if (held) io.transition(job, { status: 'running' })
     }
     return {
+      reasoningReset() {
+        const selection = job.selection
+        if (signal.aborted || selection?.variant === undefined) return
+        // Only a confirmed dispatch-time fallback can replace this turn's pin.
+        job.selection = { model: selection.model }
+        io.resetReasoning(sessionId, selection)
+      },
       session(id) {
         store.saveAgentSession(sessionId, connectionId, id)
       },
@@ -565,15 +576,14 @@ export function agentTurns(
     const run = job.run
     for (;;) {
       signal.throwIfAborted()
-      const ref =
-        job.continuation?.model ?? (await meter.model(sessionId, signal))
-      signal.throwIfAborted()
+      job.selection ??= io.selection(sessionId)
+      const { model: ref, variant } = job.selection
       job.requestId ??= uuid()
       const requestId = job.requestId
       const slash = ref.indexOf('/')
       const connectionId = slash > 0 ? ref.slice(0, slash) : ''
       const modelId = ref.slice(slash + 1)
-      const retries = job.continuation?.retries ?? 0
+      const retries = job.retries ?? 0
       const identity = { requestId, connectionId, model: ref }
       if (!connectionId || !modelId)
         throw new Hold({
@@ -616,6 +626,7 @@ export function agentTurns(
         {
           connectionId,
           modelId,
+          ...(variant !== undefined && { variant }),
           ...(saved && { agentSessionId: saved.id }),
           prompt,
           history: historyText([...earlier, ...current], output),
@@ -666,7 +677,7 @@ export function agentTurns(
           attempt,
           new ModelFailure(error.kind, error.options.retryAt),
         )
-        job.continuation = { model: ref, retries: attempt.retries }
+        job.retries = attempt.retries
         if (streamed || !request.retryAt || request.action !== 'wait')
           throw new Hold(
             streamed ? { ...request, action: 'retry' } : request,
@@ -686,7 +697,6 @@ export function agentTurns(
       // A message can arrive after the SDK session already finished.
       if (job.steers.length > run.sent) continue
       delete job.requestId
-      delete job.continuation
       for (const op of job.reply.operations ?? [])
         update(job, op.id, {
           status: 'failed',

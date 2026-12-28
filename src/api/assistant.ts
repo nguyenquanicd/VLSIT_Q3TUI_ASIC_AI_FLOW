@@ -17,6 +17,36 @@ import type { DefinitionDraft, DefinitionKey, Site } from './workflow'
 
 export type AssistantSessionId = string
 
+export interface AssistantReasoning {
+  sessionId: string
+  model: string | null
+  variants: string[]
+  /** A saved choice may no longer be offered by the active catalog. */
+  variant: string | null
+  /** Explains a confirmed dispatch-time fallback to Default. */
+  notice?: string
+}
+
+export function isReasoningVariant(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value.isWellFormed() &&
+    value.toLowerCase() !== 'default' &&
+    !/[\s\p{Cc}\p{Cf}]/u.test(value)
+  )
+}
+
+export function isAssistantModelRef(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.isWellFormed() &&
+    !/[\s\p{Cc}\p{Cf}]/u.test(value) &&
+    /^[^/\\]+\/.+$/u.test(value)
+  )
+}
+
 export interface AssistantSession {
   id: AssistantSessionId
   createdAt: Timestamp
@@ -199,6 +229,19 @@ export interface AssistantApi {
   newSession(): Promise<AssistantSession>
   switchSession(sessionId: AssistantSessionId): Promise<AssistantSession>
   setModel(model: string | null): Promise<AssistantSession>
+  getReasoning(
+    sessionId: string,
+    options?: RequestOptions,
+  ): Promise<AssistantReasoning>
+  setReasoning(input: {
+    sessionId: string
+    model: string
+    variant: string | null
+  }): Promise<void>
+  cachedModels(
+    connectionId: string,
+    options?: RequestOptions,
+  ): Promise<string[]>
   getDraft(options?: RequestOptions): Promise<string>
   saveDraft(text: string, sessionId?: AssistantSessionId): Promise<void>
   send(request: AssistantSubmission): Promise<AssistantTurn>

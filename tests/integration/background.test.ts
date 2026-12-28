@@ -90,6 +90,7 @@ test('problem events match snapshots across reconnect and clear only resolved ID
       'settings',
       'connections',
       'assistant',
+      'assistant_selection',
       'usage',
       'tools',
     ]

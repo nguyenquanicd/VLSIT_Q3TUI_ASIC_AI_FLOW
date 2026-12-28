@@ -33,7 +33,11 @@ import type { Agent } from '../assistant/agent'
 import { instructions } from '../assistant/agent-format'
 import { reference } from '../assistant/context'
 import { delegation } from '../assistant/delegation'
-import { agentMeter, assistantModel } from '../assistant/model'
+import {
+  agentMeter,
+  assistantModel,
+  configuredAssistantModel,
+} from '../assistant/model'
 import { operationTools } from '../assistant/operation-tools'
 import { permissionPolicy } from '../assistant/policy'
 import { assistant } from '../assistant/service'
@@ -315,12 +319,18 @@ export function createOperations(
   const definitions = workflow(root, home, () =>
     bindings(config.effectiveFields(), root, home),
   )
-  const accounts = connections(home, config, undefined, (info) => {
-    if (!delegated) return
-    const changed: ChangedArea[] = ['connections']
-    if (info.status === 'connected') recoverConnection(info.id, changed)
-    notify(changed)
-  })
+  const accounts = connections(
+    home,
+    config,
+    undefined,
+    (info) => {
+      if (!delegated) return
+      const changed: ChangedArea[] = ['connections']
+      if (info.status === 'connected') recoverConnection(info.id, changed)
+      notify(changed)
+    },
+    state.assistantCatalog,
+  )
   const store = state.executions
   function requireUpdate(
     { flow, documents }: ReturnType<typeof definitions.captureFlow>,
@@ -584,7 +594,8 @@ export function createOperations(
   const ask = assistantModel(state, config, accounting, sender, notify)
   // Starts no worker before the first turn.
   const agent: Agent & { close?(): Promise<void> } =
-    injected ?? agentRuntime(home, root, config)
+    injected ??
+    agentRuntime(home, root, config, undefined, accounts.withdrawReasoning)
   async function permissionMode() {
     try {
       // The effective value. Project settings never grant permissions.
@@ -627,23 +638,38 @@ export function createOperations(
     call,
     {
       agent,
-      meter: agentMeter(state, config, accounting, notify),
+      meter: agentMeter(state, accounting, notify),
       policy,
       mode: permissionMode,
       instructions: instructions(root, home),
       tools: operationTools(call, decisions, reference),
     },
     emit,
+    {
+      inherited() {
+        try {
+          return configuredAssistantModel(config.effectiveFields())
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error
+          return undefined
+        }
+      },
+      variants: (model, options) => accounts.reasoningVariants(model, options),
+      cachedModels: (id, options) => accounts.cachedModels(id, options),
+      reasoningChanged: () => notify(['assistant', 'assistant_selection']),
+    },
   )
   delegated = delegation(state, ask, decisions, emit, notify)
   const settingsAreas: ChangedArea[] = [
     'settings',
     'connections',
     'assistant',
+    'assistant_selection',
     'usage',
     'tools',
   ]
   function settingsChanged() {
+    chat.settingsChanged()
     chat.resumeBudget()
     group.scan('settings')
     delegated?.retryFailed()
@@ -776,6 +802,7 @@ export function createOperations(
     access: ClientAccess,
     stillAttached: () => boolean,
     expectedRevision?: string,
+    signal = request.signal,
   ): Promise<{ value: unknown; changed?: ChangedArea[] }> {
     const url = new URL(request.url)
     const route = `${request.method} ${url.pathname}`
@@ -792,12 +819,19 @@ export function createOperations(
       return invalid()
     }
     await startup
-    if (!stillAttached())
-      throw new ApiError('PERMISSION_DENIED', 'Disconnected client.')
+    const attached = () => {
+      if (!stillAttached())
+        throw new ApiError('PERMISSION_DENIED', 'Disconnected client.')
+    }
+    attached()
     if (route.startsWith('GET /problems/'))
       return { value: await problemRequest(route, input, diagnostics) }
     if (route.startsWith('GET /assistant/'))
-      return { value: await assistantRequest(route, input, chat.api) }
+      return {
+        value: await assistantRequest(route, input, chat.api, {
+          signal,
+        }),
+      }
     if (route.startsWith('GET /usage/'))
       return { value: await usageRequest(route, input, accounting) }
     if (route === 'GET /review/previewRepair' && access !== 'manager')
@@ -894,9 +928,13 @@ export function createOperations(
           ),
         }
       case 'GET /connections/list':
-        return { value: await accounts.list() }
+        return { value: await accounts.list({ signal }) }
       case 'GET /connections/listModels':
-        return { value: await accounts.listModels(connectionId(input)) }
+        return {
+          value: await accounts.listModels(connectionId(input), {
+            signal,
+          }),
+        }
       case 'GET /settings/get':
         return { value: await config.get(layer(input)) }
       case 'POST /settings/validate':
@@ -946,9 +984,22 @@ export function createOperations(
         { target: editTarget(route, input, obj) },
       )
     if (route.startsWith('POST /assistant/')) {
-      const value = await assistantRequest(route, input, chat.api)
+      const value = await assistantRequest(route, input, chat.api, {
+        setReasoning: (input) =>
+          chat.setReasoning(input, { signal: request.signal }, attached),
+      })
       if (route.endsWith('/setModel')) delegated?.retryFailed()
-      return { value, changed: ['assistant'] }
+      const selection =
+        route === 'POST /assistant/setModel' ||
+        route === 'POST /assistant/setReasoning' ||
+        route === 'POST /assistant/newSession' ||
+        route === 'POST /assistant/switchSession'
+      return {
+        value,
+        changed: selection
+          ? ['assistant', 'assistant_selection']
+          : ['assistant'],
+      }
     }
     if (route === 'POST /execution/saveSelection') {
       if (Object.keys(obj).length !== 2) return invalid()

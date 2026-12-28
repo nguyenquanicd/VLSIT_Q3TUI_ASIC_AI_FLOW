@@ -298,6 +298,19 @@ Home and the Assistant SidePanel share one prompt. Use one row of vertical paddi
 on each side of the Home text area and no vertical padding inside the SidePanel
 text area. Keep the prompt editable during an active turn.
 
+On Home and in the Assistant SidePanel, show the current connection, model
+and [reasoning level](assistant.md#assistant-model-selection). Choosing a
+connection narrows the model list; change the conversation only after the
+user selects a model. Keep `/model` available across connections. Show
+cached choices immediately and refresh connections independently. A slow
+or unavailable connection must not block the others.
+
+Offer Default and only the levels reported for the selected model. Show
+Default without enabling an empty picker when no levels are supported.
+Explain an automatic return to Default. Keep read-only views synchronized
+with selection changes without allowing edits. Preserve the conversation
+and draft when selecting or dismissing a picker.
+
 - When idle, show Send on the right. Enter sends the message.
 - While running, show Stop on the left and Queue and Steer on the right.
   Enter steers the current turn. Ctrl+Enter queues a separate message. Explain

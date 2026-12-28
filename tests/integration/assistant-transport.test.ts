@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AssistantApi } from '../../src/api/assistant'
@@ -7,10 +7,12 @@ import type { ClientEvent } from '../../src/api/sync'
 import { connectProject } from '../../src/api/transport/project-client'
 import { assistantRequest } from '../../src/server/application/assistant-requests'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { connectionKey } from '../../src/server/runtime/opencode/hosts'
 import { initializeProject } from '../../src/server/workspace/project'
 import { q3, replyingAgent } from '../fixtures/agent'
 import { restoreUserHome } from '../fixtures/home'
 import { openTestProject } from '../fixtures/project'
+import { until } from './runtime-fixture'
 
 function unexpected(): never {
   throw Error('Invalid input reached the Assistant.')
@@ -26,6 +28,9 @@ test('Assistant requests reject malformed workbench bindings and forged authorit
     getDraft: unexpected,
     saveDraft: unexpected,
     setModel: unexpected,
+    getReasoning: unexpected,
+    setReasoning: unexpected,
+    cachedModels: unexpected,
     send: unexpected,
     stop: unexpected,
     getConfirmationDiff: unexpected,
@@ -54,6 +59,32 @@ test('Assistant requests reject malformed workbench bindings and forged authorit
     ['POST /assistant/switchSession', 's\0'],
     ['POST /assistant/setModel', 'missing-model/'],
     ['POST /assistant/setModel', 'bad connection/model'],
+    ['GET /assistant/getReasoning', { sessionId: 's' }],
+    ['GET /assistant/getReasoning', 's\0'],
+    ['GET /assistant/cachedModels', { id: 'team' }],
+    ['GET /assistant/cachedModels', 'team/group'],
+    ['GET /assistant/cachedModels', 'team space'],
+    ...[
+      undefined,
+      '',
+      'default',
+      'Default',
+      'has space',
+      'has\u0085control',
+      'x'.repeat(129),
+      2,
+    ].map((variant): [string, unknown] => [
+      'POST /assistant/setReasoning',
+      { sessionId: 's', model: 'team/model', variant },
+    ]),
+    [
+      'POST /assistant/setReasoning',
+      { sessionId: 's', model: 'team/', variant: null },
+    ],
+    [
+      'POST /assistant/setReasoning',
+      { sessionId: 's', model: 'team/model', variant: null, extra: true },
+    ],
     ['POST /assistant/saveDraft', null],
     ['POST /assistant/saveDraft', { text: 'draft' }],
     ['POST /assistant/saveDraft', { text: 'draft', sessionId: '' }],
@@ -212,9 +243,10 @@ test('Assistant transport validates operations, confirmations and diff replies',
   } as const
   const diff = { path: 'FLOW.md', patch: '@@ -1 +1 @@\n-old\n+new\n' }
   let reply: unknown = diff
+  let reasoningWrite: unknown
   const server = Bun.serve({
     unix,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url)
       if (url.pathname === '/events') {
         const hello = {
@@ -244,6 +276,13 @@ test('Assistant transport validates operations, confirmations and diff replies',
       if (url.pathname === '/close') return new Response(null, { status: 204 })
       if (
         request.method === 'POST' &&
+        url.pathname === '/assistant/setReasoning'
+      ) {
+        reasoningWrite = await request.json()
+        return new Response(null, { status: 204 })
+      }
+      if (
+        request.method === 'POST' &&
         url.pathname === '/assistant/switchSession'
       )
         return Response.json(reply)
@@ -254,6 +293,10 @@ test('Assistant transport validates operations, confirmations and diff replies',
           url.pathname === '/assistant/listPermissionRules' ||
           url.pathname === '/assistant/listMessages' ||
           url.pathname === '/assistant/listSessions' ||
+          (url.pathname === '/assistant/getReasoning' &&
+            url.searchParams.get('input') === '"s"') ||
+          (url.pathname === '/assistant/cachedModels' &&
+            url.searchParams.get('input') === '"team"') ||
           (url.pathname === '/assistant/getConfirmationDiff' &&
             url.searchParams.get('input') ===
               JSON.stringify(state.confirmationId)))
@@ -273,6 +316,53 @@ test('Assistant transport validates operations, confirmations and diff replies',
         client.assistant.getConfirmationDiff(state.confirmationId)
       expect(await preview()).toEqual(diff)
       const unavailable = { code: 'UNAVAILABLE' }
+      const getReasoning = () => client.assistant.getReasoning('s')
+      const reasoning = {
+        sessionId: 's',
+        model: 'team/vendor/model',
+        variants: ['high', 'High', 'x'.repeat(128)],
+        variant: 'previously-available',
+      }
+      reply = reasoning
+      expect(await getReasoning()).toEqual(reasoning)
+      reply = {
+        ...reasoning,
+        variants: [],
+        variant: null,
+        notice: 'Using Default.',
+      }
+      expect(await getReasoning()).toMatchObject({ notice: 'Using Default.' })
+      const input = { sessionId: 's', model: reasoning.model, variant: null }
+      expect(await client.assistant.setReasoning(input)).toBeUndefined()
+      expect(reasoningWrite).toEqual(input)
+      for (const invalid of [
+        { sessionId: 'another' },
+        { model: null },
+        { model: 'team/model\u0085' },
+        { variants: ['high', 'high'] },
+        { variants: ['Default'] },
+        { variants: ['x'.repeat(129)] },
+        { variants: ['two words'] },
+        { variant: 'has\0control' },
+        { variant: undefined },
+        { notice: true },
+        {
+          notice: 'Cannot have a notice while an explicit variant is selected',
+        },
+      ]) {
+        reply = { ...reasoning, ...invalid }
+        await expect(getReasoning()).rejects.toMatchObject(unavailable)
+      }
+      const cached = () => client.assistant.cachedModels('team')
+      reply = ['team/model', 'team/vendor/second']
+      expect(await cached()).toEqual(reply as string[])
+      for (reply of [
+        ['other/model'],
+        ['team/model', 'team/model'],
+        ['team/'],
+        ['team/model with spaces'],
+      ])
+        await expect(cached()).rejects.toMatchObject(unavailable)
       const session = { id: 's', createdAt, modelOverride: null }
       reply = { ...session, id: 'other' }
       await expect(client.assistant.switchSession('s')).rejects.toMatchObject(
@@ -422,15 +512,34 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
   const { serveProject } = await import('../../src/server/ipc/server')
   const root = await mkdtemp(join(tmpdir(), 'q3-chat-'))
   const previous = process.env.Q3STUDIO_HOME
-  process.env.Q3STUDIO_HOME = join(root, 'home')
-  const agent = replyingAgent(async ({ onText }) => {
+  const home = join(root, 'home')
+  process.env.Q3STUDIO_HOME = home
+  const replying = replyingAgent(async ({ onText }) => {
     onText('🧪')
     onText(' done')
     return { text: '🧪 done', tokens: { input: 1, output: 2 } }
   })
+  const agent: typeof replying = {
+    start(turn, host) {
+      if (turn.variant === 'stale') host.reasoningReset?.()
+      return replying.start(turn, host)
+    },
+  }
   try {
+    await mkdir(home, { recursive: true })
+    await writeFile(
+      join(home, 'config.yaml'),
+      'llm: {connections: {local: {provider: openai}}}\n',
+    )
     const project = await initializeProject(root)
     const state = ProjectState.open(root)
+    state.assistantCatalog.write(
+      connectionKey('local', { provider: 'openai' }),
+      [
+        ['provider/model', []],
+        ['provider/second', ['high']],
+      ],
+    )
     const socket = join(root, 's')
     const server = serveProject(
       socket,
@@ -450,6 +559,21 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
       const chat = manager.assistant
       const session = await chat.getSession()
       const sessionId = session.id
+      expect(await observer.assistant.getReasoning(sessionId)).toEqual({
+        sessionId,
+        model: null,
+        variants: [],
+        variant: null,
+      })
+      expect(await observer.assistant.cachedModels('local')).toEqual([
+        'local/provider/model',
+        'local/provider/second',
+      ])
+      await expect(
+        observer.assistant.cachedModels('missing'),
+      ).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      })
       const initial = await observer.getSnapshot()
       expect(initial.assistantSessionId).toBe(sessionId)
       expect(initial.problems).toEqual({ errors: 0, warnings: 0 })
@@ -518,7 +642,46 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
         expect(deltas[1]?.revision).toBeGreaterThan(deltas[0]?.revision ?? 0)
         expect(deltas[1]?.messageId).toBe(deltas[0]?.messageId)
       }
+      expect(await observer.assistant.getReasoning(sessionId)).toEqual({
+        sessionId,
+        model,
+        variants: [],
+        variant: null,
+      })
+      const selection = { sessionId, model, variant: null }
+      await expect(
+        observer.assistant.setReasoning(selection),
+      ).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+      await expect(
+        chat.setReasoning({ ...selection, variant: 'unknown' }),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      })
+      const before = (await manager.getSnapshot()).revision
+      state.assistant.saveReasoning(sessionId, model, 'stale')
+      expect((await chat.getReasoning(sessionId)).variant).toBe('stale')
+      const fallback = await chat.send(submission)
+      await waitFor(events, fallback.turnId, 'completed')
+      expect(await observer.assistant.getReasoning(sessionId)).toMatchObject({
+        variant: null,
+        variants: [],
+        notice: expect.stringContaining('Using Default'),
+      })
+      await until(() =>
+        observed.some(
+          (event) =>
+            event.type === 'project.changed' &&
+            event.revision > before &&
+            event.areas.includes('assistant') &&
+            event.areas.includes('assistant_selection'),
+        ),
+      )
       expect((await chat.setModel(null)).modelOverride).toBeNull()
+      await expect(chat.setReasoning(selection)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
       const next = await chat.newSession()
       expect(next.id).not.toBe(sessionId)
       expect((await manager.getSnapshot()).assistantSessionId).toBe(next.id)
@@ -542,8 +705,19 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
           updatedAt: expect.any(String),
         },
       ])
+      const beforeDraft = (await manager.getSnapshot()).revision
       await chat.saveDraft('active')
       await chat.saveDraft('late write', sessionId)
+      const draftRevision = (await manager.getSnapshot()).revision
+      expect(
+        observed.filter(
+          (event) =>
+            event.type === 'project.changed' &&
+            event.revision > beforeDraft &&
+            event.revision <= draftRevision &&
+            event.areas.includes('assistant_selection'),
+        ),
+      ).toEqual([])
       const denied = { code: 'PERMISSION_DENIED' }
       await expect(
         observer.assistant.switchSession(sessionId),
@@ -567,6 +741,28 @@ test('Assistant IPC preserves held turns, UTF-16 offsets, session history and ma
         )?.text,
       ).toBe('🧪 done')
       expect((await chat.listMessages(next.id, { limit: 1 })).items).toEqual([])
+      const supportedModel = 'local/provider/second'
+      await chat.setModel(supportedModel)
+      const beforeLevel = (await manager.getSnapshot()).revision
+      await chat.setReasoning({
+        sessionId: next.id,
+        model: supportedModel,
+        variant: 'high',
+      })
+      await until(() =>
+        observed.some(
+          (event) =>
+            event.type === 'project.changed' &&
+            event.revision > beforeLevel &&
+            event.areas.includes('assistant_selection'),
+        ),
+      )
+      expect(await observer.assistant.getReasoning(next.id)).toEqual({
+        sessionId: next.id,
+        model: supportedModel,
+        variants: ['high'],
+        variant: 'high',
+      })
       await expect(
         chat.getSession({ signal: AbortSignal.abort() }),
       ).rejects.toMatchObject({ name: 'AbortError' })

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `30d5f2e` (FB-002-1).
+Updated 2026-12-28. Tracked checkpoint: `ecd142e` (FB-003).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -44,9 +44,13 @@ run, branch migration or release is established by local workflow tests.
 Independent QC accepted [subscription sign-in choices](verification/reviews/S06.md#subscription-sign-in-choices)
 offline at `35c18bc`. No live subscription trial is authorized.
 Independent QC accepted [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability)
-at `30d5f2e`. FB-003 adds [user message padding](verification/reviews/S06.md#assistant-user-message-padding).
-Check the bubble separately from the prompt and the reply. FB-004 is in
-planning for conversation-specific reasoning levels, separate from FB-003.
+at `30d5f2e` and [user message padding](verification/reviews/S06.md#assistant-user-message-padding)
+at `ecd142e`. FB-004 and FB-004-1 cover [Assistant model switching and reasoning](verification/reviews/S06.md#assistant-reasoning-levels).
+Address recovery precedence and read-only selection updates from the first
+review, then verify the combined change.
+The owner approved scoped local commits. The [S09 activation checklist](planning/S09-verification-delivery.md#activation-checklist)
+remains open. Continue through independent review; delivery is blocked
+while the required transition hook is inactive and hosted checks remain unconfirmed.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

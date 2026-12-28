@@ -1,8 +1,10 @@
 import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
 import type { ChildProcess, fork } from 'node:child_process'
+import * as processes from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -23,7 +25,12 @@ import {
   privateDirectory,
 } from '../../src/server/runtime/opencode/hosts'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
-import { disposeWorkers, isolated, module } from './agent-worker-fixture'
+import {
+  disposeWorkers,
+  eventually,
+  isolated,
+  module,
+} from './agent-worker-fixture'
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'q3-connections-'))
@@ -57,8 +64,11 @@ function fixture() {
     if (beforeRead) await beforeRead()
     return get(...args)
   }
-  const open = (idleMs?: number, settled?: (info: ConnectionInfo) => void) =>
-    connections(home, settings, idleMs, settled)
+  const open = (
+    idleMs?: number,
+    settled?: (info: ConnectionInfo) => void,
+    cache?: Parameters<typeof connections>[4],
+  ) => connections(home, settings, idleMs, settled, cache)
   return {
     home,
     configs,
@@ -91,9 +101,197 @@ class FakeSubscription extends EventEmitter {
   }
 }
 
+function controlledAccounts(f: ReturnType<typeof fixture>) {
+  const workers: { child: FakeSubscription; cwd: string }[] = []
+  const spawn = spyOn(processes, 'fork').mockImplementation(((
+    _path: string,
+    _args: string[],
+    options: { cwd: string },
+  ) => {
+    const child = new FakeSubscription()
+    Object.assign(child, { disconnect: () => child.kill() })
+    workers.push({ child, cwd: options.cwd })
+    return child as unknown as ChildProcess
+  }) as typeof fork)
+  const api = f.open(1000)
+  function worker(index: number) {
+    const found = workers[index]
+    if (!found) throw Error('Expected a synthetic account child')
+    return found
+  }
+  function reply(index: number, model: string) {
+    worker(index).child.emit('message', {
+      stored: true,
+      models: [model],
+      reasoning: [[model, []]],
+    })
+  }
+  async function close() {
+    spawn.mockRestore()
+    for (const { child } of workers) child.kill()
+    await api.close()
+    f.cleanup()
+  }
+  return { api, workers, worker, reply, close }
+}
+
+test('a stalled uncached API-key refresh cannot delay another account', async () => {
+  const f = fixture()
+  const { api, workers, worker, reply, close } = controlledAccounts(f)
+  try {
+    let aDone = false
+    const a = api.listModels('a').finally(() => {
+      aDone = true
+    })
+    void a.catch(() => {})
+    await eventually(() => workers[0]?.child.messages.length === 1)
+    expect(worker(0).child.messages[0]).toMatchObject({ id: 'a' })
+    const b = api.listModels('b')
+    void b.catch(() => {})
+    await eventually(() => workers[1]?.child.messages.length === 1)
+    expect(worker(1).child.messages[0]).toMatchObject({ id: 'b' })
+    reply(1, 'second')
+    expect(await b).toEqual(['b/second'])
+    expect(aDone).toBe(false)
+    reply(0, 'first')
+    expect(await a).toEqual(['a/first'])
+  } finally {
+    await close()
+  }
+  expect(workers.every(({ cwd }) => !existsSync(cwd))).toBe(true)
+})
+
+test('an account timeout cannot kill its sibling or strand its queued successor', async () => {
+  const f = fixture()
+  const { api, workers, worker, reply, close } = controlledAccounts(f)
+  const deadlines: (() => void)[] = []
+  const timer = globalThis.setTimeout
+  const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    callback: () => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (delay === 60000) deadlines.push(callback)
+    return timer(callback, delay, ...args)
+  }) as typeof setTimeout)
+  try {
+    const failed = api.listModels('a').catch((error: unknown) => error)
+    await eventually(() => deadlines.length === 1)
+    const fresh = api.listModels('a')
+    void fresh.catch(() => {})
+    const sibling = api.listModels('b')
+    void sibling.catch(() => {})
+    await eventually(() => deadlines.length === 2)
+    deadlines[0]?.()
+    expect(await failed).toMatchObject({ code: 'UNAVAILABLE' })
+    expect(worker(0).child.connected).toBe(false)
+    expect(worker(1).child.connected).toBe(true)
+    await eventually(() => deadlines.length === 3)
+    expect(worker(2).child.messages[0]).toMatchObject({ id: 'a' })
+    expect(existsSync(worker(0).cwd)).toBe(false)
+    expect(workers).toHaveLength(3)
+    reply(2, 'fresh')
+    reply(1, 'sibling')
+    expect(await fresh).toEqual(['a/fresh'])
+    expect(await sibling).toEqual(['b/sibling'])
+    // Let normal idle retirement disconnect healthy children and clean up.
+    await eventually(() => workers.every(({ cwd }) => !existsSync(cwd)))
+  } finally {
+    timeout.mockRestore()
+    await close()
+  }
+})
+
+test('queued and active account reads abort without interrupting same-key replacement or siblings', async () => {
+  const f = fixture()
+  const { api, workers, worker, reply, close } = controlledAccounts(f)
+  try {
+    const write = api.authenticate({
+      connectionId: 'a',
+      method: 'api_key',
+      apiKey: crypto.randomUUID(),
+    })
+    void write.catch(() => {})
+    await eventually(() => workers[0]?.child.messages.length === 1)
+    const queued = new AbortController()
+    const cancelled = api.listModels('a', { signal: queued.signal })
+    void cancelled.catch(() => {})
+    const active = new AbortController()
+    const read = api.listModels('a', { signal: active.signal })
+    void read.catch(() => {})
+    const other = api.listModels('b')
+    void other.catch(() => {})
+    await eventually(() => workers[1]?.child.messages.length === 1)
+    queued.abort(new Error('queued fixture cancellation'))
+    await expect(cancelled).rejects.toThrow('queued fixture cancellation')
+    expect(worker(0).child.connected).toBe(true)
+    expect(worker(0).child.messages).toHaveLength(1)
+    reply(0, 'replacement')
+    expect(await write).toMatchObject({ status: 'connected' })
+    await eventually(() => worker(0).child.messages.length === 2)
+    expect(worker(0).child.messages[1]).toMatchObject({ id: 'a' })
+    active.abort(new Error('active fixture cancellation'))
+    await expect(read).rejects.toThrow('active fixture cancellation')
+    expect(worker(0).child.connected).toBe(false)
+    expect(worker(1).child.connected).toBe(true)
+    const fresh = api.listModels('a')
+    void fresh.catch(() => {})
+    await eventually(() => workers[2]?.child.messages.length === 1)
+    reply(0, 'late')
+    reply(1, 'other')
+    reply(2, 'fresh')
+    expect(await other).toEqual(['b/other'])
+    expect(await fresh).toEqual(['a/fresh'])
+    await api.close()
+    expect(workers.every(({ cwd }) => !existsSync(cwd))).toBe(true)
+    await expect(api.listModels('a')).rejects.toMatchObject({
+      code: 'UNAVAILABLE',
+    })
+  } finally {
+    await close()
+  }
+})
+
+test('account shutdown drains accepted same-key writes in order after a failed worker', async () => {
+  const f = fixture()
+  const { api, workers, worker, reply, close } = controlledAccounts(f)
+  try {
+    const failed = api.listModels('a').catch((error: unknown) => error)
+    await eventually(() => workers[0]?.child.messages.length === 1)
+    const keys = [crypto.randomUUID(), crypto.randomUUID()]
+    const writes = keys.map((apiKey) =>
+      api.authenticate({ connectionId: 'a', method: 'api_key', apiKey }),
+    )
+    for (const write of writes) void write.catch(() => {})
+    worker(0).child.emit('message', null)
+    expect(await failed).toMatchObject({ code: 'UNAVAILABLE' })
+    await eventually(() => workers[1]?.child.messages.length === 1)
+    expect(worker(0).child.connected).toBe(false)
+    expect(worker(1).child.messages[0]).toMatchObject({ id: 'a', key: keys[0] })
+    const stopped = api.close()
+    expect(worker(1).child.connected).toBe(true)
+    reply(1, 'one')
+    await eventually(() => worker(1).child.messages.length === 2)
+    expect(worker(1).child.messages[1]).toMatchObject({ id: 'a', key: keys[1] })
+    reply(1, 'two')
+    // The writes crossed IPC; after close their status can no longer be read.
+    const results = await Promise.allSettled(writes)
+    expect(results.map(({ status }) => status)).toEqual([
+      'rejected',
+      'rejected',
+    ])
+    await stopped
+    expect(workers.every(({ cwd }) => !existsSync(cwd))).toBe(true)
+    expect(workers).toHaveLength(2)
+  } finally {
+    await close()
+  }
+})
+
 function controlled(
   f: ReturnType<typeof fixture>,
   report?: (info: ConnectionInfo) => void,
+  cache?: Parameters<typeof connections>[4],
 ) {
   const workers: { child: FakeSubscription; env?: NodeJS.ProcessEnv }[] = []
   const spawn = ((
@@ -110,7 +308,7 @@ function controlled(
     (home, settled) => sessions(home, settled, spawn),
   )
   try {
-    const api = f.open(undefined, report)
+    const api = f.open(undefined, report, cache)
     function worker(index: number) {
       const found = workers[index]
       if (!found) throw Error('Expected a synthetic worker')
@@ -267,6 +465,173 @@ test('Claude profile mismatch cannot start or settle an obsolete worker; cancell
   }
 })
 
+test('reasoning reads use only an existing exact subscription snapshot', async () => {
+  const f = fixture()
+  const { api, workers, worker } = controlled(f)
+  const which = spyOn(Bun, 'which').mockReturnValue(join(f.home, 'fake-claude'))
+  try {
+    f.configs.claude = { provider: 'claude-agent', claude_profile: 'local' }
+    f.configs.other = { provider: 'chatgpt' }
+    for (const model of [
+      'sub/vendor/model',
+      'claude/vendor/model',
+      'gateway/vendor/model',
+      'missing/vendor/model',
+      'vendor',
+      'sub/',
+    ])
+      expect(await api.reasoningVariants(model)).toEqual([])
+    expect(which).not.toHaveBeenCalled()
+    expect(workers).toHaveLength(0)
+
+    for (const [index, id, variant] of [
+      [0, 'sub', 'low'],
+      [1, 'claude', 'high'],
+    ] as const) {
+      await api.reconnect(id)
+      expect(await api.reasoningVariants(`${id}/vendor/model`)).toEqual([])
+      worker(index).child.emit('message', {
+        stored: true,
+        models: ['vendor/model'],
+        reasoning: [['vendor/model', [variant]]],
+      })
+      const result = await api.reasoningVariants(`${id}/vendor/model`)
+      expect(result).toEqual([variant])
+      result.push('not cached')
+      expect(await api.reasoningVariants(`${id}/vendor/model`)).toEqual([
+        variant,
+      ])
+      expect(await api.reasoningVariants(`${id}/model`)).toEqual([])
+      expect(await api.reasoningVariants('other/vendor/model')).toEqual([])
+    }
+    f.configs.claude = { provider: 'claude-agent' }
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual([])
+    await api.cancelAuthentication('sub')
+    expect(await api.reasoningVariants('sub/vendor/model')).toEqual([])
+    expect(workers).toHaveLength(2)
+    const signal = AbortSignal.abort(new Error('cancelled fixture read'))
+    await expect(
+      api.reasoningVariants('sub/vendor/model', { signal }),
+    ).rejects.toThrow('cancelled fixture read')
+  } finally {
+    which.mockRestore()
+    await api.close()
+    f.cleanup()
+  }
+})
+
+test('Claude restores a project catalog without a profile probe and withdraws only confirmed levels across reopen', async () => {
+  const f = fixture()
+  const records = new Map<string, [string, string[]][]>()
+  const cache = {
+    read: (key: string) => records.get(key),
+    write: (key: string, entries: [string, string[]][]) => {
+      records.set(key, entries)
+    },
+  }
+  const config = { provider: 'claude-agent', claude_profile: 'local' } as const
+  f.configs.claude = config
+  f.configs.other = config
+  const key = connectionKey('claude', config)
+  const ready = Promise.withResolvers<ConnectionInfo>()
+  const saved = controlled(f, ready.resolve, cache)
+  const which = spyOn(Bun, 'which').mockReturnValue(join(f.home, 'fake-claude'))
+  let reopened: ReturnType<typeof controlled> | undefined
+  try {
+    await saved.api.reconnect('claude')
+    saved.worker(0).child.emit('message', {
+      stored: true,
+      models: ['vendor/model', 'other-chat', 'simple'],
+      reasoning: [
+        ['vendor/model', ['low', 'high']],
+        ['other-chat', ['high']],
+        ['simple', []],
+      ],
+    })
+    expect((await ready.promise).status).toBe('connected')
+    expect([...records]).toEqual([
+      [
+        key,
+        [
+          ['vendor/model', ['low', 'high']],
+          ['other-chat', ['high']],
+          ['simple', []],
+        ],
+      ],
+    ])
+    saved.api.withdrawReasoning(key, 'vendor/model', 'high')
+    expect(await saved.api.reasoningVariants('claude/vendor/model')).toEqual([
+      'low',
+    ])
+    expect(await saved.api.reasoningVariants('claude/other-chat')).toEqual([
+      'high',
+    ])
+    await saved.api.close()
+    which.mockClear()
+    let settlement = Promise.withResolvers<ConnectionInfo>()
+    reopened = controlled(f, (info) => settlement.resolve(info), cache)
+    const api = reopened.api
+    expect(await api.cachedModels('claude')).toEqual([
+      'claude/vendor/model',
+      'claude/other-chat',
+      'claude/simple',
+    ])
+    expect(await api.listModels('claude')).toEqual([
+      'claude/vendor/model',
+      'claude/other-chat',
+      'claude/simple',
+    ])
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual(['low'])
+    expect(await api.reasoningVariants('claude/simple')).toEqual([])
+    expect(await api.cachedModels('other')).toEqual([])
+    expect(await api.reasoningVariants('other/vendor/model')).toEqual([])
+    const sibling = connectionKey('other', config)
+    records.set(sibling, [['vendor/model', ['low']]])
+    api.withdrawReasoning(key, 'vendor/model', 'low')
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual([])
+    expect(records.get(key)?.[0]).toEqual(['vendor/model', []])
+    expect(await api.reasoningVariants('other/vendor/model')).toEqual(['low'])
+    expect((await api.list()).find(({ id }) => id === 'claude')?.status).toBe(
+      'unauthenticated',
+    )
+    expect(reopened.workers).toHaveLength(0)
+    expect(which).not.toHaveBeenCalled()
+
+    await api.reconnect('claude')
+    reopened.worker(0).child.kill()
+    expect((await settlement.promise).status).toBe('reconnect_required')
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual([])
+    await api.reconnect('claude') // deliver the settled status
+    settlement = Promise.withResolvers<ConnectionInfo>()
+    await api.reconnect('claude') // start a new probe
+    reopened.worker(1).child.emit('message', {
+      stored: true,
+      models: ['vendor/model'],
+      reasoning: [['vendor/model', ['low']]],
+    })
+    expect((await settlement.promise).status).toBe('connected')
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual(['low'])
+    expect(await api.cachedModels('claude')).toEqual(['claude/vendor/model'])
+    await api.reconnect('claude') // deliver the settled status
+    await api.reconnect('claude') // start another probe
+    f.configs.claude = { provider: 'claude-agent' }
+    reopened.worker(2).child.emit('message', {
+      stored: true,
+      models: ['obsolete'],
+      reasoning: [['obsolete', []]],
+    })
+    expect(await api.cachedModels('claude')).toEqual([])
+    expect(await api.reasoningVariants('claude/vendor/model')).toEqual([])
+    expect(records.size).toBe(2)
+    expect(records.get(key)).toEqual([['vendor/model', ['low']]])
+  } finally {
+    which.mockRestore()
+    await reopened?.api.close()
+    await saved.api.close()
+    f.cleanup()
+  }
+})
+
 test('omitted variants preserve the legacy start shape before and after explicit reuse', async () => {
   const f = fixture()
   const { api, workers, worker } = controlled(f)
@@ -374,7 +739,14 @@ test.skipIf(process.platform !== 'linux')(
   async () => {
     const f = fixture()
     const settled: ConnectionInfo[] = []
-    let api = f.open(undefined, (info) => settled.push(info))
+    const snapshots = new Map<string, [string, string[]][]>()
+    const cache = {
+      read: (key: string) => snapshots.get(key),
+      write: (key: string, entries: [string, string[]][]) => {
+        snapshots.set(key, entries)
+      },
+    }
+    let api = f.open(undefined, (info) => settled.push(info), cache)
     try {
       f.configs.invalid = { provider: 'chatgpt' }
       f.configs.empty = { provider: 'chatgpt' }
@@ -399,6 +771,7 @@ test.skipIf(process.platform !== 'linux')(
       expect(before.find(({ id }) => id === 'sub')?.status).toBe(
         'unauthenticated',
       )
+      expect(await api.reasoningVariants('sub/gpt-5.4')).toEqual([])
       const start = f.reads()
       const [models, same] = await Promise.all([
         api.listModels('sub'),
@@ -409,6 +782,7 @@ test.skipIf(process.platform !== 'linux')(
       expect(models.length).toBeGreaterThan(0)
       expect(models.every((model) => model.startsWith('sub/'))).toBe(true)
       expect(same).toEqual(models)
+      expect(await api.cachedModels('sub')).toEqual(models)
       const after = await snapshot()
       expect(after.find(({ id }) => id === 'sub')).toEqual({
         id: 'sub',
@@ -427,6 +801,9 @@ test.skipIf(process.platform !== 'linux')(
           expect(info.status).toBe('reconnect_required')
       }
       expect(settled).toEqual([])
+      expect([...snapshots.keys()]).toEqual([
+        connectionKey('sub', { provider: 'chatgpt' }),
+      ])
       for (const { file } of files) {
         const saved = new Database(file, { readonly: true })
         try {
@@ -438,7 +815,8 @@ test.skipIf(process.platform !== 'linux')(
         }
       }
       await api.close()
-      api = f.open()
+      api = f.open(undefined, undefined, cache)
+      expect(await api.cachedModels('sub')).toEqual(models)
       expect((await snapshot()).find(({ id }) => id === 'sub')?.status).toBe(
         'unauthenticated',
       )
@@ -727,6 +1105,28 @@ test.skipIf(process.platform !== 'linux')(
       expect(models.length).toBeGreaterThan(0)
       expect(models.every((m) => m.startsWith('a/'))).toBe(true)
       expect(await api.listModels('b')).toEqual([])
+      const ref = 'a/gpt-5.4'
+      expect(models).toContain(ref)
+      const levels = await api.reasoningVariants(ref)
+      expect(levels).toContain('high')
+      expect(await api.reasoningVariants('a/unknown')).toEqual([])
+      expect(await api.reasoningVariants('b/gpt-5.4')).toEqual([])
+      const env = 'Q3_CONNECTIONS_REASONING_TEST'
+      process.env[env] = crypto.randomUUID()
+      try {
+        f.configs.env = { provider: 'openai', credential_env: env }
+        expect(await api.reasoningVariants('env/gpt-5.4')).toEqual(levels)
+        f.configs.env = { provider: 'anthropic', credential_env: env }
+        expect(await api.reasoningVariants('env/gpt-5.4')).toEqual([])
+        f.configs.env = {
+          provider: 'openai',
+          credential_env: env,
+          base_url: 'https://example.invalid',
+        }
+        expect(await api.reasoningVariants('env/gpt-5.4')).toEqual([])
+      } finally {
+        delete process.env[env]
+      }
       expect(
         JSON.stringify([result, models, await api.list(), f.configs]),
       ).not.toContain(key)
@@ -742,6 +1142,20 @@ test.skipIf(process.platform !== 'linux')(
         }),
       ]
       expect(stores.length).toBeGreaterThan(0)
+      expect(stores).toEqual(
+        expect.arrayContaining(
+          ['a', 'b'].map((id) =>
+            join(
+              f.home,
+              'credentials',
+              'opencode',
+              connectionKey(id, { provider: 'openai' }),
+              'accounts.db',
+            ),
+          ),
+        ),
+      )
+      expect(stores).toHaveLength(2)
       for (const store of stores) {
         const db = new Database(store)
         const query = db.prepare('SELECT count(*) AS n FROM session_v2')
@@ -777,12 +1191,16 @@ test.skipIf(process.platform !== 'linux')(
           apiKey: crypto.randomUUID(),
         }),
       )
+      const results = Promise.allSettled(pending)
       // Let both requests read settings before the isolated SDK worker responds.
       await Bun.sleep(0)
       delete f.configs.a
       f.configs.b = { provider: 'anthropic' }
-      await expect(pending[0]).rejects.toMatchObject({ code: 'NOT_FOUND' })
-      await expect(pending[1]).rejects.toMatchObject({ code: 'CONFLICT' })
+      // Neither connection has to finish before the other.
+      expect(await results).toMatchObject([
+        { status: 'rejected', reason: { code: 'NOT_FOUND' } },
+        { status: 'rejected', reason: { code: 'CONFLICT' } },
+      ])
       expect((await api.list()).find((c) => c.id === 'b')?.status).toBe(
         'unauthenticated',
       )

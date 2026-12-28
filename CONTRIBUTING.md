@@ -93,7 +93,10 @@ candidate and report evidence for independent QC.
 Inspect `bun run verify --plan --affected` before running scoped checks.
 Keep a separate commit for each accepted feedback unit. The
 [delivery transition](docs/decisions/ADR-0006-scoped-delivery.md#transition)
-describes when integration CI takes over full regression.
+describes when integration CI takes over full regression. Check the
+[activation checklist](docs/planning/S09-verification-delivery.md#activation-checklist)
+before using scoped checks as the sole local test gate. Local commits
+do not trigger GitHub Actions or imply permission to push.
 
 | Command | Checks |
 | --- | --- |
