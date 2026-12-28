@@ -109,6 +109,8 @@ settings:
   paths:
     [
       src/api/settings*.ts,
+      tests/api/settings.types.ts,
+      src/tui/app/settings/page.tsx,
       src/server/workspace/settings.ts,
       src/tui/features/settings/**,
       spec/schemas/config.schema.json,
@@ -144,6 +146,7 @@ workflow:
     [
       src/api/workflow.ts,
       src/api/definition*.ts,
+      src/api/branch-condition.ts,
       src/api/stage-condition.ts,
       src/server/definitions/resources.ts,
       src/server/definitions/workflow.ts,
@@ -177,6 +180,8 @@ execution:
   paths:
     [
       src/api/execution.ts,
+      src/api/branch-condition.ts,
+      src/api/definition-branches.ts,
       src/server/engine/**,
       src/server/persistence/execution-store.ts,
       src/tui/features/execution/**,
@@ -184,6 +189,10 @@ execution:
   exclude: [src/tui/features/execution/utils/markdown.ts]
   suites:
     - tests/integration/execution-store.test.ts
+    - tests/integration/branch-condition.test.ts
+    - tests/integration/branch-runtime.test.ts
+    - tests/integration/branch-plan.test.ts
+    - tests/integration/branch-ticket.test.ts
     - tests/integration/definition-update.test.ts
     - tests/integration/scheduler.test.ts
     - tests/integration/plan.test.ts
@@ -198,12 +207,14 @@ artifacts:
     [
       src/api/artifact*.ts,
       src/api/review.ts,
+      src/api/branch-condition.ts,
       src/server/artifacts/**,
       src/server/application/result-requests.ts,
       src/server/persistence/result-store.ts,
     ]
   suites:
     - tests/integration/artifact-claims.test.ts
+    - tests/integration/branch-condition.test.ts
     - tests/integration/artifact-views.test.ts
     - tests/integration/evidence.test.ts
     - tests/integration/manual.test.ts
@@ -340,6 +351,7 @@ tickets:
     ]
   suites:
     - tests/integration/ticket-discussion.test.ts
+    - tests/integration/branch-ticket.test.ts
     - tests/integration/ticket-service.test.ts
     - tests/integration/ticket-store.test.ts
     - tests/integration/ticket-transport.test.ts

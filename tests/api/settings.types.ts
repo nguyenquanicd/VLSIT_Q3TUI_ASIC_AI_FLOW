@@ -1,6 +1,10 @@
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
-import type { ConnectionConfig, SettingsRequest } from '../../src/api/settings'
+import type {
+  BranchReturnPolicy,
+  ConnectionConfig,
+  SettingsRequest,
+} from '../../src/api/settings'
 
 export async function editProject({ settings }: ProjectClient) {
   const { revision } = await settings.get('project')
@@ -52,6 +56,21 @@ export async function addSubscription({
   return connections.authenticate({
     connectionId: 'personal',
     method: 'chatgpt',
+  })
+}
+
+export async function setBranchSettings(
+  { settings }: ProjectClient,
+  policy: BranchReturnPolicy,
+) {
+  const { revision } = await settings.get('session')
+  return settings.apply({
+    layer: 'session',
+    revision,
+    edits: [
+      { path: ['execution', 'max_flow_loops'], op: 'set', value: 1 },
+      { path: ['execution', 'branch_return_policy'], op: 'set', value: policy },
+    ],
   })
 }
 

@@ -13,6 +13,7 @@ import type {
 } from '../../api/tickets'
 import { isTicketIntervention } from '../../api/tickets'
 import { readBlob } from '../artifacts/evidence'
+import { acceptBranchAnswer, isBranchTicket } from '../engine/branch-ticket'
 import { authorizeLoop } from '../engine/loop-limit'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
@@ -201,6 +202,7 @@ export function discussionQuestion(
   input: QuestionInput,
   reply?: Pick<Message, 'replyTo' | 'mentions'>,
 ) {
+  if (isBranchTicket(thread.ticket)) invalid()
   validateRoute(state, thread.ticket, input)
   validateContext(
     state,
@@ -624,9 +626,11 @@ export function submitAnswer(
           'PERMISSION_DENIED',
           'Question is assigned to another recipient.',
         )
+      const branch = isBranchTicket(thread.ticket)
       if (
         authorization &&
-        (q.asker.type === 'assistant' ||
+        (branch ||
+          q.asker.type === 'assistant' ||
           thread.ticket.escalation?.questionId === q.id)
       )
         throw new ApiError(
@@ -645,6 +649,8 @@ export function submitAnswer(
         )
       const message = thread.messages.find((m) => m.id === q.messageId)
       if (!message) stale()
+      if (branch && (request.questions.length !== 1 || request.intervention))
+        invalid()
       const merge = thread.ticket.evidence[0]?.kind === 'merge_decision'
       if (merge) {
         if (request.questions.length !== 1 || request.intervention) invalid()
@@ -699,7 +705,7 @@ export function submitAnswer(
         )
           stale()
       }
-      return { thread, q, message, acceptance, escalation, merge }
+      return { thread, q, message, acceptance, escalation, merge, branch }
     })
     const answer: Answer = {
       id: crypto.randomUUID(),
@@ -709,22 +715,33 @@ export function submitAnswer(
       authorization: authorization ?? null,
       kind: 'decision',
       createdAt: now(),
-      targets: selected.map(({ q, acceptance, escalation, merge }, i) => ({
-        questionId: q.id,
-        workId: q.context.workId,
-        revision: q.context.revision,
-        evidence: merge ? q.evidence : request.questions[i]?.evidence,
-        application:
-          merge ||
-          acceptance ||
-          escalation ||
-          q.asker.type !== 'step' ||
-          q.evidence.some((e) => e.kind === 'model_question')
-            ? 'not_required'
-            : 'pending',
-      })),
+      targets: selected.map(
+        ({ q, acceptance, escalation, merge, branch }, i) => ({
+          questionId: q.id,
+          workId: q.context.workId,
+          revision: q.context.revision,
+          evidence: merge ? q.evidence : request.questions[i]?.evidence,
+          application:
+            branch ||
+            merge ||
+            acceptance ||
+            escalation ||
+            q.asker.type !== 'step' ||
+            q.evidence.some((e) => e.kind === 'model_question')
+              ? 'not_required'
+              : 'pending',
+        }),
+      ),
     }
-    for (const { thread, q, message, acceptance, escalation } of selected) {
+    for (const {
+      thread,
+      q,
+      message,
+      acceptance,
+      escalation,
+      branch,
+    } of selected) {
+      if (branch) acceptBranchAnswer(state, thread, q, answer.content)
       if (authorizeLoop(thread, q, answer.content)) {
         const target = answer.targets.find((t) => t.questionId === q.id)
         if (target) target.application = 'not_required'

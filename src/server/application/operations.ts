@@ -47,6 +47,7 @@ import {
   selectedFlow,
   workflow,
 } from '../definitions/workflow'
+import { isBranchTicket } from '../engine/branch-ticket'
 import { definitionUpdate } from '../engine/definition-update'
 import { executionPreviews } from '../engine/previews'
 import { verifyTicketEdit } from '../engine/repair-run'
@@ -506,21 +507,24 @@ export function createOperations(
           })
         engine.answersChanged()
         const released = new Map<string, Set<string>>()
+        const branchExecutions = new Set<string>()
         for (const target of answer.targets) {
           const { ticket, questions } = state.tickets.question(
             target.questionId,
           )
           if (
             ticket.status !== 'done' ||
-            questions[0]?.id !== target.questionId ||
-            ticket.evidence[0]?.kind !== 'step_loop'
+            questions[0]?.id !== target.questionId
           )
             continue
+          if (isBranchTicket(ticket)) branchExecutions.add(ticket.executionId)
+          if (ticket.evidence[0]?.kind !== 'step_loop') continue
           const runs = released.get(ticket.executionId) ?? new Set<string>()
           runs.add(ticket.context.stepRunId)
           released.set(ticket.executionId, runs)
         }
         for (const [id, runs] of released) engine.releaseWaiting(id, runs)
+        for (const id of branchExecutions) engine.resumeBranches(id)
         await retryMerges()
         return answer
       },

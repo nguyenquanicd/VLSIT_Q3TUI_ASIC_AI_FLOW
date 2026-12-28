@@ -51,6 +51,7 @@ or a mapping with exactly one key, the step name.
 | `with` | Map from parameter name to value | No | Assigns a literal value or forwards a stage parameter, for example `{{testbench}}`. |
 | `when` | Expression over stage parameters | No | Selects the step when the flow loads. For example, include `prepare` only when `testbench == "plain"`. |
 | `gate` | `manual`, `auto` or `unattended` | No | Selects the approval rule for this use of the step. |
+| `next` | Step reference, terminal or ordered choices | No | Selects the successor after approval. A [flow override](flow.md#step-branches) replaces the entire value. |
 
 An exact `{{parameter}}` reference in `with` passes the value with its original
 type. Forwarding an unset optional stage parameter leaves the corresponding
@@ -70,9 +71,31 @@ by default. A `when` in `STEP.md` uses the same expression rules with the
 effective step parameters.
 
 Q3 Studio applies the flow's `drop` to the selected steps. The remaining steps run
-in their declared order. Their IDs MUST be unique within the stage instance.
+in their declared order unless redirected by `next`. Their IDs MUST be unique within the stage instance.
 The flow uses its [step reference rules](flow.md#step-overrides) to identify a
 step in another stage.
+
+### Step transitions
+
+A stage groups steps. It has no agent, model session or branch inference.
+The engine evaluates [step branches](flow.md#step-branches) at runtime.
+For example, if `lint` produces JSON with an integer `errors` field:
+
+```yaml
+steps:
+  - lint:
+      next:
+        - when: lint_report.errors > 0
+          step: fix_rtl
+          reason: Correct the violations before running simulation.
+        - otherwise: simulation
+  - fix_rtl:
+      next: lint
+  - simulation
+```
+
+This is separate from the load-time `when` on the step entry and the
+[LLM's choice of task invocation](step.md#runtime-branching).
 
 ## System prompt
 

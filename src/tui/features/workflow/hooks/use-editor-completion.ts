@@ -10,6 +10,7 @@ import { completionCatalog, resolveCompletion } from '../utils/completion-data'
 import {
   type Completion,
   completions,
+  completionWord,
   ranked,
 } from '../utils/definition-completions'
 import { editorIndentation } from '../utils/editor-indent'
@@ -146,10 +147,10 @@ export function useEditorCompletion(
     if (
       !manual &&
       !(list && line === context.current?.start) &&
-      !/[\w./-]$|(?:[:[,]|^\s*-)\s+$|\[$/.test(line)
+      !/[\w.$/-]$|(?:[:[,]|^\s*-)\s+$|\[$/.test(line)
     )
       return close()
-    const prefix = line.match(/[\w./-]*$/)?.[0] ?? ''
+    const prefix = line.match(completionWord.prefix)?.[0] ?? ''
     const start = line.slice(0, line.length - prefix.length)
     if (start.includes('#')) return close()
     let cached = context.current
@@ -220,7 +221,7 @@ export function useEditorCompletion(
     cancel()
     const { row, col } = node.logicalCursor
     const after = node.editBuffer.getTextRangeByCoords(row, col, row + 1, 0)
-    const suffix = after.match(/^[\w./-]+/)?.[0] ?? ''
+    const suffix = after.match(completionWord.suffix)?.[0] ?? ''
     const start = col - list.prefix.length
     if (
       start < 0 ||

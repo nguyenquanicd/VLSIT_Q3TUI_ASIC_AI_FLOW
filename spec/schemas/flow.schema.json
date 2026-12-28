@@ -117,6 +117,9 @@
             "$ref": "#/$defs/stepReference"
           }
         },
+        "next": {
+          "$ref": "#/$defs/next"
+        },
         "model": {
           "type": "string",
           "pattern": "^[^/]+/[\\s\\S]+",
@@ -152,6 +155,43 @@
     "stepReference": {
       "type": "string",
       "pattern": "^[^.]+(?:\\.[^.]+)?$"
+    },
+    "next": {
+      "description": "Replaces the stage entry's next with an active step reference or terminal, or ordered conditional choices followed by one otherwise.",
+      "oneOf": [
+        { "$ref": "#/$defs/stepReference" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/branchChoice" },
+              { "$ref": "#/$defs/branchDefault" }
+            ]
+          },
+          "contains": { "$ref": "#/$defs/branchDefault" },
+          "maxContains": 1
+        }
+      ]
+    },
+    "branchChoice": {
+      "type": "object",
+      "required": ["when", "step"],
+      "additionalProperties": false,
+      "properties": {
+        "when": { "$ref": "#/$defs/nonEmptyString" },
+        "step": { "$ref": "#/$defs/stepReference" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "branchDefault": {
+      "type": "object",
+      "required": ["otherwise"],
+      "additionalProperties": false,
+      "properties": {
+        "otherwise": { "$ref": "#/$defs/stepReference" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
     }
   }
 }

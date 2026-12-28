@@ -61,6 +61,7 @@ import { useStepInspect } from '../hooks/use-step-inspect'
 import { executionFocus } from '../lib/focus-info'
 import { stepStatus } from '../lib/step-status'
 import type { TreeData, TreeStep } from '../utils/flow-tree'
+import { BranchDecision } from './branch-decision'
 import { FeedbackDialog } from './feedback-dialog'
 import { OutputView } from './output-view'
 import { StepOverview } from './step-overview'
@@ -95,6 +96,8 @@ export function StepInspect({
   const displayed =
     tab === 'Log' ? (history.find((r) => r.id === historyId) ?? run) : run
   const historical = displayed?.id !== run?.id
+  const previousRun =
+    !!displayed && displayed.id !== data.state?.steps[step.id]?.currentRunId
   const { status, freshness } = historical && displayed ? displayed : item
   const reason = historical ? undefined : item.reason
 
@@ -149,7 +152,12 @@ export function StepInspect({
   const observer = client.info.access === 'read_only'
   const review = useOutputReview(inspection, file?.key)
   const currentResult =
-    !historical && run?.id === result?.ref.stepRunId ? result : undefined
+    !previousRun && run?.id === result?.ref.stepRunId ? result : undefined
+  const decision =
+    !historical && currentResult ? currentResult.branch : displayed?.branch
+  // A successful branching result must carry the decision for this exact ref,
+  // not the run summary from a previous revision.
+  const missingDecision = !!step.next?.length && !currentResult?.branch
   const delegated =
     run?.status === 'waiting' &&
     run.freshness !== 'stale' &&
@@ -272,11 +280,14 @@ export function StepInspect({
     (top: number) => inspectRef.current?.scrollTo(top),
     [inspectRef],
   )
-  const reasonGate = result?.blockingTickets.length
-    ? 'Unresolved blocking tickets'
-    : remaining
-      ? 'Review pending items first'
-      : 'Required checks or gate conditions are pending'
+  const reasonGate =
+    currentResult?.canApprove && missingDecision
+      ? 'Branch decision unavailable for this result'
+      : result?.blockingTickets.length
+        ? 'Unresolved blocking tickets'
+        : remaining
+          ? 'Review pending items first'
+          : 'Required checks or gate conditions are pending'
   const canReview = !!file && remaining > 0
   const compact = size.width < 58
   // Leave room for the table header, one full row and horizontal scrollbar.
@@ -329,7 +340,11 @@ export function StepInspect({
     setReviewing({ owner: reviewOwner, key: resultKey })
     setOffer(undefined)
     reviewEvidence.current = true
-    setTab(currentResult.outputs.length ? 'Outputs' : 'Overview')
+    setTab(
+      !currentResult.branch && currentResult.outputs.length
+        ? 'Outputs'
+        : 'Overview',
+    )
   }
   const calls = tasks.find((task) => task.id === log)?.toolCallIds ?? []
   const [callState, setCallState] = useState<{ id: string; status: string }>()
@@ -398,7 +413,7 @@ export function StepInspect({
               .map((value) => ` · ${value}`)
               .join('')}
           </text>
-          {!historical &&
+          {!previousRun &&
             !evidenceChanged &&
             result &&
             (result.gate === 'manual' || delegated) &&
@@ -406,7 +421,7 @@ export function StepInspect({
             !result.repairStarted &&
             !observer && (
               <box marginLeft={1} flexShrink={0} width={14}>
-                {result.canApprove ? (
+                {result.canApprove && !missingDecision ? (
                   <Button
                     id="approve-step"
                     disabled={
@@ -417,7 +432,10 @@ export function StepInspect({
                           !!inspection.reviewReadError))
                     }
                     onPress={() => {
-                      if (delegated && !inspection.isResultCurrent(result))
+                      if (
+                        (delegated || step.next?.length) &&
+                        !inspection.isResultCurrent(result)
+                      )
                         return
                       void review.approve('step')
                     }}
@@ -443,6 +461,11 @@ export function StepInspect({
           )}
         </box>
       </box>
+      {decision && (
+        <text flexShrink={0} wrapMode="none" truncate>
+          <strong>{`Branch: ${decision.target}`}</strong>
+        </text>
+      )}
       {evidenceChanged && (
         <box flexShrink={0} alignItems="flex-start" gap={1}>
           <text fg={theme.destructive}>
@@ -461,7 +484,11 @@ export function StepInspect({
                 setReviewing(undefined)
                 review.clear()
                 reviewEvidence.current = true
-                setTab(currentResult.outputs.length ? 'Outputs' : 'Overview')
+                setTab(
+                  !currentResult.branch && currentResult.outputs.length
+                    ? 'Outputs'
+                    : 'Overview',
+                )
               }}
             >
               View current evidence
@@ -720,6 +747,7 @@ export function StepInspect({
                         <StepOverview
                           key={run?.id}
                           item={item}
+                          decision={decision}
                           flow={flow}
                           tasks={tasks}
                           onOpenTicket={openTicket}
@@ -742,6 +770,7 @@ export function StepInspect({
                               {history.map((r) => (
                                 <Button
                                   key={r.id}
+                                  id={`run-history-${r.id}`}
                                   label={`Run history / ${r.id}`}
                                   focusRing={false}
                                   variant={
@@ -760,6 +789,11 @@ export function StepInspect({
                           ) : (
                             <text>No runs yet.</text>
                           )}
+                          <BranchDecision
+                            options={step.next}
+                            decision={decision}
+                            feedback={displayed?.feedback}
+                          />
                           <text>
                             <strong>Task invocations</strong>
                           </text>
@@ -866,7 +900,7 @@ export function StepInspect({
                 {compact ? id.replace(/^ticket-/, '#') : id}
               </Button>
             ))}
-            {!observer && (
+            {!observer && !previousRun && (
               <>
                 <box flexGrow={1} />
                 {review.current && !review.current.confirmedAt && (
@@ -933,10 +967,20 @@ export function StepInspect({
               <Button
                 id="confirm-approve-all"
                 disabled={
-                  bulkStale || review.refreshing || review.busy || observer
+                  bulkStale ||
+                  review.refreshing ||
+                  review.busy ||
+                  observer ||
+                  previousRun
                 }
                 onPress={() => {
-                  if (bulkStale || review.refreshing || review.busy || observer)
+                  if (
+                    bulkStale ||
+                    review.refreshing ||
+                    review.busy ||
+                    observer ||
+                    previousRun
+                  )
                     return
                   closeBulk()
                   void review.approve('all', bulk.scope)

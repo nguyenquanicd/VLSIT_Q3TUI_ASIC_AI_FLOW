@@ -12,9 +12,13 @@ import type {
 import type { Evidence } from '../artifacts/evidence'
 import type { ApprovalParty } from './integration-store'
 
+export type ResultBranchFeedback = { source: ResultRef; artifactId: string }
+
 export interface StoredResult {
   generated?: Record<string, string>
   result: StepResult
+  /** Captured sources pinned by this branch decision, not public review data. */
+  branchFeedback?: ResultBranchFeedback[]
   items: ReviewItem[]
   checks: CheckResult[]
   evidence: Evidence[]
@@ -96,6 +100,7 @@ function approvalScope(data: StoredResult) {
     data.checks,
     data.evidence,
     data.items.map((item) => [item.artifactId, item.itemId, item.itemRevision]),
+    ...(data.branchFeedback ? [data.branchFeedback] : []),
   ])
 }
 

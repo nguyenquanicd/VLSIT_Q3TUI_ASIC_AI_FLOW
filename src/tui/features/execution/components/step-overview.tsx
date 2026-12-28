@@ -11,6 +11,7 @@ import type { PassCheck, ResolvedFlow } from '../../../../api/workflow'
 import type { OutputGroup } from '../hooks/use-step-inspect'
 import { stepStatus } from '../lib/step-status'
 import type { TreeStep } from '../utils/flow-tree'
+import { BranchDecision } from './branch-decision'
 
 function checkLabel(check: PassCheck) {
   switch (check.kind) {
@@ -26,6 +27,7 @@ function checkLabel(check: PassCheck) {
 
 export function StepOverview({
   item,
+  decision,
   flow,
   tasks,
   checks,
@@ -34,6 +36,7 @@ export function StepOverview({
   onOpenOutput,
 }: {
   item: TreeStep
+  decision?: NonNullable<TreeStep['run']>['branch']
   flow: ResolvedFlow
   tasks: TaskInvocation[]
   checks: CheckResult[]
@@ -100,6 +103,14 @@ export function StepOverview({
   ]
   return (
     <box gap={1} flexShrink={0}>
+      <BranchDecision
+        options={step.next}
+        decision={decision}
+        feedback={run?.feedback}
+      />
+      {item.status === 'skipped' && item.reason && (
+        <text fg={theme.mutedForeground}>{`Skipped: ${item.reason}`}</text>
+      )}
       {tasks.map(({ id, taskId, waitingQuestion }) =>
         waitingQuestion ? (
           <box key={id} flexShrink={0} alignItems="flex-start">

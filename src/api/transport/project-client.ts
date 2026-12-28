@@ -212,6 +212,32 @@ function stepId(value: unknown): value is string {
   )
 }
 
+const branchFields = {
+  target: (value: unknown) =>
+    value === '$end' || value === '$fail' || stepId(value),
+  when: optional(nonempty),
+  reason: optional(nonempty),
+  returning: optional(boolean),
+}
+const stepBranch = shape(branchFields)
+const finiteScalar: Check = (value) =>
+  value === null || string(value) || boolean(value) || Number.isFinite(value)
+const positiveSafeInteger: Check = (value) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const feedbackIds = list(nonempty)
+const branchDecision = shape({
+  ...branchFields,
+  actual: (value) => record(value) && Object.values(value).every(finiteScalar),
+  loop: optional(
+    shape({
+      count: (value) =>
+        typeof value === 'number' && Number.isInteger(value) && value >= 0,
+      limit: positiveSafeInteger,
+    }),
+  ),
+  feedback: optional(feedbackIds),
+})
+
 function delegation(value: unknown): value is StepDelegation {
   if (
     !record(value) ||
@@ -389,6 +415,8 @@ const runShape = shape({
   freshness,
   stepId,
   status: stepStatus,
+  branch: optional(branchDecision),
+  feedback: optional(feedbackIds),
   revision: nonempty,
   ...times,
 })
@@ -1218,6 +1246,7 @@ const reviewSummary = shape({
 })
 const resultShape = shape({
   ref: resultRef,
+  branch: optional(branchDecision),
   stepId,
   gate,
   outputs: list(artifactRef),
@@ -1439,7 +1468,12 @@ function fieldPath(value: unknown) {
     case 'execution':
       return (
         value.length === 2 &&
-        (field === 'max_parallel_worktrees' || field === 'max_step_loops')
+        oneOf(
+          'max_parallel_worktrees',
+          'max_step_loops',
+          'max_flow_loops',
+          'branch_return_policy',
+        )(field)
       )
     case 'tickets':
       return (
@@ -1560,6 +1594,15 @@ const step = {
     (value.runner === 'extension' ||
       (value.runner === 'builtin' && list(invocation)(value.invocations))),
 }
+const stepBranches: Check = (value) =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.every(
+    (branch, index) =>
+      record(branch) &&
+      stepBranch(branch) &&
+      (branch.when === undefined) === (index === value.length - 1),
+  )
 const resolvedStep = shape({
   ...step,
   id: string,
@@ -1568,8 +1611,14 @@ const resolvedStep = shape({
   displayName: string,
   parameters: record,
   inputs: list(
-    shape({ id: string, required: boolean, invalidateOnChange: boolean }),
+    shape({
+      id: string,
+      required: boolean,
+      invalidateOnChange: boolean,
+      feedbackFrom: optional(stepId),
+    }),
   ),
+  next: optional(stepBranches),
   outputs: strings,
   modifies: strings,
   gate: oneOf('manual', 'auto', 'unattended'),
@@ -1611,6 +1660,29 @@ const flow = shape({
     }),
   ),
 })
+const authoredTarget: Check = (value) =>
+  (string(value) && nonempty(value) && !value.includes('.')) || stepId(value)
+const authoredBranch: Check = (value) =>
+  authoredTarget(value) ||
+  (Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((choice, index) => {
+      if (!record(choice) || !optional(nonempty)(choice.reason)) return false
+      if (index === value.length - 1)
+        return (
+          authoredTarget(choice.otherwise) &&
+          Object.keys(choice).every((key) =>
+            ['otherwise', 'reason'].includes(key),
+          )
+        )
+      return (
+        nonempty(choice.when) &&
+        authoredTarget(choice.step) &&
+        Object.keys(choice).every((key) =>
+          ['when', 'step', 'reason'].includes(key),
+        )
+      )
+    }))
 const stage = shape({
   steps: list(
     shape({
@@ -1619,6 +1691,7 @@ const stage = shape({
       when: optional(string),
       with: optional(record),
       gate: optional(string),
+      next: optional(authoredBranch),
     }),
   ),
 })
@@ -1630,18 +1703,27 @@ const settingValue: Check = (value) =>
   string(value) ||
   Number.isFinite(value) ||
   list(Number.isFinite)(value)
-const resolvedValue = shape({
-  source: oneOf('defaults', 'user', 'project', 'session'),
-  value: settingValue,
-})
-const fields = list(
-  shape({
-    path: strings,
-    value: optional(settingValue),
-    inherited: optional(resolvedValue),
-    effective: optional(resolvedValue),
-  }),
-)
+const branchReturnPolicy = oneOf('stop', 'keep_running', 'wait', 'ask')
+function settingField(value: unknown) {
+  if (!record(value) || !Array.isArray(value.path) || !strings(value.path))
+    return false
+  const [group, key] = value.path
+  let check = settingValue
+  if (group === 'execution') {
+    if (key === 'max_flow_loops') check = positiveSafeInteger
+    if (key === 'branch_return_policy') check = branchReturnPolicy
+    if (check !== settingValue && value.path.length !== 2) return false
+  }
+  const resolvedValue = shape({
+    source: oneOf('defaults', 'user', 'project', 'session'),
+    value: check,
+  })
+  return (
+    optional(check)(value.value) &&
+    optional(resolvedValue)(value.inherited) &&
+    optional(resolvedValue)(value.effective)
+  )
+}
 const provider = oneOf(
   'openai',
   'anthropic',
@@ -1728,7 +1810,7 @@ function settingsView(layer: string): Check {
     record(value) &&
     value.layer === layer &&
     string(value.revision) &&
-    fields(value.fields) &&
+    list(settingField)(value.fields) &&
     (layer !== 'user' ||
       (record(value.connections) &&
         Object.values(value.connections).every(connectionConfig)))

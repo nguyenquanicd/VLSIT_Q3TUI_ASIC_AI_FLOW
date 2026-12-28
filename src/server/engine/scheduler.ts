@@ -15,7 +15,8 @@ import {
   effectiveSettings,
 } from '../../api/settings-validation'
 import type { DefinitionDocument, ResolvedFlow } from '../../api/workflow'
-import { finishResult, fresh } from '../artifacts/results'
+import { fingerprint } from '../artifacts/evidence'
+import { artifact, finishResult, fresh } from '../artifacts/results'
 import { pinModelFiles } from '../definitions/resources'
 import type { DefinitionStore } from '../definitions/workflow'
 import {
@@ -32,6 +33,8 @@ import { requestMergeRepair } from '../tickets/merge'
 import { escalate } from '../tickets/questions'
 import { onOutputConflict } from '../workspace/acceptance'
 import { prepareWorktree } from '../workspace/worktrees'
+import { advanceBranches, pinApprovedReturn } from './branch-policy'
+import { omittedController } from './branch-routing'
 import { signature } from './definition-update'
 import { delegation, isForkReader, readySteps } from './plan'
 import type { executionPreviews } from './previews'
@@ -274,10 +277,15 @@ export function checkpointApproval(
   )
     throw new ApiError('CONFLICT', 'Step is no longer awaiting approval.')
   record.target.commit = commit
+  const data = project.results.get(runId, ref.revision)
+  const decision = data.result.branch
+  if (decision) run.branch = decision
+  else delete run.branch
   const fork = record.forks?.[runId]
   if (fork) fork.merged = true
   run.finishedAt = now()
   run.status = 'completed'
+  if (step.currentRunId === run.id) pinApprovedReturn(record, run, data)
   run.freshness = 'fresh'
   if (step.currentRunId === run.id) {
     step.status = run.status
@@ -314,6 +322,16 @@ export function checkpointApproval(
   const p = progress(record.state)
   if (
     p.completed + p.skipped === p.total &&
+    !Object.keys(record.branchPending ?? {}).length &&
+    !Object.keys(record.branchResets ?? {}).length &&
+    !Object.keys(record.branchQueued ?? {}).length &&
+    !record.runs.some(
+      (other) =>
+        other.branch &&
+        other.status === 'completed' &&
+        record.state.steps[other.stepId]?.currentRunId === other.id &&
+        !record.branchApplied?.[other.id],
+    ) &&
     !record.runs.some((other) => detachedRepairReview(project, record, other))
   ) {
     record.state.execution.status = 'completed'
@@ -582,6 +600,8 @@ export function scheduler(
                   'Reconciled result requires a new review.',
                 )
               message = `Reconciled ${paths.join(', ')} against ${head}. ${outcome.reason}`
+              if (next.result.branch) current.branch = next.result.branch
+              else delete current.branch
               row.reason = message
               log(record, message, current)
               store.save(record)
@@ -607,13 +627,23 @@ export function scheduler(
     })
   let wake: ReturnType<typeof setTimeout> | undefined
   function advance(record: ExecutionRecord, checkpoint?: () => void) {
+    const stops = new Set<string>()
     const reserved =
-      project && (checkpoint || dispatchTicket)
+      project &&
+      (checkpoint ||
+        dispatchTicket ||
+        record.flow.stages.some(({ steps }) => steps.some(({ next }) => next)))
         ? project.tickets.atomic(() => {
             checkpoint?.()
-            return reserve(record)
+            return reserve(record, stops)
           })
-        : reserve(record)
+        : reserve(record, stops)
+    for (const key of stops) {
+      const job = jobs.get(key)
+      if (!job || job.controller.signal.aborted) continue
+      job.controller.abort()
+      void job.done.then(() => resumeBranches(record.state.execution.id))
+    }
     for (const run of reserved) launch(record, run)
     for (const pass of record.ticketPasses ?? []) {
       if (admittedStep(record, pass.stepId) && !jobs.has(`ticket:${pass.id}`))
@@ -686,7 +716,7 @@ export function scheduler(
     }
     return changed
   }
-  function reserve(record: ExecutionRecord) {
+  function reserve(record: ExecutionRecord, stops: Set<string>) {
     reconcileConsumers(root, record)
     const { state, preview } = record
     const { execution } = state
@@ -698,6 +728,50 @@ export function scheduler(
       (execution.status === 'paused'
         ? project?.tools.live()
         : project?.tools.unresolved()) ?? []
+    const branch = advanceBranches(
+      record,
+      project,
+      [
+        ...record.runs.flatMap((run) => {
+          const step = state.steps[run.stepId]
+          if (
+            step?.currentRunId !== run.id ||
+            !['running', 'waiting', 'paused', 'blocked', 'pending'].includes(
+              step.status,
+            )
+          )
+            return []
+          const live = unresolved.some((call) => call.worktree === run.worktree)
+          const key = jobs.has(run.id) ? run.id : undefined
+          if (
+            !key &&
+            !live &&
+            step.status !== 'waiting' &&
+            !(step.status === 'pending' && record.branchResets?.[run.stepId])
+          )
+            return []
+          return [{ stepId: run.stepId, key, safeToStop: !live }]
+        }),
+        ...(record.ticketPasses ?? []).flatMap(({ id, stepId }) => {
+          const key = `ticket:${id}`
+          return jobs.has(key) ? [{ stepId, key, safeToStop: true }] : []
+        }),
+      ],
+      (key) => stops.add(key),
+      (message, run) => log(record, message, run),
+    )
+    const continuingBranch = (id: StepRun['stepId']) =>
+      Boolean(
+        record.branchResets?.[id] &&
+          state.steps[id]?.currentRunId &&
+          ['pending', 'waiting', 'running'].includes(state.steps[id].status),
+      )
+    const branchAllows = (id: StepRun['stepId']) =>
+      !branch ||
+      continuingBranch(id) ||
+      (branch.reachable.has(id) &&
+        !branch.held.has(id) &&
+        !record.branchResets?.[id])
     for (const run of record.runs) {
       const call = unresolved.find((c) => c.worktree === run.worktree)
       if (!call) continue
@@ -718,13 +792,20 @@ export function scheduler(
       const omitted = [item.stepId, item.actor].find(
         (id) => id && !admittedStep(record, id),
       )
-      if (!omitted) return true
+      if (!omitted)
+        return (
+          branchAllows(item.stepId as StepRun['stepId']) &&
+          (!item.actor || branchAllows(item.actor as StepRun['stepId']))
+        )
       if (project && !repairTicket(project.tickets.get(item.id)).escalation)
         escalate(project, item.id, outsideSelection(omitted))
       return false
     })
-    record.ticketPasses = record.ticketPasses?.filter((pass) =>
-      admittedStep(record, pass.stepId),
+    record.ticketPasses = record.ticketPasses?.filter(
+      (pass) =>
+        admittedStep(record, pass.stepId) &&
+        (jobs.has(`ticket:${pass.id}`) ||
+          branchAllows(pass.stepId as StepRun['stepId'])),
     )
     if (project) {
       for (const item of queue) {
@@ -841,7 +922,9 @@ export function scheduler(
         (r) =>
           state.steps[r.stepId]?.status === 'pending' &&
           state.steps[r.stepId]?.currentRunId === r.id &&
-          (record.repairs?.[r.id] || assigned.includes(r.id)),
+          (record.repairs?.[r.id] ||
+            assigned.includes(r.id) ||
+            continuingBranch(r.stepId)),
       )
       .map((r) => r.stepId)
     const ready = [
@@ -893,7 +976,9 @@ export function scheduler(
         ),
       ]),
     ]
-      .filter((id) => admittedStep(record, id) && canRun(id))
+      .filter(
+        (id) => admittedStep(record, id) && branchAllows(id) && canRun(id),
+      )
       .slice(0, Math.max(0, available))
     const reserved: StepRun[] = []
     for (const id of ready) {
@@ -923,6 +1008,28 @@ export function scheduler(
           finishedAt: null,
         }
         if (fork) fork.children[id] = { runId: run.id, workId }
+        const definition =
+          branch &&
+          record.flow.stages
+            .flatMap(({ steps }) => steps)
+            .find((step) => step.id === id)
+        for (const { target, returning } of definition?.next ?? []) {
+          if (!returning || target === '$end' || target === '$fail') continue
+          record.branchVisits ??= {}
+          const visits = record.branchVisits[run.id] ?? {}
+          visits[target] = state.steps[target]?.currentRunId ?? null
+          record.branchVisits[run.id] = visits
+        }
+        if (record.branchQueued) delete record.branchQueued[id]
+        const selected = record.branchFeedback?.[id]
+        if (selected && record.branchFeedback) {
+          if (selected.length) {
+            run.feedback = selected.map(({ artifactId }) => artifactId)
+            record.branchInputs ??= {}
+            record.branchInputs[run.id] = selected
+          }
+          delete record.branchFeedback[id]
+        }
         record.runs.unshift(run)
         // A replacement owns its own evidence, independent of the stale run.
         step.freshness = run.freshness
@@ -937,8 +1044,10 @@ export function scheduler(
     const p = progress(state)
     delete execution.reason
     if (p.running || record.ticketPasses?.length) execution.status = 'running'
-    else if (p.waiting || queue.length) execution.status = 'waiting'
-    else if (p.blocked) execution.status = 'blocked'
+    else if (p.waiting || queue.length || branch?.waiting) {
+      execution.status = 'waiting'
+      if (branch?.waiting) execution.reason = branch.waiting
+    } else if (p.blocked) execution.status = 'blocked'
     else if (p.failed) {
       execution.status = 'failed'
       execution.finishedAt = now()
@@ -1026,6 +1135,28 @@ export function scheduler(
           requireAdmittedStep(current, run.stepId)
           verifySelectedInputs(project, current, run)
           verifyWorkDispatch(project, current, run)
+          for (const { source, artifactId } of current.branchInputs?.[run.id] ??
+            []) {
+            const { result, executionId, commit } = project.results.get(
+              source.stepRunId,
+            )
+            const expected = result.outputs.find(
+              (output) => output.artifactId === artifactId,
+            )
+            if (
+              executionId !== run.executionId ||
+              !commit ||
+              !result.approval ||
+              result.ref.revision !== source.revision ||
+              !expected ||
+              fingerprint(run.worktree, artifact(current.flow, artifactId)) !==
+                expected.revision
+            )
+              throw new ApiError(
+                'CONFLICT',
+                `Selected branch feedback changed: ${artifactId}. Preview a fresh execution.`,
+              )
+          }
         }
         result = await dispatch(run, record, signal)
       } catch (error) {
@@ -1062,6 +1193,22 @@ export function scheduler(
         return
       }
       step.status = saved.status = result.status
+      if (
+        project &&
+        (result.status === 'waiting' || result.status === 'failed') &&
+        current.flow.stages.some(({ steps }) =>
+          steps.some(({ id, next }) => id === run.stepId && next),
+        )
+      ) {
+        try {
+          const decision = project.results.get(run.id).result.branch
+          if (decision) saved.branch = decision
+          else delete saved.branch
+        } catch (error) {
+          if (!(error instanceof ApiError && error.code === 'NOT_FOUND'))
+            throw error
+        }
+      }
       if (trustBlock) {
         current.trustBlocks ??= {}
         current.trustBlocks[run.id] = trustBlock
@@ -1144,10 +1291,22 @@ export function scheduler(
     store.save(record)
     await checkStale()
   }
+  function resumeBranches(executionId: string) {
+    if (stopping) return
+    const current = store.latest()
+    if (
+      current?.state.execution.id !== executionId ||
+      !ownsSlot(current.state.execution.status)
+    )
+      return
+    advance(current)
+    notify()
+  }
   return {
     background: () => jobs.size > 0 || wake !== undefined,
     checkStale,
     pause,
+    resumeBranches,
     close() {
       detachConflict?.()
       return stop()
@@ -1324,6 +1483,12 @@ export function scheduler(
           'Previous execution work is still stopping.',
         )
       for (const [id, step] of Object.entries(record.state.steps)) {
+        if (
+          step.reason === omittedController ||
+          (step.currentRunId &&
+            record.branchApplied?.[step.currentRunId] === 'blocked')
+        )
+          continue
         const staleReuse =
           record.preview.scope.type === 'selected' &&
           step.freshness === 'stale' &&
@@ -1466,6 +1631,8 @@ export function scheduler(
       if (!step || !saved || step.currentRunId !== runId)
         throw new ApiError('CONFLICT', 'Edited step run changed.')
       step.status = saved.status = outcome.status
+      const decision = project?.results.get(runId).result.branch
+      if (decision) saved.branch = decision
       step.reason = outcome.reason
       if (outcome.status === 'failed') saved.finishedAt = now()
       const p = progress(record.state)

@@ -14,6 +14,16 @@
           "$ref": "#/$defs/positiveInteger",
           "default": 5
         },
+        "max_flow_loops": {
+          "$ref": "#/$defs/positiveInteger",
+          "maximum": 9007199254740991,
+          "default": 5
+        },
+        "branch_return_policy": {
+          "type": "string",
+          "enum": ["stop", "keep_running", "wait", "ask"],
+          "default": "keep_running"
+        },
         "llm_budget": {
           "$ref": "#/$defs/llmBudget"
         }

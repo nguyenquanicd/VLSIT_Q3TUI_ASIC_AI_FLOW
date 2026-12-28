@@ -5,6 +5,11 @@ import type {
   ResolvedStep,
   StepDependency,
 } from '../../../../api/workflow'
+import {
+  type RoutingEdge,
+  routeCriterion,
+  routeLabel,
+} from './dependency-diagram'
 
 export type Details = {
   fields?: Record<string, unknown>
@@ -13,6 +18,7 @@ export type Details = {
   stageFile?: DefinitionDocument
   node?: ResolvedStage | ResolvedStep
   edges?: StepDependency[]
+  route?: RoutingEdge
 }
 export type DetailRow = {
   key: string
@@ -31,6 +37,7 @@ export function detailRows({
   doc,
   node,
   edges,
+  route,
   flow,
   stageFile,
 }: Details) {
@@ -83,19 +90,31 @@ export function detailRows({
     for (const [name, value] of Object.entries(fields)) add(name, value)
     return rows
   }
-  const edge = edges?.[0]
+  const edge = route ?? edges?.[0]
   if (edge) {
-    const names = new Map(
+    const names = new Map<string, string>(
       flow?.stages.flatMap((stage) =>
         stage.steps.map((step) => [step.id, step.displayName] as const),
       ),
     )
-    const endpoint = (id: ResolvedStep['id']) =>
-      names.has(id) ? `${names.get(id)} (${id})` : id
-    add('Type', 'Dependency')
+    const endpoint = (id: string) => {
+      const name = names.get(id)
+      return name ? `${name} (${id})` : id
+    }
+    add('Type', route ? routeLabel(route) : 'Dependency')
     add('Name', `${edge.from} \u2192 ${edge.to}`)
     add('From', endpoint(edge.from))
     add('To', endpoint(edge.to))
+    if (route?.kind === 'branch') {
+      add('Criterion', routeCriterion(route))
+      add('Reason', route.rule.reason)
+      add('Choice', route.order + 1)
+      return rows
+    }
+    if (route?.kind === 'feedback') {
+      add('Artifacts', route.artifacts.join(', '))
+      return rows
+    }
     add(
       'Reasons',
       edges?.map((e) =>
@@ -144,6 +163,25 @@ export function detailRows({
     add('Inputs', names(step.inputs.map((i) => i.id)), undefined, 'item')
     add('Outputs', names(step.outputs), undefined, 'item')
     add('Modifies', names(step.modifies), undefined, 'item')
+    add(
+      'Next',
+      step.next?.map((rule) => ({
+        Target: rule.target,
+        When: rule.when,
+        Reason: rule.reason,
+        Return: rule.returning || undefined,
+      })),
+      undefined,
+      'choice',
+    )
+    add(
+      'Feedback',
+      Object.fromEntries(
+        step.inputs.flatMap((input) =>
+          input.feedbackFrom ? [[input.id, input.feedbackFrom]] : [],
+        ),
+      ),
+    )
   }
   if (stage)
     add(

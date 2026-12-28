@@ -12,9 +12,43 @@ import type {
   ResolvedStep,
   StepInstanceId,
 } from '../../api/workflow'
+import { isOptionalInput } from '../artifacts/selective-inputs'
 
 type Graph = Pick<ResolvedFlow, 'key' | 'dependencies'> & {
-  stages: { steps: Pick<ResolvedStep, 'id' | 'gate'>[] }[]
+  stages: {
+    steps: (Pick<ResolvedStep, 'id' | 'gate' | 'next'> &
+      Partial<Pick<ResolvedStep, 'inputs' | 'outputs' | 'modifies'>>)[]
+  }[]
+}
+
+function forwardChoices(flow: Graph, includeReturns = false) {
+  return flow.stages.flatMap(({ steps }) =>
+    steps.flatMap(({ id: from, next }) =>
+      (next ?? []).flatMap(({ target: to, returning }) =>
+        to === '$end' || to === '$fail' || (returning && !includeReturns)
+          ? []
+          : [{ from, to }],
+      ),
+    ),
+  )
+}
+
+// An earlier approval cannot stand in for a fresh choice or for the work
+// reached by that choice. Include returns here, but not in range traversal.
+export function choiceAffectedSteps(flow: Graph): ReadonlySet<string> {
+  const sources = new Set(
+    flow.stages.flatMap(({ steps }) =>
+      steps.filter(({ next }) => next !== undefined).map(({ id }) => id),
+    ),
+  )
+  if (!sources.size) return sources
+  const outgoing = Map.groupBy(
+    [...flow.dependencies, ...forwardChoices(flow, true)],
+    ({ from }) => from,
+  )
+  for (const id of sources)
+    for (const { to } of outgoing.get(id) ?? []) sources.add(to)
+  return sources
 }
 
 function invalid(message: string): never {
@@ -64,7 +98,7 @@ export function planExecution(
     incoming.set(id, new Set())
     outgoing.set(id, new Set())
   }
-  for (const { from, to } of flow.dependencies) {
+  for (const { from, to } of [...flow.dependencies, ...forwardChoices(flow)]) {
     if (!incoming.has(to) || !outgoing.has(from))
       invalid('Unresolved dependency.')
     incoming.get(to)?.add(from)
@@ -84,8 +118,11 @@ export function planExecution(
       )
   if (!selected.size) invalid('No reachable steps in the requested range.')
   const required = new Set(selected)
+  const affected = choiceAffectedSteps(flow)
   const reuse = (id: StepInstanceId) =>
-    usable.has(id) && !((force || update) && selected.has(id))
+    !affected.has(id) &&
+    usable.has(id) &&
+    !((force || update) && selected.has(id))
   // A usable prerequisite already represents validated upstream evidence.
   for (const id of required) {
     if (reuse(id)) continue
@@ -139,15 +176,27 @@ export function readySteps(
       .map((s) => s.stepId),
   )
   const planned = new Set(plan.steps.map(({ stepId }) => stepId))
+  const definitions = new Map(
+    flow.stages.flatMap(({ steps }) => steps.map((step) => [step.id, step])),
+  )
+  const branched = [...definitions.values()].some(({ next }) => next)
   const blocked = new Set(
     flow.dependencies
-      .filter(
-        ({ from, reason }) =>
-          !satisfied.has(from) &&
-          (plan.scope.type === 'selected'
-            ? reason !== 'artifact' && planned.has(from)
-            : planned.has(from) || !reusedPrerequisites.has(from)),
-      )
+      .filter((edge) => {
+        const { from, to, reason } = edge
+        if (satisfied.has(from)) return false
+        if (
+          branched &&
+          states.get(from) === 'skipped' &&
+          (reason === 'stage_order' ||
+            (edge.reason === 'artifact' &&
+              isOptionalInput(definitions.get(to), edge.artifactId)))
+        )
+          return false
+        return plan.scope.type === 'selected'
+          ? reason !== 'artifact' && planned.has(from)
+          : planned.has(from) || !reusedPrerequisites.has(from)
+      })
       .map((edge) => edge.to),
   )
   if (plan.scope.type === 'selected') {
@@ -163,7 +212,8 @@ export function readySteps(
         .map(({ stepId }) => stepId),
     )
     for (const start of runners) {
-      if (satisfied.has(start)) continue
+      if (satisfied.has(start) || (branched && states.get(start) === 'skipped'))
+        continue
       const next = new Set([start])
       for (const id of next)
         for (const { to } of after.get(id) ?? []) {
@@ -174,11 +224,12 @@ export function readySteps(
     for (const row of plan.selection ?? [])
       if (
         row.artifacts.some(
-          ({ direction, status, producer }) =>
+          ({ direction, status, producer, required }) =>
             direction === 'input' &&
             status === 'pending' &&
             producer !== undefined &&
-            !satisfied.has(producer),
+            !satisfied.has(producer) &&
+            (required || !branched || states.get(producer) !== 'skipped'),
         )
       )
         blocked.add(row.stepId)
@@ -197,7 +248,10 @@ export function readySteps(
 export function isForkReader(flow: Graph, producer: string, reader: string) {
   // Publication can invalidate a reused prerequisite outside this fork.
   const incoming = flow.dependencies.filter(({ to }) => to === reader)
+  const affected = choiceAffectedSteps(flow)
   return (
+    !affected.has(producer) &&
+    !affected.has(reader) &&
     incoming.some(({ reason }) => reason === 'artifact') &&
     incoming.every(({ from }) => from === producer)
   )

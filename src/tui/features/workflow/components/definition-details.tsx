@@ -12,14 +12,15 @@ export function DefinitionDetails({
   doc,
   node,
   edges,
+  route,
   flow,
   stageFile,
 }: Details) {
   const size = useBoxSize()
   const { setFocusInfo } = useFocusInfo()
   const rows = useMemo(
-    () => detailRows({ fields, doc, node, edges, flow, stageFile }),
-    [fields, doc, node, edges, flow, stageFile],
+    () => detailRows({ fields, doc, node, edges, route, flow, stageFile }),
+    [fields, doc, node, edges, route, flow, stageFile],
   )
   const { visible, active, handles, setCursor, collapsed, toggle } =
     useTreeNavigation(rows, undefined)

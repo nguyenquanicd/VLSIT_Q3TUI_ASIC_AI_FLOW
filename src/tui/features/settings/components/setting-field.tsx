@@ -40,17 +40,7 @@ export function SettingField({
   const showPicker = model && open && !s.disabled
   useOverlayFocus(showPicker ? modelPickerFocus : null)
   const listHeight = Math.max(2, Math.min(10, height - 15))
-  const field = s.view?.fields.find((f) => key(f.path) === key(path))
-  const draft = s.find(path)
-  const value = draft ? draft.value : field?.value
-  const inherited = field?.inherited
-  const higher =
-    field?.effective &&
-    field.effective.source !== s.layer &&
-    field.effective.source !== inherited?.source
-      ? field.effective
-      : undefined
-  const error = s.errors(path)
+  const { draft, value, inherited, higher, error } = s.field(path)
   const clearable =
     path[0] === 'tools' && ['parse', 'cwd', 'setup_script'].includes(path[2])
   const details = (

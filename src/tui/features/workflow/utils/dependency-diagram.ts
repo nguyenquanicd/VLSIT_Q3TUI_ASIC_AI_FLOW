@@ -4,6 +4,7 @@ import type {
   ResolvedStage,
   ResolvedStep,
   StageDeclaration,
+  StepBranch,
   StepDeclaration,
   StepDependency,
 } from '../../../../api/workflow'
@@ -15,23 +16,84 @@ type Link = {
   to: string
   reason: 'Sequence' | 'Next' | 'Choice'
 }
+export type RoutingEdge = {
+  from: string
+  to: string
+} & (
+  | {
+      kind: 'branch'
+      rule: Omit<StepBranch, 'target'>
+      order: number
+      otherwise: boolean
+    }
+  | { kind: 'feedback'; artifacts: string[] }
+)
+type DiagramEdge = StepDependency | Link | RoutingEdge
 export type Target = {
   node: ResolvedStep | ResolvedStage | Block
-  edge?: StepDependency | Link
+  edge?: DiagramEdge
   x: number
   y: number
 }
 export function targetId({ node, edge }: Target) {
   return JSON.stringify(
     edge
-      ? ['edge', edge.from, edge.to]
+      ? [
+          'edge',
+          edge.from,
+          edge.to,
+          'kind' in edge ? edge.kind : undefined,
+          'kind' in edge && edge.kind === 'branch' ? edge.order : undefined,
+        ]
       : ['steps' in node ? 'stage' : 'node', node.id],
   )
+}
+export function routeLabel(edge: RoutingEdge): string {
+  if (edge.kind === 'feedback') return 'Feedback'
+  if (edge.rule.returning) return 'Loop return'
+  if (edge.to === '$end') return 'End'
+  if (edge.to === '$fail') return 'Fail'
+  if (edge.rule.when !== undefined) return 'Conditional'
+  return edge.otherwise ? 'Otherwise' : 'Next'
+}
+export function routeCriterion(edge: RoutingEdge): string | undefined {
+  if (edge.kind !== 'branch') return undefined
+  return edge.rule.when ?? (edge.otherwise ? 'Otherwise' : 'Always')
+}
+
+function routingEdges(steps: ResolvedStep[]): RoutingEdge[] {
+  const edges: RoutingEdge[] = []
+  for (const step of steps) {
+    const otherwise = step.next?.some((choice) => choice.when !== undefined)
+    for (const [order, rule] of (step.next ?? []).entries())
+      edges.push({
+        kind: 'branch',
+        from: step.id,
+        to: rule.target,
+        rule,
+        order,
+        otherwise: !!otherwise,
+      })
+    for (const [from, inputs] of Map.groupBy(
+      step.inputs,
+      (input) => input.feedbackFrom,
+    )) {
+      if (!from) continue
+      edges.push({
+        kind: 'feedback',
+        from,
+        to: step.id,
+        artifacts: inputs.map((input) => input.id),
+      })
+    }
+  }
+  return edges
 }
 const label = (text: string) => text.replace(/["\p{Cc}]/gu, '_')
 function standalone(data: StageDeclaration | StepDeclaration) {
   const blocks: Block[] = []
   const links: Link[] = []
+  const routes: RoutingEdge[] = []
   if ('steps' in data) {
     for (const [i, s] of data.steps.entries()) {
       blocks.push({
@@ -46,7 +108,20 @@ function standalone(data: StageDeclaration | StepDeclaration) {
         },
       })
       const prev = data.steps[i - 1]
-      if (prev) links.push({ from: prev.id, to: s.id, reason: 'Sequence' })
+      if (prev && prev.next === undefined)
+        links.push({ from: prev.id, to: s.id, reason: 'Sequence' })
+      const rules =
+        typeof s.next === 'string' ? [{ otherwise: s.next }] : (s.next ?? [])
+      const otherwise = rules.some((rule) => 'when' in rule)
+      for (const [order, rule] of rules.entries())
+        routes.push({
+          kind: 'branch',
+          from: s.id,
+          to: 'step' in rule ? rule.step : rule.otherwise,
+          rule: 'when' in rule ? rule : { reason: rule.reason },
+          order,
+          otherwise,
+        })
     }
   } else {
     const tasks = new Map(data.tasks.map((t) => [t.id, t]))
@@ -89,18 +164,21 @@ function standalone(data: StageDeclaration | StepDeclaration) {
   const pairs = new Map(
     links.map((link) => [`${ids.get(link.from)}:${ids.get(link.to)}`, link]),
   )
-  return render(lines, blocks, [], pairs)
+  return renderRoutes(lines, blocks, [], pairs, routes)
 }
 export function dependencyDiagram(flow: DiagramData) {
   if (!('stages' in flow)) return standalone(flow)
   const steps = flow.stages.flatMap((stage) => stage.steps)
-  const ids = new Map(steps.map((s, i) => [s.id, `n${i}`]))
-  const pairs = new Map<string, StepDependency>()
+  const ids = new Map<string, string>(steps.map((s, i) => [s.id, `n${i}`]))
+  const pairs = new Map<string, DiagramEdge>()
+  const routes = routingEdges(steps)
   const incoming = new Map(steps.map((step) => [step.id, 0]))
   const next = new Map(
     steps.map((step) => [step.id, new Set<ResolvedStep['id']>()]),
   )
   for (const edge of flow.dependencies) {
+    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to)
+      continue
     const key = `${ids.get(edge.from)}:${ids.get(edge.to)}`
     if (pairs.has(key)) continue
     pairs.set(key, edge)
@@ -142,34 +220,83 @@ export function dependencyDiagram(flow: DiagramData) {
     }
     lines.push('end')
   }
-  return render(lines, steps, stages, pairs)
+  return renderRoutes(lines, steps, stages, pairs, routes)
+}
+function renderRoutes(
+  lines: string[],
+  steps: (Block | ResolvedStep)[],
+  stages: ResolvedStage[],
+  dependencies: ReadonlyMap<string, DiagramEdge>,
+  routes: RoutingEdge[],
+) {
+  const ids = new Map(steps.map((s, i) => [s.id, `n${i}`]))
+  const pairs = new Map(dependencies)
+  for (const edge of routes) {
+    const from = ids.get(edge.from)
+    const to = ids.get(edge.to)
+    if (!from || !to || from === to) continue
+    const key = `${from}:${to}`
+    if (!pairs.has(key)) pairs.set(key, edge)
+  }
+  const diagram = render(lines, steps, stages, pairs, routes)
+  // Optional routing overlays can make dense diagrams impossible to wire.
+  // Keep their independently selectable links even when only the DAG fits.
+  return diagram.error && pairs.size > dependencies.size
+    ? render(lines, steps, stages, dependencies, routes)
+    : diagram
 }
 function render(
   lines: string[],
   steps: (Block | ResolvedStep)[],
   stages: ResolvedStage[],
-  pairs: ReadonlyMap<string, StepDependency | Link>,
+  pairs: ReadonlyMap<string, DiagramEdge>,
+  routes: RoutingEdge[] = [],
 ) {
   const ids = new Map(steps.map((s, i) => [s.id, `n${i}`]))
-  for (const key of pairs.keys()) lines.push(key.replace(':', ' --> '))
-  const source = lines.join('\n')
+  const source = [
+    ...lines,
+    ...Array.from(pairs.keys(), (key) => key.replace(':', ' --> ')),
+  ].join('\n')
   try {
     const { art, nodes, links } = layoutBlock(source, { openGroups: true })
     const rows = art.split('\n')
-    const width = Math.max(...rows.map((row) => Bun.stringWidth(row)))
+    // Parallel meanings, terminals and self-returns need independent hit targets
+    // even when there is no distinct spatial wire for each one.
+    const routeRows = routes.map((edge) => {
+      const choice = edge.kind === 'branch' ? ` [${edge.order + 1}]` : ''
+      return label(`${routeLabel(edge)}: ${edge.from} → ${edge.to}${choice}`)
+    })
+    if (routeRows.length) rows.push('', ...routeRows)
+    const width = rows.reduce(
+      (widest, row) => Math.max(widest, Bun.stringWidth(row)),
+      0,
+    )
     const targets: Target[] = []
     const cells = new Map<number, Target>()
     const ports = new Map<number, Target>()
     const byId = new Map(steps.map((s) => [s.id, s]))
+    const routeTargets = new Map<RoutingEdge, Target>()
+    for (const [i, edge] of routes.entries()) {
+      const node = byId.get(edge.from)
+      if (!node) continue
+      const y = rows.length - routes.length + i
+      const target = { node, edge, x: 0, y }
+      routeTargets.set(edge, target)
+      for (let x = 0; x < Bun.stringWidth(rows[y] ?? ''); x++)
+        cells.set(y * width + x, target)
+    }
     for (const [key, edge] of pairs) {
       const path = links.get(key)
       const mid = path?.[Math.floor(path.length / 2)]
       const step = byId.get(edge.from)
       if (!path || !mid || !step) continue
-      const target = { node: step, edge, ...mid }
-      targets.push(target)
+      const target =
+        'kind' in edge ? routeTargets.get(edge) : { node: step, edge, ...mid }
+      if (!target) continue
+      if (!('kind' in edge)) targets.push(target)
       for (const p of path) cells.set(p.y * width + p.x, target)
     }
+    for (const target of routeTargets.values()) targets.push(target)
     for (const step of steps) {
       const rect = nodes.get(ids.get(step.id) ?? '')
       if (!rect) continue

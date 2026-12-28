@@ -6,6 +6,14 @@ can implement the same client interface without changing feature code.
 
 ## Client boundary
 
+Step routing uses existing definition, execution and review requests.
+Stage previews retain authored `next` values. Resolved steps expose ordered
+choices with qualified targets, plus `feedbackFrom` on inferred return inputs.
+The server evaluates conditions. Clients display `StepResult.branch` for
+approval and `StepRun.branch` and `feedback` for history, never recomputing
+decisions from the current checkout. Absent fields preserve older records.
+The execution settings use the existing layered validation and apply operations.
+
 Use shared TypeScript types and validate incoming data at runtime. For each
 [shared operation](../../spec/application.md#shared-operations), describe the target,
 input, success result, rejected result and observable updates before building its UI.

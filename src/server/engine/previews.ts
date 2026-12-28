@@ -12,7 +12,7 @@ import type { DefinitionStore } from '../definitions/workflow'
 import { selectedFlow } from '../definitions/workflow'
 import type { ProjectState } from '../persistence/project-state'
 import { gitTarget } from '../workspace/git-target'
-import { planExecution } from './plan'
+import { choiceAffectedSteps, planExecution } from './plan'
 import { inspectSelection, selectivePlan } from './selective-plan'
 import { captureTools, type ToolResources } from './tool-resources'
 
@@ -57,6 +57,11 @@ export function executionPreviews(
     if (revision && !update) throw new ApiError('CONFLICT', 'Update changed.')
     const captured = await resources(flow, config)
     let previous = usable?.(flow, documents, config, request, captured)
+    const affected = choiceAffectedSteps(flow)
+    if (previous && affected.size)
+      previous = new Map(
+        [...previous].filter(([stepId]) => !affected.has(stepId)),
+      )
     const scope = request.scope
     if (scope?.type !== 'selected' && previous && state) {
       // Legacy execution sees actual optional bytes; a result that deliberately

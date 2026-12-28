@@ -25,6 +25,14 @@ export const groups = [
   'Connections',
   'Tools',
 ] as const
+export const branchPolicyPath = [
+  'execution',
+  'branch_return_policy',
+] satisfies SettingPath
+export const flowLoopPath = [
+  'execution',
+  'max_flow_loops',
+] satisfies SettingPath
 export const limits: [SettingPath, string, string][] = [
   [
     ['execution', 'max_parallel_worktrees'],
@@ -35,6 +43,11 @@ export const limits: [SettingPath, string, string][] = [
     ['execution', 'max_step_loops'],
     'Maximum step loops',
     'Limit automatic return transitions within one step run.',
+  ],
+  [
+    flowLoopPath,
+    'Maximum flow loops',
+    'Limit automatic returns per branch edge in one execution.',
   ],
   [
     ['tickets', 'max_discussion_turns'],
@@ -93,6 +106,13 @@ export function groupOf(path: FieldPath) {
           : 'Execution'
 }
 function parse(path: FieldPath, value: string) {
+  if (path[0] === 'execution' && path[1] === 'max_flow_loops') {
+    const text = value.trim()
+    const limit = Number(text)
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(limit))
+      throw Error('Enter a whole number from 1 to 9007199254740991.')
+    return limit
+  }
   if (path[0] === 'tools' && path[2] === 'ok_returncodes') {
     const codes = value.split(',')
     if (codes.some((c) => !c.trim()))
@@ -103,6 +123,7 @@ function parse(path: FieldPath, value: string) {
     path[0] !== 'tools' &&
     path[0] !== 'llm' &&
     path[1] !== 'permissions' &&
+    path[1] !== 'branch_return_policy' &&
     path[2] !== 'currency'
   )
     return Number(value)

@@ -8,6 +8,8 @@ import type {
 
 export type SettingsLayer = 'user' | 'project' | 'session'
 
+export type BranchReturnPolicy = 'stop' | 'keep_running' | 'wait' | 'ask'
+
 export interface ModelOptions {
   json?: boolean
   max_output_tokens?: number
@@ -39,7 +41,15 @@ export type ConnectionConfig = { models?: Record<string, ModelOptions> } & (
 )
 
 export type SettingPath =
-  | ['execution', 'max_parallel_worktrees' | 'max_step_loops']
+  | [
+      'execution',
+      (
+        | 'max_parallel_worktrees'
+        | 'max_step_loops'
+        | 'max_flow_loops'
+        | 'branch_return_policy'
+      ),
+    ]
   | ['execution' | 'assistant', 'llm_budget', 'amount' | 'currency']
   | ['tickets', 'max_discussion_turns' | 'max_repair_rounds']
   | ['llm', 'model']

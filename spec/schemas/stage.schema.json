@@ -50,6 +50,47 @@
       "type": "string",
       "pattern": "^[^.]+$"
     },
+    "next": {
+      "description": "An active step reference or terminal, or ordered conditional choices followed by one otherwise.",
+      "oneOf": [
+        { "$ref": "#/$defs/branchTarget" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/branchChoice" },
+              { "$ref": "#/$defs/branchDefault" }
+            ]
+          },
+          "contains": { "$ref": "#/$defs/branchDefault" },
+          "maxContains": 1
+        }
+      ]
+    },
+    "branchTarget": {
+      "type": "string",
+      "pattern": "^[^.]+(?:\\.[^.]+)?$"
+    },
+    "branchChoice": {
+      "type": "object",
+      "required": ["when", "step"],
+      "additionalProperties": false,
+      "properties": {
+        "when": { "$ref": "#/$defs/nonEmptyString" },
+        "step": { "$ref": "#/$defs/branchTarget" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "branchDefault": {
+      "type": "object",
+      "required": ["otherwise"],
+      "additionalProperties": false,
+      "properties": {
+        "otherwise": { "$ref": "#/$defs/branchTarget" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
     "parameter": {
       "type": "object",
       "required": [
@@ -261,6 +302,9 @@
         },
         "when": {
           "$ref": "#/$defs/nonEmptyString"
+        },
+        "next": {
+          "$ref": "#/$defs/next"
         },
         "gate": {
           "enum": [

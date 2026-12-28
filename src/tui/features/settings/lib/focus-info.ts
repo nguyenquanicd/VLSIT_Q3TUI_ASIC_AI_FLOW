@@ -4,6 +4,11 @@ export const modelPickerFocus = {
   hints: [commonKeymap.navigate, commonKeymap.select, commonKeymap.close],
 }
 
+export const branchPolicyFocus = {
+  path: ['Settings', 'Branch return policy'],
+  hints: [commonKeymap.navigate, commonKeymap.select, commonKeymap.close],
+}
+
 export const deleteToolFocus = {
   path: ['Settings', 'Delete tool'],
   hints: [commonKeymap.focus, commonKeymap.close],

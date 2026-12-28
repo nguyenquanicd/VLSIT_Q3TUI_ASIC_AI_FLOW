@@ -37,6 +37,14 @@ export function defaults(layers: SettingField[][]) {
       value: root.execution.properties.max_step_loops.default,
     },
     {
+      path: ['execution', 'max_flow_loops'],
+      value: root.execution.properties.max_flow_loops.default,
+    },
+    {
+      path: ['execution', 'branch_return_policy'],
+      value: root.execution.properties.branch_return_policy.default,
+    },
+    {
       path: ['tickets', 'max_discussion_turns'],
       value: root.tickets.properties.max_discussion_turns.default,
     },

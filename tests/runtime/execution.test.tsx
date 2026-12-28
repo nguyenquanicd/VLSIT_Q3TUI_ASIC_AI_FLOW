@@ -13,6 +13,7 @@ import { createNavigationStore, RouterView } from 'tcn-router'
 import type { ProjectClient } from '../../src/api/client'
 import { ApiError } from '../../src/api/error'
 import type {
+  BranchDecision,
   ExecuteRequest,
   ExecutionPreview,
   ExecutionSelection,
@@ -21,6 +22,7 @@ import type {
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
 import type { LogChunk, LogRead, ToolCall } from '../../src/api/tools'
+import type { StepBranch } from '../../src/api/workflow'
 import { ModelFailure } from '../../src/server/runtime/models/types'
 import { executionDetails } from '../../src/tui/features/execution/lib/step-status'
 import {
@@ -3862,6 +3864,200 @@ linux(
     }
   },
 )
+function branchEvidenceFixture(
+  client: ProjectClient,
+  { original, replacement }: Awaited<ReturnType<typeof openUartRepairProject>>,
+) {
+  const options: StepBranch[] = [
+    { target: 'rtl.spec', when: 'parameters.score < 3', returning: true },
+    { target: '$end', reason: 'Score reached target' },
+  ]
+  const returned: BranchDecision = {
+    target: 'rtl.spec',
+    when: 'parameters.score < 3',
+    returning: true,
+    reason: 'Improve score',
+    actual: { 'parameters.score': 0 },
+    loop: { count: 5, limit: 5 },
+    feedback: ['return-report'],
+  }
+  const finished: BranchDecision = {
+    target: '$end',
+    reason: 'Score reached target',
+    actual: { 'parameters.score': 3 },
+  }
+  const getFlow = client.execution.getResolvedFlow
+  const listRuns = client.execution.listStepRuns
+  const getSnapshot = client.getSnapshot
+  client.execution.getResolvedFlow = async (id) => {
+    const flow = await getFlow(id)
+    return {
+      ...flow,
+      stages: flow.stages.map((stage) => ({
+        ...stage,
+        steps: stage.steps.map((step) =>
+          step.id === replacement.stepId ? { ...step, next: options } : step,
+        ),
+      })),
+    }
+  }
+  client.execution.listStepRuns = async (request) => {
+    const page = await listRuns(request)
+    return {
+      ...page,
+      items: page.items.map((run) =>
+        run.id === original.id
+          ? { ...run, branch: returned, feedback: ['old-input'] }
+          : run.id === replacement.id
+            ? { ...run, branch: finished, feedback: ['bound-report'] }
+            : run,
+      ),
+    }
+  }
+  client.getSnapshot = async (request) => {
+    const snapshot = await getSnapshot(request)
+    const execution = snapshot.execution
+    if (!execution) return snapshot
+    return {
+      ...snapshot,
+      execution: {
+        ...execution,
+        steps: {
+          ...execution.steps,
+          'dv.lint': {
+            status: 'skipped',
+            freshness: 'missing',
+            currentRunId: null,
+            reused: false,
+            reason: 'Not on selected branch',
+          },
+        },
+      },
+    }
+  }
+  return finished
+}
+
+linux(
+  'Branch decision appears before keyboard approval and cannot use an older run projection',
+  async () => {
+    await using project = await openUartRepairProject()
+    const { client, replacement } = project
+    const decision = branchEvidenceFixture(client, project)
+    // This journey presents a fixed result and advances it with one synthetic
+    // review event. Real background changes can replace the run snapshot and
+    // temporarily disable the button while the same result is re-read.
+    const subscribe = client.subscribe
+    client.subscribe = (listener) =>
+      subscribe((event) => {
+        if (event.type !== 'project.changed') listener(event)
+      })
+    const emit = withClientEvents(client)
+    const getResult = client.review.getResult
+    const current = await getResult({ stepRunId: replacement.id })
+    let ready = false
+    client.review.getResult = async (request) =>
+      request.stepRunId === replacement.id
+        ? { ...current, branch: ready ? decision : undefined }
+        : getResult(request)
+    const approve = spyOn(client.review, 'approve').mockRejectedValue(
+      Error('Result changed'),
+    )
+    const s = await renderExecution(client, 36, 80)
+    try {
+      await s.click('Lint')
+      await s.waitFor('Skipped: Not on selected branch')
+      expect(s.screen()).toMatch(/Lint +Skipped/)
+      expect(s.control('approve-step')).toBeUndefined()
+      await s.click('Specification')
+      await s.waitFor('Approve Step')
+      await s.waitFor('No decision recorded.')
+      expect(s.screen()).not.toContain('Chosen: $end')
+      expect(s.control('approve-step')).toBeUndefined()
+      expect(approve).not.toHaveBeenCalled()
+
+      ready = true
+      await act(async () => {
+        emit({ type: 'project.changed', areas: ['review'], revision: 1 })
+      })
+      await s.waitFor('Actual: parameters.score = 3')
+      await s.waitForEnabled('approve-step')
+      const screen = s.screen()
+      expect(screen).toContain('Chosen: $end')
+      expect(screen).toContain('Reason: Score reached target')
+      expect(screen).toContain('Bound feedback: bound-report')
+      const spans = s.spans().lines.flatMap((line) => line.spans)
+      const chosen = spans.find(({ text }) => text.includes('Otherwise → $end'))
+      const other = spans.find(({ text }) => text.includes('score < 3'))
+      expect(chosen?.fg).toEqual(RGBA.fromHex(themes.dark.foreground))
+      expect(other?.fg).toEqual(RGBA.fromHex(themes.dark.mutedForeground))
+
+      await s.key('RETURN') // Flow Tree → Step Inspect scroll area.
+      await s.waitFor('Step Inspect')
+      const approval = s.control('approve-step')
+      if (!approval?.focusable) throw Error('Expected enabled step approval')
+      await act(async () => {
+        approval.focus()
+      })
+      expect(s.focusedControl()).toBe(approval)
+      await s.key('RETURN')
+      expect(approve.mock.calls).toEqual([[current.ref]])
+      await s.waitFor('Review changed or unavailable.')
+      expect(approve.mock.calls).toEqual([[current.ref]])
+      expect(s.screen()).toContain('Chosen: $end')
+      expect(s.screen()).not.toContain('Approved')
+    } finally {
+      await s.close()
+      approve.mockRestore()
+    }
+  },
+  12000,
+)
+
+linux(
+  'Read-only run history shows the selected return and only its bound feedback',
+  async () => {
+    await using project = await openUartRepairProject()
+    const { original, replacement } = project
+    const client = await project.connect()
+    const decision = branchEvidenceFixture(client, project)
+    const read = client.review.getResult
+    client.review.getResult = async (request) => {
+      const result = await read(request)
+      return request.stepRunId === replacement.id
+        ? { ...result, branch: decision }
+        : result
+    }
+    expect(client.info.access).toBe('read_only')
+    const s = await renderExecution(client, 38, 92)
+    try {
+      await s.click('Specification')
+      await s.waitFor('Chosen: $end')
+      await s.click('Log')
+      await s.waitFor('Run history')
+      await s.clickControl(`run-history-${original.id}`)
+      await s.waitFor(`› ${original.id.slice(0, 8)}`)
+      await s.waitFor('Return: 5 / 5')
+      expect(s.screen()).toContain('Chosen: rtl.spec')
+      expect(s.screen()).toContain('Actual: parameters.score = 0')
+      expect(s.screen()).toContain('Return feedback: return-report')
+      expect(s.screen()).toContain('Bound feedback: old-input')
+      expect(s.screen()).not.toContain('bound-report')
+      expect(s.screen()).not.toContain('Chosen: $end')
+      expect(s.screen()).toContain('Read only')
+      expect(s.screen()).not.toContain('Approve Step')
+      expect(s.screen()).not.toContain('Request Changes')
+      await s.click('Overview')
+      await s.waitFor('Bound feedback: bound-report')
+      expect(s.screen()).toContain('Chosen: $end')
+      expect(s.screen()).not.toContain('old-input')
+    } finally {
+      await s.close()
+    }
+  },
+  12000,
+)
+
 linux(
   'Run history targets the selected invocation without replacing the reviewed result',
   async () => {

@@ -230,10 +230,19 @@ export function FlowTree({
                   minWidth={0}
                   truncate
                   wrapMode="none"
-                  fg={theme.foreground}
+                  fg={
+                    item?.status === 'skipped' && item !== selected
+                      ? theme.mutedForeground
+                      : theme.foreground
+                  }
                 >
                   {row.name}
                 </text>
+                {item?.status === 'skipped' && (
+                  <text flexShrink={0} fg={theme.mutedForeground}>
+                    {' Skipped'}
+                  </text>
+                )}
                 {mark && (
                   <text flexShrink={0} fg={mark.color}>
                     {mark.icon}
@@ -270,6 +279,7 @@ export function FlowTree({
               item.step.displayName,
               `${stepStatus[item.status].label} · ${item.freshness}`,
               item.reason,
+              item.run?.branch && `Chosen: ${item.run.branch.target}`,
               item.run?.worktree,
             ]
               .filter(Boolean)

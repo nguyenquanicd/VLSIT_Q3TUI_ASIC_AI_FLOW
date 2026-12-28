@@ -25,8 +25,9 @@ at `30d5f2e`. S06-FB-003 delivered user message padding at `ecd142e`.
 S06-FB-004 and FB-004-1 delivered [Assistant selection](verification/reviews/S06.md#assistant-reasoning-levels)
 at `7cef40d`. [S09 scoped delivery](planning/S09-verification-delivery.md#activation-checklist)
 is active from `784d1ca`.
-Next: check [FB-006 STEP resource paths](verification/reviews/S06.md#step-resource-paths)
-from definition validation through model input capture and delivery.
+[FB-006 STEP resource paths](verification/reviews/S06.md#step-resource-paths)
+delivered locally at `91387f5`. Next: verify [FB-007 step branching](verification/reviews/S06.md#step-branching)
+and its execution controls together.
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.

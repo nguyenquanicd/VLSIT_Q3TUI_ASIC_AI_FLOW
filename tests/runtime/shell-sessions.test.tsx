@@ -8,6 +8,7 @@ import type { LogChunk } from '../../src/api/tools'
 import { finishAssistantDrafts } from '../../src/tui/features/assistant/hooks/use-assistant-prompt'
 import { createProjectSwitch } from '../../src/tui/features/project/lib/project-switch'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
+import { fa } from '../../src/tui/lib/ui/nerd-fonts/sets/fa'
 import { md } from '../../src/tui/lib/ui/nerd-fonts/sets/md'
 import { projectRoutes } from '../../src/tui/start'
 import { replyingAgent } from '../fixtures/agent'
@@ -348,8 +349,29 @@ pass:
           await reopened.click('File')
           await reopened.click('End Session')
           await reopened.waitFor('Pause and Exit')
-          const frame = reopened.screen().replace(/[\s│]/g, '')
-          expect(frame).toContain(`Pauseexecution${executionId}`)
+          const rows = reopened.screen().split('\n')
+          const title = rows.findIndex(
+            (row) => row.includes('End Session') && row.includes(fa.xmark),
+          )
+          const footer = rows.findIndex((row) => row.includes('Pause and Exit'))
+          expect(title).toBeGreaterThanOrEqual(0)
+          expect(footer).toBeGreaterThan(title)
+          const header = rows[title] ?? ''
+          const left = Bun.stringWidth(header.split('End Session')[0] ?? '')
+          const right = Bun.stringWidth(header.split(fa.xmark)[0] ?? '')
+          expect(right).toBeGreaterThan(left)
+          // Sample dialog cells only: the Settings scrollbar remains visible
+          // outside the modal, even between rows of the same wrapped UUID.
+          // The focused Cancel button can draw its top border above the footer.
+          const prompt = rows
+            .slice(title + 1, footer)
+            .map((row) => Bun.sliceAnsi(row, left, right).trim())
+            .filter((row) => row && !/^┌─+┐$/.test(row))
+            .join(' ')
+          const match = prompt.match(
+            /^Pause execution ([a-f0-9 -]+) and close this session for all clients\?$/,
+          )
+          expect(match?.[1]?.replaceAll(' ', ''), prompt).toBe(executionId)
         }
         await confirmation()
         await reopened.click('Cancel')

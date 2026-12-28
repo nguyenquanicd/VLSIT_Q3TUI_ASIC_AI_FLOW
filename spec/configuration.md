@@ -42,6 +42,8 @@ uses the effective command and its invocation arguments.
 | --- | --- | --- | --- |
 | `execution.max_parallel_worktrees` | Positive integer | `2` | Maximum worktrees that can execute at once in a project. Paused or waiting worktrees do not occupy an execution slot in this limit. |
 | `execution.max_step_loops` | Positive integer | `5` | Maximum automatic return transitions in one step run, counted under [loop limits](step.md#loop-limits). |
+| `execution.max_flow_loops` | Integer from `1` to `9007199254740991` | `5` | Maximum automatic returns per directed step edge per flow execution. |
+| `execution.branch_return_policy` | `stop`, `keep_running`, `wait` or `ask` | `keep_running` | How [step returns](engine.md#step-branch-execution) handle affected parallel work. |
 | `execution.llm_budget` | Map with a positive `amount` and three-letter uppercase `currency` | Unset | Threshold for new model calls covered by each [flow execution budget](llm.md#execution-budget). |
 | `assistant.llm_budget` | Map with a positive `amount` and three-letter uppercase `currency` | Unset | Threshold for new [Assistant calls](llm.md#assistant-budget) in the active project session. |
 | `assistant.permissions` | `ask` or `full` | `ask` | Whether the Assistant asks before [risky actions](assistant.md#permissions). Accept it only from the User and Session layers. In a Project layer, warn and ignore it. |

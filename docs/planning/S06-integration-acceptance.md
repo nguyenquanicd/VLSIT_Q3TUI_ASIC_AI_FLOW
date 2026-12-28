@@ -145,7 +145,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-FB-003 | S06-FB-002-1 | DEV_UI | User message padding | Verify one muted row above and below user text, wrapping, queue label and unchanged prompt. | Delivered locally at `ecd142e` |
 | S06-FB-004 | S06-FB-005 | DEV_BE, DEV_UI | Assistant reasoning | Check supported levels, session persistence and isolation from running turns, STEP and automatic decisions. | Delivered locally at `7cef40d` |
 | S06-FB-004-1 | S06-FB-004 | DEV_BE, DEV_UI | Assistant model switching | Verify cached catalogs, independent refresh, per-model preferences, fallback notices, connection recovery and observer updates. | Delivered locally at `7cef40d` |
-| S06-FB-006 | S06-G46 | DEV_BE | [STEP resource paths](../verification/reviews/S06.md#step-resource-paths) | Check relative assets, strict skill layout, protected paths, precedence and pinned inputs. | In progress |
+| S06-FB-006 | S06-G46 | DEV_BE | [STEP resource paths](../verification/reviews/S06.md#step-resource-paths) | Check relative assets, strict skill layout, protected paths, precedence and pinned inputs. | Delivered locally at `91387f5` |
+| S06-FB-007 | S06-FB-006 | DEV_BE, DEV_UI | [Step branching](../verification/reviews/S06.md#step-branching) | Resolve routes, evaluate evidence, enforce gates, feedback, parallel policies and limits, and expose choices in the TUI. | In progress |
 
 ## Exit criteria
 

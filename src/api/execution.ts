@@ -17,6 +17,7 @@ import type {
   Diagnostic,
   Gate,
   ResolvedFlow,
+  StepBranch,
   StepInstanceId,
 } from './workflow'
 
@@ -183,6 +184,13 @@ export interface ExecutionState {
   delegation: StepDelegation[]
 }
 
+export interface BranchDecision extends StepBranch {
+  /** Evaluated operands, limited to scalar evidence used by the conditions. */
+  actual: Record<string, string | number | boolean | null>
+  loop?: { count: number; limit: number }
+  feedback?: ArtifactId[]
+}
+
 export interface StepRun {
   id: StepRunId
   executionId: ExecutionId
@@ -191,6 +199,9 @@ export interface StepRun {
   freshness: ResultFreshness
   stepId: StepInstanceId
   status: StepStatus
+  branch?: BranchDecision
+  /** Feedback bound at dispatch, never amended during this run. */
+  feedback?: ArtifactId[]
   revision: Revision
   startedAt: Timestamp
   finishedAt: Timestamp | null

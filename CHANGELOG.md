@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added conditional step routes in stages and flow overrides. Inspect
+  decisions before approval, follow returns across stages and configure
+  loop limits and parallel work in Execution settings.
 - Fixed STEP asset lookup for relative paths such as `templates/report.md`
   outside `assets/`. Skill paths must use `skills/<name>/SKILL.md`.
 

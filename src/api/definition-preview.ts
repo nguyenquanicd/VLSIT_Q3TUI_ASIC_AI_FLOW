@@ -1,11 +1,18 @@
 import Ajv from 'ajv/dist/2020'
 import { parse } from 'yaml'
 import { artifactConflict } from './artifact-claims'
+import { validateBranchCondition } from './branch-condition'
 import type { FlowKey } from './common'
+import {
+  parseBranchDeclaration,
+  resolveBranches,
+  validateBranchGraph,
+} from './definition-branches'
 import { isResourcePath } from './definition-resource-path'
 import { definitionSchemas } from './definition-schemas'
 import { stageParameters, stageSelected } from './stage-condition'
 import type {
+  AuthoredNext,
   DefinitionDocument,
   DefinitionDraft,
   DefinitionKey,
@@ -216,8 +223,25 @@ function stage(fields: Fields): StageDeclaration {
         with: settings(f.with),
         gate,
         when: f.when === undefined ? undefined : text(f.when, 'a condition'),
+        ...(f.next === undefined ? {} : { next: parseNext(f.next, id) }),
       }
     }),
+  }
+}
+function parseNext(
+  value: unknown,
+  id: string,
+  doc?: DefinitionDocument,
+  field = 'steps',
+) {
+  try {
+    return parseBranchDeclaration(value)
+  } catch (error) {
+    return fieldProblem(
+      `${id}.next: ${error instanceof Error ? error.message : 'Invalid next.'}`,
+      doc,
+      field,
+    )
   }
 }
 function step(
@@ -581,12 +605,18 @@ export function previewFlow(
   files: DefinitionDocument[],
   drafts?: DefinitionDraft[],
 ) {
-  return inspect(overlay(doc, drafts), (fields) => {
+  const flowDoc = overlay(doc, drafts)
+  return inspect(flowDoc, (fields) => {
     const after: StepDependency[] = []
     const order: StepDependency[] = []
     const outputs = new Map<StepInstanceId, Fields>()
     const declaredInputs = new Set<StepInstanceId>()
+    const explicitInvalidation = new Map<StepInstanceId, Set<string>>()
     const stepFiles = new Map<StepInstanceId, DefinitionDocument>()
+    const branches = new Map<
+      StepInstanceId,
+      { next: AuthoredNext; doc: DefinitionDocument; field: string }
+    >()
     const stages = entries(fields.stages, 'stages').map(
       ({ name, id, fields: f }) => {
         const file = lookup(files, doc.key, 'stage', name)
@@ -626,7 +656,7 @@ export function previewFlow(
             if (!activeSteps.some((s) => s.id === key))
               problem(`Inactive override: ${key}`)
           }
-        const steps = activeSteps.map((s) => {
+        const steps = activeSteps.map((s): ResolvedStep => {
           const stepFile = lookup(files, file.key, 'step', s.step)
           if (!stepFile)
             fieldProblem(`Missing step: ${s.step}.`, stageDoc, 'steps')
@@ -686,14 +716,28 @@ export function previewFlow(
             }
             const inputs =
               data.inputs === undefined
-                ? item.inputs
+                ? item.inputs.map(({ id, required, invalidateOnChange }) => ({
+                    id,
+                    required,
+                    invalidateOnChange,
+                  }))
                 : entries(data.inputs, 'inputs')
                     .filter((e) => active(e.fields))
-                    .map(({ name, fields }) => ({
-                      id: artifact(name),
-                      required: fields.required !== false,
-                      invalidateOnChange: fields.invalidate_on_change !== false,
-                    }))
+                    .map(({ name, fields }) => {
+                      const id = artifact(name)
+                      if (fields.invalidate_on_change === true) {
+                        const declared =
+                          explicitInvalidation.get(stepId) ?? new Set<string>()
+                        declared.add(id)
+                        explicitInvalidation.set(stepId, declared)
+                      }
+                      return {
+                        id,
+                        required: fields.required !== false,
+                        invalidateOnChange:
+                          fields.invalidate_on_change !== false,
+                      }
+                    })
             const outputIds = record(data.outputs)
               ? [...generated.keys()]
               : item.outputs
@@ -782,8 +826,21 @@ export function previewFlow(
             }
           }
           const gate = record(override) ? (override.gate ?? s.gate) : s.gate
+          if (record(override) && override.next !== undefined)
+            branches.set(stepId, {
+              next: parseNext(override.next, stepId, flowDoc, 'stages'),
+              doc: flowDoc,
+              field: 'stages',
+            })
+          else if (s.next !== undefined)
+            branches.set(stepId, {
+              next: s.next,
+              doc: stageDoc,
+              field: 'steps',
+            })
+          const { next: _previousNext, ...prior } = item
           return {
-            ...item,
+            ...prior,
             ...info.resolved,
             id: stepId,
             gate: (gate ?? info.resolved.gate) as ResolvedStep['gate'],
@@ -841,6 +898,30 @@ export function previewFlow(
     if (!steps.length) problem('A flow needs at least one active step.')
     const ids = new Set(steps.map((step) => step.id))
     const short = Map.groupBy([...ids], (id) => id.slice(id.indexOf('.') + 1))
+    for (const step of steps) {
+      const declaration = branches.get(step.id)
+      if (!declaration) continue
+      try {
+        step.next = resolveBranches(declaration.next, (ref) => {
+          if (ref === '$end' || ref === '$fail') return ref
+          if (ref.includes('.') && ids.has(ref as StepInstanceId))
+            return ref as StepInstanceId
+          const matches = short.get(ref) ?? []
+          if (matches.length > 1)
+            problem(`Ambiguous target ${ref}: ${matches.join(', ')}.`)
+          return matches[0] ?? problem(`Unknown or inactive target ${ref}.`)
+        })
+        for (const branch of step.next)
+          if (branch.when !== undefined)
+            validateBranchCondition(branch.when, step)
+      } catch (error) {
+        fieldProblem(
+          `${step.id}.next: ${error instanceof Error ? error.message : 'Invalid next.'}`,
+          declaration.doc,
+          declaration.field,
+        )
+      }
+    }
     for (const edge of after) {
       if (!edge.from.includes('.')) {
         const matches = short.get(edge.from) ?? []
@@ -955,6 +1036,35 @@ export function previewFlow(
       }
     }
     orderModifiers(artifacts.values(), dependencies, validators)
+    validateBranchGraph(steps, dependencies, {
+      feedback(step, id, from) {
+        const input = step.inputs.find((input) => input.id === id)
+        if (!input || input.required || step.modifies.includes(id))
+          fieldProblem(
+            `Feedback ${id} from ${from} to ${step.id} must be an optional input.`,
+            stepFiles.get(step.id),
+            'inputs',
+          )
+        if (explicitInvalidation.get(step.id)?.has(id))
+          fieldProblem(
+            `Feedback ${id} in ${step.id} cannot set invalidate_on_change: true.`,
+            stepFiles.get(step.id),
+            'inputs',
+          )
+        input.invalidateOnChange = false
+        // Last-modifier edges are appended after the initial producer edge;
+        // graph validation visits them first.
+        input.feedbackFrom ??= from
+      },
+      bypass(source, consumer, id, from) {
+        const branch = branches.get(source)
+        fieldProblem(
+          `${source}.next can bypass ${from}, which supplies required input ${id} for ${consumer}.`,
+          branch?.doc,
+          branch?.field ?? 'stages',
+        )
+      },
+    })
     // Traverse incoming and outgoing constraints in declaration order.
     const positions = new Map(steps.map((step, i) => [step.id, i]))
     dependencies.sort(

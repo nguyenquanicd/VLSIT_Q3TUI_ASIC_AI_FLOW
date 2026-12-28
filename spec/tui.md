@@ -383,6 +383,12 @@ Moving onto a group leaves the inspected step unchanged.
 
 #### Step Inspect
 
+For [step branches](engine.md#step-branch-execution), show the selected
+target, condition and actual values, reason if supplied, return count and
+limit, and feedback artifacts where applicable. Show the choice before
+approval and preserve it when inspecting past runs. Distinguish selected
+and unselected choices and explain branch skips in the execution tree.
+
 Use a two-line header. On the first line, show the stage name followed by `/` and the
 step name. Show the path to the resolved `STEP.md` in muted text in parentheses. On the
 second line, show the step status and any applicable reason on the left. Identify the
@@ -494,6 +500,11 @@ affected work after the user's decision.
 
 ### Flow Manager workbench
 
+In Dependencies and Details, distinguish conditional routes, returns and
+`$end`/`$fail` from ordinary prerequisites. Show the resolved targets,
+conditions, reasons and feedback relationships without traversing loops
+indefinitely. Offer `next` targets in the definition editor.
+
 Explorer selects a Flow, Stage or Step by source without changing the project's
 execution flow. Split MainPanel evenly between Diagram and Editor by default.
 Allow resizing. Selecting a node or edge updates BottomPanel Details and keeps
@@ -596,6 +607,10 @@ and **Retry** when available under the
 a new row linked to the previous call. Keep the previous call and its log available.
 
 ### Settings workbench
+
+Execution includes the per-edge flow loop limit and a choice of
+[branch return policy](configuration.md#execution-settings) alongside
+the existing step loop limit. Support layer inheritance and reset.
 
 Open Settings from Edit. Keep SidePanel visible with **Settings** and **Assistant**
 tabs. The Settings tree groups Execution, Tickets, Models and Tools under **User**,

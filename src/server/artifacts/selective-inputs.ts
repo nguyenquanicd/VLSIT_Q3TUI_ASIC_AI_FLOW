@@ -1,6 +1,8 @@
 import type {
   ResolvedArtifact,
   ResolvedFlow,
+  ResolvedStep,
+  StepDependency,
   StepInstanceId,
 } from '../../api/workflow'
 import type { ExecutionRecord } from '../persistence/execution-store'
@@ -24,31 +26,71 @@ export function projectedArtifact(flow: ResolvedFlow, id: string) {
   )
 }
 
+export function isOptionalInput(
+  step:
+    | Partial<Pick<ResolvedStep, 'inputs' | 'outputs' | 'modifies'>>
+    | undefined,
+  id: string,
+) {
+  return (
+    step?.inputs?.some((input) => input.id === id && !input.required) ===
+      true &&
+    !step.outputs?.includes(id) &&
+    !step.modifies?.includes(id)
+  )
+}
+
 export function projectSelectiveInputs(
   record: ExecutionRecord,
   stepId: StepInstanceId,
 ): ExecutionRecord {
-  if (record.preview.scope.type !== 'selected') return record
-  const omitted = new Set(
-    record.selectiveEvidence?.[stepId]?.flatMap(({ artifactId, omitted }) =>
-      omitted ? [artifactId] : [],
-    ),
-  )
-  if (!omitted.size) return record
-  const step = record.flow.stages
-    .flatMap(({ steps }) => steps)
-    .find(({ id }) => id === stepId)
+  const steps = record.flow.stages.flatMap(({ steps }) => steps)
+  const step = steps.find(({ id }) => id === stepId)
   if (!step) return record
-  const ids = new Set(
-    step.inputs.flatMap(({ id, required }) =>
-      !required &&
-      omitted.has(id) &&
-      !step.outputs.includes(id) &&
-      !step.modifies.includes(id)
-        ? [id]
-        : [],
-    ),
+  const selected = record.preview.scope.type === 'selected'
+  const selection = selected ? record.selectiveEvidence?.[stepId] : undefined
+  const branched = steps.some(({ next }) => next)
+  if (!branched && !selection?.some(({ omitted }) => omitted)) return record
+  const currentId = record.state.steps[stepId]?.currentRunId
+  const run = record.runs.find(
+    (run) =>
+      run.id === currentId &&
+      run.stepId === stepId &&
+      run.executionId === record.state.execution.id,
   )
+  const incoming = branched
+    ? record.flow.dependencies.filter(
+        (edge): edge is Extract<StepDependency, { reason: 'artifact' }> =>
+          edge.reason === 'artifact' && edge.to === stepId,
+      )
+    : []
+  const ids = new Set(
+    step.inputs.flatMap(({ id, feedbackFrom }) => {
+      if (!isOptionalInput(step, id)) return []
+      // The only grant for feedback is the binding on this receiving run.
+      // In particular, committed bytes from a prior execution do not count.
+      if (feedbackFrom) return run?.feedback?.includes(id) ? [] : [id]
+      const binding = selection?.find(({ artifactId }) => artifactId === id)
+      if (binding?.omitted) return [id]
+      const candidates =
+        selected && binding?.pending
+          ? [binding.pending]
+          : incoming.flatMap((edge) =>
+              !selected && edge.artifactId === id ? [edge.from] : [],
+            )
+      if (!candidates.length) return []
+      // Once input evidence was captured, future choices must not change
+      // what a suspended or still-running invocation was allowed to see.
+      const captured = run && record.inputs?.[run.id]
+      if (captured) return Object.hasOwn(captured, id) ? [] : [id]
+      const skipped = candidates.some((from) => {
+        const producer = record.state.steps[from]
+        return producer?.status === 'skipped' && !producer.reused
+      })
+      return skipped ? [id] : []
+    }),
+  )
+  if (!ids.size) return record
   const missing = new Map<string, ResolvedArtifact>()
   const flow = {
     ...record.flow,

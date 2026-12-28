@@ -52,6 +52,33 @@ test('Schema properties, variants and external parameter references drive comple
   )
 })
 
+test('Branch completion identifies direct and ordered choice targets, not conditions', () => {
+  const stage = '---\nsteps:\n  - spec:\n      '
+  expect(completions('stage', `${stage}ne`)?.options).toContain('next:')
+  expect(completions('stage', `${stage}next: $e`)).toMatchObject({
+    prefix: '$e',
+    data: { path: ['steps', 'spec', 'next'] },
+  })
+  const row = `${stage}next:\n        `
+  expect(completions('stage', `${row}- `)?.options).toEqual(
+    expect.arrayContaining(['when:', 'step:', 'otherwise:', 'reason:']),
+  )
+  expect(
+    completions(
+      'stage',
+      `${row}- when: invocation.exit_code == 0\n          step: `,
+    ),
+  ).toMatchObject({ data: { path: ['steps', 'spec', 'next', 'step'] } })
+  expect(completions('stage', `${row}- otherwise: `)).toMatchObject({
+    data: { path: ['steps', 'spec', 'next', 'otherwise'] },
+  })
+  expect(completions('stage', `${row}- when: `)).toBeUndefined()
+  expect(
+    completions('stage', `${row}- when: invocation.exit_code == 0\n          `)
+      ?.options,
+  ).toEqual(['step:', 'reason:'])
+})
+
 linux(
   'Data completion follows draft instances and excludes disabled, dropped and assigned keys',
   async () => {
@@ -118,6 +145,33 @@ linux(
     expect(after).not.toContain('design.requirements')
     expect(after).not.toContain('design.skipped')
     expect(await complete(`${req}model: `)).toContain('demo/uart')
+    const targets = await complete(`${req}next: `)
+    expect(targets).toEqual(
+      expect.arrayContaining([
+        'dv.lint',
+        'design.build',
+        'design.requirements',
+        '$end',
+        '$fail',
+      ]),
+    )
+    expect(targets).not.toContain('design.skipped')
+    expect(targets).not.toContain('design.omitted')
+    expect(await complete(`${req}next:\n            - otherwise: `)).toEqual(
+      targets,
+    )
+    const local = completions('stage', '---\nsteps:\n  - spec:\n      next: ')
+    if (!local) throw Error('Missing local branch completion request')
+    expect(
+      (
+        await resolveCompletion(
+          source,
+          'stage',
+          local,
+          'steps:\n  - spec:\n      as: requirements\n  - generate: {as: build}\n',
+        )
+      ).options,
+    ).toEqual(['requirements', 'build', '$end', '$fail'])
   },
 )
 

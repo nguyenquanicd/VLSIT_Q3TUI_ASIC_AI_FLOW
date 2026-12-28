@@ -56,8 +56,20 @@ the actual file set.
 | `invalidate_on_change` | Boolean | No | Defaults to `true`. Apply [input freshness](artifacts.md#revision-and-input-freshness) to this artifact. |
 | `when` | Expression over step parameters | No | Selects the input when loading the flow, such as taking a UVM configuration only when `testbench == "uvm"`. |
 
-An input produced by a step still creates a dependency when
-`invalidate_on_change` is `false`.
+An ordinary input produced by a step still creates a dependency when
+`invalidate_on_change` is `false`. An optional input from a downstream
+producer that feeds back along a [control return](flow.md#step-branches)
+is different. Infer this relationship from the resolved flow, including
+indirect and cross-stage returns, not declaration order alone. It does not
+make the consumer wait for a future producer. Default `invalidate_on_change`
+to `false` for feedback and reject an explicit `true`. A required input
+cannot close such a cycle.
+
+For example, `generate_rtl` can declare `lint_report` with `required: false`.
+On first entry it sees no feedback, even if an earlier execution left a
+file. After Lint selects a return, supply the applicable approved report
+from this execution under the task's normal read grants. A newer report
+alone does not dispatch the consumer again.
 
 ## Output artifacts
 

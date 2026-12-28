@@ -16,11 +16,16 @@ import type {
   StepInstanceId,
 } from '../../api/workflow'
 import { fingerprint, matchingPaths } from '../artifacts/evidence'
+import {
+  isOmittedInput,
+  projectedArtifact,
+  projectSelectiveInputs,
+} from '../artifacts/selective-inputs'
 import type { ExecutionRecord } from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import { signature } from './definition-update'
-import { delegation } from './plan'
+import { choiceAffectedSteps, delegation } from './plan'
 import { resourcesFresh, type ToolResources } from './tool-resources'
 
 type Selection = Extract<
@@ -97,6 +102,49 @@ function inputSources(flow: ResolvedFlow) {
   }
 }
 
+function missingBranchControllers(
+  flow: ResolvedFlow,
+  steps: ResolvedStep[],
+  available: ReadonlySet<StepInstanceId>,
+) {
+  const controllers = steps.filter(({ next }) => next !== undefined)
+  const unavailable = new Set(
+    controllers.map(({ id }) => id).filter((id) => !available.has(id)),
+  )
+  const missing = new Map<StepInstanceId, StepInstanceId>()
+  if (!unavailable.size) return missing
+
+  const edges = [
+    ...flow.dependencies.filter(({ reason }) => reason === 'stage_order'),
+    ...controllers.flatMap(({ id: from, next }) =>
+      (next ?? []).flatMap(({ target: to, returning }) =>
+        returning || to === '$end' || to === '$fail' ? [] : [{ from, to }],
+      ),
+    ),
+  ]
+  const incoming = new Set(edges.map(({ to }) => to))
+  const outgoing = Map.groupBy(edges, ({ from }) => from)
+  const reachable = new Set(
+    steps.map(({ id }) => id).filter((id) => !incoming.has(id)),
+  )
+  for (const from of reachable)
+    for (const { to } of outgoing.get(from) ?? []) {
+      // Ordinary unchecked steps contract within the lane. An unavailable
+      // decision cannot authorize either an explicit or a bypassed path.
+      if (unavailable.has(from)) missing.set(to, from)
+      else reachable.add(to)
+    }
+  for (const [id, controller] of missing) {
+    if (reachable.has(id)) {
+      missing.delete(id)
+      continue
+    }
+    for (const { to } of outgoing.get(id) ?? [])
+      if (!missing.has(to) && !reachable.has(to)) missing.set(to, controller)
+  }
+  return missing
+}
+
 export function selectivePlan(
   flow: ResolvedFlow,
   request: ExecuteRequest & { scope: Selection },
@@ -107,8 +155,11 @@ export function selectivePlan(
   const steps = flow.stages.flatMap((stage) => stage.steps)
   const definitions = new Map(steps.map((step) => [step.id, step]))
   const { producers, validator } = inputSources(flow)
+  const affected = choiceAffectedSteps(flow)
   const selected = new Set(scope.stepIds)
   validateSelection(scope.stepIds, new Set(definitions.keys()))
+  const available = new Set(selected)
+  let missingControllers = missingBranchControllers(flow, steps, available)
   const rows = new Map<string, SelectiveStepPlan>()
   const evidence: SelectiveEvidence = Object.create(null)
   const outputEvidence: Version[] = []
@@ -121,8 +172,14 @@ export function selectivePlan(
       throw new ApiError('VALIDATION_ERROR', 'Dependency cycle in flow.')
     visiting.add(step.id)
     const checked = selected.has(step.id)
+    const controller = missingControllers.get(step.id)
     const inputs = new Map(
       step.inputs.map(({ id, required }) => [id, required]),
+    )
+    const feedback = new Map(
+      step.inputs.flatMap(({ id, feedbackFrom }) =>
+        feedbackFrom ? [[id, feedbackFrom] as const] : [],
+      ),
     )
     for (const id of step.modifies) inputs.set(id, true)
     for (const id of step.outputs)
@@ -130,6 +187,20 @@ export function selectivePlan(
     const bindings: Input[] = []
     const details: SelectiveArtifactPlan[] = []
     for (const [artifactId, required] of inputs) {
+      const feedbackFrom = feedback.get(artifactId)
+      if (feedbackFrom) {
+        // A preview never binds feedback from its target commit or from a
+        // planned producer. A new receiving run may bind an accepted return.
+        details.push({
+          artifactId,
+          direction: 'input',
+          required,
+          status: 'missing',
+          producer: feedbackFrom,
+          reason: 'Available only on an accepted return carrying feedback.',
+        })
+        continue
+      }
       const { chain, supplied } = producers(step.id, artifactId)
       // The resolver orders modifiers transitively. Include earlier modifiers
       // even when the graph has no direct artifact edge from them to this reader.
@@ -146,8 +217,12 @@ export function selectivePlan(
         : undefined
       const version = pending
         ? undefined
-        : (inspect(artifactId, ordered, supplied) ??
-          (step.modifies.includes(artifactId)
+        : (inspect(
+            artifactId,
+            ordered.filter((id) => !affected.has(id)),
+            supplied,
+          ) ??
+          (!affected.has(step.id) && step.modifies.includes(artifactId)
             ? inspect(artifactId, [step.id], false)
             : undefined))
       const omitted = !required && !version && !pending ? true : undefined
@@ -181,9 +256,10 @@ export function selectivePlan(
     )
     const action = !checked
       ? 'skipped'
-      : missing
+      : missing || controller
         ? 'blocked'
         : !force &&
+            !affected.has(step.id) &&
             !details.some(
               ({ status }) => status === 'pending' || status === 'stale',
             ) &&
@@ -191,7 +267,9 @@ export function selectivePlan(
           ? 'reuse'
           : 'run'
     for (const artifactId of new Set([...step.outputs, ...step.modifies])) {
-      const version = inspect(artifactId, [step.id], false)
+      const version = affected.has(step.id)
+        ? undefined
+        : inspect(artifactId, [step.id], false)
       if (version && action !== 'run') outputEvidence.push(version)
       details.push({
         artifactId,
@@ -217,15 +295,36 @@ export function selectivePlan(
       action,
       artifacts: details,
     }
-    if (missing && action === 'blocked')
-      row.reason = `${step.id}: ${missing.reason}`
+    if (checked && controller) {
+      const action = selected.has(controller)
+        ? `Resolve the blockers on ${controller}`
+        : `Select ${controller}`
+      row.reason = `${step.id}: ${action} to evaluate the controlling branch.`
+    } else if (checked && missing) row.reason = `${step.id}: ${missing.reason}`
     rows.set(step.id, row)
     evidence[step.id] = bindings
     visiting.delete(step.id)
     return row
   }
 
-  const selection = steps.map(evaluate)
+  // Artifact inspection can rule out selected controllers too. Repeat until
+  // no newly blocked controller removes another potential route.
+  let selection: SelectiveStepPlan[]
+  for (;;) {
+    selection = steps.map(evaluate)
+    let changed = false
+    for (const { action, stepId } of selection)
+      if (
+        action === 'blocked' &&
+        definitions.get(stepId)?.next !== undefined &&
+        available.delete(stepId)
+      )
+        changed = true
+    if (!changed) break
+    missingControllers = missingBranchControllers(flow, steps, available)
+    rows.clear()
+    outputEvidence.length = 0
+  }
   const preview: ExecutionPreview = {
     id: crypto.randomUUID(),
     flow: flow.key,
@@ -247,6 +346,18 @@ export function selectivePlan(
           ]
         : [],
     ),
+  }
+  if (!preview.steps.length) {
+    const blocked = selection.find(
+      ({ action, stepId }) =>
+        action === 'blocked' && missingControllers.has(stepId),
+    )
+    if (blocked?.reason)
+      preview.blockers.push({
+        severity: 'error',
+        code: 'BRANCH_CONTROLLER_REQUIRED',
+        message: blocked.reason,
+      })
   }
   return { preview, evidence, outputEvidence }
 }
@@ -525,13 +636,15 @@ export function verifySelectedInputs(
       'Selection evidence is unavailable. Start a new execution.',
     )
   const resumed = record.inputs?.[run.id]
+  const projected = projectSelectiveInputs(record, run.stepId).flow
   const step = record.flow.stages
     .flatMap(({ steps }) => steps)
     .find(({ id }) => id === run.stepId)
   for (const { artifactId, version, pending, omitted } of inputs) {
     // An explicitly omitted optional input is projected to an empty file set
     // at the managed artifact boundaries, not accepted as unchecked bytes.
-    if (omitted) continue
+    const declaration = projectedArtifact(projected, artifactId)
+    if (omitted || (declaration && isOmittedInput(declaration))) continue
     const stop = () => {
       throw new ApiError(
         'BLOCKED',

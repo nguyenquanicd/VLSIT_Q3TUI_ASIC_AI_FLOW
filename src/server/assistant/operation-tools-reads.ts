@@ -63,13 +63,14 @@ export const settingEdits = array(
         minItems: 2,
         maxItems: 4,
         description:
-          'Setting path, such as ["execution","max_step_loops"] or ["llm","model"].',
+          'Setting path, such as ["execution","max_flow_loops"] or ["execution","branch_return_policy"].',
       },
       op: choice(['set', 'remove']),
       value: {
         type: ['string', 'number', 'array', 'null'],
         items: { type: 'number' },
-        description: 'Required for set.',
+        description:
+          'Required for set. Flow loop limits are positive safe integers; branch return policies are stop, keep_running, wait, or ask.',
       },
     },
     ['path', 'op'],

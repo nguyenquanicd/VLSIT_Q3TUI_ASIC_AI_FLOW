@@ -8,10 +8,12 @@ import { useOverlayFocus } from '@tui/hooks/use-focus-info'
 import { cod } from '@tui/lib/ui/nerd-fonts/sets/cod'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { workflowFocus } from '../lib/focus-info'
-import type {
-  DiagramData,
-  dependencyDiagram,
-  Target,
+import {
+  type DiagramData,
+  type dependencyDiagram,
+  routeCriterion,
+  routeLabel,
+  type Target,
 } from '../utils/dependency-diagram'
 import { DependencyCanvas } from './dependency-canvas'
 export function FlowDependencies({
@@ -42,6 +44,30 @@ export function FlowDependencies({
   )
   useOverlayFocus(expanded ? expandedFocus : null)
   const edge = current?.edge
+  const route = edge && 'kind' in edge ? edge : undefined
+  const hasRouting = flow?.stages.some((stage) =>
+    stage.steps.some(
+      (step) =>
+        step.next?.length || step.inputs.some((input) => input.feedbackFrom),
+    ),
+  )
+  const description = route
+    ? [
+        routeLabel(route),
+        routeCriterion(route),
+        route.kind === 'feedback'
+          ? route.artifacts.join(', ')
+          : route.rule.reason,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : edge &&
+      flow?.dependencies
+        .filter((d) => d.from === edge.from && d.to === edge.to)
+        .map((d) =>
+          d.reason === 'artifact' ? `Artifact: ${d.artifactId}` : d.reason,
+        )
+        .join('  ')
   if (flow && !flow.stages.some((stage) => stage.steps.length))
     return <text>No active steps.</text>
   const props = diagram.targets
@@ -72,7 +98,7 @@ export function FlowDependencies({
           truncate
           wrapMode="none"
         >
-          {flow && !flow.dependencies.length
+          {flow && !flow.dependencies.length && !hasRouting
             ? ' No dependencies.'
             : 'taskFlow' in data && data.taskFlow.runner === 'extension'
               ? ' Addon determines order'
@@ -102,16 +128,9 @@ export function FlowDependencies({
             height={Math.max(1, height - 2)}
           >
             <DialogTitle>{title}</DialogTitle>
-            {edge && flow && (
-              <text>
-                {flow.dependencies
-                  .filter((d) => d.from === edge.from && d.to === edge.to)
-                  .map((d) =>
-                    d.reason === 'artifact'
-                      ? `Artifact: ${d.artifactId}`
-                      : d.reason,
-                  )
-                  .join('  ')}
+            {description && (
+              <text truncate wrapMode="none">
+                {description}
               </text>
             )}
             <box height={Math.max(1, height - 10)}>

@@ -6,6 +6,7 @@ import type { StepRun } from '../../api/execution'
 import type { ResultRef } from '../../api/review'
 import type { Question } from '../../api/tickets'
 import { fresh } from '../artifacts/results'
+import { isBranchTicket } from '../engine/branch-ticket'
 import { resourcesFresh } from '../engine/tool-resources'
 import {
   detachedRepairReview,
@@ -57,6 +58,7 @@ function eligible(
 ) {
   const { context } = q
   if (
+    isBranchTicket(ticket) ||
     ticket.action ||
     ticket.escalation ||
     ticket.status === 'done' ||

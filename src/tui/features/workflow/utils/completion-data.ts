@@ -173,6 +173,25 @@ export async function resolveCompletion(
   const doc = fields(await source.parse(document))
   const entries = list(doc[kind === 'flow' ? 'stages' : 'steps'])
   const owner = entries[index]
+  const routeTargets = ['$end', '$fail']
+  if (kind === 'stage' && path[0] === 'steps' && path[2] === 'next')
+    return result([...entries.map((step) => step.id), ...routeTargets], 'Step')
+  if (
+    kind === 'flow' &&
+    path[0] === 'stages' &&
+    path[2] === 'overrides' &&
+    path[4] === 'next'
+  ) {
+    const stageSteps = await Promise.all(
+      entries.map(async (entry) => {
+        const stage = await source.read('stage', entry.key)
+        return selected(stage, entry.options).map(
+          (step) => `${entry.id}.${step.id}`,
+        )
+      }),
+    )
+    return result([...stageSteps.flat(), ...routeTargets], 'Step')
+  }
   if (kind === 'flow' && owner) {
     const stage = await source.read('stage', owner.key)
     const overrides = fields(owner.options.overrides)

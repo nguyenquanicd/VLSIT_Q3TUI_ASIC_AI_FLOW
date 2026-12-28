@@ -22,7 +22,9 @@ import type {
   SettingsView,
 } from '../../../../api/settings'
 import {
+  branchPolicyPath,
   type Draft,
+  flowLoopPath,
   groupOf,
   type groups,
   key,
@@ -343,13 +345,32 @@ export function useSettings(destination?: SettingDestination) {
   function find(path: FieldPath) {
     return drafts.find((d) => key(d.path) === key(path))
   }
+  function field(path: FieldPath) {
+    const entry = view?.fields.find((f) => key(f.path) === key(path))
+    const draft = find(path)
+    const { inherited, effective } = entry ?? {}
+    return {
+      draft,
+      value: draft ? draft.value : entry?.value,
+      inherited,
+      higher:
+        effective &&
+        effective.source !== layer &&
+        effective.source !== inherited?.source
+          ? effective
+          : undefined,
+      error: errors(path),
+    }
+  }
   function edit(path: FieldPath, value: Draft['value']) {
     if (observer || busy || refreshRequired || savedRevision.current) return
     const fieldKey = key(path)
     const resetDraft =
       (path[0] === 'tools' ||
         (path[0] === 'llm' && path[1] === 'model') ||
-        (path[0] === 'assistant' && path[1] === 'permissions')) &&
+        (path[0] === 'assistant' && path[1] === 'permissions') ||
+        fieldKey === key(branchPolicyPath) ||
+        fieldKey === key(flowLoopPath)) &&
       value === undefined &&
       view?.fields.find((field) => key(field.path) === fieldKey)?.value ===
         undefined
@@ -664,6 +685,7 @@ export function useSettings(destination?: SettingDestination) {
     pending,
     drafts,
     find,
+    field,
     edit,
     errors,
     apply,

@@ -84,12 +84,61 @@ separator in a qualified reference.
 | `gate` | `manual`, `auto` or `unattended` | No | Selects the approval rule for this step instance. For example, `manual` requires the user to approve the ASIC synthesis result. |
 | `model` | Model reference | No | Selects the provider or gateway and model for this step instance's LLM tasks. See [LLM Selection](llm.md). |
 | `run_after` | List of step instance references | No | Requires the listed steps to complete, including any required approval, before this step can start. References can select steps in other stages. |
+| `next` | Step reference, terminal or ordered choices | No | Replaces the instance's stage transition, including all conditions and reasons. |
 
 Use `run_after` when the outcome of an earlier step determines whether a later
 step should run. For example, `smoke` and `asic_synth` both read RTL, so artifact
 dependencies can allow them to run in parallel. Set `run_after: [smoke]` on
 `asic_synth` to wait for the smoke test to pass before running synthesis. Files
 that a step reads are declared in its `inputs`.
+
+## Step branches
+
+Omitting `next` inherits the stage declaration. With neither declaration,
+retain ordinary scheduling. A direct string selects one target. Otherwise
+use ordered entries with `when` and `step`, ending in exactly one `otherwise`
+target. Any entry may include a nonempty `reason`. The first true condition
+wins. A single `otherwise` can explain an unconditional jump.
+
+```yaml
+stages:
+  - rtl
+  - verification:
+      overrides:
+        lint:
+          next:
+            - when: lint_report.fatal > 0
+              step: $fail
+              reason: Manual investigation required.
+            - when: lint_report.errors > 0
+              step: rtl.generate_rtl
+            - otherwise: verification.simulation
+```
+
+Resolve targets across the active flow after parameters, `when`, `drop`
+and overrides. Use unique short step IDs or qualified `stage.step` instance
+IDs. Reject unknown and ambiguous targets. `$end` and `$fail` terminate
+only this branch, successfully or unsuccessfully respectively. They are
+not step invocations. A successful check or approval on the source does
+not turn `$fail` into a successful branch.
+
+Conditions may reference only the current step's effective parameters,
+declared JSON artifacts it reads or produces, and its own applicable tool
+results (for example `lint.exit_code` for an invocation named `lint`).
+`invocation.exit_code` uses the last applicable tool call in this run.
+Use a short operand such as `lint_report.errors` or `mode` when unambiguous.
+Explicit prefixes are `inputs`, `outputs`, `modifies` and `parameters`.
+For a prefixed artifact reference, use the longest declared ID ending at
+a dot boundary that leaves a field to read. For example, if both `lint`
+and `lint.report` are outputs, `outputs.lint.report.errors` reads `errors`
+from `lint.report`. Reject ambiguous shorthand rather than guessing.
+An artifact reference uses one JSON file at step completion, including
+for an input modified by this step. Use dotted fields, JSON scalars,
+`==`, `!=`, `<`, `<=`, `>`, `>=`, `in` with a list, `not`, `and`, `or`
+and parentheses. Do not execute code or coerce types. Validate syntax and
+references at load. Missing, invalid or ambiguous evidence and type errors
+on evaluation are errors, not a false condition or permission to fall back.
+See [branch execution](engine.md#step-branch-execution).
 
 ## Artifact sources
 
@@ -151,7 +200,10 @@ against the resolved flow.
   in the flow. An ambiguous short ID MUST be reported with its matching
   qualified IDs.
 - Parameter values MUST satisfy their stage or step declarations.
-- Each required input MUST have a source. The dependency graph MUST be acyclic.
+- Each required input MUST have a source on every path that reaches its
+  consumer. Reject a branch that can bypass the only required producer.
+  The prerequisite graph MUST be acyclic. Control returns and inferred
+  [feedback inputs](step.md#input-artifacts) are not prerequisite edges.
 - Two active producers of the same effective artifact ID are an error. Report
   both step instances. A required input with a declared source that matches no
   files at execution time is reported as missing input.
@@ -159,9 +211,10 @@ against the resolved flow.
 - After applying `drop` and step selection conditions, the flow MUST have at
   least one active step.
 
-A flow is complete when every active step has passed or has a valid source
+A flow is complete when every required step on the selected paths has passed or has a valid source
 validation result on its current inputs, and all required approvals are
-complete. A stale result means the flow still has work to do. The engine
+complete and no selected branch failed. A stale result on a required path
+means the flow still has work to do. The engine
 evaluates a scoped [flow execution](engine.md#freshness-and-execution-outcomes)
 against its requested goal.
 

@@ -28,6 +28,180 @@ import {
 
 afterEach(disposeShell)
 
+test('Execution Settings validates the flow loop limit and edits the inherited branch policy', async () => {
+  await using project = await openTestProject()
+  const { client } = project
+  const validate = spyOn(client.settings, 'validate')
+  const apply = spyOn(client.settings, 'apply')
+  const loopPath = ['execution', 'max_flow_loops'] as const
+  const policyPath = ['execution', 'branch_return_policy'] as const
+  async function fields(layer: 'user' | 'session') {
+    const { fields } = await client.settings.get(layer)
+    return {
+      loops: fields.find(({ path }) => path[1] === loopPath[1]),
+      policy: fields.find(({ path }) => path[1] === policyPath[1]),
+    }
+  }
+  const s = await renderShell(projectManifest(client), 72, 34)
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.waitFor('Maximum flow loops')
+    await s.waitFor('Keep running')
+    const defaults = await fields('user')
+    expect(defaults.loops?.inherited).toEqual({ source: 'defaults', value: 5 })
+    expect(defaults.policy?.inherited).toEqual({
+      source: 'defaults',
+      value: 'keep_running',
+    })
+
+    await s.click('Keep running')
+    await s.waitFor('Stop affected runs')
+    expect(s.screen()).toContain('Wait for affected runs')
+    expect(s.screen()).toContain('Ask before returning')
+    expect(s.screen()).toContain('Settings › Branch return policy')
+    expect(s.screen().trimEnd().split('\n').at(-1)).toContain('Select')
+    await s.key('ESCAPE')
+    await s.waitFor('Stop affected runs', false)
+    expect(s.screen()).not.toContain('Branch return policy *')
+    expect(s.screen().trimEnd().split('\n').at(-1)).toContain('Menu')
+    await s.key('RETURN')
+    await s.waitFor('Stop affected runs')
+    await s.key('END')
+    await s.key('ARROW_UP')
+    await s.key('RETURN')
+    await s.waitFor('Stop affected runs', false)
+    await s.waitFor('Branch return policy *')
+    expect(s.screen()).toContain('Wait for affected runs')
+    expect(await fields('user')).toEqual(defaults)
+
+    await act(() => s.ui.resize(120, 36))
+    await s.frame()
+    const flowLoopRow = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => line.includes('Maximum flow loops'))
+    expect(flowLoopRow).toBeGreaterThanOrEqual(0)
+    await s.click('  5  ', 2, flowLoopRow + 1)
+    await act(() => {
+      s.ui.renderer.currentFocusedEditor?.insertText('1.00000000000000001')
+    })
+    await s.frame()
+    await s.click('Apply')
+    await s.waitFor('Enter a whole number')
+    expect(validate).not.toHaveBeenCalled()
+    expect(apply).not.toHaveBeenCalled()
+    expect(await fields('user')).toEqual(defaults)
+
+    await act(async () => {
+      const x = Bun.stringWidth(
+        s.screen().split('\n')[flowLoopRow]?.split('Maximum flow loops')[0] ??
+          '',
+      )
+      await s.ui.mockMouse.click(x + 1, flowLoopRow + 2)
+    })
+    await s.frame()
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe(
+      '1.00000000000000001',
+    )
+    await s.key('HOME')
+    await s.key('END', false, true)
+    await s.key('0')
+    expect(s.ui.renderer.currentFocusedEditor?.plainText).toBe('0')
+    await s.click('Apply')
+    await s.waitFor('must be >= 1')
+    expect(s.screen()).toContain('Maximum flow loops *')
+    expect(s.screen()).toContain('Branch return policy *')
+    expect(apply).not.toHaveBeenCalled()
+    expect(await fields('user')).toEqual(defaults)
+
+    await s.click('  0  ', 2)
+    await s.key('HOME')
+    await s.key('DELETE')
+    await s.key('1')
+    await s.click('Apply')
+    await s.waitFor('Applied')
+    await s.waitFor('Wait for affected runs')
+    expect(apply.mock.calls[0]?.[0].edits).toEqual([
+      { op: 'set', path: [...policyPath], value: 'wait' },
+      { op: 'set', path: [...loopPath], value: 1 },
+    ])
+    const user = await fields('user')
+    expect(user.loops?.value).toBe(1)
+    expect(user.policy?.value).toBe('wait')
+
+    await s.click(`${cod.chevron_down} User`)
+    await s.click(`${cod.chevron_right} This session`)
+    await s.key('ARROW_RIGHT')
+    await s.waitFor('This session / Execution')
+    await s.waitFor('Wait for affected runs')
+    expect((await fields('session')).policy?.inherited).toEqual({
+      source: 'user',
+      value: 'wait',
+    })
+    await s.click('Wait for affected runs')
+    await s.key('END')
+    await s.key('ARROW_UP')
+    await s.key('RETURN')
+    await s.waitFor('Branch return policy *')
+    await s.click('Use inherited value')
+    await s.waitFor('Branch return policy *', false)
+    expect(apply).toHaveBeenCalledTimes(1)
+    await s.click('Wait for affected runs')
+    await s.click('Ask before returning')
+    await s.click('Apply')
+    await s.waitFor('Applied')
+    await s.waitFor('Ask before returning')
+    expect((await fields('session')).policy?.value).toBe('ask')
+    expect((await fields('user')).policy?.effective).toEqual({
+      source: 'session',
+      value: 'ask',
+    })
+
+    await s.click('Use inherited value')
+    await s.click('Apply')
+    await s.waitFor('Applied')
+    await s.waitFor('Wait for affected runs')
+    expect(apply.mock.calls[2]?.[0].edits).toEqual([
+      { op: 'remove', path: [...policyPath] },
+    ])
+    const session = (await fields('session')).policy
+    expect(session?.value).toBeUndefined()
+    expect(session?.effective).toEqual({ source: 'user', value: 'wait' })
+  } finally {
+    await s.close()
+  }
+}, 15000)
+
+test('An observer can read Execution branch settings but cannot edit them', async () => {
+  await using project = await openTestProject()
+  const client = await project.connect()
+  const validate = spyOn(client.settings, 'validate')
+  const apply = spyOn(client.settings, 'apply')
+  const s = await renderShell(projectManifest(client), 100, 32)
+  try {
+    await s.click('Edit')
+    await s.click('Settings')
+    await s.waitFor('Maximum flow loops')
+    await s.waitFor('Read-only')
+    await s.click('Keep running')
+    expect(s.screen()).not.toContain('Ask before returning')
+    const flowLoopRow = s
+      .screen()
+      .split('\n')
+      .findIndex((line) => line.includes('Maximum flow loops'))
+    expect(flowLoopRow).toBeGreaterThanOrEqual(0)
+    await s.click('  5  ', 2, flowLoopRow + 1)
+    await s.key('1')
+    expect(s.screen()).not.toContain('Maximum flow loops *')
+    expect(s.screen()).not.toContain('Branch return policy *')
+    expect(validate).not.toHaveBeenCalled()
+    expect(apply).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
 test('Settings edits one layer at a time and limits connections to User', async () => {
   await using project = await openSettingsProject(true)
   const c = project.client

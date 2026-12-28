@@ -10,6 +10,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { RequestOptions } from '../../src/api/common'
+import type { BranchDecision, StepRun } from '../../src/api/execution'
+import type { StepResult } from '../../src/api/review'
 import type {
   ConnectionConfig,
   SettingPath,
@@ -18,6 +20,12 @@ import type {
   SettingsView,
 } from '../../src/api/settings'
 import { connectProject } from '../../src/api/transport/project-client'
+import type {
+  DefinitionPreview,
+  ResolvedFlow,
+  ResolvedStep,
+  StageDeclaration,
+} from '../../src/api/workflow'
 import { createOperations } from '../../src/server/application/operations'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -85,6 +93,338 @@ test('layers resolve across files, SQLite reopen and explicit session replacemen
     api.apply({ layer: 'project', revision: before.revision, edits: [] }),
   ).rejects.toMatchObject({ code: 'CONFLICT' })
 })
+
+test('branch settings default, persist, inherit, and reject invalid batches atomically', async () => {
+  const limit: SettingPath = ['execution', 'max_flow_loops']
+  const policy: SettingPath = ['execution', 'branch_return_policy']
+  const view = await api.get('project')
+  expect(field(view, limit)?.effective).toEqual({
+    source: 'defaults',
+    value: 5,
+  })
+  expect(field(view, policy)?.effective).toEqual({
+    source: 'defaults',
+    value: 'keep_running',
+  })
+  for (const [layer, value, action] of [
+    ['user', Number.MAX_SAFE_INTEGER, 'stop'],
+    ['project', 2, 'wait'],
+    ['session', 1, 'ask'],
+  ] as const) {
+    const saved = await api.apply({
+      layer,
+      revision: (await api.get(layer)).revision,
+      edits: [
+        { path: limit, op: 'set', value },
+        { path: policy, op: 'set', value: action },
+      ],
+    })
+    expect(field(saved.settings, limit)?.effective).toEqual({
+      source: layer,
+      value,
+    })
+    expect(field(saved.settings, policy)?.effective).toEqual({
+      source: layer,
+      value: action,
+    })
+  }
+  expect(readFileSync(user, 'utf8')).toContain('branch_return_policy: stop')
+  const disk = readFileSync(project, 'utf8')
+  expect(disk).toContain('max_flow_loops: 2')
+  state.close()
+  state = ProjectState.open(root)
+  api = settings(root, home, state)
+  const session = await api.get('session')
+  expect(field(session, limit)).toMatchObject({
+    inherited: { source: 'project', value: 2 },
+    effective: { source: 'session', value: 1 },
+  })
+  expect(field(session, policy)).toMatchObject({
+    inherited: { source: 'project', value: 'wait' },
+    effective: { source: 'session', value: 'ask' },
+  })
+  for (const value of [0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1]) {
+    const request: SettingsRequest = {
+      layer: 'project',
+      revision: session.revision,
+      edits: [
+        { path: limit, op: 'set', value },
+        { path: policy, op: 'set', value: 'keep-running' },
+      ],
+    }
+    const validation = await api.validate(request)
+    expect(validation.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: limit, severity: 'error' }),
+        expect.objectContaining({ path: policy, severity: 'error' }),
+      ]),
+    )
+    await expect(api.apply(request)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    expect(readFileSync(project, 'utf8')).toBe(disk)
+  }
+  const removed = await api.apply({
+    layer: 'session',
+    revision: session.revision,
+    edits: [
+      { path: limit, op: 'remove' },
+      { path: policy, op: 'remove' },
+    ],
+  })
+  expect(field(removed.settings, limit)?.effective).toEqual({
+    source: 'project',
+    value: 2,
+  })
+  expect(field(removed.settings, policy)?.effective).toEqual({
+    source: 'project',
+    value: 'wait',
+  })
+})
+
+test.skipIf(process.platform !== 'linux')(
+  'branch settings and execution evidence survive socket reads; malformed replies are rejected',
+  async () => {
+    const now = new Date().toISOString()
+    const branch: BranchDecision = {
+      target: 'rtl.lint',
+      when: 'invocation.exit_code == 0',
+      reason: 'Recheck RTL',
+      returning: true,
+      actual: { 'invocation.exit_code': 0, flag: true, report: null },
+      loop: { count: 1, limit: 5 },
+      feedback: ['report'],
+    }
+    const run: StepRun = {
+      id: 'run',
+      executionId: 'execution',
+      workId: 'work',
+      worktree: root,
+      freshness: 'fresh',
+      stepId: 'rtl.lint',
+      status: 'completed',
+      revision: 'run-revision',
+      startedAt: now,
+      finishedAt: now,
+      branch,
+      feedback: ['seed'],
+    }
+    const result: StepResult = {
+      ref: { stepRunId: run.id, revision: 'result-revision' },
+      stepId: run.stepId,
+      branch,
+      gate: 'manual',
+      outputs: [],
+      blockingTickets: [],
+      review: { total: 0, remaining: 0, byArtifact: [] },
+      approval: null,
+      canApprove: true,
+      repairStarted: false,
+    }
+    const source = { kind: 'project' } as const
+    const step: ResolvedStep = {
+      id: run.stepId,
+      definition: { id: 'lint', source, kind: 'step' },
+      displayName: 'Lint',
+      path: 'STEP.md',
+      parameters: {},
+      inputs: [
+        {
+          id: 'report',
+          required: false,
+          invalidateOnChange: false,
+          feedbackFrom: 'rtl.check',
+        },
+      ],
+      next: [
+        { target: 'rtl.check', when: 'invocation.exit_code == 0' },
+        { target: '$fail', reason: 'Checks failed' },
+      ],
+      outputs: [],
+      modifies: [],
+      gate: 'manual',
+      model: null,
+      tasks: [],
+      taskFlow: { runner: 'extension' },
+      checks: [],
+    }
+    const flow: ResolvedFlow = {
+      key: { id: 'chip', source },
+      displayName: 'Chip',
+      stages: [
+        {
+          id: 'rtl',
+          definition: { id: 'rtl', source, kind: 'stage' },
+          displayName: 'RTL',
+          parameters: {},
+          steps: [
+            { ...step, id: 'rtl.check', inputs: [], next: undefined },
+            step,
+          ],
+        },
+      ],
+      dependencies: [],
+      artifacts: [],
+    }
+    const view = await api.get('session')
+    const stageKey = { id: 'rtl', source, kind: 'stage' } as const
+    const stage: DefinitionPreview<StageDeclaration> = {
+      diagnostics: [],
+      resolved: {
+        steps: [
+          { id: 'prepare', step: 'prepare', next: 'lint' },
+          {
+            id: 'lint',
+            step: 'lint',
+            next: [
+              { when: 'invocation.exit_code == 0', step: 'rtl.check' },
+              { otherwise: '$fail', reason: 'Checks failed' },
+            ],
+          },
+        ],
+      },
+    }
+    const unix = join(dir, 'branch.sock')
+    const replies = new Map<string, unknown>([
+      ['/settings/get', view],
+      ['/workflow/previewStage', stage],
+      ['/execution/getResolvedFlow', flow],
+      ['/execution/getStepRun', run],
+      ['/execution/listStepRuns', { items: [run] }],
+      ['/review/getResult', result],
+    ])
+    const socket = Bun.serve({
+      unix,
+      fetch(request) {
+        const { pathname } = new URL(request.url)
+        if (pathname === '/events')
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                const hello = {
+                  project: { id: 'project', name: 'Chip', path: root },
+                  session: { id: 'session', startedAt: now },
+                  info: { id: 'client', access: 'manager' },
+                  token: 'local-test',
+                }
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    `data: ${JSON.stringify(hello)}\n\n`,
+                  ),
+                )
+              },
+            }),
+            { headers: { 'content-type': 'text/event-stream' } },
+          )
+        if (pathname === '/close') return new Response(null, { status: 204 })
+        if (!replies.has(pathname)) return new Response(null, { status: 404 })
+        return Response.json(replies.get(pathname))
+      },
+    })
+    try {
+      const client = await connectProject(unix)
+      try {
+        expect(await client.settings.get('session')).toEqual(view)
+        const previewStage = () =>
+          client.workflow.previewStage({ stage: stageKey })
+        expect(await previewStage()).toEqual(stage)
+        expect(await client.execution.getResolvedFlow(run.executionId)).toEqual(
+          JSON.parse(JSON.stringify(flow)),
+        )
+        expect(await client.execution.getStepRun(run.id)).toEqual(run)
+        expect(
+          await client.execution.listStepRuns({
+            executionId: run.executionId,
+          }),
+        ).toEqual({ items: [run] })
+        expect(await client.review.getResult(result.ref)).toEqual(result)
+
+        const limit: SettingPath = ['execution', 'max_flow_loops']
+        const high: SettingsView = {
+          ...view,
+          fields: [
+            {
+              path: limit,
+              effective: { source: 'session', value: Number.MAX_SAFE_INTEGER },
+            },
+          ],
+        }
+        replies.set('/settings/get', high)
+        expect(await client.settings.get('session')).toEqual(high)
+
+        const invalid = { code: 'UNAVAILABLE' }
+        for (const [key, value] of [
+          ['max_flow_loops', 0],
+          ['max_flow_loops', Number.MAX_SAFE_INTEGER + 1],
+          ['branch_return_policy', 'unknown'],
+        ]) {
+          replies.set('/settings/get', {
+            ...view,
+            fields: [
+              {
+                path: ['execution', key],
+                effective: { source: 'defaults', value },
+              },
+            ],
+          })
+          await expect(client.settings.get('session')).rejects.toMatchObject(
+            invalid,
+          )
+        }
+        replies.set('/workflow/previewStage', {
+          diagnostics: [],
+          resolved: {
+            steps: [
+              {
+                id: 'lint',
+                step: 'lint',
+                next: [{ otherwise: '$end' }, { when: 'true', step: 'check' }],
+              },
+            ],
+          },
+        })
+        await expect(previewStage()).rejects.toMatchObject(invalid)
+        for (const malformed of [
+          { ...step, next: [] },
+          { ...step, next: [{ target: 'lint' }] },
+          { ...step, next: [{ target: '$end', when: 'true' }] },
+          { ...step, inputs: [{ ...step.inputs[0], feedbackFrom: 'check' }] },
+        ]) {
+          replies.set('/execution/getResolvedFlow', {
+            ...flow,
+            stages: [{ ...flow.stages[0], steps: [malformed] }],
+          })
+          await expect(
+            client.execution.getResolvedFlow(run.executionId),
+          ).rejects.toMatchObject(invalid)
+        }
+        replies.set('/execution/getStepRun', { ...run, feedback: [1] })
+        await expect(client.execution.getStepRun(run.id)).rejects.toMatchObject(
+          invalid,
+        )
+        replies.set('/execution/listStepRuns', {
+          items: [
+            { ...run, branch: { ...branch, loop: { count: -1, limit: 5 } } },
+          ],
+        })
+        await expect(
+          client.execution.listStepRuns({ executionId: run.executionId }),
+        ).rejects.toMatchObject(invalid)
+        replies.set('/review/getResult', {
+          ...result,
+          branch: { ...branch, actual: { report: { nested: true } } },
+        })
+        await expect(client.review.getResult(result.ref)).rejects.toMatchObject(
+          invalid,
+        )
+      } finally {
+        await client.close()
+      }
+    } finally {
+      await socket.stop(true)
+    }
+  },
+)
 
 test('dotted tool IDs, null, list replacement, removal and unrelated YAML content', async () => {
   writeFileSync(
@@ -314,6 +654,21 @@ test.skipIf(process.platform !== 'linux')(
           })
           const id = await t.start()
           const execution = () => t.state.executions.get(id).state.execution
+          expect(t.state.executions.get(id).settings).toEqual(
+            expect.arrayContaining([
+              [
+                '["execution","max_flow_loops"]',
+                { path: ['execution', 'max_flow_loops'], value: 5 },
+              ],
+              [
+                '["execution","branch_return_policy"]',
+                {
+                  path: ['execution', 'branch_return_policy'],
+                  value: 'keep_running',
+                },
+              ],
+            ]),
+          )
           await until(() => execution().status === 'blocked')
           await t.c.execution.pause(id)
           const areas = new Set<string>()
@@ -358,12 +713,22 @@ test.skipIf(process.platform !== 'linux')(
             }),
           ).rejects.toMatchObject({ code: 'CONFLICT' })
           areas.clear()
-          await save(['execution', 'max_parallel_worktrees'], 1)
+          await writer.settings.apply({
+            layer: 'user',
+            revision: (await writer.settings.get('user')).revision,
+            edits: [
+              { op: 'set', path: ['execution', 'max_flow_loops'], value: 1 },
+              {
+                op: 'set',
+                path: ['execution', 'branch_return_policy'],
+                value: 'wait',
+              },
+            ],
+          })
           await until(() => areas.has('settings') && areas.has('execution'))
           expect(execution().status).toBe('stale')
-          expect(execution().reason).toContain(
-            'execution.max_parallel_worktrees',
-          )
+          expect(execution().reason).toContain('execution.max_flow_loops')
+          expect(execution().reason).toContain('execution.branch_return_policy')
           await expect(t.c.execution.resume(id)).rejects.toMatchObject({
             code: 'CONFLICT',
           })

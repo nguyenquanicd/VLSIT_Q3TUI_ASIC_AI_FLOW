@@ -89,6 +89,10 @@ export type Completion = {
   data?: DataContext
   details?: Map<string, string>
 }
+export const completionWord = {
+  prefix: /[\w.$/-]*$/,
+  suffix: /^[\w.$/-]+/,
+}
 export function ranked(options: readonly string[], prefix: string) {
   if (!prefix) return [...options]
   const search = prefix.toLowerCase()
@@ -141,35 +145,47 @@ export function completions(
     line.includes('#')
   )
     return
-  const prefix = line.match(/[\w./-]*$/)?.[0] ?? ''
+  const prefix = line.match(completionWord.prefix)?.[0] ?? ''
   const start = line.slice(0, line.length - prefix.length)
   const parents: string[] = []
   let owner = -1
   let indent = line.length - line.trimStart().length
   for (let i = rows.length - 1; i >= 0 && indent > 0; i--) {
-    const match = rows[i]?.match(/^( *)(?:- +)?([\w.-]+):/)
-    if (!match || (match[1]?.length ?? 0) >= indent) continue
-    if (rows[i]?.trimStart().startsWith('- ')) owner = i
-    parents.push(match[2] ?? '')
-    indent = match[1]?.length ?? 0
+    const match = rows[i]?.match(/^( *)(- +)?([\w.-]+):/)
+    if (!match) continue
+    const keyIndent = (match[1]?.length ?? 0) + (match[2]?.length ?? 0)
+    if (keyIndent >= indent) continue
+    if (match[2]) owner = i
+    parents.push(match[3] ?? '')
+    indent = keyIndent
   }
   const field = start.match(/([\w-]+):\s*(?:\[[^\]]*)?$/)?.[1]
   const section = field ?? parents[0]
+  const path = parents.toReversed()
+  if (field) path.push(field)
+  const routing =
+    (kind === 'stage' && path[0] === 'steps' && path[2] === 'next') ||
+    (kind === 'flow' &&
+      path[0] === 'stages' &&
+      path[2] === 'overrides' &&
+      path[4] === 'next')
+  const choiceRow = routing && parents[0] === 'next'
+  const dash = /^\s*-\s+/.test(start)
   let nodes: Schema[] = [definitionSchemas[kind]]
-  for (const key of parents.toReversed()) {
+  for (const key of field ? path.slice(0, -1) : path) {
     nodes = children(items(nodes, kind), key, kind)
   }
-  if (/^\s*-\s+/.test(start)) nodes = items(nodes, kind)
+  if (dash || choiceRow) nodes = items(nodes, kind)
   const target = field ? children(nodes, field, kind) : nodes
   if (!target.length && !parents.includes('with')) return
-  if (field || /^\s*-\s+/.test(start)) {
+  if (field || dash) {
     const choices = values(items(target, kind))
     if (choices.length)
       return { prefix, category: 'Enum', options: ranked(choices, prefix) }
   }
   const tail = after.split(/\r?\n/)
   const siblings = new Map<string, string>()
-  const keys = !field && /^\s*$/.test(start)
+  const keys = !field && (/^\s*$/.test(start) || (choiceRow && dash))
   const depth = start.length
   function scan(lines: string[], from: number, step: number) {
     for (let i = from; i >= 0 && i < lines.length; i += step) {
@@ -177,13 +193,17 @@ export function completions(
       if (row.trimEnd() === '---') break
       if (!row.trim() || row.trimStart().startsWith('#')) continue
       const indent = row.length - row.trimStart().length
-      if (indent < depth) break
-      const pair = row.match(/^\s*([\w.-]+):\s*(.*)$/)
-      if (indent === depth && pair?.[1])
+      const firstChoice = choiceRow && /^\s*-\s+/.test(row)
+      if (firstChoice && (step === 1 || dash)) break
+      const pair = row.match(/^( *)(- +)?([\w.-]+):\s*(.*)$/)
+      const keyIndent = indent + (firstChoice ? (pair?.[2]?.length ?? 0) : 0)
+      if (keyIndent < depth) break
+      if (keyIndent === depth && pair?.[3])
         siblings.set(
-          pair[1],
-          (pair[2] ?? '').replace(/\s+#.*$/, '').replace(/^['"]|['"]$/g, ''),
+          pair[3],
+          (pair[4] ?? '').replace(/\s+#.*$/, '').replace(/^['"]|['"]$/g, ''),
         )
+      if (firstChoice) break
     }
   }
   if (keys) {
@@ -203,8 +223,6 @@ export function completions(
       reference: section === 'stages' ? 'stage' : 'step',
     }
   }
-  const path = parents.toReversed()
-  if (field) path.push(field)
   const name = path.at(-1)
   const withParams =
     (kind === 'stage' && path[0] === 'steps' && path[2] === 'with') ||
@@ -218,7 +236,10 @@ export function completions(
       name === 'model' ||
       name === 'tool' ||
       name === 'artifact' ||
-      name === 'next' ||
+      (kind === 'step' && path[0] === 'run' && name === 'next') ||
+      (routing &&
+        field !== undefined &&
+        ['next', 'step', 'otherwise'].includes(field)) ||
       (sequence &&
         (['drop', 'run_after', 'run', 'read', 'write'].includes(name ?? '') ||
           (path[0] === 'tasks' && (name === 'assets' || name === 'skills'))))
@@ -252,6 +273,8 @@ export function completions(
   const details = new Map<string, string>()
   for (const node of nodes) {
     const fields = node.properties ?? {}
+    if (choiceRow && [...siblings.keys()].some((key) => !(key in fields)))
+      continue
     if (
       Object.entries(fields).some(
         ([key, schema]) =>

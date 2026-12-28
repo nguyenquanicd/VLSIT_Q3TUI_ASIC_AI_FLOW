@@ -78,6 +78,42 @@ dependencies. Force prevents reuse only within the selection. Revalidate the
 plan and evidence at submission and require a refreshed preview if they changed.
 Do not start with no Run or Reuse steps. Preserve gates, history and pause/resume.
 
+### Step branch execution
+
+For [step branches](flow.md#step-branches), finish the tasks and required
+checks, evaluate the decision against the applicable result revision, then
+apply the normal gate on every visit. Record the selected target, condition
+or default, actual operands, optional reason and applicable loop and feedback
+details before approval. Never route on a failed check, invalid evaluation
+or superseded result. Persist the decision with the run. Apply it once after
+approval, including across pause, recovery and repeated notifications.
+
+Do not start a controlled successor before its decision. Show work exclusive
+to an unchosen branch as Skipped (branch not selected), without creating a
+run, requiring approval or treating it as a successful producer. A later
+choice may activate it. Preserve shared joins, required data, `run_after`
+and independent work. Never expand an explicit selection. `$end` creates
+no run. `$fail` prevents successful completion but does not cancel unrelated
+work. Distinguish a failed branch from a failed source step.
+
+A return creates a new step run, retaining previous evidence and the step's
+session. Count accepted returns per qualified source/target pair in this
+execution, not per destination, task or evaluation. If the next return exceeds
+`execution.max_flow_loops`, retain evidence, position and worktrees. Open a
+blocking user ticket to allow that one return or stop it. Neither a limit
+nor a policy decision may be delegated to the Assistant.
+
+Apply `execution.branch_return_policy` only to active work whose inputs
+could be affected. `stop` interrupts it with checkpoints; `keep_running`
+allows it to proceed subject to normal freshness and publication checks;
+`wait` delays the return until that work settles; `ask` lets the user choose
+one of those actions through a blocking ticket. Independent work can progress.
+Combine compatible feedback only before the receiving run starts, for the
+same target, execution, work context and relevant input revision. Do not
+add a timed delay. Never inject late feedback into a running step. Recheck
+it when that attempt settles and refresh stale checks rather than applying
+obsolete feedback.
+
 ### Gate delegation
 
 Resolve the step, stage and flow gates before applying the [selected mode](tui.md#execution-mode).

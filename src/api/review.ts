@@ -10,7 +10,11 @@ import type {
   TicketId,
   Timestamp,
 } from './common'
-import type { ExecutionStatus, StepDelegation } from './execution'
+import type {
+  BranchDecision,
+  ExecutionStatus,
+  StepDelegation,
+} from './execution'
 import type { ArtifactId, Gate, PassCheck, StepInstanceId } from './workflow'
 
 export interface ResultRef {
@@ -44,6 +48,7 @@ export type Approval = {
 
 export interface StepResult {
   ref: ResultRef
+  branch?: BranchDecision
   stepId: StepInstanceId
   gate: Gate
   outputs: ArtifactRef[]

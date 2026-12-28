@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { artifactConflict } from '../../api/artifact-claims'
 import type { ArtifactFile, ArtifactRef } from '../../api/artifacts'
+import { BranchConditionError } from '../../api/branch-condition'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
 import type { CheckResult, ReviewItem } from '../../api/review'
@@ -14,6 +15,7 @@ import type {
 import type { ExecutionRecord } from '../persistence/execution-store'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
+import { branchDecision } from './branch-decision'
 import { type ExtensionEvidence, evaluateChecks } from './checks'
 import {
   capture,
@@ -202,8 +204,8 @@ export function finishResult(
   const gate =
     record.preview.steps.find((row) => row.stepId === step.id)?.gate ??
     step.gate
-  const baseline =
-    state.executions.get(run.executionId).outputPaths?.[run.id] ?? []
+  const latest = state.executions.get(run.executionId)
+  const baseline = latest.outputPaths?.[run.id] ?? []
   const currentPaths = new Set<string>()
   const writes = new Map<string, Evidence>()
   const outputs: ArtifactRef[] = []
@@ -216,6 +218,7 @@ export function finishResult(
   const declarations: ResolvedArtifact[] = []
   const supplied = protectedSuppliedOutputs(record, run.id, step)
   const protectedPaths = new Set<string>()
+  let decision: ReturnType<typeof branchDecision>
   try {
     for (const id of new Set([...step.outputs, ...step.modifies])) {
       const declaration = artifact(record.flow, id)
@@ -254,6 +257,7 @@ export function finishResult(
     )
     if (conflict) throw new ApiError('CONFLICT', conflict.message)
     const sources = [...writes.values()]
+    const captured = step.next ? new Map(writes) : undefined
     for (const { id } of step.inputs) {
       if (files.has(id) || !Object.hasOwn(inputs, id)) continue
       const data = capture(root, run.worktree, artifact(record.flow, id))
@@ -264,6 +268,7 @@ export function finishResult(
         )
       files.set(id, data.files)
       sources.push(data)
+      captured?.set(id, data)
     }
     const read = reader(root, sources)
     for (const declaration of declarations) {
@@ -316,10 +321,20 @@ export function finishResult(
         (c) => c.status === 'failed' || c.status === 'pending',
       )
       if (bad) failure = bad.reason ?? 'Required check did not pass.'
+      if (!failure && captured)
+        decision = branchDecision(
+          root,
+          step,
+          latest,
+          captured,
+          writes,
+          calls,
+          state.results,
+        )
     }
   } catch (error) {
     failure ??=
-      error instanceof ApiError
+      error instanceof ApiError || error instanceof BranchConditionError
         ? error.message
         : 'Could not validate step outputs.'
   }
@@ -331,6 +346,7 @@ export function finishResult(
   const deleted = baseline.filter(
     (path) => !currentPaths.has(path) && !protectedPaths.has(path),
   )
+  const branch = decision?.branch
   const revision = createHash('sha256')
     .update(
       JSON.stringify([
@@ -344,10 +360,19 @@ export function finishResult(
         checks,
         [...calls.values()].map((c) => c.id),
         failure,
+        ...(branch ? [branch] : []),
+        ...(decision?.indirect?.length ? [decision.indirect] : []),
       ]),
     )
     .digest('hex')
   const ref = { stepRunId: run.id, revision }
+  // Self evidence uses this final revision; its artifact IDs and contents
+  // already contributed to the hash through branch and outputs.
+  const branchFeedback = [
+    ...(decision?.self?.map((artifactId) => ({ source: ref, artifactId })) ??
+      []),
+    ...(decision?.indirect ?? []),
+  ]
   const items = rows.map((row) => ({ ...row, result: ref }))
   const pending = state.tickets
     .all(flow)
@@ -374,6 +399,7 @@ export function finishResult(
     const generated = record.generated?.[run.id]
     state.results.put({
       generated,
+      ...(branchFeedback.length ? { branchFeedback } : {}),
       flow,
       workId: run.workId,
       executionId: run.executionId,
@@ -386,6 +412,7 @@ export function finishResult(
       manual,
       result: {
         ref,
+        ...(branch ? { branch } : {}),
         stepId: step.id,
         gate,
         outputs,

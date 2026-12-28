@@ -58,9 +58,10 @@ function FlowManager() {
   const flow = data && 'stages' in data ? data : undefined
   const node = target?.node
   const edge = target?.edge
+  const route = edge && 'kind' in edge ? edge : undefined
   const fields =
-    node && 'fields' in node
-      ? edge
+    node && 'fields' in node && !route
+      ? edge && 'reason' in edge
         ? {
             Type: edge.reason === 'Sequence' ? 'Dependency' : 'Transition',
             Name: `${edge.from} \u2192 ${edge.to}`,
@@ -417,9 +418,10 @@ function FlowManager() {
                         flow={flow}
                         stageFile={browser.stageFile}
                         fields={fields}
+                        route={route}
                         node={node && 'definition' in node ? node : undefined}
                         edges={
-                          !fields && edge
+                          !fields && edge && !route
                             ? flow?.dependencies.filter(
                                 (item) =>
                                   item.from === edge.from &&

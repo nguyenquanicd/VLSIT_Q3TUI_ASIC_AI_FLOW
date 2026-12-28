@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `ea50efb` (S09 hook retirement).
+Updated 2026-12-28. Tracked checkpoint: `91387f5` (STEP resources).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -52,8 +52,10 @@ Scoped local delivery is active at `784d1ca`. Use affected reports,
 exact staged comparison and independent QC. Full regression runs at
 integration. See [migration evidence](verification/reviews/S09.md#pipeline).
 Independent QC accepted removal of the inactive transition hook at `ea50efb`
-with 87 automation tests and documentation checks. Next: verify
-[FB-006 resource paths](verification/reviews/S06.md#step-resource-paths).
+with 87 automation tests and documentation checks. QC accepted
+[FB-006 resource paths](verification/reviews/S06.md#step-resource-paths)
+at `91387f5`. Next: validate [FB-007 step branching](verification/reviews/S06.md#step-branching)
+across definition resolution, execution, review and the TUI.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

@@ -6,6 +6,7 @@ import { RGBA } from '@opentui/core'
 import { act } from 'react'
 import { routeManifest } from '../../.tcn-router/routes.generated'
 import type { ProjectClient } from '../../src/api/client'
+import { dependencyDiagram } from '../../src/tui/features/workflow/utils/dependency-diagram'
 import { cod } from '../../src/tui/lib/ui/nerd-fonts/sets/cod'
 import {
   openUartAuthoringProject,
@@ -1376,6 +1377,18 @@ test('Definition editor completes a stage ID without losing focus or saving', as
     await s.key('ARROW_DOWN')
     await s.key('TAB')
     expect(node.plainText).toContain('gate: auto\n')
+    const terminal = '          next: $e'
+    await act(async () => {
+      node.setText(
+        `---\nstages:\n  - rtl:\n      overrides:\n        generate:\n${terminal}OLD\n---`,
+      )
+      node.setCursor(5, terminal.length)
+    })
+    await s.key(' ', true)
+    await s.waitFor('$end')
+    await s.key('TAB')
+    expect(node.plainText).toContain('next: $end\n')
+    expect(s.ui.renderer.currentFocusedEditor).toBe(node)
     await act(async () => {
       node.setText(
         '---\nstages:\n  - dv:\n      drop: [formal]\n      overrides:\n        sim: {gate: auto}\n---',
@@ -1933,6 +1946,152 @@ test('A short dependency viewport reveals the selected instance during navigatio
   } finally {
     s.close()
   }
+})
+
+test('Flow Manager distinguishes conditional, return, feedback and terminal links', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const preview = client.workflow.previewFlow
+  client.workflow.previewFlow = async (request) => {
+    const result = await preview(request)
+    const flow = result.resolved
+    const stage = flow?.stages[0]
+    const [spec, build] = stage?.steps ?? []
+    if (!flow || !stage || !spec || !build || request.flow.id !== 'uart')
+      return result
+    return {
+      ...result,
+      resolved: {
+        ...flow,
+        stages: [
+          {
+            ...stage,
+            steps: [
+              {
+                ...spec,
+                inputs: [
+                  ...spec.inputs,
+                  {
+                    id: 'repair',
+                    required: false,
+                    invalidateOnChange: false,
+                    feedbackFrom: build.id,
+                  },
+                ],
+                next: [
+                  {
+                    target: build.id,
+                    when: 'invocation.exit_code == 0',
+                    reason: 'Build the design',
+                  },
+                  { target: '$fail', reason: 'Invalid specification' },
+                ],
+              },
+              {
+                ...build,
+                next: [
+                  {
+                    target: spec.id,
+                    when: 'invocation.exit_code != 0',
+                    returning: true,
+                    reason: 'Revise the specification',
+                  },
+                  { target: '$end', reason: 'Design complete' },
+                ],
+              },
+            ],
+          },
+        ],
+        dependencies: flow.dependencies.filter(
+          (edge) => edge.from === spec.id && edge.to === build.id,
+        ),
+      },
+    }
+  }
+  for (const width of [160, 84]) {
+    const s = await renderShell(projectManifest(client), width, 56)
+    try {
+      await s.click('View')
+      await s.click('Flow Manager')
+      await s.waitFor(' rtl.spec ')
+      await s.click(' rtl.spec ')
+      // The dependency and conditional rule share endpoints, as do the
+      // reverse feedback and return links. Each keeps its own selection.
+      const selections = [
+        /Type +Dependency/,
+        /Type +Conditional/,
+        /Type +Fail/,
+        /Type +Feedback/,
+        /Type +Loop return/,
+      ]
+      for (const type of selections) {
+        await s.key('e')
+        await s.waitFor(type)
+        if (type === selections[1]) {
+          expect(s.screen()).toContain('invocation.exit_code == 0')
+          expect(s.screen()).toContain('Build the design')
+        }
+        if (type === selections[2]) {
+          expect(s.screen()).toMatch(/Criterion +Otherwise/)
+          expect(s.screen()).toContain('Invalid specification')
+        }
+        if (type === selections[3])
+          expect(s.screen()).toMatch(/Artifacts +repair/)
+      }
+      expect(s.screen()).toContain('Revise the specification')
+      await s.click('End: rtl.generate')
+      await s.waitFor(/Type +End/)
+      expect(s.screen()).toContain('Design complete')
+      expect(s.screen()).toContain('uart/FLOW.md')
+    } finally {
+      s.close()
+    }
+  }
+})
+
+test('Stage diagram keeps authored links that cannot be wired to local steps', () => {
+  const diagram = dependencyDiagram({
+    steps: [
+      {
+        id: 'build',
+        step: 'build',
+        next: [
+          { when: 'invocation.exit_code != 0', step: 'build' },
+          { otherwise: 'review.signoff', reason: 'Send to review' },
+        ],
+      },
+      { id: 'lint', step: 'lint' },
+    ],
+  })
+  expect(diagram.error).toBeUndefined()
+  expect(diagram.rows).toEqual(
+    expect.arrayContaining([
+      'Conditional: build → build [1]',
+      'Otherwise: build → review.signoff [2]',
+    ]),
+  )
+  expect(diagram.source).not.toContain('-->')
+  expect(diagram.targets?.filter((target) => target.edge)).toHaveLength(2)
+})
+
+test('Stage diagram keeps choices when the wire layout rejects a dense graph', () => {
+  const ids = Array.from({ length: 24 }, (_, i) => `step${i}`)
+  const diagram = dependencyDiagram({
+    steps: ids.map((id) => ({
+      id,
+      step: id,
+      next: ids
+        .filter((target) => target !== id)
+        .map((target, i, choices) =>
+          i === choices.length - 1
+            ? { otherwise: target }
+            : { when: `invocation.exit_code == ${i}`, step: target },
+        ),
+    })),
+  })
+  expect(diagram.error).toBeUndefined()
+  expect(diagram.source).not.toContain('-->')
+  expect(diagram.targets?.filter((target) => target.edge)).toHaveLength(552)
 })
 
 test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async () => {

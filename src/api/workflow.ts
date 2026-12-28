@@ -78,6 +78,13 @@ export interface PreviewFlowRequest {
   drafts?: DefinitionDraft[]
 }
 
+export type AuthoredNext =
+  | string
+  | Array<
+      | { when: string; step: string; reason?: string }
+      | { otherwise: string; reason?: string }
+    >
+
 export interface StageDeclaration {
   steps: {
     id: string
@@ -85,6 +92,7 @@ export interface StageDeclaration {
     when?: string
     with?: Parameters
     gate?: string
+    next?: AuthoredNext
   }[]
 }
 export type StepDeclaration = Pick<ResolvedStep, 'tasks' | 'taskFlow'>
@@ -127,6 +135,17 @@ export interface ResolvedStage {
   steps: ResolvedStep[]
 }
 
+export type BranchTarget = StepInstanceId | '$end' | '$fail'
+
+/** Ordered choices. A missing condition is the final default or a direct jump. */
+export interface StepBranch {
+  target: BranchTarget
+  when?: string
+  reason?: string
+  /** Returning control, not a forward dependency. */
+  returning?: boolean
+}
+
 export interface ResolvedStep {
   id: StepInstanceId
   definition: DefinitionKey & { kind: 'step' }
@@ -135,7 +154,13 @@ export interface ResolvedStep {
   description?: string
   displayName: string
   parameters: Parameters
-  inputs: { id: ArtifactId; required: boolean; invalidateOnChange: boolean }[]
+  inputs: {
+    id: ArtifactId
+    required: boolean
+    invalidateOnChange: boolean
+    feedbackFrom?: StepInstanceId
+  }[]
+  next?: StepBranch[]
   outputs: ArtifactId[]
   modifies: ArtifactId[]
   gate: Gate

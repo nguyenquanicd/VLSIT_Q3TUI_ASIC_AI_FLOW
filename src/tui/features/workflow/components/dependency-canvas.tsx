@@ -65,11 +65,15 @@ export function DependencyCanvas({
   useLayoutEffect(reveal, [reveal])
   function move(dx: number, dy: number) {
     if (!active) return
+    const start =
+      active.edge && 'kind' in active.edge
+        ? (nodes.find((node) => node.node === active.node) ?? active)
+        : active
     let best: Target | undefined
     let score = Infinity
     for (const t of nodes) {
-      const x = t.x - active.x,
-        y = t.y - active.y
+      const x = t.x - start.x,
+        y = t.y - start.y
       const distance = x * dx + y * dy
       if (distance <= 0) continue
       const cost = distance + Math.abs(x * dy - y * dx) * 2
@@ -90,7 +94,9 @@ export function DependencyCanvas({
         t.edge &&
         (t.edge.from === origin.current || t.edge.to === origin.current),
     )
-    const next = links[(links.indexOf(active) + 1) % links.length]
+    const next = links.length
+      ? links[(links.indexOf(active) + 1) % links.length]
+      : undefined
     if (next) choose(next)
   }
   function selectStage() {
@@ -188,9 +194,15 @@ export function DependencyCanvas({
                     ? theme.chart2
                     : over
                       ? theme.chart1
-                      : target && 'steps' in target.node
-                        ? theme.mutedForeground
-                        : theme.foreground
+                      : target?.edge && 'kind' in target.edge
+                        ? target.edge.kind === 'feedback'
+                          ? theme.chart3
+                          : target.edge.rule.returning
+                            ? theme.chart4
+                            : theme.chart1
+                        : target && 'steps' in target.node
+                          ? theme.mutedForeground
+                          : theme.foreground
                 }
               >
                 {text}

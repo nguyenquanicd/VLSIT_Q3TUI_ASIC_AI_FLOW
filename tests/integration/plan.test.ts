@@ -402,6 +402,9 @@ test('confirmed omitted prerequisites satisfy only their own dependencies', () =
   expect(readySteps(flow, p, new Map(), 1, proof)).toEqual(['check.done'])
   const full = plan()
   expect(readySteps(flow, full, new Map(), 5, proof)).toEqual(['prep.rtl'])
+  expect(readySteps(flow, full, new Map([['prep.rtl', 'skipped']]), 5)).toEqual(
+    [],
+  )
   expect(readySteps(flow, p, new Map(), 1, new Set(['prep.rtl']))).toEqual([])
 })
 

@@ -1,5 +1,6 @@
 import { test as bunTest, expect } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { branchSuccessors } from '../../src/api/definition-branches'
 import { dependentsOf } from '../../src/api/definition-preview'
 import { openTestProject } from '../fixtures/project'
 import { definition, seedAuthoringFlow } from '../fixtures/workflow'
@@ -8,7 +9,412 @@ const source = { kind: 'project' } as const
 const flow = { kind: 'flow', id: 'uart', source } as const
 const stage = { kind: 'stage', id: 'rtl', source } as const
 const step = { kind: 'step', id: 'generate', source } as const
+const dv = { kind: 'stage', id: 'dv', source } as const
 const test = bunTest.skipIf(process.platform !== 'linux')
+
+test('Stage next persists authored choices and flow overrides replace them using active aliases', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const stageDoc = await workflow.getDefinition(stage)
+  const content = definition(`steps:
+  - spec
+  - generate:
+      as: build
+      next:
+        - {when: 'parameters.mode == "full"', step: formal, reason: Deep verification}
+        - {when: 'parameters.mode == "quick"', step: sim}
+        - {otherwise: $end, reason: No verification requested}`)
+  const defaults = {
+    key: step,
+    content: definition(`params:
+  mode: {type: string, default: quick}
+inputs: [requirements]
+outputs:
+  rtl: {paths: [rtl.sv]}`),
+  }
+  await workflow.saveDefinition({
+    key: stage,
+    revision: stageDoc.revision,
+    content,
+  })
+  expect((await workflow.getDefinition(stage)).content).toBe(content)
+  expect(
+    (await workflow.previewStage({ stage })).resolved?.steps[1]?.next,
+  ).toEqual([
+    {
+      when: 'parameters.mode == "full"',
+      step: 'formal',
+      reason: 'Deep verification',
+    },
+    { when: 'parameters.mode == "quick"', step: 'sim' },
+    { otherwise: '$end', reason: 'No verification requested' },
+  ])
+
+  const base = await workflow.previewFlow({ flow, drafts: [defaults] })
+  expect(base.diagnostics).toEqual([])
+  if (!base.resolved) throw Error('Expected resolved flow.')
+  expect(branchSuccessors(base.resolved, 'rtl.spec')).toEqual([
+    { target: 'rtl.build' },
+  ])
+  expect(branchSuccessors(base.resolved, 'rtl.build')).toEqual([
+    {
+      when: 'parameters.mode == "full"',
+      target: 'dv.formal',
+      reason: 'Deep verification',
+    },
+    { when: 'parameters.mode == "quick"', target: 'dv.sim' },
+    { target: '$end', reason: 'No verification requested' },
+  ])
+  expect(branchSuccessors(base.resolved, 'dv.formal')).toEqual([])
+
+  const override = await workflow.previewFlow({
+    flow,
+    drafts: [
+      defaults,
+      {
+        key: flow,
+        content: definition(`stages:
+  - rtl:
+      as: design
+      overrides:
+        build: {next: [{otherwise: verify.lint, reason: Fast path}]}
+  - dv: {as: verify, drop: [formal]}`),
+      },
+    ],
+  })
+  expect(override.diagnostics).toEqual([])
+  if (!override.resolved) throw Error('Expected resolved override.')
+  expect(branchSuccessors(override.resolved, 'design.build')).toEqual([
+    { target: 'verify.lint', reason: 'Fast path' },
+  ])
+  expect(override.resolved.dependencies).toContainEqual({
+    from: 'design.spec',
+    to: 'design.build',
+    reason: 'stage_order',
+  })
+  expect(override.resolved.dependencies).not.toContainEqual({
+    from: 'design.build',
+    to: 'verify.sim',
+    reason: 'stage_order',
+  })
+})
+
+test('Next rejects malformed lists, bad conditions, and nonunique or inactive targets', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const original = await workflow.getDefinition(stage)
+  for (const next of [
+    '[]',
+    '[{when: "invocation.exit_code == 0", step: generate}]',
+    '[{otherwise: generate}, {when: "invocation.exit_code == 0", step: $fail}]',
+    '[{otherwise: generate}, {otherwise: $fail}]',
+    '[{otherwise: generate, step: generate}]',
+    '[{otherwise: generate, reason: " "}]',
+  ]) {
+    const content = definition(`steps: [{spec: {next: ${next}}}, generate]`)
+    const draft = { key: stage, content }
+    expect((await workflow.validateDefinition(draft)).valid).toBe(false)
+    await expect(
+      workflow.saveDefinition({ ...draft, revision: original.revision }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  }
+  expect((await workflow.getDefinition(stage)).content).toBe(original.content)
+
+  for (const [next, stages, message] of [
+    [
+      '[{when: "process.env == 1", step: generate}, {otherwise: $fail}]',
+      'stages: [rtl, dv]',
+      'Unknown operand',
+    ],
+    [
+      'formal',
+      'stages: [rtl, {dv: {drop: [formal]}}]',
+      'Unknown or inactive target formal',
+    ],
+    [
+      'dv.no-such-step',
+      'stages: [rtl, dv]',
+      'Unknown or inactive target dv.no-such-step',
+    ],
+    [
+      'lint',
+      'stages: [rtl, dv, {dv: {as: second}}]',
+      'Ambiguous target lint: dv.lint, second.lint',
+    ],
+  ] as const) {
+    const result = await workflow.previewFlow({
+      flow,
+      drafts: [
+        { key: flow, content: definition(stages) },
+        {
+          key: stage,
+          content: definition(`steps: [spec, {generate: {next: ${next}}}]`),
+        },
+      ],
+    })
+    expect(result.resolved).toBeNull()
+    expect(result.diagnostics[0]?.message).toContain(message)
+    expect(result.diagnostics[0]?.location?.path).toBe(original.path)
+  }
+
+  const flowDoc = await workflow.getDefinition(flow)
+  const badOverride = definition(
+    'stages: [{rtl: {overrides: {generate: {next: []}}}}, dv]',
+  )
+  await expect(
+    workflow.saveDefinition({
+      key: flow,
+      revision: flowDoc.revision,
+      content: badOverride,
+    }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect((await workflow.getDefinition(flow)).content).toBe(flowDoc.content)
+})
+
+test('Cross-stage return identifies optional feedback only along the real data and run_after route', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const spec = { kind: 'step', id: 'spec', source } as const
+  const lint = { kind: 'step', id: 'lint', source } as const
+  const sim = { kind: 'step', id: 'sim', source } as const
+  const review = { kind: 'stage', id: 'review', source } as const
+  async function resolve(input: string, next: string, after: boolean) {
+    return workflow.previewFlow({
+      flow,
+      drafts: [
+        {
+          key: flow,
+          content: definition(
+            `stages: [dv, ${after ? '{review: {overrides: {sim: {run_after: [dv.lint]}}}}' : 'review'}, rtl]`,
+          ),
+        },
+        { key: stage, content: definition('steps: [spec]') },
+        { key: dv, content: definition('steps: [lint]') },
+        { key: review, content: definition(`steps: [{sim: {next: ${next}}}]`) },
+        {
+          key: lint,
+          content: definition(
+            'inputs: [{rtl: {required: false}}, {hints: {required: false}}]',
+          ),
+        },
+        {
+          key: spec,
+          content: definition(
+            `inputs: [${input}]\noutputs:\n  rtl: {paths: [rtl.sv]}`,
+          ),
+        },
+        {
+          key: sim,
+          content: definition('outputs:\n  hints: {paths: [hints.json]}'),
+        },
+      ],
+    })
+  }
+  const choice =
+    '[{when: "outputs.hints.retry == true", step: rtl.spec}, {otherwise: $end}]'
+  const result = await resolve('{hints: {required: false}}', choice, true)
+  expect(result.diagnostics).toEqual([])
+  expect(result.resolved?.stages[1]?.steps[0]?.next).toEqual([
+    {
+      target: 'rtl.spec',
+      when: 'outputs.hints.retry == true',
+      returning: true,
+    },
+    { target: '$end' },
+  ])
+  expect(result.resolved?.stages[2]?.steps[0]?.inputs).toEqual([
+    {
+      id: 'hints',
+      required: false,
+      invalidateOnChange: false,
+      feedbackFrom: 'review.sim',
+    },
+  ])
+  expect(result.resolved?.stages[0]?.steps[0]?.inputs).toEqual([
+    { id: 'rtl', required: false, invalidateOnChange: true },
+    {
+      id: 'hints',
+      required: false,
+      invalidateOnChange: false,
+      feedbackFrom: 'review.sim',
+    },
+  ])
+  expect(result.resolved?.dependencies).toEqual([
+    { from: 'rtl.spec', to: 'dv.lint', reason: 'artifact', artifactId: 'rtl' },
+    { from: 'dv.lint', to: 'review.sim', reason: 'run_after' },
+  ])
+  const noReturn = await resolve('{hints: {required: false}}', '$end', true)
+  expect(noReturn.resolved).toBeNull()
+  expect(noReturn.diagnostics[0]?.message).toContain('cycle')
+  for (const [input, message] of [
+    ['hints', 'must be an optional input'],
+    [
+      '{hints: {required: false, invalidate_on_change: true}}',
+      'cannot set invalidate_on_change: true',
+    ],
+  ] as const) {
+    const invalid = await resolve(input, choice, true)
+    expect(invalid.resolved).toBeNull()
+    expect(invalid.diagnostics[0]?.message).toContain(message)
+  }
+  const forward = await resolve('{hints: {required: false}}', choice, false)
+  expect(forward.diagnostics).toEqual([])
+  expect(
+    forward.resolved?.stages[1]?.steps[0]?.next?.[0]?.returning,
+  ).toBeUndefined()
+  expect(forward.resolved?.stages[2]?.steps[0]?.inputs).toEqual([
+    { id: 'hints', required: false, invalidateOnChange: true },
+  ])
+})
+
+test('An explicit cross-stage cycle requires an identifiable entry', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const starter = { ...stage, id: 'start' }
+  const definitions = [
+    { key: stage, content: definition('steps: [{spec: {next: dv.lint}}]') },
+    { key: dv, content: definition('steps: [{lint: {next: rtl.spec}}]') },
+    {
+      key: starter,
+      content: definition('steps: [{generate: {next: rtl.spec}}]'),
+    },
+    { key: step, content: definition('tasks: []') },
+    { key: { ...step, id: 'lint' }, content: definition('tasks: []') },
+  ]
+  const resolved = await workflow.previewFlow({
+    flow,
+    drafts: [
+      { key: flow, content: definition('stages: [dv, rtl, start]') },
+      ...definitions,
+    ],
+  })
+  expect(resolved.diagnostics).toEqual([])
+  expect(resolved.resolved?.dependencies).toEqual([])
+  expect(resolved.resolved?.stages[0]?.steps[0]?.next).toEqual([
+    { target: 'rtl.spec', returning: true },
+  ])
+  expect(resolved.resolved?.stages[1]?.steps[0]?.next).toEqual([
+    { target: 'dv.lint' },
+  ])
+  const unrooted = await workflow.previewFlow({
+    flow,
+    drafts: [
+      { key: flow, content: definition('stages: [dv, rtl]') },
+      ...definitions,
+    ],
+  })
+  expect(unrooted.resolved).toBeNull()
+  expect(unrooted.diagnostics[0]?.message).toContain('cycle')
+})
+
+test('A rooted cross-stage return is not inverted by its optional report', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const result = await workflow.previewFlow({
+    flow,
+    drafts: [
+      { key: flow, content: definition('stages: [dv, rtl, start]') },
+      { key: stage, content: definition('steps: [{spec: {next: dv.lint}}]') },
+      { key: dv, content: definition('steps: [{lint: {next: rtl.spec}}]') },
+      {
+        key: { ...stage, id: 'start' },
+        content: definition('steps: [{generate: {next: rtl.spec}}]'),
+      },
+      { key: step, content: definition('tasks: []') },
+      {
+        key: { ...step, id: 'spec' },
+        content: definition('inputs: [{report: {required: false}}]'),
+      },
+      {
+        key: { ...step, id: 'lint' },
+        content: definition('outputs:\n  report: {paths: [report.json]}'),
+      },
+    ],
+  })
+  expect(result.diagnostics).toEqual([])
+  expect(result.resolved?.stages[0]?.steps[0]?.next).toEqual([
+    { target: 'rtl.spec', returning: true },
+  ])
+  expect(result.resolved?.stages[1]?.steps[0]?.next).toEqual([
+    { target: 'dv.lint' },
+  ])
+  expect(result.resolved?.stages[1]?.steps[0]?.inputs).toEqual([
+    {
+      id: 'report',
+      required: false,
+      invalidateOnChange: false,
+      feedbackFrom: 'dv.lint',
+    },
+  ])
+  expect(result.resolved?.dependencies).toEqual([])
+})
+
+test('Branch bypass rejects a surviving required consumer but accepts a skipped lane', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const jumps = {
+    key: stage,
+    content: definition('steps: [{spec: {next: lint}}, generate]'),
+  }
+  const invalid = await workflow.previewFlow({ flow, drafts: [jumps] })
+  expect(invalid.resolved).toBeNull()
+  expect(invalid.diagnostics[0]?.message).toContain(
+    'rtl.spec.next can bypass rtl.generate, which supplies required input rtl for dv.lint',
+  )
+
+  const local = await workflow.previewFlow({
+    flow,
+    drafts: [
+      { key: flow, content: definition('stages: [rtl]') },
+      {
+        key: stage,
+        content: definition('steps: [{spec: {next: $end}}, generate]'),
+      },
+    ],
+  })
+  expect(local.diagnostics).toEqual([])
+  expect(local.resolved?.stages[0]?.steps[0]?.next).toEqual([
+    { target: '$end' },
+  ])
+})
+
+test('Two independent decisions cannot jointly bypass a required producer', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const choice =
+    '[{when: "invocation.exit_code == 0", step: build.generate}, {otherwise: $end}]'
+  const other = { ...stage, id: 'other' }
+  const build = { ...stage, id: 'build' }
+  const result = await workflow.previewFlow({
+    flow,
+    drafts: [
+      { key: flow, content: definition('stages: [rtl, other, build, dv]') },
+      { key: stage, content: definition(`steps: [{spec: {next: ${choice}}}]`) },
+      {
+        key: other,
+        content: definition(`steps: [{formal: {next: ${choice}}}]`),
+      },
+      { key: build, content: definition('steps: [generate]') },
+      { key: dv, content: definition('steps: [lint]') },
+      {
+        key: step,
+        content: definition('outputs:\n  rtl: {paths: [rtl.sv]}'),
+      },
+      { key: { ...step, id: 'formal' }, content: definition('tasks: []') },
+    ],
+  })
+  expect(result.resolved).toBeNull()
+  expect(result.diagnostics[0]?.message).toContain(
+    'can bypass build.generate, which supplies required input rtl for dv.lint',
+  )
+})
 
 test('Preview only overlays referenced definitions and never writes them', async () => {
   await using project = await openTestProject()

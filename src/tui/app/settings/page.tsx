@@ -20,6 +20,7 @@ import {
 import { AssistantPanel } from '@tui/features/assistant/components/assistant-panel'
 import { AssistantTab } from '@tui/features/assistant/components/assistant-tab'
 import { useProblemDestination } from '@tui/features/problems/lib/destination'
+import { BranchPolicy } from '@tui/features/settings/components/branch-policy'
 import { Connections } from '@tui/features/settings/components/connections'
 import { Permissions } from '@tui/features/settings/components/permissions'
 import { SettingField } from '@tui/features/settings/components/setting-field'
@@ -149,6 +150,7 @@ export default function SettingsPage() {
                   description="Enter connection/model or browse available models."
                 />
               )}
+              {s.view && s.group === 'Execution' && <BranchPolicy state={s} />}
               {(s.group === 'Execution' || s.group === 'Models') && (
                 <box gap={1}>
                   <box>

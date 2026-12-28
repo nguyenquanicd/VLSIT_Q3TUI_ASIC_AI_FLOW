@@ -54,6 +54,35 @@ export type WorkChain = {
 }
 
 export type ExecutionRecord = {
+  /** Accepted returns keyed by the ordered source and target IDs. */
+  branchLoops?: Record<string, number>
+  /** Approved result decisions consumed by the scheduler, keyed by run ID. */
+  branchApplied?: Record<
+    string,
+    'taken' | 'ended' | 'failed' | 'blocked' | 'refreshed'
+  >
+  /** Approved return evidence stays pinned while another return or policy holds it. */
+  branchPending?: Record<
+    string,
+    {
+      source?: ResultRef
+      feedback: BranchFeedback[]
+      checked?: BranchCheckedContext
+    }
+  >
+  /** Record which target visit was current when the checking run was reserved. */
+  branchVisits?: Record<string, Partial<Record<StepInstanceId, string | null>>>
+  /** A selected return is not attached until a replacement run is reserved. */
+  branchFeedback?: Partial<Record<StepInstanceId, BranchFeedback[]>>
+  /** Return assignment before reservation; only compatible checked work may join. */
+  branchQueued?: Partial<Record<StepInstanceId, BranchQueuedReturn | string>>
+  /** Accepted return entries survive reservation for the current traversal. */
+  branchEntries?: Partial<Record<StepInstanceId, string>>
+  /** Earlier choices which bypassed a newly entered portion of this traversal. */
+  branchBypasses?: Record<string, true>
+  branchInputs?: Record<string, BranchFeedback[]>
+  /** Keep-running policy defers reset without changing the active run. */
+  branchResets?: Partial<Record<StepInstanceId, string>>
   workChains?: Record<string, WorkChain>
   forks?: Record<
     string,
@@ -127,6 +156,17 @@ export type ExecutionRecord = {
   runs: StepRun[]
   activities: Activity[]
   version: number
+}
+
+export type BranchFeedback = { source: ResultRef; artifactId: string }
+export type BranchCheckedContext = {
+  base: string
+  targetVisit: string | null
+  inputs: Record<string, string>
+}
+export type BranchQueuedReturn = {
+  checked?: BranchCheckedContext
+  feedback: Partial<Record<StepInstanceId, BranchFeedback[]>>
 }
 
 export function unpublishedParent(record: ExecutionRecord, runId: string) {
