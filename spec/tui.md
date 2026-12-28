@@ -543,6 +543,17 @@ errors on failed saves, including conflicts. Observers and users inspecting
 site files can read but cannot write. Support mouse and keyboard access and
 restore focus on dismissal.
 
+Provide a **Wrap** toggle in the definition and companion text editors,
+including read-only views. Show its state and support keyboard and mouse
+activation, including Alt+W in the editor. Start with wrapping off and
+remember the user's choice across files, projects and sessions. Report
+failures to load or save the preference and offer a retry.
+
+With Wrap on, display long lines on additional rows as the editor resizes.
+Do not insert line breaks, change the draft or mark it dirty. Keep the
+cursor at the same text position when switching modes. Line numbers,
+diagnostics and completion continue to refer to the source lines.
+
 Open Sites beside New in Flow Manager. Switch between Project and User to see names,
 versions, commit pins and installation status. Install suggests an editable site ID from
 the Git source. Update accepts a revision. Confirm Uninstall in a dialog. Report missing

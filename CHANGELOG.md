@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Wrap to Flow Manager's definition and companion editors. It starts
+  off and remembers your choice without changing the file.
 - Removed repeated IDs from Task Details in Flow Manager. Invocations
   with a different task ID still show both names.
 - Added Files in Flow Manager to create, edit and delete supporting text

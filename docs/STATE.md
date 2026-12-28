@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `4d5f50c` (companion text files).
+Updated 2026-12-28. Tracked checkpoint: `fa23284` (Task Details).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -57,7 +57,8 @@ with 87 automation tests and documentation checks. QC accepted
 at `91387f5` and [FB-007 step branching](verification/reviews/S06.md#step-branching)
 at `347b37e`. QC accepted the local [Assistant selection tests](verification/reviews/S06.md#active-assistant-selection-changes)
 at `dba21fb` and [companion text files](verification/reviews/S06.md#companion-text-files)
-at `4d5f50c`. Next: verify [Task Details](verification/reviews/S06.md#task-details)
+at `4d5f50c`. QC accepted [Task Details](verification/reviews/S06.md#task-details)
+at `fa23284`. Next: verify [editor wrapping](verification/reviews/S06.md#editor-wrapping)
 in Flow Manager.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

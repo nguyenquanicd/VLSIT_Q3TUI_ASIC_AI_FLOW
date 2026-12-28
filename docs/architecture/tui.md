@@ -147,8 +147,11 @@ the authentication method for an already saved connection.
 
 ## Flow Manager editor
 
-One unwrapped OpenTUI textarea holds the active definition. The gutter displays
-only visible rows. Site definitions and observer sessions allow navigation and
+One OpenTUI textarea holds the active definition. Wrap changes the native
+viewport without replacing the buffer. Map visible rows to source lines for
+the gutter and highlighting. The definition and companion editors share
+the [launcher preference](client-server.md#client-boundary) across project
+switches. Site definitions and observer sessions allow navigation and
 selection while blocking typing and paste. The asterisk marks unsaved changes.
 Switching definitions keeps edited text, cursor offset and original revision in
 memory for the current project client. There is no automatic write to disk.

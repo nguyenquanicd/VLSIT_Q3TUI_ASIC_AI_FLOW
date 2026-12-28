@@ -14,12 +14,78 @@ function view(client: ProjectClient, history = false, version = 0) {
   }
 }
 
+type EditorWrapState = {
+  enabled: boolean
+  status: 'ready' | 'reading' | 'writing' | 'read-error' | 'write-error'
+}
+
+/** One foreground display setting, independent of the attached project. */
+export function createEditorWrapPreference(
+  storage?: ProjectLauncher['editorWrap'],
+) {
+  let current: EditorWrapState = {
+    enabled: false,
+    status: storage ? 'reading' : 'ready',
+  }
+  const listeners = new Set<() => void>()
+  let stopped = false
+  let writing: Promise<void> | undefined
+  function publish(next: EditorWrapState) {
+    if (stopped) return
+    current = next
+    for (const notify of listeners) notify()
+  }
+  async function read(store: NonNullable<typeof storage>) {
+    publish({ enabled: current.enabled, status: 'reading' })
+    try {
+      publish({ enabled: await store.get(), status: 'ready' })
+    } catch {
+      publish({ enabled: current.enabled, status: 'read-error' })
+    }
+  }
+  if (storage) void read(storage)
+
+  return {
+    get: () => current,
+    subscribe(notify: () => void) {
+      listeners.add(notify)
+      return () => listeners.delete(notify)
+    },
+    activate() {
+      const { status, enabled } = current
+      if (stopped || status === 'reading' || status === 'writing') return
+      if (storage && status === 'read-error') {
+        void read(storage)
+        return
+      }
+      const next = status === 'write-error' ? enabled : !enabled
+      if (!storage) {
+        publish({ enabled: next, status: 'ready' })
+        return
+      }
+      publish({ enabled: next, status: 'writing' })
+      writing = Promise.resolve()
+        .then(() => storage.set(next))
+        .then(
+          () => publish({ enabled: next, status: 'ready' }),
+          () => publish({ enabled: next, status: 'write-error' }),
+        )
+    },
+    close() {
+      stopped = true
+      listeners.clear()
+      return writing
+    },
+  }
+}
+
 export function createProjectSwitch(
   initial: ProjectClient,
   launcher: ProjectLauncher,
   beforeClose?: (client: ProjectClient) => Promise<void>,
 ) {
   let current = view(initial)
+  const editorWrap = createEditorWrapPreference(launcher.editorWrap)
   let stopped = false
   let pending: Promise<void> | undefined
   let shutdown: Promise<void> | undefined
@@ -102,6 +168,7 @@ export function createProjectSwitch(
   }
 
   return {
+    editorWrap,
     signInClaude: launcher.signInClaude,
     async prepare() {
       current = view(initial, (await initial.getSnapshot()).hasExecutionHistory)
@@ -132,6 +199,7 @@ export function createProjectSwitch(
     close() {
       stopped = true
       shutdown ??= (async () => {
+        const wrapWrite = editorWrap.close()
         await pending?.catch(() => {})
         for (const client of retired) detach(client)
         retired.clear()
@@ -141,7 +209,7 @@ export function createProjectSwitch(
           failures.push(error)
         }
         detach(current.client)
-        await Promise.all(detaching)
+        await Promise.all([wrapWrite, ...detaching])
         if (failures.length)
           throw new AggregateError(
             failures,

@@ -35,13 +35,24 @@ import type { useDefinitions } from '../hooks/use-definitions'
 import { useEditorCompletion } from '../hooks/use-editor-completion'
 import { useEditorHighlights } from '../hooks/use-editor-highlights'
 import { useEditorSyntax } from '../hooks/use-editor-syntax'
+import {
+  revealWrapCursor,
+  useEditorWrap,
+  useWrapLayout,
+} from '../hooks/use-editor-wrap'
 import { workflowFocus } from '../lib/focus-info'
-import { editorComplete, editorIndent, editorSave } from '../lib/keymap'
+import {
+  editorComplete,
+  editorIndent,
+  editorSave,
+  editorWrap,
+} from '../lib/keymap'
 import { definitionWrites, editorDrafts } from '../utils/editor-drafts'
 import { CompanionDialog } from './companion-dialog'
 import { CompletionPopup } from './completion-popup'
 import { DefinitionConflictDialog } from './definition-conflict-dialog'
 import { DefinitionDialog } from './definition-dialog'
+import { canToggleWrap, WrapError, WrapToggle } from './wrap-toggle'
 
 export type EditorHandle = FocusableHandle & {
   jump: (line?: number, column?: number) => void
@@ -95,13 +106,16 @@ export function DefinitionEditor({
     stale?: boolean
   }>()
   const { setFocusInfo } = useFocusInfo()
+  const wrap = useEditorWrap()
+  const wrapAvailable = canToggleWrap(wrap)
   const focus = useFocusable<TextareaRenderable>({
+    id: 'definition-source',
     label: 'Definition source',
     autoFocus: saved?.focused,
     onFocus: () => {
       const draft = drafts.get(base.current.path)
       if (draft?.newFile) draft.focused = true
-      setFocusInfo(workflowFocus.editor(readOnly))
+      setFocusInfo(workflowFocus.editor(readOnly, wrapAvailable))
     },
     onBlur: () => {
       const draft = drafts.get(base.current.path)
@@ -110,6 +124,20 @@ export function DefinitionEditor({
   })
   const props = focus.getFocusProps()
   const editor = props.ref
+  const editorContext = useRef({ readOnly, wrapAvailable })
+  useLayoutEffect(() => {
+    const previous = editorContext.current
+    if (
+      previous.readOnly === readOnly &&
+      previous.wrapAvailable === wrapAvailable
+    )
+      return
+    editorContext.current = { readOnly, wrapAvailable }
+    if (editor.current?.focused)
+      setFocusInfo(workflowFocus.editor(readOnly, wrapAvailable))
+  }, [editor, readOnly, setFocusInfo, wrapAvailable])
+  const getEditor = useCallback(() => editor.current, [editor])
+  const updateWrapLayout = useWrapLayout(getEditor, wrap.enabled)
   useImperativeHandle(
     ref,
     () => ({
@@ -132,6 +160,7 @@ export function DefinitionEditor({
   )
   const rail = useRef<TextRenderable>(null)
   const view = useRef('')
+  const textVersion = useRef(0)
   const [digits, setDigits] = useState(
     () => String(initial.split('\n').length).length,
   )
@@ -205,14 +234,20 @@ export function DefinitionEditor({
       replacing.current = true
       try {
         node.setText(file.content)
+        // A wrapped viewport uses visual rows. Let the cursor reveal itself
+        // on reload instead of restoring an offset from a different buffer.
+        if (node.wrapMode !== 'none')
+          node.editorView.setViewport(0, 0, width, height, false)
         node.setCursor(Math.min(row, node.lineCount - 1), col)
-        node.editorView.setViewport(
-          offsetX,
-          Math.min(offsetY, Math.max(0, node.lineCount - height)),
-          width,
-          height,
-          false,
-        )
+        if (node.wrapMode !== 'none') revealWrapCursor(node)
+        else
+          node.editorView.setViewport(
+            offsetX,
+            Math.min(offsetY, Math.max(0, node.lineCount - height)),
+            width,
+            height,
+            false,
+          )
       } finally {
         replacing.current = false
       }
@@ -501,28 +536,51 @@ export function DefinitionEditor({
   }, [editor, renderer, readOnly])
   useShortcuts(
     [
-      { shortcut: editorSave, run: () => void save() },
-      { shortcut: editorComplete, run: () => completion.show(true) },
-      ...completion.bindings,
+      ...(wrapAvailable ? [{ shortcut: editorWrap, run: wrap.activate }] : []),
+      ...(readOnly
+        ? []
+        : [
+            { shortcut: editorSave, run: () => void save() },
+            { shortcut: editorComplete, run: () => completion.show(true) },
+            ...completion.bindings,
+          ]),
     ],
-    () => !readOnly && !conflict && !!editor.current?.focused,
+    () => !conflict && !!editor.current?.focused,
   )
   function updateViewport() {
+    updateWrapLayout()
     const node = editor.current
     const gutter = rail.current
-    if (!node || !gutter || !node.height) return
+    if (!node || !gutter || !node.width || !node.height) return
     const top = node.scrollY,
       count = node.lineCount
-    const key = `${top}:${node.height}:${count}`
+    const layout = `${node.wrapMode}:${node.width}:${textVersion.current}`
+    const key = `${top}:${node.height}:${count}:${node.screenX}:${node.screenY}:${layout}`
     if (view.current === key) return
     view.current = key
     const width = String(count).length
     if (width !== digits) queueMicrotask(() => setDigits(width))
-    gutter.content = Array.from(
-      { length: Math.min(node.height, count - top) },
-      (_, i) => String(top + i + 1).padStart(width),
-    ).join('\n')
-    highlights.viewport(top, node.height)
+    if (node.wrapMode === 'none') {
+      gutter.content = Array.from(
+        { length: Math.max(0, Math.min(node.height, count - top)) },
+        (_, i) => String(top + i + 1).padStart(width),
+      ).join('\n')
+      highlights.viewport(top, node.height)
+    } else {
+      // The native editor reports visual rows for the current viewport.
+      // Source indices are absolute; the row indices within these arrays are not.
+      const { lineSources, lineWraps } = node.editorView.getLineInfo()
+      gutter.content = lineSources
+        .map((line, i) =>
+          lineWraps[i] === 0 ? String(line + 1).padStart(width) : '',
+        )
+        .join('\n')
+      const first = lineSources[0]
+      const last = lineSources.at(-1)
+      if (first !== undefined && last !== undefined)
+        highlights.viewport(first, last - first + 1)
+    }
+    queueMicrotask(completion.reposition)
   }
   const hasFiles = !!doc.revision && !browser.deletedOnDisk
   const title = `${readOnly ? `${cod.lock} ` : dirty ? '* ' : ''}${doc.key.id}/${doc.key.kind.toUpperCase()}.md`
@@ -538,7 +596,8 @@ export function DefinitionEditor({
         <text
           height={1}
           flexGrow={1}
-          flexBasis={Math.min(Bun.stringWidth(title), 20)}
+          flexShrink={0}
+          flexBasis={Bun.stringWidth(title)}
           maxWidth="100%"
           minWidth={0}
           truncate
@@ -547,12 +606,19 @@ export function DefinitionEditor({
           <strong>{title}</strong>
         </text>
         <box
-          height={1}
           flexShrink={0}
           maxWidth="100%"
           flexDirection="row"
-          gap={1}
+          flexWrap="wrap"
+          columnGap={1}
+          justifyContent="flex-end"
         >
+          <WrapToggle
+            id="definition-wrap"
+            wrap={wrap}
+            focusEditor={focus.handle.focus}
+            onFocus={() => setFocusInfo(workflowFocus.wrapToggle)}
+          />
           {hasFiles && (
             <Button
               id="definition-files"
@@ -615,6 +681,7 @@ export function DefinitionEditor({
           )}
         </box>
       </box>
+      <WrapError wrap={wrap} />
       {(browser.deletedOnDisk || changedOnDisk) && (
         <text fg={theme.destructive} height={1} flexShrink={0} wrapMode="none">
           {browser.deletedOnDisk ? 'Deleted on disk' : 'Changed on disk'}
@@ -682,7 +749,6 @@ export function DefinitionEditor({
           flexGrow={1}
           minWidth={0}
           height="100%"
-          wrapMode="none"
           syntaxStyle={style}
           backgroundColor="#00000000"
           focusedBackgroundColor="#00000000"
@@ -690,6 +756,7 @@ export function DefinitionEditor({
           focusedTextColor={theme.foreground}
           cursorColor={theme.foreground}
           onContentChange={() => {
+            textVersion.current++
             const node = editor.current
             if (!node || !active.current || readOnly || replacing.current)
               return

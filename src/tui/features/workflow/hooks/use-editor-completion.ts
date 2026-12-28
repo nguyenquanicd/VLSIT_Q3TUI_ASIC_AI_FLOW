@@ -15,6 +15,11 @@ import {
 } from '../utils/definition-completions'
 import { editorIndentation } from '../utils/editor-indent'
 
+function popupPosition(node: TextareaRenderable) {
+  const { visualCol, visualRow } = node.visualCursor
+  return { x: node.screenX + visualCol, y: node.screenY + visualRow }
+}
+
 export function useEditorCompletion(
   editor: RefObject<TextareaRenderable | null>,
   kind: DefinitionKind,
@@ -137,6 +142,7 @@ export function useEditorCompletion(
     const node = editor.current
     if (!node?.focused || readOnly || node.hasSelection()) return close()
     const { row, col } = node.logicalCursor
+    const offset = node.cursorOffset
     if (
       !row ||
       col > 1024 ||
@@ -200,20 +206,35 @@ export function useEditorCompletion(
       )
     } else display(cached.result)
     function display(result: Completion | undefined) {
-      if (ticket !== epoch.current || !node?.focused || node.isDestroyed) return
+      if (
+        ticket !== epoch.current ||
+        !node?.focused ||
+        node.isDestroyed ||
+        node.cursorOffset !== offset
+      )
+        return
       if (!result) return close()
       const options = ranked(result.options, prefix)
       if (!options.length || (!manual && options[0] === prefix)) return close()
-      const cursor = node.visualCursor
       set({
         ...result,
         prefix,
         options,
         index: 0,
-        x: node.screenX + cursor.visualCol,
-        y: node.screenY + cursor.visualRow,
+        ...popupPosition(node),
       })
     }
+  }
+  function reposition() {
+    const node = editor.current
+    if (!node?.focused || node.isDestroyed) return
+    const position = popupPosition(node)
+    set((previous) => {
+      if (!previous) return previous
+      return previous.x === position.x && previous.y === position.y
+        ? previous
+        : { ...previous, ...position }
+    })
   }
   function accept(value: string) {
     const node = editor.current
@@ -267,6 +288,7 @@ export function useEditorCompletion(
     close,
     cancel,
     keyDown,
+    reposition,
     select,
     accept,
     bindings,

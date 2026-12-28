@@ -14,6 +14,11 @@ import type { WorkflowApi } from './workflow'
 
 /** Available before a project server connection exists. */
 export interface ProjectLauncher {
+  /** Foreground user's display preference, independent of project access. */
+  editorWrap?: {
+    get(): Promise<boolean>
+    set(enabled: boolean): Promise<void>
+  }
   /** Foreground terminal only. Never send a CLI command or path over IPC. */
   signInClaude?(connectionId: string, signal: AbortSignal): Promise<void>
   /** File → New: reject an existing project at this exact path without modifying it. */

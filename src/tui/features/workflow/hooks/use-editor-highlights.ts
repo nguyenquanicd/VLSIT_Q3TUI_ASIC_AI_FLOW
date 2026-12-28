@@ -134,6 +134,7 @@ export function useEditorHighlights(
         }, 180)
       },
       viewport(y, h) {
+        if (top === y && height === h) return
         top = y
         height = h
         version++

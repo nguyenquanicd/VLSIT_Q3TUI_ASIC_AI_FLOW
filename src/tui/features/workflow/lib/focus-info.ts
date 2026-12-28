@@ -5,6 +5,7 @@ import {
   editorComplete,
   editorIndent,
   editorSave,
+  editorWrap,
 } from './keymap'
 export const workflowFocus = {
   sites: (name: string) => ({
@@ -23,10 +24,18 @@ export const workflowFocus = {
     path: ['Flow Manager', 'Definition source', 'Completion'],
     hints: [keys.navigate, editorAccept, keys.close],
   },
-  editor: (readOnly: boolean) => ({
+  editor: (readOnly: boolean, wrapAvailable: boolean) => ({
     path: ['Flow Manager', 'Definition source'],
-    hints: readOnly ? [keys.focus] : [editorSave, editorComplete, editorIndent],
+    hints: [
+      ...(readOnly ? [keys.focus] : [editorSave]),
+      ...(wrapAvailable ? [editorWrap] : []),
+      ...(readOnly ? [] : [editorComplete, editorIndent]),
+    ],
   }),
+  wrapToggle: {
+    path: ['Flow Manager', 'Definition source', 'Wrap'],
+    hints: [keys.select, keys.focus],
+  },
   filesTrigger: {
     path: ['Flow Manager', 'Definition source', 'Files'],
     hints: [keys.select, keys.focus],
@@ -35,11 +44,14 @@ export const workflowFocus = {
     path: ['Flow Manager', 'Files'],
     hints: [keys.focus, keys.select, keys.close],
   },
-  companion: (canSave: boolean) => ({
+  companion: (canSave: boolean, wrapAvailable: boolean) => ({
     path: ['Flow Manager', 'Files', 'File editor'],
-    hints: canSave
-      ? [editorSave, keys.focus, keys.close]
-      : [keys.focus, keys.close],
+    hints: [
+      ...(canSave ? [editorSave] : []),
+      ...(wrapAvailable ? [editorWrap] : []),
+      keys.focus,
+      keys.close,
+    ],
   }),
   confirmCompanion: (action: string) => ({
     path: ['Flow Manager', 'Files', action],

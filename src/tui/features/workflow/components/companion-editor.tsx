@@ -1,5 +1,6 @@
+import { type BoxRenderable, TextareaRenderable } from '@opentui/core'
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '@tui/components/ui/button'
 import {
   Dialog,
@@ -8,16 +9,18 @@ import {
   DialogTitle,
 } from '@tui/components/ui/dialog'
 import { Input } from '@tui/components/ui/input'
-import { Textarea } from '@tui/components/ui/textarea'
+import { Textarea, type TextareaHandle } from '@tui/components/ui/textarea'
 import { useProject } from '@tui/features/project/lib/client'
 import { useOverlayFocus } from '@tui/hooks/use-focus-info'
-import { useShortcut } from '@tui/hooks/use-shortcut'
+import { useShortcuts } from '@tui/hooks/use-shortcut'
 import { useTheme } from '@tui/lib/ui/theme/use-theme'
 import { ApiError } from '../../../../api/error'
 import type { CompanionDocument, DefinitionKey } from '../../../../api/workflow'
 import { companionError } from '../hooks/use-companions'
+import { useEditorWrap, useWrapLayout } from '../hooks/use-editor-wrap'
 import { workflowFocus } from '../lib/focus-info'
-import { editorSave } from '../lib/keymap'
+import { editorSave, editorWrap } from '../lib/keymap'
+import { canToggleWrap, WrapError, WrapToggle } from './wrap-toggle'
 
 export function CompanionEditor({
   definition,
@@ -68,13 +71,24 @@ export function CompanionEditor({
   }, [workflow, path, source])
 
   const ready = path === null || !!document
+  const wrap = useEditorWrap()
+  const surface = useRef<BoxRenderable>(null)
+  const textarea = useRef<TextareaHandle>(null)
+  const getEditor = useCallback(() => {
+    // TCN's handle is for focus only; set the native textarea's display mode.
+    const node = surface.current?.findDescendantById('companion-content')
+    return node instanceof TextareaRenderable ? node : null
+  }, [])
+  const updateWrapLayout = useWrapLayout(getEditor, wrap.enabled, ready)
   const locked =
     readOnly || !!document?.readOnly || source.source.kind === 'site'
   const dirty =
     ready && (document ? content !== document.content : !!(relative || content))
   const canSave = !locked && dirty && !!relative && !operation
   const canDelete = !locked && !!document && !operation
-  useOverlayFocus(workflowFocus.companion(canSave))
+  useOverlayFocus(
+    workflowFocus.companion(canSave, ready && canToggleWrap(wrap)),
+  )
 
   function leave() {
     if (pending.current) return
@@ -175,15 +189,22 @@ export function CompanionEditor({
                 />
               </box>
             )}
-            <Textarea
-              id="companion-content"
-              label="Companion text"
-              autoFocus={!!document}
-              height={Math.min(16, Math.max(2, height - (document ? 10 : 12)))}
-              value={content}
-              readOnly={locked || !!operation}
-              onValueChange={setContent}
-            />
+            <box ref={surface} flexShrink={0} renderBefore={updateWrapLayout}>
+              <Textarea
+                ref={textarea}
+                id="companion-content"
+                label="Companion text"
+                autoFocus={!!document}
+                height={Math.min(
+                  16,
+                  Math.max(2, height - (document ? 10 : 12)),
+                )}
+                value={content}
+                readOnly={locked || !!operation}
+                onValueChange={setContent}
+              />
+            </box>
+            <WrapError wrap={wrap} />
           </>
         )}
         {writeError && <text fg={theme.destructive}>{writeError}</text>}
@@ -194,6 +215,13 @@ export function CompanionEditor({
           gap={1}
           justifyContent="flex-end"
         >
+          {ready && (
+            <WrapToggle
+              id="companion-wrap"
+              wrap={wrap}
+              focusEditor={() => textarea.current?.focus()}
+            />
+          )}
           <Button variant="ghost" onPress={leave}>
             Back
           </Button>
@@ -212,8 +240,9 @@ export function CompanionEditor({
             </Button>
           )}
         </box>
-        <SaveShortcut
+        <EditorShortcuts
           save={canSave ? () => void mutate('Saving') : undefined}
+          wrap={ready && canToggleWrap(wrap) ? wrap.activate : undefined}
         />
         {confirm && (
           <ConfirmCompanion
@@ -234,8 +263,17 @@ export function CompanionEditor({
 }
 
 // Bind inside the editor's TCN scope, not the covered file list or confirmation.
-function SaveShortcut({ save }: { save?: () => void }) {
-  useShortcut(editorSave, save)
+function EditorShortcuts({
+  save,
+  wrap,
+}: {
+  save?: () => void
+  wrap?: () => void
+}) {
+  useShortcuts([
+    ...(save ? [{ shortcut: editorSave, run: save }] : []),
+    ...(wrap ? [{ shortcut: editorWrap, run: wrap }] : []),
+  ])
   return null
 }
 

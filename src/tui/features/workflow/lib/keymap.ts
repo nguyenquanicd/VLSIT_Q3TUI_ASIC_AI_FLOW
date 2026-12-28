@@ -15,6 +15,10 @@ export const editorSave = {
   key: 'Ctrl+S',
   label: 'Save',
 } as const satisfies Shortcut
+export const editorWrap = {
+  key: 'Alt+W',
+  label: 'Wrap',
+} as const satisfies Shortcut
 export const diagramKeys = {
   up: { key: 'Up', label: 'Up' },
   down: { key: 'Down', label: 'Down' },

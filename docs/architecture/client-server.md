@@ -6,6 +6,13 @@ can implement the same client interface without changing feature code.
 
 ## Client boundary
 
+`ProjectLauncher.editorWrap` reads and saves the foreground user's display
+preference in `$Q3STUDIO_HOME/state/editor-wrap`. A missing preference means
+off. Both Flow Manager editors use the same value. This is local to the
+launcher, not a project setting or IPC operation. An observer can change
+it without gaining write access to a project. Fixtures without a launcher
+can keep the choice in memory.
+
 Flow Manager uses `workflow.listCompanions` and `getCompanion` to read
 [supporting files](../../spec/workspace.md#companion-text-files). The server
 resolves a definition key and relative path, never a client-supplied root.
