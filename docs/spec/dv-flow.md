@@ -252,8 +252,9 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   (a branch or loop the stimulus never reached) is recorded — a check's hits are those on the lines of its own call (`activity.statement_end`), a
   check inside a `` `define `` counts where the macro is used (not at the definition), and a helper copy another test file compiled behind the same
   `` `ifndef `` guard is reached when that file's identical check ran —, and a planned failure mode whose `// FM<k>` check never ran is warned about — the test passed without
-  checking it (`schemas/dv_check_activity.json`, per test: checks run, the ones never reached, the failure modes never checked, the seeds). A testbench compiled before
-  the counters has no `TC_CHECKS` line: nothing is judged from it. A failure is a finding about the DUT or the testbench, never a reason to change the expected behavior. A failed test whose log names an input file
+  checking it (`schemas/dv_check_activity.json`, per test: checks run, the ones never reached, the failure modes never checked, the seeds).
+  A single-test run requires one matching `TC_RESULT` and one positive `TC_CHECKS` counter. Duplicate reports, contradictory failure details and inconsistent
+  row counts fail the run. Rebuild legacy testbenches and rerun simulation to provide these records. A failed test whose log names an input file
   that exists nowhere in the project (a program list, a hex image, a golden-model export; `plain/simulate.missing_inputs`, by code) is **BLOCKED**: it is not triaged, nothing is
   handed back (the testbench cannot make those files), the step warns with the files and `reports/dv_test_results.md` lists it. Blocked tests alone do not fail the step; their
   other checks are judged once the inputs exist. Only the testbench's own failure lines (`TC_DETAIL`) name a missing file when the log has them: a file the
@@ -403,9 +404,8 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   for the test case it names, or to `testplan` for a new one; the fix loop runs tb, simulate and signoff again; a mutant is handed over once, and one still not caught
   after its change is reported) or **unsure** (counts as not caught). `tb.mutation_hand_back: false` only reports. The **score** is caught / (compiled − equivalent),
   overall and per requirement, against `tb.mutation_threshold` (0.85): a requirement below it is `partial`. `schemas/dv_mutation.json`, `reports/dv_mutation.md`.
-  Mutation waits (`not_run`) while a selected test does not pass (BLOCKED ones are left out): a failing testbench's strength means nothing. `tb.mutants: 0` switches it off.
-  Updates, not re-runs: the mutants that still apply to the RTL are kept (the LLM is asked only for the missing ones) and a result is kept while the RTL and the
-  testbench (`gen.sources_hash`) and the edit are the same.
+  Mutation waits (`not_run`) for a complete passing regression, including blocked tests, and resolution of plan, source and evidence defects. `tb.mutants: 0` switches it off.
+  Reuse requires the same RTL and testbench (`gen.sources_hash`), edit and simulation inputs (including the plan, spec, tools and program files).
 - **The verification report** (`plain/report.py`, by code: `schemas/dv_verification_report.json`, `reports/dv_verification_report.md`): the sources it was derived from;
   the tests by status and by type; every test with its purpose, type, functions, requirements, status, checks run, failure modes never checked, seeds and cause; the
   **failure analysis**, one row per distinct signature with its category (`dut`, `testbench`, `specification`, `environment`, `tool`, `unclassified`; from the
@@ -415,7 +415,12 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   `uncovered`, `excluded`); and **what was not verified**: the requirements left out of simulation with their reason, the uncovered ones, the failure modes and
   checks that never ran, the reviewer's open quality findings, the bugs no test caught, the requirements below the threshold or with no mutant, the covergroups
   below the functional coverage goal, formal proof and code coverage (not in this flow).
-- The gate is **human**: you sign it off (`gate_signoff_approved` in the report). The AI reviews in it are advisory.
+- The gate is **human** by default (`gate_signoff_approved`). The report lists `signoff_blockers`; manual approval, `--force` and unattended runs all respect them.
+  The plain flow checks DV functions against their own requirement IDs, matrix gaps, supplied quotations, active row markers and failure-mode checks.
+  A supplied quote must match the specification, a parsed requirement or a recorded answer. Strict mode also requires missing quotes to be supplied.
+  Mandatory plan and testbench findings stay open until resolved. The current plan, selection, compile status, logs, activity and coverage must agree,
+  and enabled coverage and mutation goals must be met. Stale inputs or changed logs require rerunning simulation; unchanged passing cases retain their logs.
+  A diagnostic report remains available when approval is blocked.
 
 ## Functional coverage (`flows/dv/plain/coverage.py`, plain testbench; `tb.coverage`)
 

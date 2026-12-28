@@ -49,7 +49,7 @@ endfunction
 `define TC_CASE(id) begin tc_case_s = id; tc_case_run[tc_case_s] = 1; end
 // `TC_SEED(seed)`: a random test logs the seed it runs with (the report lists it; +SEED=<n> runs it again).
 `define TC_SEED(seed) begin $display("TC_SEED %s %0d", tc_id_s, seed); end
-`define TC_REPORT begin tc_total_n++; $display("TC_CHECKS %s n=%0d", tc_id_s, tc_chk_n); foreach (tc_hit_n[k]) $display("TC_HIT %s %s %0d", tc_id_s, k, tc_hit_n[k]); tc_hit_n.delete(); tc_chk_n = 0; if (tc_case_run.num() > 0) $display("TC_CASES %s run=%0d failed=%0d", tc_id_s, tc_case_run.num(), tc_case_bad.num()); foreach (tc_case_bad[k]) $display("TC_CASE_FAIL %s %s", tc_id_s, k); foreach (tc_case_run[k]) $display("TC_CASE_RAN %s %s", tc_id_s, k); tc_case_run.delete(); tc_case_bad.delete(); tc_case_s = ""; tc_cov_report(tc_id_s); tc_cov_n.delete(); if (tc_fail_f) begin tc_failed_n++; $display("TC_RESULT %s FAIL", tc_id_s); end else $display("TC_RESULT %s PASS", tc_id_s); end
+`define TC_REPORT begin tc_total_n++; if (tc_chk_n == 0) begin tc_fail_f = 1; $display("TC_DETAIL %s FAIL: no checks evaluated", tc_id_s); end $display("TC_CHECKS %s n=%0d", tc_id_s, tc_chk_n); foreach (tc_hit_n[k]) $display("TC_HIT %s %s %0d", tc_id_s, k, tc_hit_n[k]); tc_hit_n.delete(); tc_chk_n = 0; if (tc_case_run.num() > 0) $display("TC_CASES %s run=%0d failed=%0d", tc_id_s, tc_case_run.num(), tc_case_bad.num()); foreach (tc_case_bad[k]) $display("TC_CASE_FAIL %s %s", tc_id_s, k); foreach (tc_case_run[k]) $display("TC_CASE_RAN %s %s", tc_id_s, k); tc_case_run.delete(); tc_case_bad.delete(); tc_case_s = ""; tc_cov_report(tc_id_s); tc_cov_n.delete(); if (tc_fail_f) begin tc_failed_n++; $display("TC_RESULT %s FAIL", tc_id_s); end else $display("TC_RESULT %s PASS", tc_id_s); end
 // (TC_REPORT also prints the test's functional coverage: tc_cov_report of tb_coverage.svh, then clears its bin log)
 // `TC_SUMMARY`: the totals; a failed test case makes the simulator exit with a non-zero status (a failure is never only a log line)
 `define TC_SUMMARY begin $display("TC_SUMMARY total=%0d failed=%0d", tc_total_n, tc_failed_n); if (tc_failed_n != 0) $fatal(1, "TC_SUMMARY: %0d test case(s) failed", tc_failed_n); end
@@ -262,7 +262,7 @@ def sources_hash(project_root: Path, tb_dir: Path, rtl_dir: Path) -> str:
 
     h = hashlib.sha256()
     tb = sorted(p for p in tb_dir.rglob("*") if p.is_file() and p.suffix in (".sv", ".svh", ".v", ".vh", ".f")) if tb_dir.is_dir() else []
-    for p in [*rtl_files(project_root, rtl_dir), *tb]:
+    for p in [rtl_dir / "filelist.f", *rtl_files(project_root, rtl_dir), *tb]:
         h.update(str(p).encode() + b"\0" + (p.read_bytes() if p.is_file() else b"<missing>") + b"\0")
     return h.hexdigest()[:16]
 

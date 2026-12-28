@@ -66,6 +66,12 @@ class LLMConfig(_Strict):
     # cap their extended thinking at this many tokens; 0 = no thinking; null = model default
     thinking_budget: int | None = Field(6000, ge=0)
     max_turns: int = 60
+    # Optional, shared across processes. One non-refundable reservation per SDK
+    # invocation (including retries). A new run needs an explicitly new ledger.
+    dispatch_ledger: str | None = None
+    dispatch_limit: int = Field(1, ge=1)
+    enforce_turns: bool = False
+    wait_for_reset: bool = True
     max_budget_usd: float | None = None
     # every tool result is re-sent on every later turn: cap what one call returns (characters)
     tool_output_limit: int = Field(6000, ge=500)
@@ -222,6 +228,8 @@ class RTLConfig(_Strict):
 class TBConfig(_Strict):
     """The dv flow's `tb` step."""
 
+    economy: bool = False  # compact new group plans and use low effort for routine writing only
+    register_vectors: bool = False  # optional, project-supplied schemas/tb_vectors.json
     max_fix_attempts: int = Field(3, ge=0, le=10)  # extra rounds when the plan / TB checks still fail
     max_turns: int = Field(30, ge=5, le=400)  # agent turns per TB stage
     tests_per_agent: int = Field(6, ge=1, le=100)  # test cases per agent (agents run in parallel)
@@ -279,9 +287,6 @@ class TeamConfig(_Strict):
     # parallel tasks of a role (independent units of one level) fork its session at its last idle point (else they
     # queue for it: 17 rv32im units' RTL written one after another)
     fork: bool = True
-    # like Claude Code: a role's session compacts itself when its context fills up (the brief is re-sent after it).
-    # Set a token count to compact earlier, after the task that passed it (null = never — Claude's own auto-compaction)
-    max_context: int | None = Field(None, ge=10_000)
 
 
 class TuiConfig(_Strict):
@@ -316,6 +321,17 @@ class Config(_Strict):
     # Where this config came from; not part of the file schema.
     source: str | None = Field(default=None, exclude=True)
     explicit_path: str | None = Field(default=None, exclude=True)  # (--config, absolute: the TUI's background runs get it too)
+
+    def role_context_limit(self, step: str | None = None) -> int:
+        """Resolve at dispatch so switching models never pins a saved numeric default."""
+        entry = getattr(self.llm.steps, step, None) if step else None
+        override = entry.model if isinstance(entry, StepLLM) else None
+        model = (override or self.llm.model).lower().rsplit("/", 1)[-1]
+        if model.startswith(("gpt-", "chatgpt-", "codex", "o1", "o3", "o4")):
+            return 270_000
+        if model.startswith("claude-") and (override or "model" in self.llm.model_fields_set):
+            return 400_000
+        return 270_000 if self.llm.provider in ("openai", "openai_api") else 400_000
 
 
 CONFIG_FILENAME = "q3tui.yaml"
@@ -369,6 +385,7 @@ def _merge(base: dict, over: dict) -> dict:
 _REMOVED = {None: ("requirements", "req", "arch", "model", "sim", "triage", "units", "lanes"),
             "pipeline": ("parallel_rtl_tb", "parallel_multi_agent"),
             "project": ("requirements_dir", "signoff_dir"),
+            "team": ("max_context",),
             "rtl": ("rules", "review", "use_vcs", "language", "lint"),
             "tb": ("checks_per_agent", "stimulus_chars_per_agent", "session_max_turns", "use_vcs", "timeout_cycles", "seed")}
 _REMOVED_STEP_MODELS = ("req", "arch", "model", "vplan", "tb_checker", "tb_stimulus", "triage", "triage_investigator")

@@ -214,8 +214,9 @@ def test_team_mode_is_a_setting(engine):
     cfg = engine.project.cfg
     assert "team" in [t.id for t in tabs_for([("rtl", "RTL")])]           # every flow shows the Team tab
     assert ops.settings()["team.enabled"] is False and engine.session_mode() == "fresh"
-    ops.apply_settings({"team.enabled": "on", "team.unit_sessions": "role", "team.max_context": ""}, save=True)
-    assert cfg.team.enabled is True and cfg.team.unit_sessions == "role" and cfg.team.max_context is None
+    assert "team.max_context" not in ops.settings()
+    ops.apply_settings({"team.enabled": "on", "team.unit_sessions": "role"}, save=True)
+    assert cfg.team.enabled is True and cfg.team.unit_sessions == "role"
     assert "enabled: true" in (engine.project.root / "q3tui.yaml").read_text()
     with pytest.raises(EngineError, match="unit_sessions"):
         ops.apply_settings({"team.unit_sessions": "shared"})

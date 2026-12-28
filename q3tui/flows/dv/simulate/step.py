@@ -34,14 +34,25 @@ class SimulateStep(VlsitStep):
 
         tb = engine.by_name["tb"]
         if self._plain(engine):
+            from q3tui.flows.dv.plain import gen, simulate
+            lay = self.lay(engine)
             prep = [artifacts.path(engine.project, "sw_manifest.json")] if "prepare" in engine.by_name else []
-            return [*tb.outputs(engine), *prep]  # (the testbench and the plan with its compile result; the test programs prepare made)
+            return [*tb.outputs(engine), *prep, *gen.rtl_files(engine.project.root, lay.rtl), lay.rtl / "filelist.f",
+                    *(lay.sim / "tb" / f"run_{c['tc_id']}.log" for c in simulate.plan_cases(engine.project)),
+                    *engine.project.spec_documents(), *(lay.schemas / n for n in
+                    ("dv_spec.json", "test_plan.json", "final_config.json", "structured_spec.json", "dv_coverage_model.json"))]
         return [artifacts.path(engine.project, "verification_contract.json"), *uvm.tb_files(tb, engine)]  # (the testbench and what it was integrated with)
 
     def outputs(self, engine) -> list[Path]:
         from q3tui.flows.dv import uvm
 
-        return uvm.simulate_files(self, engine)
+        files = uvm.simulate_files(self, engine)
+        if self._plain(engine):
+            from q3tui.flows.dv.plain import simulate
+
+            work = self.lay(engine).sim / "tb"
+            files.extend(f for c in simulate.plan_cases(engine.project) if (f := work / f"run_{c['tc_id']}.log").is_file())
+        return files
 
     def reset_files(self, engine) -> list[Path]:
         return [*self.outputs(engine), *super().reset_files(engine)]

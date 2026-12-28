@@ -13,6 +13,7 @@ the inputs exist."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -21,30 +22,46 @@ from pathlib import Path
 from q3tui.flows.dv.plain import coverage as fcov
 from q3tui.flows.spec.lib import artifacts
 
-RESULT = re.compile(r"^TC_RESULT\s+(\S+)\s+(PASS|FAIL)\b", re.M)
+RESULT = re.compile(r"^TC_RESULT[ \t]+(\S+)[ \t]+(PASS|FAIL)[ \t\r]*$", re.M)
+COUNTER = re.compile(r"^TC_CHECKS[ \t]+(\S+)[ \t]+n=([0-9]+)[ \t\r]*$", re.M)
 # a log line saying a file could not be read: VCS (STASKW_CO), Icarus ($readmem / $fopen), Verilator, Questa, or the testbench's own message
 _NOT_OPENED = re.compile(r"could not be opened|cannot open|can't open|unable to open|failed to open|could not open|not found|no such file|missing", re.I)
 _FILE = re.compile(r"[\w$./{}-]*[\w}]\.(?:list|hex|mem|layout|bin|elf|dat|txt|vmem|coe|json|csv|f)\b")
 DETAIL = re.compile(r"^TC_DETAIL\s+(\S+)\s+FAIL:\s*(.*)$", re.M)
 
 
+def counter_problem(text: str, tc_id: str) -> str:
+    counts = COUNTER.findall(text)
+    if len(counts) != 1 or counts[0][0] != tc_id or len(re.findall(r"^TC_CHECKS\b", text, re.M)) != 1:
+        return f"expected exactly one TC_CHECKS line for {tc_id}"
+    if not counts[0][1].strip("0"):
+        return "no check was evaluated: the test case reported a result without checking anything"
+    return ""
+
+
 def judge(text: str, returncode: int | None, ok_codes: list[int], tc_id: str) -> tuple[str, str]:
     """(status, note) of one run of one test case, from its log. It passes only when its checks and the simulator's exit status both pass
     (VER-08: a failed test case makes the simulator exit non-zero — the note is then the failed checks, not the exit code); a test case that
     ran to its report without evaluating a single check checked nothing: FAIL."""
-    from q3tui.flows.dv.plain import activity
-
-    m = next((m for m in RESULT.finditer(text) if m.group(1) == tc_id), None)
-    if m is not None and m.group(2) != "PASS":
-        details = [d.group(2).strip() for d in DETAIL.finditer(text) if d.group(1) == tc_id]
+    results = RESULT.findall(text)
+    if len(re.findall(r"^TC_RESULT\b", text, re.M)) > 1:
+        return "FAIL", f"duplicate TC_RESULT lines for a single run of {tc_id}"
+    details = [d.group(2).strip() for d in DETAIL.finditer(text) if d.group(1) == tc_id]
+    if results == [(tc_id, "FAIL")] or details:
         return "FAIL", "; ".join(details[:3]) or "the test case reported FAIL"
     if returncode not in ok_codes:
         return "FAIL", f"simulator exit code {returncode}"
-    if m is None:
+    if results != [(tc_id, "PASS")]:
         return "FAIL", f"no TC_RESULT line for {tc_id} in the log"
-    n = next((int(c.group(2)) for c in activity.CHECKS.finditer(text) if c.group(1) == tc_id), None)
-    if n == 0:
-        return "FAIL", "no check was evaluated: the test case reported PASS without checking anything (its TC_CHECKs were never reached)"
+    if why := counter_problem(text, tc_id):
+        return "FAIL", why
+    from q3tui.flows.dv.plain import activity
+    if DETAIL.search(text) or activity.CASE_FAIL.search(text) or any(int(c[3]) for c in activity.CASES.finditer(text)):
+        return "FAIL", "failed row in a test reporting PASS"
+    rows = [m[2] for m in activity.CASE_RAN.finditer(text) if m[1] == tc_id]
+    summaries = activity.CASES.findall(text)
+    if (summaries or rows) and (not rows or len(set(rows)) != len(rows) or summaries != [(tc_id, str(len(rows)), "0")]):
+        return "FAIL", "inconsistent TC_CASES or TC_CASE_RAN evidence"
     return "PASS", ""
 
 
@@ -125,15 +142,22 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
     sources of the programs (`sw_dir`) and the manifest's prog_dir; the simulator's compile and run commands — shared — and the test's own file,
     its manifest entry's files and plusargs (`RUN_KEYS`), the files it lists and the files its plusargs name (with the files they name). A test that passed with the same digest would run the same
     again: `run` keeps its result (tb.rerun_passed: False)."""
-    import hashlib
-
     from q3tui.flows.dv.plain import gen as tb_gen
     from q3tui.flows.dv.plain.plan import file_name
 
     def add(h, p: Path) -> None:
         h.update(str(p).encode() + b"\0" + (p.read_bytes() if p.is_file() else b"<missing>") + b"\0")
 
-    shared = hashlib.sha256()
+    shared = hashlib.sha256(b"plain-dv:single-report-v2")
+    planned = {c["tc_id"]: c for c in (artifacts.read(project, "test_plan.json") or {}).get("test_cases", [])}
+    for src in [*project.spec_documents(), lay.rtl / "filelist.f", *(lay.schemas / f for f in
+                ("structured_spec.json", "final_config.json", "dv_spec.json", fcov.MODEL))]:
+        add(shared, src)
+    # Ordinary batch growth leaves previous cases reusable. A hand-edited runner does not.
+    for name, expected in (("tb_tests.svh", tb_gen.tests_include(cases)), ("tb_run.svh", tb_gen.run_body(cases))):
+        path = lay.tb / name
+        if not path.is_file() or path.read_text() != expected:
+            add(shared, path)
     tests_dir = lay.tb / "tests"
     tb = sorted(p for p in lay.tb.rglob("*") if p.is_file() and tests_dir not in p.parents and p.name not in LISTS) if lay.tb.is_dir() else []
     sw = sorted(p for p in sw_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts) if sw_dir and sw_dir.is_dir() else []
@@ -153,6 +177,7 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
     for c in cases:
         tc = c["tc_id"]
         h = hashlib.sha256(base.encode())
+        h.update(json.dumps(planned.get(tc), sort_keys=True).encode())
         add(h, tests_dir / file_name(c))
         e = entries.get(tc) or {}
         h.update(json.dumps({k: e.get(k) for k in RUN_KEYS}, sort_keys=True, default=str).encode())
@@ -162,6 +187,15 @@ def fingerprints(project, lay, cases: list[dict], tools, sw_dir: Path | None) ->
             add(h, f)
         out[tc] = h.hexdigest()[:16]
     return out
+
+
+def log_digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def current_fingerprints(engine, lay, cases, tools):
+    prep = next((x for x in engine.pipeline_steps if x.kind == "dv_prepare"), None)
+    return fingerprints(engine.project, lay, cases, tools, prep.sw_dir(engine) if prep else None)
 
 
 def shared_failure(failed: list[tuple[str, str]], ran: int) -> str:
@@ -351,7 +385,7 @@ def _hand_unchecked(step, ctx, acts: dict[str, dict], status: dict[str, str]) ->
         if status.get(tc) != "PASS":
             continue  # (a failing test goes to the triage)
         ran = (a.get("cases") or {}).get("ran_ids")
-        unrun = [r for r in rows.get(tc, []) if ran is not None and r not in ran]
+        unrun = [r for r in rows.get(tc, []) if r not in (ran or [])]
         fms = a.get("fm_unchecked") or []
         if not unrun and not fms:
             hist.pop(tc, None)
@@ -428,7 +462,7 @@ async def _fresh_simv(ctx, tools, lay, cases: list[dict]) -> None:
 KEPT = "kept: passed before, nothing its run depends on changed since"
 
 
-def _unchanged(path: Path, fps: dict[str, str]) -> set[str]:
+def _unchanged(path: Path, fps: dict[str, str], work: Path, entries: dict) -> set[str]:
     """The tests whose last result is PASS with the digest they have now (`fingerprints`): their run would be the same."""
     try:
         data = json.loads(path.read_text())
@@ -439,19 +473,12 @@ def _unchanged(path: Path, fps: dict[str, str]) -> set[str]:
         if not isinstance(t, dict) or t.get("tc_id") not in fps:
             continue
         st = t.get("status") if t.get("status") in FINAL else t.get("last")
-        if st == "PASS" and (t.get("passed") or {}).get("fp") == fps[t["tc_id"]]:
-            out.add(t["tc_id"])
+        tc, passed = t["tc_id"], t.get("passed") or {}
+        if st == "PASS" and passed.get("fp") == fps[tc] and entries.get(tc, {}).get("status") == "PASS":
+            log = work / f"run_{tc}.log"
+            if log.is_file() and passed.get("log_digest") == log_digest(log.read_text(errors="replace")):
+                out.add(tc)
     return out
-
-
-def _kept_activity(path: Path, keep: set[str]) -> dict[str, dict]:
-    """The checks a kept test's last run recorded (dv_check_activity.json), for the record this run writes."""
-    try:
-        rows = json.loads(path.read_text()).get("tests") or []
-    except (OSError, ValueError, AttributeError):
-        return {}
-    return {r["tc_id"]: {k: v for k, v in r.items() if k not in ("tc_id", "status", "recorded")}
-            for r in rows if isinstance(r, dict) and r.get("tc_id") in keep and r.get("recorded")}
 
 
 STOP_WORTH_S = 300  # a test that fails again after its fix stops the others only when they would take longer than this (by the run before)
@@ -472,15 +499,21 @@ async def run(step, ctx) -> None:
         raise StepFailed("schemas/selected_testplan.json has no selected test case (step tb)")
     tools = load_tools(ctx.cfg, project.root)
     work = lay.sim / "tb"
-    prep = next((x for x in engine.pipeline_steps if x.kind == "dv_prepare"), None)
-    fps = fingerprints(project, lay, cases, tools, prep.sw_dir(engine) if prep is not None else None)
-    keep = _unchanged(lay.schemas / LIVE, fps) if not ctx.cfg.tb.rerun_passed and not ctx.regenerate else set()
-    if len(keep) < len(cases):  # (every test kept: nothing to run, no compile)
+    fps = current_fingerprints(engine, lay, cases, tools)
+    earlier = ev.last_runs(project)
+    keep = _unchanged(lay.schemas / LIVE, fps, work, earlier) if not ctx.cfg.tb.rerun_passed and not ctx.regenerate else set()
+    from q3tui.flows.dv.plain import gen
+    if (len(keep) < len(cases) or gen.read_stamp(work) != gen.sources_hash(project.root, lay.tb, lay.rtl)
+            or gen.read_stamp_cmd(work) != tools.roles["sim"].cmd):
         from q3tui.flows.dv import debug
 
         if hint := debug.build_hint(project, tools):
             ctx.emit("log", message=hint)
         await _fresh_simv(ctx, tools, lay, cases)
+        # Compilation can regenerate the filelist. Bind new results to what the simulator actually read.
+        built_fps = current_fingerprints(engine, lay, cases, tools)
+        keep = {tc for tc in keep if fps[tc] == built_fps[tc]}
+        fps = built_fps
     if keep:
         ctx.emit("log", message=f"simulate: {len(keep)} test(s) passed before and nothing their run depends on changed since (RTL, testbench, their "
                                 "test, programs): their results are kept, not run again (tb.rerun_passed runs every test)")
@@ -558,7 +591,7 @@ async def run(step, ctx) -> None:
                 status, note = "BLOCKED", f"missing input(s): {', '.join(missing[:6])}{' …' if len(missing) > 6 else ''}" + (f" (also: {note})" if note else "")
         done[tc] = (res, status, note, missing, None)
         live.set(tc, status=status, note=note, log=log, duration_s=round(res.duration_s, 1),
-                 **({"passed": {"rev": rev, "at": artifacts.now(), "fp": fps.get(tc)}} if status == "PASS" else {}), kept=False)
+                 **({"passed": {"rev": rev, "at": artifacts.now(), "fp": fps[tc], "log_digest": log_digest(text)}} if status == "PASS" else {}), kept=False)
         ctx.emit("log", message=f"simulation {tc} {c.get('name', '')}: {status}" + (f" ({note})" if note else "") + f" [{len(done)}/{len(cases)}]")
         if status == "FAIL" and before.get(tc) == "FAIL" and not halt.is_set():
             # stop the others only when it saves real time: the tests left, by their time in the run before, longer than STOP_WORTH_S
@@ -598,11 +631,17 @@ async def run(step, ctx) -> None:
     finally:
         live.close()
     ran_acts = dict(acts)  # (a kept test's plan was checked when it ran: not handed to tb again)
-    acts.update(_kept_activity(lay.schemas / ACTIVITY, keep))
+    # Rebuild derived records from retained logs, including deleted or stale coverage bins.
+    from q3tui.flows.dv.plain import activity, plan
+    for c in cases:
+        tc = c["tc_id"]
+        if tc in keep:
+            text = (work / f"run_{tc}.log").read_text(errors="replace")
+            acts[tc] = activity.parse(text, tc, lay.tb / "tests" / plan.file_name(c), c.get("failure_modes"))
+            covs[tc] = fcov.parse(text, tc) or {"sim": {}, "bins": {}}
     write_activity(lay.schemas / ACTIVITY, cases, acts, {t: d[1] for t, d in done.items()})
     cov_now = _record_coverage(ctx, cases, covs)  # (a kept test's coverage is its earlier run's: coverage.store keeps it)
     to_tb = _hand_unchecked(step, ctx, ran_acts, {t: d[1] for t, d in done.items()})  # (passing tests that skipped part of their plan → tb)
-    earlier = ev.last_runs(project) if keep else {}
     stale = lay.schemas / "dv_evidence.json"  # (a run of this step replaces the record of the last one: kept until now, the TUI shows it meanwhile)
     if stale.is_file():
         stale.unlink()

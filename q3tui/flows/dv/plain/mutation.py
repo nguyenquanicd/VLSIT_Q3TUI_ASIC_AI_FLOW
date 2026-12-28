@@ -213,6 +213,10 @@ def run_mutant(tools, project, lay, m: dict, tests: list[dict], rtl: list[Path],
             return "error", bad
         text = Path(r.log_path).read_text(errors="replace") if r.log_path and Path(r.log_path).is_file() else ""
         status, note = judge(text, r.returncode, ok_codes, tc)
+        if status != "PASS":
+            from q3tui.flows.dv.plain.simulate import RESULT, counter_problem
+            if RESULT.findall(text) != [(tc, "FAIL")] or note.startswith("duplicate TC_RESULT") or counter_problem(text, tc):
+                return "error", note[:300]  # malformed evidence cannot earn a mutation kill
         return ("pass", "") if status == "PASS" else ("caught", note[:300])
 
     order = order_tests(m, tests)

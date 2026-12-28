@@ -129,8 +129,7 @@ team:                             # role sessions (team.md)
   dedupe_chars: 300               # sections (then paragraphs) at least this long are sent once per session (0: never)
   unit_sessions: own              # own: a module's RTL / a TB group gets its own small session (resumed for its fixes); role: the role's one session
   fork: true                      # parallel tasks of a role fork its session at its last idle point (else they queue)
-  max_context: null               # null: Claude compacts a role session itself when it fills up (like Claude Code);
-                                  # a token count compacts it after the task that passed it
+  # Role sessions compact automatically at 400,000 tokens for Claude or 270,000 for ChatGPT.
 
 tools:
   file: null                      # tools file (tools.json / tools.yaml); default: <project>/config/tools.json|yaml

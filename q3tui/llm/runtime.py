@@ -456,7 +456,7 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
         mcp_servers=mcp_servers,
         cwd=str(stage.cwd),
         add_dirs=[str(d) for d in stage.add_dirs],
-        max_turns=None,  # like Claude Code: Claude decides when the task is done (stage / config turn limits ignored)
+        max_turns=min(stage.max_turns or llm.max_turns, llm.max_turns) if llm.enforce_turns else None,
         max_budget_usd=cfg.llm.max_budget_usd,
         output_format=({"type": "json_schema", "schema": output_schema(stage.output_model)}
                        if stage.output_model and not stage.submit_tool and not stage.text_json else None),
@@ -710,6 +710,8 @@ async def _run_busy(stage: Stage, cfg: Config, emit: StepEmitter, options) -> St
                 emit("warning", message=f"{stage.name}: {str(exc)[len(stage.name) + 2:]}; running the stage again ({stalls}/{STALL_RERUNS})")
                 continue
             reset = limit_wait(str(exc))
+            if reset is not None and not cfg.llm.wait_for_reset:
+                raise
             if reset is not None and limit_waits < 3:
                 limit_waits += 1
                 spent += exc.cost_usd
@@ -798,6 +800,16 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
     base = session_totals(options.resume)  # what the resumed session had already reported
     with anyio.fail_after(stage.timeout_s or cfg.llm.timeout_s):
         for attempt in range(OUTPUT_RETRIES + 1):
+            if cfg.llm.dispatch_ledger:
+                from q3tui.llm.dispatch import reserve
+
+                try:
+                    allowed = await anyio.to_thread.run_sync(
+                        reserve, cfg.llm.dispatch_ledger, cfg.llm.dispatch_limit, stage.name)
+                except Exception as exc:
+                    raise StageError(f"{stage.name}: could not reserve a dispatch: {exc}", total_cost) from exc
+                if not allowed:
+                    raise StageError(f"{stage.name}: shared dispatch budget exhausted; paused", total_cost)
             try:
                 result, texts, last_uuid, whole = await _query_once(prompt, options, stage, emit)
             except StageStalled as exc:

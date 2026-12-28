@@ -285,6 +285,14 @@ def merge_inventory(old: list[dict], new: list[dict]) -> list[dict]:
     return [named.pop(r["req_id"], r) for r in old] + list(named.values())
 
 
+def preserve_inventory(required: list[dict], proposed: list[dict]) -> list[dict]:
+    """Only the DV spec can retire one of its functions. Preserve planner additions."""
+    if not required:
+        return proposed
+    rows = [ReqFunctions.model_validate(r) for r in [*required, *proposed]]
+    return normalize_inventory(rows, {r.req_id for r in rows})
+
+
 class TbUnitResult(BaseModel):
     summary: str = Field("", description="What was written, briefly")
     questions: list[Question] = Field(default_factory=list, description="Questions found while writing (usually none)")
@@ -422,13 +430,16 @@ def add_not_applicable(groups: list[dict], group: str, entries: list[TbNA]) -> N
 def matrix(cases: list[dict], groups: list[dict], inventory: list[dict], excluded: set[str]) -> list[dict]:
     """The verification matrix by code: per group, every cell (function × normal / boundary / error, the group's reset and stress, idle per
     control, live_change per live setting, random per random domain, interaction per pair of groups sharing a resource) with its status:
-    covered (the tests that cover it), na (the reason) or missing. A cell is covered by any test's row of that function and kind (any group:
-    a function another group's test runs is run); the group's own cells (reset, stress, random, interaction) by the group's tests."""
+    covered (the tests that cover it), na (the reason) or missing. A function row can come from any group but must reference the
+    requirement it covers. The group's own cells (reset, stress, random, interaction) are covered by the group's tests."""
     funcs = {r["req_id"]: r["functions"] for r in inventory}
     rows: dict[tuple[str, str], list[str]] = {}
+    linked: dict[tuple[str, str, str], list[str]] = {}
     for c in cases:
         for r in c.get("rows") or []:
             rows.setdefault((fn_key(r["function"]), r["kind"]), []).append(c["tc_id"])
+            for rid in c.get("req_ids") or []:
+                linked.setdefault((rid, fn_key(r["function"]), r["kind"]), []).append(c["tc_id"])
 
     def of_group(g: str) -> list[dict]:
         return [c for c in cases if c.get("group") == g or g in (c.get("with_groups") or [])]
@@ -464,7 +475,7 @@ def matrix(cases: list[dict], groups: list[dict], inventory: list[dict], exclude
                 continue
             for f in funcs.get(rid, []):
                 for k in FUNCTION_KINDS:
-                    cell(f, k, rows.get((fn_key(f), k), []))
+                    cell(f, k, linked.get((rid, fn_key(f), k), []))
         for k in GROUP_KINDS:
             cell("", k, [c["tc_id"] for c in mine if any(r["kind"] == k for r in c.get("rows") or [])
                          or (k == "stress" and c.get("test_type") == "stress")])
@@ -550,12 +561,13 @@ def ungrouped(groups: list[dict], known_reqs: set[str], excluded: set[str]) -> l
 def function_gaps(selected: list[dict], inventory: list[dict], excluded: set[str]) -> dict[str, list[str]]:
     """REQ -> the functions of its inventory that no selected test case exercises outside constrained_random (a random test alone is no
     directed check: rv32iv's plan reached lui, auipc and every ALU op only through its random program)."""
-    done = {fn_key(f) for c in selected if (c.get("test_type") or "directed") != "constrained_random" for f in c.get("functions") or []}
+    done = {(rid, fn_key(f)) for c in selected if c.get("test_type") != "constrained_random"
+            for rid in c.get("req_ids", []) for f in c.get("functions") or []}
     gaps = {}
     for r in inventory:
         if r["req_id"] in excluded:
             continue
-        miss = [f for f in r["functions"] if fn_key(f) not in done]
+        miss = [f for f in r["functions"] if (r["req_id"], fn_key(f)) not in done]
         if miss:
             gaps[r["req_id"]] = miss
     return gaps
@@ -614,33 +626,60 @@ def task_name(c: TbCase | dict) -> str:
 _ALWAYS_TRUE = re.compile(r"`TC_CHECK\s*\(\s*(?:1'b1|1'h1|1'd1|'1|1|\(1\))\s*,")
 
 
+def source_problems(c: dict, text: str, strict: bool = False) -> list[str]:
+    """Checks shared by the writer, repairs, and independent sign-off verification."""
+    from q3tui.flows.dv.plain.activity import SV_TOKEN
+
+    header = re.fullmatch(r"//\s*(TC-\d+)\s*\|\s*(.*)", text.partition("\n")[0].strip())
+    refs = [r.strip() for r in header[2].split(",")] if header and header[2] else []
+    out = []
+    if not header or header[1] != c["tc_id"] or sorted(refs) != sorted(c["req_ids"]):
+        out.append(f"the first line must be `// {c['tc_id']} | {', '.join(c['req_ids'])}`")
+    code = SV_TOKEN.sub(" ", text)
+    if not re.search(rf"\btask\s+automatic\s+{re.escape(task_name(c))}\s*\(\s*\)\s*;", code):
+        out.append(f"must define `task automatic {task_name(c)}();` (no arguments)")
+    if not re.search(r"`TC_CHECK\s*\(", code):
+        out.append("no `TC_CHECK in the test case (every test case must check something)")
+    if re.search(r"`TC_(?:REPORT|SUMMARY)\b|\$(?:finish|fatal|stop)\b", code):
+        out.append("only the framework may report results or stop simulation (`TC_REPORT, `TC_SUMMARY, $finish, $fatal, $stop)")
+    return out + quality_problems(c, text, strict=strict)
+
+
 def quality_problems(c: TbCase | dict, text: str, strict: bool = False) -> list[str]:
     """The checks code can make on a test case file (the tc-quality skill): a check that is always true, a planned failure mode without its
     `// FM<k>:` tag (the check that catches it). The rest is the reviewer stage's judgment. `strict` (a test just written): each tag also
     says what the buggy DUT shows instead (`// FM<k>: <bug> → <seen> instead of <right>`), so the writer has shown its stimulus separates
     them (rv32iv: ~35 musts were a stimulus with which the buggy and the right DUT gave the same value). Not for files written before the rule:
     they would all be sent back."""
+    from q3tui.flows.dv.plain.activity import SV_TOKEN, fm_checks
+
     fms = c.get("failure_modes") if isinstance(c, dict) else c.failure_modes  # (a plan made before failure modes existed has none)
     out = []
-    if _ALWAYS_TRUE.search(text):
+    code = SV_TOKEN.sub(" ", text)
+    # Retain real line comments for FM tags, and literal strings only as TC_CASE arguments.
+    comments = "\n".join(m[0] for m in SV_TOKEN.finditer(text) if m[0].startswith("//"))
+    if _ALWAYS_TRUE.search(code):
         out.append("a `TC_CHECK whose condition is a constant 1: it can never fail (check a value the DUT produced)")
-    missing = [k for k in range(1, len(fms or []) + 1) if not re.search(rf"//\s*FM{k}\b", text)]
+    tagged = fm_checks(text)
+    missing = [k for k in range(1, len(fms or []) + 1) if k not in tagged]
     if missing:
         out.append("no `// FM<k>:` tag above the check that catches planned failure mode(s) "
                    + "; ".join(f"FM{k} ({fms[k - 1]})" for k in missing))
     if strict:
         bare = [k for k in range(1, len(fms or []) + 1) if k not in missing
-                and not re.search(rf"//\s*FM{k}\b[^\n]*(→|->|instead of|thay vì)", text, re.I)]
+                and not re.search(rf"//\s*FM{k}\b[^\n]*(→|->|instead of|thay vì)", comments, re.I)]
         if bare:
             out.append("`// FM<k>:` tag(s) without what the buggy DUT shows: write `// FM<k>: <bug> → <what the buggy DUT shows> instead of "
                        "<the right value>` (if this stimulus gives both the same value, change the stimulus): " + ", ".join(f"FM{k}" for k in bare))
     rows = (c.get("rows") if isinstance(c, dict) else [r.model_dump() for r in c.rows]) or []
-    absent = [r for r in rows if not re.search(rf'`TC_CASE\(\s*"{re.escape(r["id"])}"', text)]
+    clean = SV_TOKEN.sub(lambda m: m[0] if m[0].startswith('"') else " ", text)
+    tags = set(re.findall(r'`TC_CASE\s*\(\s*"([^"]+)"\s*\)', clean))
+    absent = [r for r in rows if r["id"] not in tags]
     if absent:
         out.append("planned case(s) without their `TC_CASE(\"<id>\") before their stimulus: "
                    + "; ".join(f"{r['id']} ({r['function']}: {r['kind']})" for r in absent[:12]) + (" …" if len(absent) > 12 else ""))
     rnd = c.get("random") if isinstance(c, dict) else (c.random.model_dump() if c.random else None)
-    if rnd and not ("`TC_SEED" in text and "tc_rand_n(" in text):
+    if rnd and not ("`TC_SEED" in code and re.search(r"\btc_rand_n\s*\(", code)):
         out.append("the planned random part needs its seed logged with `TC_SEED(seed) and its case count from tc_rand_n(<default>)")
     return out
 

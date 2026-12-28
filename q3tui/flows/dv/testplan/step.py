@@ -68,6 +68,23 @@ class PlanStep(VlsitStep):
     def more_to_do(self, engine) -> str | None:
         return plain.more_to_do(engine) if (plain := self._plain(engine)) is not None else None
 
+    def approval_blocker(self, engine) -> str | None:
+        if self._plain(engine) is None:
+            return None
+        from q3tui.flows.dv.plain import conformance, planning
+
+        try:
+            dv = planning.dvspec_data(engine)
+            if planning.dvspec_step(engine) and not dv:
+                return "missing DV specification or groups"
+            if dv:
+                gaps = conformance.inventory_gaps(dv, artifacts.read(engine.project, "test_plan.json") or {})
+                if gaps:
+                    return "; ".join(gaps[:5]) + " (rerun testplan)"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return f"cannot validate DV inventory: {exc}"
+        return None
+
     def reset_files(self, engine) -> list[Path]:
         if (plain := self._plain(engine)) is not None:  # (its own: your review of the streamed tests, schemas/test_review.json, goes too)
             return plain.reset_files(engine)

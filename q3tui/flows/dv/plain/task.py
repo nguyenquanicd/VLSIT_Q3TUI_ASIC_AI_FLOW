@@ -241,7 +241,7 @@ def matrix_prompt(*, reqs: list[tuple[str, str, str]], params: dict[str, str], s
 def group_plan_prompt(*, group: dict, reqs: list[tuple[str, str, str, str]], params: dict[str, str], spec_files: list[str], answers: dict[str, str],
                       settled: str, feedback: list[str], skills: str, groups: list[dict], inventory: list[dict], cases: list[dict],
                       missing: list[str] | None = None, asked: list[str] | None = None, part: int = 0, strict: bool = False,
-                      problems: list[str] | None = None, limit: int = 0) -> str:
+                      problems: list[str] | None = None, limit: int = 0, compact: bool = False) -> str:
     """Stage 2: the tests of one group (its requirements, its functions, its matrix cells); a gap round: only what code found missing
     (`part`: one piece of a long list; other calls of the same group take the rest at the same time); `problems`: what code / the verifiers
     found wrong in the group's tests (each test's problems in one call); `strict`: the strict rules (quotes, numbers, formulas); `limit`
@@ -293,15 +293,19 @@ def group_plan_prompt(*, group: dict, reqs: list[tuple[str, str, str, str]], par
         parts.append("\n## " + KEEP + "Yêu cầu thay đổi\n" + "\n".join(f"- {f}" for f in feedback))
     if skills:
         parts.append("\n" + skills)
-    parts.append(f"\nTrả về `test_cases` của group (mỗi test: `group` = `{group['name']}`, `rows`, `random` nếu có, `failure_modes`, `observe`, "
-                 "`test_type`), `not_applicable`, `excluded` (thường rỗng) và `questions`.")
+    if compact:
+        from .economy import COMPACT
+        parts.append(COMPACT)
+    else:
+        parts.append(f"\nTrả về `test_cases` của group (mỗi test: `group` = `{group['name']}`, `rows`, `random` nếu có, `failure_modes`, `observe`, "
+                     "`test_type`), `not_applicable`, `excluded` (thường rỗng) và `questions`.")
     return "\n".join(parts)
 
 
 def plan_review_prompt(*, reqs: list[tuple[str, str, str]], spec_files: list[str], inventory: list[dict], cases: list[dict],
                        excluded: list[dict], skills: str = "", asked: list[str] | None = None, qa_done: bool = False,
                        changed: set[str] | None = None, groups: list[dict] | None = None, whole: bool | None = None,
-                       part: tuple[int, int] | None = None) -> str:
+                       part: tuple[int, int] | None = None, compact: bool = False) -> str:
     """The plan reviewer's task: the plan as data. `changed`: the test cases this reviewer reads in full (the rest is listed one line each);
     `whole`: they are a new plan (all of it, maybe split: `part` = (j, of n) — other reviewers read the rest), else an update's changed tests
     (the rest was reviewed before). Only the groups / inventory of the tests reviewed are shown in full."""
@@ -310,6 +314,13 @@ def plan_review_prompt(*, reqs: list[tuple[str, str, str]], spec_files: list[str
     rev = [c for c in cases if c["tc_id"] in mine]
     gnames = {c.get("group") for c in rev}  # (the groups whose tests it reads; one a test runs with is listed by name)
     greqs = {r for g in groups or [] if g["name"] in gnames for r in g["req_ids"]} | {r for c in rev for r in c["req_ids"]}
+    if compact and not whole and greqs:
+        # Scoped re-review only. Keep interactions and all requirements of a related test.
+        related = gnames | {g for c in rev for g in c.get("with_groups", [])}
+        cases = [c for c in cases if c["tc_id"] in mine or c.get("group") in related
+                 or related.intersection(c.get("with_groups", [])) or greqs.intersection(c["req_ids"])]
+        relevant = greqs | {r for c in cases for r in c["req_ids"]}
+        reqs = [r for r in reqs if r[0] in relevant]
     parts = ["# Task: review test plan (chỉ đọc)" + ("" if whole and not part else f" — phần {part[0]}/{part[1]}" if whole else
                                                     " — CHỈ các TC vừa thay đổi"),
              f"\nSpec: {_spec(spec_files)} — đọc spec, đây là chuẩn để so.",
@@ -389,7 +400,8 @@ def top_prompt(*, path: str, top: str | None, params: dict[str, str], spec_files
 
 def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, str], params: dict[str, str], spec_files: list[str],
                  top_path: str, answers: dict[str, str], settled: str, feedback: list[str], problems: str,
-                 existing: set[str], skills: str = "", top_api: str = "", shared: str = "", context: str = "", cached: bool = False) -> str:
+                  existing: set[str], skills: str = "", top_api: str = "", shared: str = "", context: str = "", cached: bool = False,
+                  compact: bool = False) -> str:
     """`shared`: what every writer of the run gets (tb_top bodies the tests use most, the skill, an example test: context.common);
     `context`: this writer's spec sections and tb_top bodies (context.build), before its tests. `cached`: what is the same for every
     writer of the run (the tb_top digest, `shared`, the parameters, the skills) is not in this message: it is the stage's shared context
@@ -406,11 +418,16 @@ def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, st
             parts.append("\n" + shared)
     if context:
         parts.append("\n" + context)
+    seen_reqs = set()
+    fm_rules_given = False
     for c in cases:
+        links = "; ".join(r if compact and r in seen_reqs else f"{r}: {reqs.get(r, '')}" for r in c["req_ids"])
+        seen_reqs.update(c["req_ids"])
         parts.append(f"\n### {c['tc_id']} {c['name']} → `{paths[c['tc_id']]}`" + (" (đã tồn tại: đọc rồi sửa)" if c["tc_id"] in existing else "")
-                     + f"\n{c.get('description', '')}\nREQ: " + "; ".join(f"{r}: {reqs.get(r, '')}" for r in c["req_ids"])
+                     + f"\n{c.get('description', '')}\nREQ: " + links
                      + (f"\nQuan sát qua: {c['observe']}" if c.get("observe") else "")
-                     + _fm_block(c))
+                     + _fm_block(c, brief=compact and fm_rules_given))
+        fm_rules_given |= bool(c.get("failure_modes"))
     if not cached:
         parts.append("\n" + _params_block(params))
     parts.append((f"\nTask của TC được include vào bên trong module tb_top (`{top_path}`; tóm tắt ở trên). " if top_api else
@@ -439,7 +456,7 @@ def writer_shared(*, top_api: str, shared: str, params: dict[str, str], skills: 
     return "\n\n".join(x for x in (top_api, shared, _params_block(params), skills) if x)
 
 
-def _fm_block(c: dict) -> str:
+def _fm_block(c: dict, brief: bool = False) -> str:
     head = f"\nLoại test: {c.get('test_type') or 'directed'}" + (f"; chức năng: {', '.join(c['functions'])}" if c.get("functions") else "")
     if c.get("rows"):
         head += ("\nBảng case (mỗi hàng dưới `` `TC_CASE(\"<id>\") ``):\n"
@@ -447,6 +464,9 @@ def _fm_block(c: dict) -> str:
     if c.get("random"):
         r = c["random"]
         head += f"\nPhần random: {r['domain']}, {r.get('count', 100)} case mặc định (`tc_rand_n`), oracle: {r.get('oracle', '')}"
+    if brief and c.get("failure_modes"):
+        return head + "\nFailure modes (cùng quy tắc FM ở trên):\n" + "\n".join(
+            f"- FM{k}: {f}" for k, f in enumerate(c["failure_modes"], 1))
     return head + _fms(c)
 
 

@@ -332,7 +332,8 @@ def render_group(g: CovGroup) -> str:
             L.append("    }")
         else:
             L.append(f"    {x.name}: cross {', '.join(x.points)};")
-    L += ["  endgroup", "", "  function new();", "    cg = new();", "  endfunction", "",
+    L += ["  endgroup", "", *(f"  string tc_cov_b_{p.name}[$];" for p in g.points),
+          "  function new();", "    cg = new();", "  endfunction", "",
           "  // samples the covergroup and logs the bin each value fell in (the same value sets: Q3TUI merges the bins of every test from the log)",
           f"  function void sample({args});", f"    cg.sample({call});"]
     for p in g.points:
@@ -364,8 +365,7 @@ def render_group(g: CovGroup) -> str:
           f"    $display(\"TC_COV %s {g.name} %0.4f\", tc, cg.get_inst_coverage());"]
     for n in [*(p.name for p in g.points), *(x.name for x in g.crosses)]:
         L.append(f"    $display(\"TC_COV %s {g.name}.{n} %0.4f\", tc, cg.{n}.get_inst_coverage());")
-    L += ["  endfunction", "", *(f"  string tc_cov_b_{p.name}[$];" for p in g.points), "endclass", f"cov_{g.name} cov_{g.name}_h = new();", ""]
-    # (the bin lists are members after the functions that use them: legal in a class; declared last to keep the API on top)
+    L += ["  endfunction", "", "endclass", f"cov_{g.name} cov_{g.name}_h = new();", ""]
     return "\n".join(L)
 
 

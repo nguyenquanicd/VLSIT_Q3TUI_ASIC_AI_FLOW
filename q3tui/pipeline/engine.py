@@ -451,6 +451,10 @@ class Engine:
                 status, detail = "missing_input", msg
         if status == "user":
             gate = "none" if gate == "none" else "approved"  # your own artifacts need no review
+        if status in ("done", "user") and (reason := step.approval_blocker(self)):
+            gate, detail = "open", reason
+        elif status in ("stale", "missing_input") and gate == "approved" and step.approval_blocker(self):
+            gate = "open"
         if status in ("pending", "missing_input", "unavailable", "failed") and gate == "open":
             gate = "none" if not rec else gate
         part = (step.partial(self) or "") if status == "done" else ""
@@ -486,6 +490,8 @@ class Engine:
         the approval unless `force`."""
         step = self.step(name)
         view = self.evaluate(step)
+        if view.status in ("done", "user") and (reason := step.approval_blocker(self)):
+            raise EngineError(f"cannot approve '{name}': {reason}")
         if not self.gate_required(step):
             return f"'{name}' has no review gate"
         if view.status not in ("done", "user"):
@@ -1143,7 +1149,10 @@ class Engine:
         rec.cost_usd += ctx.cost_usd  # (what the step cost in all its runs since the last cost reset)
         self.state.total_cost_usd += ctx.cost_usd
         blocking = [q for q in self.questions() if q["step"] == step.name and q["status"] == "open" and q.get("blocking")]
-        if step.name not in self.gate_modes():
+        if reason := step.approval_blocker(self):
+            self.state.gates[step.name] = GateRecord(status="open")
+            emit("warning", message=f"{step.name}: {reason}")
+        elif step.name not in self.gate_modes():
             # no review gate: blocking questions still stop the pipeline until you answer them
             if blocking:
                 self.state.gates[step.name] = GateRecord(status="open", for_questions=True)
@@ -1552,6 +1561,11 @@ class Engine:
         if view.gate != "open" or view.status not in ("done", "user") or (self.state.step_meta.get(step.name) or {}).get("loop"):
             return True  # (a step whose fixes went back upstream is pending again: the fix loop updates those steps and runs it again; nothing to approve now)
         mode = self.gate_mode(step.name)  # this gate's own policy, on top of the project-wide switches
+        if reason := step.approval_blocker(self):
+            self.bus.emit("warning", step.name, message=f"cannot approve '{step.name}': {reason}")
+            self.bus.emit("gate_opened", step.name, gate=step.name, open_questions=view.open_questions,
+                          files=[self.project.rel(p) for p in step.outputs(self)])
+            return False
         auto_answer = self.project.cfg.pipeline.auto_answer or mode == "auto_answer"
         if auto_answer and getattr(step, "proposes_only", False):
             return self._auto_answer_proposals(step)

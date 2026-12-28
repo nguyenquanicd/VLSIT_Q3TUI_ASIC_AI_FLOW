@@ -17,7 +17,8 @@ CASES = re.compile(r"^TC_CASES\s+(\S+)\s+run=(\d+)\s+failed=(\d+)", re.M)
 CASE_FAIL = re.compile(r"^TC_CASE_FAIL\s+(\S+)\s+(\S+)", re.M)
 CASE_RAN = re.compile(r"^TC_CASE_RAN\s+(\S+)\s+(\S+)", re.M)
 _CHECK = re.compile(r"`TC_CHECK\b")
-_FM = re.compile(r"//\s*FM(\d+)\b")
+_FM = re.compile(r"//\s*FM(\d+)\s*:")
+SV_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 _DEFINE = re.compile(r"^\s*`define\b")
 
 
@@ -27,10 +28,10 @@ def checks_in(text: str) -> list[int]:
     "never reached")."""
     out = []
     in_define = False
-    for n, line in enumerate(text.splitlines(), 1):
-        code = line.split("//", 1)[0]
+    clean = SV_TOKEN.sub(lambda m: " " + "\n" * m[0].count("\n"), text)
+    for n, line in enumerate(clean.splitlines(), 1):
         starts = bool(_DEFINE.match(line))
-        if not (in_define or starts) and _CHECK.search(code):
+        if not (in_define or starts) and _CHECK.search(line):
             out.append(n)
         in_define = (in_define or starts) and line.rstrip().endswith("\\")
     return out
@@ -73,15 +74,20 @@ def _statement(lines: list[str], checks: list[int], line: int) -> str:
 
 def fm_checks(text: str) -> dict[int, int]:
     """FM number -> the line of the check it tags (the first `TC_CHECK` at or after the tag)."""
-    lines = text.splitlines()
-    checks = checks_in(text)
+    lines = SV_TOKEN.sub(lambda m: m[0] if m[0].startswith("//") else " " + "\n" * m[0].count("\n"), text).splitlines()
+    checks = set(checks_in(text))
     out: dict[int, int] = {}
+    pending = set()
     for n, line in enumerate(lines, 1):
-        m = _FM.search(line)
+        if re.search(r"\b(?:endtask|endfunction)\b", line.partition("//")[0]):
+            pending.clear()
+        m = _FM.match(line[line.index("//"):]) if "//" in line else None
         if m:
-            nxt = next((c for c in checks if c >= n), None)
-            if nxt is not None:
-                out.setdefault(int(m.group(1)), nxt)
+            pending.add(int(m[1]))
+        if n in checks:
+            for k in pending:
+                out.setdefault(k, n)
+            pending.clear()
     return out
 
 

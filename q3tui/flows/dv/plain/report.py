@@ -5,7 +5,7 @@
 
 A requirement is `verified` only when it has a test, every one of its tests passed, every planned failure mode of those tests was checked (its check
 ran), and its mutation score is at the threshold (or no mutant was made for it: said so). Missing, not run, N/A, failed and passed stay distinct;
-nothing is averaged. An AI review (the quality reviewer, the survivor review) is advisory and is marked so."""
+nothing is averaged. Unresolved mandatory quality findings block approval."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def build(project, lay, mutation: dict | None) -> dict:
             not_verified.append(f"{t['tc_id']}: {t['checks_unreached']} check(s) never reached")
         for q in t["quality_findings"]:
             if q.get("severity") == "must":
-                not_verified.append(f"{t['tc_id']}: quality review (advisory) — {q.get('problem', '')}")
+                not_verified.append(f"{t['tc_id']}: mandatory quality review — {q.get('problem', '')}")
     if mutation:
         for m in mutation.get("mutants") or []:
             res = (mutation.get("results") or {}).get(m["id"]) or {}
@@ -150,8 +150,12 @@ def build(project, lay, mutation: dict | None) -> dict:
     return data
 
 
-def write(project, lay, mutation: dict | None) -> dict:
+def write(project, lay, mutation: dict | None, *, blockers: list[str] | None = None) -> dict:
+    from q3tui.flows.dv.plain.conformance import closure_issues
+
     data = build(project, lay, mutation)
+    if blockers is not None:
+        data["signoff_blockers"] = list(dict.fromkeys([*blockers, *closure_issues(project, lay, data, mutation or {})]))
     write_json(lay.schemas / JSON, data)
     lay.reports.mkdir(parents=True, exist_ok=True)
     (lay.reports / MD).write_text(render(data))
@@ -202,8 +206,10 @@ def render(d: dict) -> str:
     out += ["", "## Coverage per requirement", "", "| REQ | Tests passed | Functional coverage | Mutation score | Mutants | Status |", "|---|---|---|---|---|---|"]
     out += [f"| {c['req_id']} | {c['tests_passed']}/{c['tests_total']} | {_cell(None if c.get('functional_coverage') is None else str(c['functional_coverage']) + '%')} | "
             f"{_cell(c['mutation_score'])} | {c['mutants']} | {c['status']} |" for c in d["coverage_summary"]]
+    if d.get("signoff_blockers"):
+        out += ["", "## Sign-off blocked", ""] + [f"- {x}" for x in d["signoff_blockers"]]
     out += ["", "## Not verified", ""] + [f"- {x}" for x in d["not_verified"]]
     out += ["", "verified: every test passed, every planned failure mode's check ran, its covergroups at the functional coverage goal, mutation score "
             "at the threshold (or no mutant: listed above). "
-            "AI reviews are advisory; the sign-off is yours (gate `signoff`).", ""]
+            "Resolve mandatory findings and evidence gaps before approving `signoff`.", ""]
     return "\n".join(out)

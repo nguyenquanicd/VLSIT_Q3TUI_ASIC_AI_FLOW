@@ -15,6 +15,7 @@ from pathlib import Path
 
 from q3tui.core.project import read_json, sha256_json, write_json
 from q3tui.flows.dv.plain import plan as tb_plan
+from q3tui.flows.dv.plain.economy import ShortPlan
 from q3tui.flows.dv.plain import task as tb_prompts
 from q3tui.flows.dv.plain.plan import QuestionSweep, TbGroupPlan, TbMatrix, TbPlan, TbPlanPatch
 from q3tui.flows.dv.plain.specqa import QA_ROUNDS, SpecReview  # noqa: F401 - QA_ROUNDS: re-exported
@@ -140,6 +141,11 @@ class PlainPlan(SpecReview, VlsitStep):
 
         p = engine.project
         old = (engine.state.step_meta.get(self.name) or {}).get("plan") or {}
+        if dv := dvspec_data(engine):
+            from q3tui.flows.dv.plain.conformance import inventory_gaps
+
+            if inventory_gaps(dv, artifacts.read(p, PLAN) or {}):
+                return "test plan is missing DV spec functions"
         if not (p.cfg.tb.stream and old.get("cases")):
             return None
         left = tc_review.rework_keys(old["cases"], tc_review.load(p)) - {tuple(k) for k in old.get("tried") or []}
@@ -194,13 +200,17 @@ class PlainPlan(SpecReview, VlsitStep):
         by_req = {r["req_id"]: r for r in spec.get("requirements", []) if r.get("req_id")}
         reqs = [(r, by_req[r].get("category", ""), by_req[r].get("text", ""), by_req[r].get("source_section", "")) for r in group["req_ids"] if r in by_req]
         skills, skill_dirs = tb_prompts.quality_skills(ctx.project)
+        compact = ctx.cfg.tb.economy and ctx.cfg.tb.rigor == "normal" and not (cases or problems or missing or wave)
         res = await ctx.llm(Stage(
             name=f"tb_plan_g{k + 1}" + (f"_w{wave}" if wave else "") + (f"_c{part}" if part else ""), system_prompt=tb_prompts.PLAN_SYSTEM, cwd=ctx.project.root, builtin_tools=["Read", "Grep", "Glob"],
-            output_model=TbGroupPlan, deny_dirs=self._deny(ctx, lay), add_dirs=skill_dirs, max_turns=ctx.cfg.tb.max_turns,
+            output_model=ShortPlan if compact else TbGroupPlan, effort="low" if compact else None,
+            deny_dirs=self._deny(ctx, lay), add_dirs=skill_dirs, max_turns=ctx.cfg.tb.max_turns,
             prompt=tb_prompts.group_plan_prompt(group=group, reqs=reqs, params=params, spec_files=spec_files, answers=answers, settled=settled,
                                                 feedback=feedback, skills=skills, groups=groups, inventory=inventory, cases=cases,
                                                 missing=missing, asked=asked, part=part, problems=problems,
-                                                strict=ctx.cfg.tb.rigor == "strict", limit=limit)))
+                                                strict=ctx.cfg.tb.rigor == "strict", limit=limit, compact=compact)))
+        if isinstance(res.output, ShortPlan):
+            return res.output.expand(group["name"])
         return res.output
 
     async def _verify(self, ctx: StepContext, lay, spec: dict, params: dict, spec_files: list[str], answers: dict, cases: list[dict],
@@ -353,12 +363,15 @@ class PlainPlan(SpecReview, VlsitStep):
                     add_dirs=skill_dirs, max_turns=ctx.cfg.tb.max_turns,
                     prompt=tb_prompts.plan_review_prompt(reqs=reqs, spec_files=spec_files, inventory=inventory, cases=cases, excluded=excluded,
                                                          skills=skills, asked=asked, changed=part, groups=groups, qa_done=qa_done,
-                                                         whole=whole, part=(j + 1, len(chunks)) if len(chunks) > 1 else None)))
+                                                         whole=whole, part=(j + 1, len(chunks)) if len(chunks) > 1 else None,
+                                                         compact=ctx.cfg.tb.economy)))
                 outs.append(res.output)
 
         async with anyio.create_task_group() as tg:
             for j, part in enumerate(chunks):
                 tg.start_soon(one, j, part)
+        if any(out is None for out in outs):
+            raise StepFailed("test plan review returned no structured result")
         # (an update: findings on the test cases it changed only — the reviewer kept finding new things in parts nobody touched)
         findings = [f.model_dump() for out in outs if out for f in out.findings if (not f.tc_id and whole) or f.tc_id in ids]
         questions = [q for out in outs if out for q in out.questions]
@@ -443,7 +456,11 @@ class PlainPlan(SpecReview, VlsitStep):
         rework = bool(stream and old.get("cases") and tc_review.rework_keys(old["cases"], tc_review.load(project)) - tried_before)
         # (a plan saved part-way — the run was killed, or a streamed plan still growing — is planned on from where it stopped)
         # (the DV spec's groups changed where the test cases are planned from: requirements, controls, settings, random domains, shares)
-        dv_changed = bool(dv and old.get("cases") and tb_plan.group_core(dv["groups"]) != tb_plan.group_core(old.get("groups") or []))
+        required = (dv or {}).get("inventory") or []
+        previous_inv = old.get("inventory") or []
+        dv_changed = bool(dv and old.get("cases") and (
+            tb_plan.group_core(dv["groups"]) != tb_plan.group_core(old.get("groups") or [])
+            or tb_plan.preserve_inventory(required, previous_inv) != previous_inv))
         need = bool(ctx.regenerate or general or not old.get("cases") or old.get("hash") != plan_hash or old.get("partial")
                     or not artifacts.path(project, PLAN).is_file() or rework or dv_changed or _by_unit)
         if dv and not need and old.get("groups"):  # (only the groups' strategy changed: the plan shows it, no test is planned again)
@@ -468,8 +485,8 @@ class PlainPlan(SpecReview, VlsitStep):
                 if dv_changed:
                     changes += tb_plan.group_changes(old.get("groups") or [], dv["groups"])
                 groups = self._dv_groups(dv, groups)
-                inventory = list(dv.get("inventory") or inventory)
-                excluded = list({e["req_id"]: e for e in [*(dv.get("excluded") or []), *excluded]}.values())
+                inventory = tb_plan.preserve_inventory(required, inventory)
+                excluded = list(dv.get("excluded") or [])
             # a plan made from scratch (first run, --regenerate, or a plan made before groups existed): nothing of the old one is a starting point
             fresh = bool(ctx.regenerate or not cases or not groups)
             dv_groups, dv_inventory = (list(groups), list(inventory)) if dv else ([], [])
@@ -506,6 +523,10 @@ class PlainPlan(SpecReview, VlsitStep):
                 covered = {r for c in cases if tb_plan.applies(c, params) for r in c["req_ids"]}
                 more, w_ex = tb_plan.normalize_excluded(plan.excluded, set(reqs), covered)
                 warnings.extend(w_ex)
+                if dv:
+                    allowed = {e["req_id"] for e in dv.get("excluded") or []}
+                    warnings.extend(f"{e['req_id']}: only the DV spec can exclude this requirement" for e in more if e["req_id"] not in allowed)
+                    more = []
                 excluded = [e for e in {e["req_id"]: e for e in [*excluded, *more]}.values() if e["req_id"] not in covered]
                 if isinstance(plan, TbGroupPlan):
                     tb_plan.add_not_applicable(groups, group or "", plan.not_applicable)
@@ -531,6 +552,7 @@ class PlainPlan(SpecReview, VlsitStep):
                     return
                 new_inv = tb_plan.normalize_inventory(plan.inventory, set(reqs))
                 inventory = tb_plan.merge_inventory(inventory, new_inv) if patch else (new_inv or inventory)
+                inventory = tb_plan.preserve_inventory(required, inventory)
                 if plan.groups and not dv:  # (the DV spec's groups are changed there, not by the planner)
                     new_g, w_g = tb_plan.normalize_groups(plan.groups, set(reqs))
                     warnings.extend(w_g)
@@ -545,6 +567,7 @@ class PlainPlan(SpecReview, VlsitStep):
                 warnings.extend(w_ex)
                 excluded = list({e["req_id"]: e for e in [*excluded, *more]}.values())
                 inventory = tb_plan.merge_inventory(inventory, tb_plan.normalize_inventory(m.inventory, set(reqs)))
+                inventory = tb_plan.preserve_inventory(required, inventory)
                 new_g, w_g = tb_plan.normalize_groups(m.groups, set(reqs))
                 warnings.extend(w_g)
                 groups = tb_plan.merge_groups(groups, new_g)
@@ -890,7 +913,7 @@ class PlainPlan(SpecReview, VlsitStep):
             rounds = 0 if strict or stream else ctx.cfg.tb.review_rounds  # (strict: the per-test verifiers instead; streaming: you, per test)
             update = bool(before)
             ids_now = {c["tc_id"] for c in cases}
-            kept_review = [f for f in (old.get("review") or []) if f.get("tc_id") in ids_now] if update else []
+            kept_review = [f for f in (old.get("review") or []) if not f.get("tc_id") or f["tc_id"] in ids_now] if update else []
             review = list(kept_review)
             todo = changed_since(before) if update else None
             for r in range(rounds + 1 if rounds > 0 else 0):
@@ -916,6 +939,11 @@ class PlainPlan(SpecReview, VlsitStep):
                 review = await stream_rounds()
             elif strict:
                 review = await strict_rounds()
+            if not strict:
+                from q3tui.flows.dv.plain.conformance import quote_issues
+                issues = quote_issues([c for c in cases if tb_plan.applies(c, params)], corpus(), False)
+                if issues:
+                    warnings.append(f"{len(issues)} unverifiable spec quote(s) block sign-off: " + "; ".join(issues[:3]))
             _unc, left = gaps()
             if left:
                 warnings.append(f"{sum(map(len, left.values()))} function(s) of the inventory have no directed test: "

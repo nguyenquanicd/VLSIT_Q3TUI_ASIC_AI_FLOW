@@ -203,7 +203,7 @@ class RoleState:
     pending: list[str] = field(default_factory=list)  # summaries of finished forks, for the next main task
     needs_brief: bool = False
     totals: dict | None = None  # the main session's running totals as the SDK reports them (costs are the difference)
-    rotations: int = 0  # sessions closed for size (team.max_context)
+    rotations: int = 0  # sessions closed after failed compaction
     idle_at: str | None = None  # the main session's last message after its last finished task: forks branch there
     steps: list[str] = field(default_factory=list)  # the pipeline steps that gave it tasks: resetting any of them clears it (Engine.reset)
     context: int = 0  # the main session's context after its last task (tokens; 0: unknown, or just compacted)
@@ -275,6 +275,7 @@ class Team:
 
     async def run(self, stage: Stage, role: str, cfg, emit) -> StageResult:
         st = self.roles[role]
+        limit = cfg.role_context_limit(emit.step)
         # init once: the role's first task starts its session with the project brief (no separate init turn — one
         # with write tools in view started implementing "while getting to know the project")
         target = stage.resume or st.session
@@ -285,14 +286,14 @@ class Team:
         # team.fork: parallel tasks (independent units of one level) fork the session at its last idle point — they know
         # everything the role knew then, never an unfinished task; without a known idle point they queue
         # (the flow's one engineer works one task at a time, like one conversation: parallel tasks queue)
-        # (with team.max_context, a session of unknown size — saved before its size was kept, or just compacted — is not forked either: its
+        # (a session of unknown size — saved before its size was kept, or just compacted — is not forked either: its
         # next main task reports the size first)
-        while on_main and not nested and self.busy[role] and (role == "flow" or not cfg.team.fork or st.idle_at is None or self._too_big(st, cfg)
-                                                               or bool(cfg.team.max_context and st.session and not st.context)):
+        while on_main and not nested and self.busy[role] and (role == "flow" or not cfg.team.fork or st.idle_at is None
+                                                               or st.context >= limit or (st.session and not st.context)):
             await anyio.sleep(0.2)
-        # a session past team.max_context is compacted before a task runs on it — also before tasks fork it (rv32iv: parallel tb fixes forked
+        # Compact a session at the model threshold before tasks run on it or fork it (rv32iv: parallel tb fixes forked
         # the verifier at 830k tokens while it compacted after its first task: every fork wrote the whole context to the cache again, $11)
-        if on_main and not nested and self._too_big(st, cfg) and st.session:
+        if on_main and not nested and st.context >= limit and st.session:
             await self._compact(role, stage.cwd, st.context, cfg, emit)
             target = st.session
         fork = on_main and self.busy[role]
@@ -379,7 +380,7 @@ class Team:
             self._register_products(role, st, cfg)
             st.totals = runtime.session_totals(st.session) or st.totals
             st.context = result.context_tokens or st.context
-            if cfg.team.max_context and result.context_tokens > cfg.team.max_context:  # opted in: compact it now
+            if result.context_tokens >= limit:
                 await self._compact(role, stage.cwd, result.context_tokens, cfg, emit)
         elif fork:
             st.forks += 1
@@ -406,11 +407,11 @@ class Team:
         return dataclasses.replace(result, output=box["output"], cost_usd=cost, num_turns=turns)
 
     async def _compact(self, role: str, cwd: Path, size: int, cfg, emit) -> None:
-        """The role's session grew past team.max_context in its task: Claude compacts it (the same session: its
+        """The role's session reached the model threshold: the SDK compacts it (the same session: its
         memory as a summary, old tool output gone); the next task gets the brief and the notes again. If compacting
         fails, the next task starts a fresh session (brief + notes)."""
         st = self.roles[role]
-        emit("log", message=f"{role}: compacting its session (~{size // 1000}k tokens of context > team.max_context)")
+        emit("log", message=f"{role}: compacting its session ({size:,} tokens, threshold {cfg.role_context_limit(emit.step):,})")
         compact = Stage(name=f"team_{role}_compact", system_prompt=CHARTERS[role], cwd=cwd, role=role, resume=st.session,
                         prompt=f"/compact {COMPACT_KEEP}", builtin_tools=list(ROLE_BUILTINS[role]), task_tools=[],
                         on_compact=lambda: self._compacted(role))
@@ -429,10 +430,6 @@ class Team:
         finally:
             self.busy[role] = False
         self.save()
-
-    @staticmethod
-    def _too_big(st: RoleState, cfg) -> bool:
-        return bool(cfg.team.max_context and st.context > cfg.team.max_context)
 
     def _compacted(self, role: str) -> None:
         st = self.roles[role]

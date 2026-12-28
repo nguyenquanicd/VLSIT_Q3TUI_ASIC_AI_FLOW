@@ -50,9 +50,40 @@ class SignoffStep(VlsitStep):
         p, lay = engine.project, self.lay(engine)
         tb = engine.by_name.get("tb")
         sim = engine.by_name.get("simulate")
-        return [*tb_gen.rtl_files(p.root, lay.rtl), *(tb.outputs(engine) if tb is not None else []),
+        extra = []
+        if self._plain(engine):
+            from q3tui.flows.dv.plain import coverage, simulate
+            extra = [*p.spec_documents(), lay.rtl / "filelist.f", *(lay.schemas / f for f in
+                     ("dv_spec.json", "final_config.json", "dv_evidence.json", "sw_manifest.json",
+                      coverage.MODEL, coverage.RESULTS, coverage.EXCLUDED)),
+                     *(lay.sim / "tb" / f"run_{c['tc_id']}.log" for c in simulate.plan_cases(p))]
+        return [*extra, *tb_gen.rtl_files(p.root, lay.rtl), *(tb.outputs(engine) if tb is not None else []),
                 *(f for f in (sim.outputs(engine) if sim is not None else []) if f.name != "dv_evidence.json"),
                 artifacts.path(p, "test_plan.json"), artifacts.path(p, "structured_spec.json")]
+
+    def approval_blocker(self, engine) -> str | None:
+        """Also applies to an existing, imported, automatically approved or forced gate."""
+        if not self._plain(engine):
+            return None
+        from q3tui.flows.dv.plain import conformance, report
+
+        lay = self.lay(engine)
+        try:
+            data = read_json(lay.schemas / report.JSON, default={}) or {}
+            if "signoff_blockers" not in data:
+                return "missing or legacy verification report; rerun signoff"
+            blockers = data["signoff_blockers"]
+            if not blockers:
+                mutation = read_json(lay.schemas / MUTATION, default={}) or {}
+                current = report.build(engine.project, lay, mutation)
+                if any(current[k] != data.get(k) for k in current if k != "metadata"):
+                    return "verification report no longer matches the evidence; rerun signoff"
+                blockers = conformance.inspect(engine, lay) + conformance.closure_issues(engine.project, lay, current, mutation)
+            if blockers:
+                return f"{len(blockers)} sign-off blocker(s): {blockers[0][:220]} (reports/{report.MD})"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+            return f"cannot validate sign-off evidence: {exc}"
+        return None
 
     def outputs(self, engine) -> list[Path]:
         from q3tui.flows.dv.plain import report
@@ -107,18 +138,23 @@ class SignoffStep(VlsitStep):
             dvspec_doc.refresh(ctx.engine)  # (the DV spec's mutation and "not verified" follow the sign-off)
 
     async def _run_plain(self, ctx: StepContext, lay) -> None:
-        from q3tui.flows.dv.plain import report
+        from q3tui.flows.dv.plain import conformance, report
 
         before = read_json(lay.schemas / MUTATION, default={}) or {}
-        mutation = await self._mutation(ctx, lay, before)
+        blockers = conformance.inspect(ctx.engine, lay)
+        if blockers and ctx.cfg.tb.mutants:
+            mutation = {"status": "not_run", "note": "; ".join(blockers[:3]),
+                        "mutants": before.get("mutants", []), "results": {}, "at": artifacts.now()}
+        else:
+            mutation = await self._mutation(ctx, lay, before)
         kept = mutation.pop("_unchanged", False)
         write_json(lay.schemas / MUTATION, mutation)
         lay.reports.mkdir(parents=True, exist_ok=True)
         (lay.reports / MUTATION_MD).write_text(render_mutation(mutation))
         old_report = read_json(lay.schemas / report.JSON, default={}) or {}
-        data = report.write(ctx.project, lay, mutation)
+        data = report.write(ctx.project, lay, mutation, blockers=blockers)
         same = {k: v for k, v in old_report.items() if k != "metadata"} == {k: v for k, v in data.items() if k != "metadata"}
-        ctx.unchanged = same and kept and not (ctx.engine.state.step_meta.get(self.name) or {}).get("loop")
+        ctx.unchanged = same and kept and not data["signoff_blockers"] and not (ctx.engine.state.step_meta.get(self.name) or {}).get("loop")
         s = data["summary"]
         ctx.emit("log", message=f"signoff: requirements {', '.join(f'{k} {v}' for k, v in s['requirements_by_status'].items())}; mutation "
                                 + (f"score {s['mutation'].get('score')} ({s['mutation'].get('caught')}/{(s['mutation'].get('caught') or 0) + (s['mutation'].get('survived') or 0)})"
@@ -132,6 +168,7 @@ class SignoffStep(VlsitStep):
         from q3tui.eda.tools import load_tools
         from q3tui.flows.dv.plain import gen as tb_gen
         from q3tui.flows.dv.plain import mutation as M
+        from q3tui.flows.dv.plain.conformance import mutation_inputs
         from q3tui.flows.dv.plain.simulate import plan_cases
 
         engine, project, cfg = ctx.engine, ctx.project, ctx.cfg
@@ -153,6 +190,8 @@ class SignoffStep(VlsitStep):
             return {**base, "status": "not_run", "note": "no RTL (src/rtl)"}
         tools = load_tools(cfg, project.root)
         sources = tb_gen.sources_hash(project.root, lay.tb, lay.rtl)
+        inputs = mutation_inputs(lay)
+        reusable = old.get("sources") == sources and old.get("inputs") == inputs and not ctx.regenerate
         spec = artifacts.read(project, "structured_spec.json") or {}
         reqs = {r["req_id"]: r.get("text", "") for r in spec.get("requirements") or [] if r.get("req_id")}
 
@@ -176,12 +215,12 @@ class SignoffStep(VlsitStep):
                 break
 
         # 2. the runs: a result is kept while the sources and the edit are the same -------------------------------------------------------
-        reuse = {M.key(m): (old.get("results") or {}).get(m["id"]) for m in old.get("mutants") or []} if old.get("sources") == sources else {}
+        reuse = {M.key(m): (old.get("results") or {}).get(m["id"]) for m in old.get("mutants") or []} if reusable else {}
         res: dict[str, dict] = {}
         todo = []
         for m in keep:
             r = reuse.get(M.key(m))
-            if r and r.get("status") in ("caught", "survived", "not_compiled"):
+            if r and r.get("status") in ("caught", "survived"):
                 res[m["id"]] = r
             else:
                 todo.append(m)
@@ -218,7 +257,7 @@ class SignoffStep(VlsitStep):
             raise StepFailed(f"signoff: the tools failed on every mutant: {res[errors[0]].get('note')}")
 
         # 3. the survivors: equivalent, or a bug the testbench misses (handed back) ------------------------------------------------------
-        old_verdicts = {M.key(m): (old.get("survivors") or {}).get(m["id"]) for m in old.get("mutants") or []} if old.get("sources") == sources else {}
+        old_verdicts = {M.key(m): (old.get("survivors") or {}).get(m["id"]) for m in old.get("mutants") or []} if reusable else {}
         survivors = [m for m in keep if res.get(m["id"], {}).get("status") == "survived"]
         verdicts: dict[str, dict] = {}
         fresh = []
@@ -245,7 +284,7 @@ class SignoffStep(VlsitStep):
                                         f"{score['compiled'] - score['equivalent']} bugs caught)")
         if below:
             ctx.emit("warning", message=f"signoff: {len(below)} requirement(s) below the mutation threshold: {', '.join(below[:10])}")
-        data = {**base, "status": "done", "sources": sources, "mutants": keep, "rejected": rejected, "results": res, "survivors": verdicts,
+        data = {**base, "status": "done", "sources": sources, "inputs": inputs, "mutants": keep, "rejected": rejected, "results": res, "survivors": verdicts,
                 "equivalent": equivalent, "score": score}
         same = {k: v for k, v in data.items() if k != "at"} == {k: v for k, v in old.items() if k != "at"}
         data["_unchanged"] = same and not todo and not llm

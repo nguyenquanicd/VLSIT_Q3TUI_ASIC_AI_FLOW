@@ -91,7 +91,7 @@ class Recorder:
             self.compact_next = False
             stage.on_compact()
         sid = f"fork-{len(self.stages)}" if stage.fork else "main"
-        return StageResult(f"did {stage.name}", None, 0.01, 1, sid, last_uuid=f"end-of-{stage.name}")
+        return StageResult(f"did {stage.name}", None, 0.01, 1, sid, context_tokens=5000, last_uuid=f"end-of-{stage.name}")
 
 
 class Emit:
@@ -308,12 +308,58 @@ def test_a_judge_that_may_now_read_gets_the_turns_for_it(tmp_path, monkeypatch):
     assert rec.stages[-1].max_turns == 10
 
 
-def test_a_session_grown_too_big_is_compacted_not_replaced(tmp_path, monkeypatch):
-    """rv32im: a verifier task grew its session to 270k tokens. Past team.max_context the SAME session is compacted
-    (one session per role, its memory kept as a summary); the next task gets the brief and the notes again."""
-    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, max_context: 10000}\n")
+@pytest.mark.parametrize("provider,model,limit", [
+    ("claude", "claude-sonnet-5-5", 400_000), ("claude_api", "anthropic/claude-opus-5-6", 400_000),
+    ("openai", "gpt-5.3-codex", 270_000), ("openai_api", "openai/gpt-5.5", 270_000),
+])
+def test_default_compaction_at_model_boundary(tmp_path, monkeypatch, provider, model, limit):
+    (tmp_path / "q3tui.yaml").write_text(f"llm: {{provider: {provider}, model: {model}}}\nteam: {{enabled: true}}\n")
     project = Project.open(tmp_path)
-    sizes = iter([5_000, 50_000, 0, 5_000])
+    team = roles.Team(project)
+    calls = []
+    sizes = iter([limit - 1, limit, 0])
+
+    async def fake(stage, cfg, emit):
+        calls.append(stage.name)
+        return StageResult("ok", None, 0, 1, "main", context_tokens=next(sizes))
+
+    monkeypatch.setattr(runtime, "run_stage", fake)
+    for name in ("rtl_a", "rtl_b"):
+        anyio.run(team.run, Stage(name, "system", "task", tmp_path), "designer", project.cfg, Emit())
+    assert calls == ["rtl_a", "rtl_b", "team_designer_compact"]
+    assert team.roles["designer"].context == 0
+
+
+def test_model_switch_compacts_before_reuse(tmp_path, monkeypatch):
+    (tmp_path / "q3tui.yaml").write_text("llm:\n  steps:\n    rtl: {model: gpt-5.5}\nteam: {enabled: true}\n")
+    project = Project.open(tmp_path)
+    assert project.cfg.role_context_limit() == 400_000
+    assert project.cfg.role_context_limit("rtl") == 270_000
+    team = roles.Team(project)
+    st = team.roles["designer"]
+    st.session, st.context = "main", 300_000
+    rec = Recorder()
+    monkeypatch.setattr(runtime, "run_stage", rec)
+    anyio.run(team.run, Stage("rtl_a", "system", "task", tmp_path), "designer", project.cfg, Emit())
+    assert [s.name for s in rec.stages] == ["team_designer_compact", "rtl_a"]
+
+
+@pytest.mark.parametrize("legacy", ["120000", "null"])
+def test_retired_context_setting_is_ignored(tmp_path, legacy):
+    (tmp_path / "q3tui.yaml").write_text(
+        f"team: {{enabled: true, max_context: {legacy}}}\nllm:\n  steps:\n    rtl: {{model: gpt-5.5}}\n")
+    cfg = Project.open(tmp_path).cfg
+    assert cfg.team.enabled and "max_context" not in cfg.team.model_dump()
+    assert cfg.role_context_limit() == 400_000
+    assert cfg.role_context_limit("rtl") == 270_000
+
+
+def test_a_session_grown_too_big_is_compacted_not_replaced(tmp_path, monkeypatch):
+    """At the model threshold the SAME session is compacted
+    (one session per role, its memory kept as a summary); the next task gets the brief and the notes again."""
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true}\n")
+    project = Project.open(tmp_path)
+    sizes = iter([5_000, 450_000, 0, 5_000])
     seen = []
 
     async def run_stage(stage, cfg, emit):
@@ -497,9 +543,9 @@ def test_the_team_is_read_again_when_another_process_changed_it(engine):
 
 def test_a_session_past_max_context_is_compacted_before_parallel_tasks_fork_it(tmp_path, monkeypatch):
     """rv32iv: parallel tb fixes forked the verifier at 830k tokens while it compacted only after its own first task: every fork wrote the
-    whole context to the cache again ($11 for 5 tests). Past team.max_context — or with a size not known yet — tasks queue, and the session
+    whole context to the cache again ($11 for 5 tests). At the threshold or with an unknown size, tasks queue and the session
     is compacted before the next one runs; only then do forks branch, from the small session."""
-    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, fork: true, max_context: 10000}\n")
+    (tmp_path / "q3tui.yaml").write_text("team: {enabled: true, fork: true}\n")
     project = Project.open(tmp_path)
     seen, order = [], []
 
@@ -511,7 +557,7 @@ def test_a_session_past_max_context_is_compacted_before_parallel_tasks_fork_it(t
         order.append(f"end {stage.name}")
         if stage.prompt.startswith("/compact") and stage.on_compact:
             stage.on_compact()
-        size = {"rtl_w": 50_000}.get(stage.name, 3_000)
+        size = {"rtl_w": 450_000}.get(stage.name, 3_000)
         return StageResult("ok", None, 0.01, 1, "main", None, size, last_uuid=f"end-of-{stage.name}")
 
     monkeypatch.setattr(runtime, "run_stage", run_stage)
@@ -533,7 +579,7 @@ def test_a_session_past_max_context_is_compacted_before_parallel_tasks_fork_it(t
 
     anyio.run(go)
     names = [s.name for s in seen]
-    assert names.index("team_designer_compact") < names.index("rtl_b0")       # (w showed 50k > 10k: compacted before anything else ran)
+    assert names.index("team_designer_compact") < names.index("rtl_b0")
     assert not any(s.fork for s in seen if s.name in ("rtl_w", "rtl_b0"))
     by = {s.name: s for s in seen}
     assert by["rtl_b"].fork and by["rtl_b"].fork_at != "old"                  # (later forks branch from the compacted session only)

@@ -65,6 +65,7 @@ class _Run:
     publish: object = None
     common: object = None  # tc_context.Bundle: what every writer of this run gets (tb_top bodies, the skill, an example test)
     cached: dict[str, str] = field(default_factory=dict)  # session id -> the shared context its system prompt has (a stage that continues it keeps it)
+    vectors: dict = field(default_factory=dict)
     waiting: set[str] = field(default_factory=set)  # (tb.batch_groups) the approved tests left for the next batch
     unapproved: set[str] = field(default_factory=set)  # (streaming) tests of the plan not approved by you yet: not built
 
@@ -82,7 +83,7 @@ class PlainTb(VlsitStep):
     artifact = "selected_testplan.json"
     gate_fields = {"gate_4_approved": True, "gate_4_at": ""}
     tool_roles = ("sim",)
-    checks_version = 4  # 2: the filelist lists tb_top only (test cases are included, not sources); 3: `TC_SUMMARY ends with ;
+    checks_version = 5  # 5: exact requirement links, active case IDs and framework-only reporting
     # 4: the test-quality checks (`tb_plan.quality_problems`: no constant-true check, an `// FM<k>:` tag per planned failure mode)
     #    + the result macros count the checks that ran (`TC_HIT`), `TC_SEED`, a non-zero exit when a test failed (gen.COMMON)
 
@@ -100,7 +101,8 @@ class PlainTb(VlsitStep):
         from q3tui.flows.dv.plain import coverage
 
         return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), artifacts.path(p, "test_plan.json"),
-                self._q_paths(engine)[1], *rtl, *stream, artifacts.path(p, coverage.MODEL)]
+                self._q_paths(engine)[1], *rtl, *stream, artifacts.path(p, coverage.MODEL),
+                *([p.root / "schemas/tb_vectors.json"] if p.cfg.tb.register_vectors else [])]
 
     def outputs(self, engine) -> list[Path]:
         lay = self.lay(engine)
@@ -158,7 +160,9 @@ class PlainTb(VlsitStep):
         next writer); a stage that continues a session keeps what that session started with (`run.cached`, filled by `_ask`)."""
         ctx = run.ctx
         shared = run.cached.get(resume, "") if resume else shared
+        routine = getattr(ctx.cfg.tb, "economy", False) and re.fullmatch(r"tb_(?:upd_)?g\d+", name)
         return Stage(name=name, system_prompt=tb_prompts.WRITE_SYSTEM, shared=shared, prompt=prompt, cwd=ctx.project.root, text_json=True,
+                     effort="low" if routine else None,
                      builtin_tools=["Read", "Grep", "Glob", "Write", "Edit"], output_model=output_model, deny_dirs=self._deny(run),
                      add_dirs=run.skill_dirs, write_dirs=write_dirs or [run.lay.tb], write_files=files, max_turns=ctx.cfg.tb.max_turns,
                      context_lines=context_lines, resume=resume,
@@ -252,6 +256,8 @@ class PlainTb(VlsitStep):
         if not plan_file:
             raise StepFailed("schemas/test_plan.json is needed (step testplan)")
         cases: list[dict] = list(plan_file.get("test_cases") or [])
+        if ctx.cfg.tb.register_vectors:
+            run.vectors = read_json(project.root / "schemas/tb_vectors.json", default={}) or {}
         applicable = [c for c in cases if tb_plan.applies(c, params)]
         for c in cases:
             if c not in applicable:
@@ -436,7 +442,10 @@ class PlainTb(VlsitStep):
         answers = run.answers if legacy or run.hash_answers is None else run.hash_answers
         # (a field added to the plan later and still empty leaves the hash as it was: an old plan read again rewrites nothing)
         c = {k: v for k, v in c.items() if not (k in tb_plan.LATER_FIELDS and not v)}
-        return sha256_json({"tc": c, "reqs": {r: run.reqs.get(r, "") for r in c["req_ids"]}, "params": run.params, "answers": answers})
+        data = {"tc": c, "reqs": {r: run.reqs.get(r, "") for r in c["req_ids"]}, "params": run.params, "answers": answers}
+        if c["tc_id"] in run.vectors:
+            data["vectors"] = run.vectors[c["tc_id"]]
+        return sha256_json(data)
 
     def _inputs_path(self, run: _Run) -> Path:
         return run.ctx.project.state_dir / "tb_inputs.json"
@@ -491,14 +500,7 @@ class PlainTb(VlsitStep):
         if not p.is_file() or not p.read_text().strip():
             return [f"{p.name} was not written"]
         text = p.read_text()
-        out = []
-        if f"task automatic {tb_plan.task_name(c)}" not in text:
-            out.append(f"{p.name} must define `task automatic {tb_plan.task_name(c)}();` (no arguments)")
-        if "`TC_CHECK" not in text:
-            out.append(f"{p.name}: no `TC_CHECK in the test case (every test case must check something)")
-        if c["tc_id"] not in text.splitlines()[0]:
-            out.append(f"{p.name}: the first line must be `// {c['tc_id']} | {', '.join(c['req_ids'])}`")
-        out += [f"{p.name}: {q}" for q in tb_plan.quality_problems(c, text, strict=strict)]
+        out = [f"{p.name}: {q}" for q in tb_plan.source_problems(c, text, strict=strict)]
         env = set(tb_gen.top_interface(tb_gen.env_text(run.lay.tb)))
         foreign = tb_gen.foreign_helpers(p, run.lay.tb / "tests", env)
         if foreign:
@@ -529,6 +531,25 @@ class PlainTb(VlsitStep):
             run.publish()
         if not todo:
             return
+        # Render complete, explicitly registered tables before scheduling any writers.
+        # Review the result as usual. Never let a stale recipe override feedback.
+        rendered = []
+        if run.vectors:
+            from .vectors import render
+
+            for c, h in todo:
+                tid = c["tc_id"]
+                if tid not in run.vectors or run.general or tid in run.by_unit or tb_plan.file_name(c) in run.by_unit:
+                    continue
+                try:
+                    text = render(c, run.vectors[tid])
+                except ValueError as exc:
+                    raise StepFailed(f"{tid}: {exc}") from exc
+                target = run.tc_path(c)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+                rendered.append((c, h))
+            todo = [item for item in todo if item not in rendered]
         # a test whose file exists is updated, never written again: a small session with what changed and the file (rv32iv: a decision that
         # changed two requirements' text sent 16 tests back to full writers, ~$1.30 a group); only a new test or --regenerate gets a writer
         inputs_file = self._inputs_path(run)
@@ -606,7 +627,7 @@ class PlainTb(VlsitStep):
                     cases=cs, paths=paths, reqs=run.reqs, params=run.params, spec_files=run.spec_files, top_path=top_path,
                     answers=run.answers, settled=run.settled, feedback=fb, problems="",
                     existing={c["tc_id"] for c in cs if run.tc_path(c).is_file()}, skills=run.skills, top_api=run.top_api,
-                    shared=run.common.text, context=bundle.text, cached=True),
+                    shared=run.common.text, context=bundle.text, cached=True, compact=ctx.cfg.tb.economy),
                     [run.tc_path(c) for c in cs], context_lines=lines,
                     shared=tb_prompts.writer_shared(top_api=run.top_api, shared=run.common.text, params=run.params, skills=run.skills)))
                 run.llm_calls += 1
@@ -618,6 +639,17 @@ class PlainTb(VlsitStep):
                 keep(group)
                 mark(cs, "written")
 
+        for offset in range(0, len(rendered), size):
+            batch = rendered[offset:offset + size]
+            cs = [c for c, _ in batch]
+            for c in cs:
+                if issues := self._tc_problems(run, c, strict=True):
+                    raise StepFailed("\n".join(issues))
+            mark(cs, "reviewing")
+            await self._review(run, len(groups) + offset // size, cs,
+                               {c["tc_id"]: project.rel(run.tc_path(c)) for c in cs}, top_path)
+            keep(batch)
+            mark(cs, "written")
         async with anyio.create_task_group() as tg:
             for k, g in enumerate(groups):
                 tg.start_soon(one, k, g)
@@ -665,8 +697,6 @@ class PlainTb(VlsitStep):
         if not ctx.cfg.team.enabled:  # (team mode only: the review and its fixes go on in the writer's session; else a fresh reviewer, fresh fixes)
             session, lines = None, None
         store = run.meta.setdefault("review", {})
-        for c in cs:
-            store.pop(c["tc_id"], None)  # (rewritten: an old review no longer applies)
         rounds = ctx.cfg.tb.review_rounds
         if rounds <= 0:
             return
@@ -694,6 +724,8 @@ class PlainTb(VlsitStep):
             else:
                 res = await ctx.llm(self._review_stage(run, f"tb_review_g{k + 1}" + (f"_{r + 1}" if r else ""), prompt))
             run.llm_calls += 1
+            if res.output is None:
+                raise StepFailed(f"testbench review returned no structured result for {', '.join(ids)}")
             if res.output and res.output.questions:
                 run.asked[f"review_g{k + 1}" + (f"_{r + 1}" if r else "")] = list(res.output.questions)
             for c in todo:
@@ -725,7 +757,11 @@ class PlainTb(VlsitStep):
             after = await self._fix_checks(run, k, todo, (fixed.session_id or session) if session else None, lines, f"_q{r + 1}")
             session = after if session else None  # (outside team mode the next review is a fresh one again)
             todo = [c for c in todo if not self._tc_problems(run, c)]
+        for tid in findings:
+            store.pop(tid, None)  # replace only reviews that actually completed
         flat = [f for fs in findings.values() for f in fs]
+        for fs in to_plan.values():
+            flat.extend(f for f in fs if f not in flat)
         for f in flat:
             store.setdefault(f["tc_id"], []).append({k2: f.get(k2, "") for k2 in ("rule", "severity", "problem", "bug", "fix", "owner")})
         if to_plan:

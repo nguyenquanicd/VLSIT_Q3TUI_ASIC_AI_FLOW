@@ -114,9 +114,6 @@ TABS: tuple[Tab, ...] = (
                 (("own", "own — a small session per unit (recommended)"), ("role", "role — the role's one session"))),
         Setting("team.fork", "Fork for parallel tasks", "bool",
                 "Parallel tasks of a role fork its session at its last idle point; off = they queue for it (one at a time)."),
-        Setting("team.max_context", "Compact at (tokens)", "int",
-                "A role session compacts itself after the task that passes this many tokens (empty = Claude's own "
-                "auto-compaction when the context fills up).", nullable=True, none_label="auto"),
         Setting("team.dedupe_chars", "Dedupe sections over (chars)", "int",
                 "Markdown sections at least this long are sent once per session, then referenced (0 = never)."),
         Setting("pipeline.session", "Flow session", "choice",

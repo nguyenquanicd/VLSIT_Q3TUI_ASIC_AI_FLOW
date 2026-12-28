@@ -204,6 +204,10 @@ class StepDef:
         tests built"), shown in yellow instead of a plain green done. None: the result is whole."""
         return None
 
+    def approval_blocker(self, engine: "Engine") -> str | None:
+        """An evidence defect that manual approval, --force and unattended runs cannot waive."""
+        return None
+
     def pending_reviews(self, engine: "Engine") -> list[str]:
         """Ids of this step's own reviewable items (an SVA assertion, a flagged requirement, …) you have not yet
         confirmed or rejected — distinct from blocking questions (a gap only you can decide). Non-empty: `approve()`

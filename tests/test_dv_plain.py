@@ -99,6 +99,11 @@ tc, mode = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "pass")
 if len(sys.argv) > 5:   # (the plusargs the run got after the role's own arguments: kept for the test to see)
     open(os.path.join(sys.argv[3], f"args_{tc}.txt"), "w").write(" ".join(sys.argv[5:]))
 built = len(sys.argv) > 3 and os.path.isfile(os.path.join(sys.argv[3], "build/tb/programs/b.list"))
+if mode != "nores":
+    import glob
+    src = glob.glob(os.path.join(sys.argv[3], "src/tb/tests", f"tc_{tc.split('-')[1]}_*.sv"))
+    line = next((i for i, l in enumerate(open(src[0]), 1) if "`TC_CHECK" in l), 1) if src else 1
+    print(f"TC_CHECKS {tc} n=1"); print(f"TC_HIT {tc} {src[0] if src else 'x.sv'}:{line} 1")
 if mode == "nores":
     print("simulation ended")
 elif mode == "noprog" and tc == "TC-002" and not built:   # (a VCS-style warning and the testbench's own message: the program was never built)
@@ -118,10 +123,6 @@ elif mode == "failslow":   # (TC-002 fails at once, TC-001 takes long)
 elif mode == "mut":   # (a mutant: a test fails when the RTL it was compiled with carries the marker; sys.argv[4] is the workdir)
     fl = os.path.join(sys.argv[4], "filelist_tb_abs.f")
     rtl = [l.strip() for l in open(fl) if l.strip() and not l.startswith("+")] if os.path.isfile(fl) else []
-    import glob
-    src = glob.glob(os.path.join(sys.argv[3], "src/tb/tests", f"tc_{tc.split('-')[1]}_*.sv"))
-    line = next((i for i, l in enumerate(open(src[0]), 1) if "`TC_CHECK" in l), 1) if src else 1
-    print(f"TC_CHECKS {tc} n=1"); print(f"TC_HIT {tc} {src[0] if src else 'x.sv'}:{line} 1")
     if any("MUT_CATCH" in open(f).read() for f in rtl if os.path.isfile(f)):
         print(f"TC_DETAIL {tc} FAIL: o_y wrong"); print(f"TC_RESULT {tc} FAIL")
     else:
@@ -184,7 +185,9 @@ def _rtl_text(fake, name: str, bad: str | None) -> str:
 def _tc_text(path: Path, bad: bool) -> str:
     m = re.match(r"tc_(\d+)_(\w+)\.sv", path.name)
     tid, task = f"TC-{m.group(1)}", f"tc_{m.group(1)}_{m.group(2)}"
-    return f"// {tid} | REQ-001\ntask automatic {task}();\n  // FM1: q stuck\n  `TC_CHECK(dut_q === 1'b1, \"ok\")\n{'  SYNTAX_ERR' if bad else ''}endtask\n"
+    cases = json.loads((path.parents[3] / "schemas/test_plan.json").read_text())["test_cases"]
+    refs = next(c["req_ids"] for c in cases if c["tc_id"] == tid)
+    return f"// {tid} | {', '.join(refs)}\ntask automatic {task}();\n  // FM1: q stuck\n  `TC_CHECK(dut_q === 1'b1, \"ok\")\n{'  SYNTAX_ERR' if bad else ''}endtask\n"
 
 
 TB_TOP = """// tb_top
@@ -367,7 +370,7 @@ def vlsit_handler(fake, stage, emit):
     if n.startswith("tb_upd_"):  # (an update: an Edit of the file as it is, not a new one)
         fake.vlsit_upd_prompts = [*getattr(fake, "vlsit_upd_prompts", []), stage.prompt]
         for p in [f for f in stage.write_files if f.name != "NOTES.md"]:
-            p.write_text(p.read_text() + "// updated\n")
+            p.write_text(_tc_text(p, False).splitlines()[0] + "\n" + p.read_text().partition("\n")[2] + "// updated\n")
         return StageResult("", TbUnitResult(summary="updated"), 0.0, 1, "s")
     if n.startswith(("tb_review_", "tb_qa_")):
         from q3tui.flows.dv.plain.plan import TcFinding, TcReview
@@ -1378,10 +1381,9 @@ def test_a_test_that_passed_is_not_run_again_while_nothing_its_run_depends_on_ch
     work, tests = tmp_path / "build/sim/tb", tmp_path / "src/tb/tests"
 
     def again() -> set[str]:
-        for f in work.glob("run_TC-*.log"):
-            f.unlink()
+        before = {f: f.stat().st_mtime_ns for f in work.glob("run_TC-*.log")}
         run_step(eng, "simulate")
-        return {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log")}
+        return {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log") if before.get(f) != f.stat().st_mtime_ns}
 
     assert again() == set()                                                  # nothing changed: no test runs
     (tmp_path / "src/tb/run.sh").write_text("# rewritten by tb for a new test\n")   # (the script for you lists the tests: no test runs for it)
@@ -1390,6 +1392,14 @@ def test_a_test_that_passed_is_not_run_again_while_nothing_its_run_depends_on_ch
     assert all(ev[t]["status"] == "PASS" and ev[t]["kept"] and ev[t]["log"].endswith(f"run_{t}.log") for t in ("TC-001", "TC-002"))
     assert "| TC-002 | `b_reg` | REQ-002 | PASS | kept:" in (tmp_path / "reports" / "dv_test_results.md").read_text()
     assert eng.evaluate(eng.by_name["simulate"]).status == "done"
+    (work / "run_TC-001.log").unlink()
+    assert again() == {"TC-001"}
+    (work / "run_TC-002.log").write_text("TC_RESULT TC-002 PASS\n")
+    assert again() == {"TC-002"}
+    plan = artifacts.read(eng.project, "test_plan.json")
+    plan["test_cases"][0]["description"] += " revised"
+    artifacts.write(eng.project, "test_plan.json", plan, check=False)
+    assert again() == {"TC-001"}
     t2 = next(tests.glob("tc_002_*.sv"))
     t2.write_text(t2.read_text() + "// changed\n")
     assert again() == {"TC-002"}                                             # its own test changed: only it runs
@@ -1411,10 +1421,11 @@ def test_a_test_that_failed_runs_again_even_when_nothing_changed(tmp_path, tools
     run_all(eng)
     run_step(eng, "simulate")                                               # TC-002 blocked, TC-001 passes
     work = tmp_path / "build/sim/tb"
-    for f in work.glob("run_TC-*.log"):
-        f.unlink()
+    prior = (work / "run_TC-001.log").stat().st_mtime_ns
+    (work / "run_TC-002.log").unlink()
     run_step(eng, "simulate")
-    assert {f.stem.removeprefix("run_") for f in work.glob("run_TC-*.log")} == {"TC-002"}
+    assert (work / "run_TC-001.log").stat().st_mtime_ns == prior
+    assert (work / "run_TC-002.log").is_file()
 
 
 # -- a failing test whose program is wrong goes to prepare ---------------------------------------------------------------------------------------------------------
@@ -1450,6 +1461,18 @@ def test_a_prepare_bug_without_a_prepare_step_is_a_question(tmp_path, tools_dir,
 
 
 # -- test quality: failure modes in the plan, the tc-quality skill, code checks, the fresh reviewer ---------------------------------------
+
+def test_plain_source_evidence_must_be_active_and_linked():
+    c = {"tc_id": "TC-001", "name": "a", "req_ids": ["REQ-001"], "failure_modes": ["stuck"],
+         "rows": [{"id": "c1", "function": "push", "kind": "normal"}]}
+    text = '// TC-001 | REQ-001\ntask automatic tc_001_a();\n`TC_CASE("c1")\n// FM1: stuck\n`TC_CHECK(q, "x")\nendtask\n'
+    assert not tb_plan.source_problems(c, text + '// `TC_REPORT\n')
+    for bad in [text.replace('REQ-001', 'REQ-002'), text.replace('tc_001_a', 'tc_002_a'),
+                text.replace('`TC_CASE', '// `TC_CASE'), text.replace('// FM1: stuck', '/* // FM1: stuck */'),
+                text.replace('`TC_CHECK(q, "x")', '/* `TC_CHECK(q, "x") */'), text + '`TC_REPORT',
+                text + '$finish;', text.replace('// FM1: stuck', '') + '// FM1: stuck\n']:
+        assert tb_plan.source_problems(c, bad)
+
 
 def test_quality_problems_by_code():
     c = {"tc_id": "TC-001", "name": "a", "req_ids": [], "failure_modes": ["q stuck at 0", "q one cycle late"]}
@@ -1535,8 +1558,13 @@ def test_judge_reads_the_checks_before_the_exit_code():
     assert judge(fail, 1, [0], "TC-001") == ("FAIL", "q was 3, expected 4")  # (VER-08: the $fatal exit names the failed check)
     assert judge("TC_CHECKS TC-001 n=0\nTC_RESULT TC-001 PASS\n", 0, [0], "TC-001")[0] == "FAIL"   # (nothing was checked)
     assert judge("TC_CHECKS TC-001 n=2\nTC_RESULT TC-001 PASS\n", 0, [0], "TC-001") == ("PASS", "")
-    assert judge("TC_RESULT TC-001 PASS\n", 0, [0], "TC-001") == ("PASS", "")   # (a testbench built before the counters)
+    assert judge("TC_RESULT TC-001 PASS\n", 0, [0], "TC-001")[0] == "FAIL"  # legacy result has no evidence of checks
     assert judge("TC_RESULT TC-001 PASS\n", 3, [0], "TC-001")[0] == "FAIL"
+    good = "TC_CHECKS TC-001 n=2\nTC_RESULT TC-001 PASS\n"
+    for extra in ["TC_RESULT TC-001 PASS", "TC_RESULT TC-002 FAIL", "TC_CHECKS TC-001 n=0",
+                  "TC_CHECKS TC-002 n=2", "TC_DETAIL TC-001 FAIL: mismatch", "TC_CASE_FAIL TC-001 c1",
+                  "TC_CASES TC-001 run=2 failed=0\nTC_CASE_RAN TC-001 c1"]:
+        assert judge(good + extra + "\n", 0, [0], "TC-001")[0] == "FAIL"
 
 
 def test_check_activity_maps_hits_to_checks_and_failure_modes(tmp_path):
@@ -1689,6 +1717,70 @@ def test_signoff_waits_for_passing_tests_and_reports_failures(tmp_path, tools_di
     assert {c["req_id"]: c["status"] for c in rep["coverage_summary"]}["REQ-002"] == "failing"
 
 
+def test_signoff_requires_current_mutation_and_activity(tmp_path, tools_dir, llm):
+    llm.vlsit_mutants = MUTANTS[:1]
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 1, coverage: false}\n")
+    run_step(eng, "signoff")
+    step = eng.by_name["signoff"]
+    assert step.approval_blocker(eng) is None
+    data = artifacts.read(eng.project, "dv_mutation.json")
+    data["sources"] = "stale"
+    artifacts.write(eng.project, "dv_mutation.json", data, check=False)
+    with pytest.raises(EngineError, match="stale mutation"):
+        eng.approve("signoff", force=True)
+    run_step(eng, "signoff")
+    assert step.approval_blocker(eng) is None
+    act = tmp_path / "schemas/dv_check_activity.json"
+    act.write_text('{"tests":[]}')
+    run_step(eng, "signoff")
+    assert "activity" in step.approval_blocker(eng)
+    run_step(eng, "simulate")
+    run_step(eng, "signoff")
+    assert step.approval_blocker(eng) is None
+
+
+def test_signoff_clean_then_stale(tmp_path, tools_dir, llm):
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 0, coverage: false}\n")
+    run_step(eng, "signoff")
+    step = eng.by_name["signoff"]
+    assert step.approval_blocker(eng) is None
+    eng.approve("signoff")
+    assert eng.evaluate(step).ready
+    log = tmp_path / "build/sim/tb/run_TC-001.log"
+    log.write_text(log.read_text() + "TC_CHECKS TC-001 n=0\nTC_RESULT TC-001 PASS\n")
+    assert not eng.evaluate(step).ready
+    run_step(eng, "signoff")
+    rep = artifacts.read(eng.project, "dv_verification_report.json")
+    assert any("duplicate TC_RESULT" in s for s in rep["signoff_blockers"])
+    with pytest.raises(EngineError):
+        eng.approve("signoff", force=True)
+    assert not eng._gate_ok(step, yes=True)
+    run_step(eng, "simulate")
+    run_step(eng, "signoff")
+    assert step.approval_blocker(eng) is None
+    (tmp_path / "spec/spec.md").write_text("The reset value changed")
+    run_step(eng, "signoff")
+    assert "stale simulation inputs" in step.approval_blocker(eng)
+
+
+@pytest.mark.parametrize("source", ["test_plan.json", "selected_testplan.json"])
+def test_signoff_must_blocks_even_unattended(tmp_path, tools_dir, llm, source):
+    eng = _signoff_engine(tmp_path, tools_dir, llm)
+    data = artifacts.read(eng.project, source)
+    finding = {"tc_id": "TC-001", "severity": "must", "problem": "wrong oracle"}
+    if source == "test_plan.json":
+        data["review"] = [finding]
+    else:
+        data["test_cases"][0]["quality_findings"] = [finding]
+    artifacts.write(eng.project, source, data, check=False)
+    run_step(eng, "signoff")
+    assert not calls(llm, "dv_mutants")
+    assert "wrong oracle" in (tmp_path / "reports/dv_verification_report.md").read_text()
+    assert not eng._gate_ok(eng.by_name["signoff"], yes=True)
+    with pytest.raises(EngineError, match="mandatory"):
+        eng.approve("signoff", force=True, auto=True)
+
+
 def test_signoff_mutation_switched_off(tmp_path, tools_dir, llm):
     eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 0}\n")
     run_step(eng, "signoff")
@@ -1698,10 +1790,34 @@ def test_signoff_mutation_switched_off(tmp_path, tools_dir, llm):
 
 # -- the function inventory and the plan reviewer -----------------------------------------------------------------------------------------
 
+def test_plan_keeps_every_spec_function_under_its_requirement():
+    from q3tui.flows.dv.plain import conformance
+
+    required = [{"req_id": "REQ-001", "functions": ["push", "pop"]}]
+    proposed = [{"req_id": "REQ-001", "functions": ["PUSH", "full"]}, {"req_id": "REQ-002", "functions": ["pop"]}]
+    assert conformance.inventory_gaps({"inventory": required}, {"inventory": proposed}) == ["REQ-001: missing DV function pop"]
+    merged = tb_plan.preserve_inventory(required, proposed)
+    assert merged[0]["functions"] == ["push", "pop", "full"]
+    assert tb_plan.preserve_inventory(required, merged) == merged
+    assert tb_plan.function_gaps([{"req_ids": ["REQ-002"], "functions": ["pop"]}], merged, set()) == {
+        "REQ-001": ["push", "pop", "full"]}
+
+
+def test_claimed_spec_quotes_must_be_traceable():
+    from q3tui.flows.dv.plain import conformance, rigor
+
+    cases = [{"tc_id": "TC-001", "rows": [{"id": "c1", "spec_quote": "The reset value is 2."}, {"id": "c2"}]}]
+    corpus = rigor.corpus_of(["The reset value is 1."])
+    assert len(conformance.quote_issues(cases, corpus, strict=True)) == 2
+    assert len(conformance.quote_issues(cases, corpus, strict=False)) == 1
+    cases[0]["rows"][0]["spec_quote"] = "The reset value is 1."
+    assert not conformance.quote_issues(cases, corpus, strict=False)
+
+
 def test_function_gaps_ignore_random_tests_and_excluded_requirements():
     inv = [{"req_id": "REQ-001", "functions": ["push", "Pop", "flush"]}, {"req_id": "REQ-002", "functions": ["crc"]}]
-    cases = [{"tc_id": "TC-001", "functions": ["push", "pop"], "test_type": "directed"},
-             {"tc_id": "TC-002", "functions": ["flush", "crc"], "test_type": "constrained_random"}]
+    cases = [{"tc_id": "TC-001", "req_ids": ["REQ-001"], "functions": ["push", "pop"], "test_type": "directed"},
+             {"tc_id": "TC-002", "req_ids": ["REQ-001", "REQ-002"], "functions": ["flush", "crc"], "test_type": "constrained_random"}]
     assert tb_plan.function_gaps(cases, inv, set()) == {"REQ-001": ["flush"], "REQ-002": ["crc"]}  # (a random test alone is no directed check)
     assert tb_plan.function_gaps(cases, inv, {"REQ-002"}) == {"REQ-001": ["flush"]}
     assert tb_plan.normalize_inventory([ReqFunctions(req_id="REQ-001", functions=["push", "PUSH", " "]), ReqFunctions(req_id="REQ-9", functions=["x"])],
@@ -1860,6 +1976,8 @@ def test_the_verification_matrix_lists_every_cell_and_what_covers_it():
     c = cases[0].model_dump()
     assert [r["id"] for r in c["rows"]] == [f"c{k}" for k in range(1, 8)] and c["functions"] == ["push", "pop"]
     mat = tb_plan.matrix([c], groups, inv, set())
+    wrong = tb_plan.matrix([{**c, "req_ids": ["REQ-002"]}], groups, inv, set())
+    assert "push: normal" in tb_plan.matrix_gaps(wrong)["fifo_flags"]
     gaps = tb_plan.matrix_gaps(mat)
     assert gaps["fifo_flags"] == ["pop: boundary", "flush: normal", "flush: boundary", "stress"]
     assert gaps["apb_regs"] == ["csr_write: normal", "csr_write: boundary", "csr_write: error", "reset", "stress", "thresh: live_change",
@@ -2686,6 +2804,25 @@ def test_the_dv_spec_reviews_the_spec_makes_the_groups_and_the_test_plan_plans_o
     n = len(llm.calls)
     run_step(eng, "dvspec")
     assert len(llm.calls) == n
+
+
+def test_saved_plan_cannot_drop_dv_functions(tmp_path, tools_dir, llm):
+    eng = dv_engine(tmp_path, tools_dir)
+    llm.vlsit_tb_inventory = [{"req_id": "REQ-001", "functions": ["read_a"]}]
+    llm.vlsit_tb_plans[0][0]["functions"] = ["read_a"]
+    run_step(eng, "dvspec")
+    run_step(eng, "testplan")
+    d = artifacts.read(eng.project, "test_plan.json")
+    assert d["inventory"] == llm.vlsit_tb_inventory
+    d["inventory"] = []
+    artifacts.write(eng.project, "test_plan.json", d, check=False)
+    assert not eng.evaluate(eng.by_name["testplan"]).ready
+    with pytest.raises(EngineError):
+        eng.approve("testplan", force=True)
+    count = len(llm.calls)
+    run_step(eng, "testplan")
+    assert artifacts.read(eng.project, "test_plan.json")["inventory"] == llm.vlsit_tb_inventory
+    assert len(llm.calls) == count
 
 
 def test_a_change_to_a_dv_spec_group_updates_the_test_plan(tmp_path, tools_dir, llm):
