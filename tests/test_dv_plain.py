@@ -1908,6 +1908,7 @@ def test_an_unattended_run_takes_the_defaults_and_goes_on_in_the_same_run(tmp_pa
     assert (tmp_path / "schemas" / "test_plan.json").is_file() and (flow == "testplan" or (tmp_path / "schemas" / "dv_spec.json").is_file())
     writer = next(c for c in llm.calls if c.name == ("tb_dvspec_groups" if flow == "dvspec" else "tb_plan"))
     assert "Wrap or saturate?): wrap" in writer.prompt and "Wrap to 0 or to 1?): to zero" in writer.prompt  # (the accepted defaults reach it)
+    assert writer.prompt.count("not answered by the user: call it an accepted default") == 2     # (as defaults: the DV spec said "User answer")
     n = len(llm.calls)
     assert _unattended(eng, stop="testplan") == "complete" and len(llm.calls) == n               # (nothing left: nothing runs again)
 

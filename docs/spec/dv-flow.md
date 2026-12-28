@@ -137,7 +137,7 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   questions are blocking (`code: qa` in the questions file): no plan is made and the gate cannot be approved until each one is answered (`q3tui
   answer all` takes the defaults). When all are answered, one more sweep asks only what the answers opened (`QA_ROUNDS` = 2 sweeps in all; a sweep
   with nothing to ask ends it; a changed requirement or parameter starts it again); then the plan is made. The planner sees each answer — and each
-  accepted default — with its question. A run that ended at the questions leaves the step's work to do: once they are all closed, also by defaults
+  accepted default, marked as one so that no document calls it your answer — with its question. A run that ended at the questions leaves the step's work to do: once they are all closed, also by defaults
   accepted at the gate (`--yes`, auto-answer), the step is out of date (`StepDef.qa_closed`), and the unattended run that accepted them runs it again
   before the next step. The same holds for `dvspec`. After the Q&A, the planner asks only when a test case cannot be written correctly without the answer, and the reviewer only when a
   `must` finding depends on it.
