@@ -5,7 +5,7 @@
 
 A requirement is `verified` only when it has a test, every one of its tests passed, every planned failure mode of those tests was checked (its check
 ran), and its mutation score is at the threshold (or no mutant was made for it: said so). Missing, not run, N/A, failed and passed stay distinct;
-nothing is averaged. Unresolved mandatory quality findings block approval."""
+nothing is averaged. Mandatory quality findings block approval until they are fixed or you accept them (`accept`)."""
 
 from __future__ import annotations
 
@@ -150,12 +150,16 @@ def build(project, lay, mutation: dict | None) -> dict:
     return data
 
 
-def write(project, lay, mutation: dict | None, *, blockers: list[str] | None = None) -> dict:
+def write(project, lay, mutation: dict | None, *, blockers: list[str] | None = None, notes: list[str] | None = None) -> dict:
+    """`blockers`: what `conformance.inspect` found (None: not judged); what you accepted (`accept`) is listed apart, with your reason."""
+    from q3tui.flows.dv.plain import accept
     from q3tui.flows.dv.plain.conformance import closure_issues
 
     data = build(project, lay, mutation)
     if blockers is not None:
-        data["signoff_blockers"] = list(dict.fromkeys([*blockers, *closure_issues(project, lay, data, mutation or {})]))
+        data["signoff_blockers"], data["signoff_acceptable"], data["signoff_accepted"] = accept.split(
+            project, lay.tb, [*blockers, *closure_issues(project, lay, data, mutation or {})])
+        data["signoff_warnings"] = list(notes or [])
     write_json(lay.schemas / JSON, data)
     lay.reports.mkdir(parents=True, exist_ok=True)
     (lay.reports / MD).write_text(render(data))
@@ -207,9 +211,18 @@ def render(d: dict) -> str:
     out += [f"| {c['req_id']} | {c['tests_passed']}/{c['tests_total']} | {_cell(None if c.get('functional_coverage') is None else str(c['functional_coverage']) + '%')} | "
             f"{_cell(c['mutation_score'])} | {c['mutants']} | {c['status']} |" for c in d["coverage_summary"]]
     if d.get("signoff_blockers"):
-        out += ["", "## Sign-off blocked", ""] + [f"- {x}" for x in d["signoff_blockers"]]
+        ids = {r["text"]: r["id"] for r in d.get("signoff_acceptable") or []}
+        out += ["", "## Sign-off blocked", ""]
+        if ids:
+            out += ["A finding with an id is a judgement: fix it, or accept it with your reason (`q3tui accept-finding <id> -m …`, or sign-off → "
+                    "Blockers in the TUI) and run `signoff` again. The others need the step run again or its result fixed.", ""]
+        out += [f"- `{ids[x]}` {x}" if x in ids else f"- {x}" for x in d["signoff_blockers"]]
+    if d.get("signoff_accepted"):
+        out += ["", "## Accepted by you", ""] + [f"- `{r['id']}` {r['text']} — accepted {r['at']}: {r['reason']}" for r in d["signoff_accepted"]]
+    if d.get("signoff_warnings"):
+        out += ["", "## Warnings", ""] + [f"- {x}" for x in d["signoff_warnings"]]
     out += ["", "## Not verified", ""] + [f"- {x}" for x in d["not_verified"]]
     out += ["", "verified: every test passed, every planned failure mode's check ran, its covergroups at the functional coverage goal, mutation score "
             "at the threshold (or no mutant: listed above). "
-            "Resolve mandatory findings and evidence gaps before approving `signoff`.", ""]
+            "Fix or accept mandatory findings and fix evidence gaps before approving `signoff`.", ""]
     return "\n".join(out)

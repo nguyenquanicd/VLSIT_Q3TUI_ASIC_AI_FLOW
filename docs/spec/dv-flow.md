@@ -417,12 +417,20 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   below the functional coverage goal, formal proof and code coverage (not in this flow).
 - The gate is **human** by default (`gate_signoff_approved`). The report lists `signoff_blockers`; manual approval, `--force` and unattended runs all respect them.
   The plain flow checks DV functions against their own requirement IDs, matrix gaps, supplied quotations, active row markers and failure-mode checks.
-  A supplied quote must match the specification, a parsed requirement or a recorded answer. Strict mode also requires missing quotes to be supplied.
-  Mandatory plan and testbench findings stay open until resolved. The current plan, selection, compile status, logs, activity and coverage must agree,
-  and enabled coverage and mutation goals must be met. Stale inputs or changed logs require rerunning simulation; unchanged passing cases retain their logs.
+  A supplied quote must match the specification, a parsed requirement or a recorded answer; one too short to check (under 12 characters) is a warning.
+  Strict mode blocks on short quotes and requires missing ones to be supplied. Mandatory plan and testbench findings stay open until fixed or accepted. The current plan, selection, compile status, logs, activity and coverage must agree,
+  and enabled coverage and mutation goals must be met. A log that says `UNCHECKED` blocks although the test passed. Stale inputs or changed logs require rerunning simulation; unchanged passing cases retain their logs.
   A diagnostic report remains available when approval is blocked.
 
 ## Functional coverage (`flows/dv/plain/coverage.py`, plain testbench; `tb.coverage`)
+- **Accepting a finding** (`plain/accept.py`, `schemas/dv_signoff_accepted.json`): a judgement — a `must` finding, a quote not in the spec, a planned function or
+  matrix cell without a test, a failure mode never checked, a requirement below the mutation threshold, a coverage group's holes — has an id in the report and can be
+  accepted with a reason: `q3tui accept-finding <id> -m "…"` (`--withdraw` takes it back), or sign-off → Blockers in the TUI (`a` / `w`); then run `signoff` again.
+  It stays in the report under "Accepted by you", and blocks again when the finding's text, the test's plan row or its file changes. Missing, stale or
+  contradictory evidence has no id. Only you accept: no gate mode, `--force`, unattended run or assistant tool does.
+- **Failure-mode tags** (`activity.fm_links`): a `// FM<k>:` tag (also `// FM1/FM4: …`, `// FM1: …; FM4: …`) belongs to the first check at or after it in its task: a
+  `TC_CHECK`, a macro that checks, or a call of a helper that checks (the test file's or the environment's: reached when any of its checks ran). A tag with no check behind it is an error in a
+  file being written; in an existing file it is a warning of the report, and the file is not sent back to a writer. A first line with another requirement list than the plan's is rewritten by code.
 
 Do the tests exercise enough of each group's stimulus space and behaviour? A covergroup per test plan group, native SystemVerilog (any simulator's database,
 GUI and reports see it), measured from the simulation logs by code — no vendor report parser — and closed in a bounded loop.

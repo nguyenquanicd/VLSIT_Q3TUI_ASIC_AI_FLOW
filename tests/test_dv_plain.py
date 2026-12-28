@@ -3593,3 +3593,109 @@ def test_a_group_request_is_planned_also_when_the_test_plan_resumes(tmp_path, to
     run_step(eng, "testplan")
     assert len(llm.vlsit_group_prompts) == n + 1 and "mid = {[1:14]}" in llm.vlsit_group_prompts[-1]
     assert not eng.state.feedback.get("testplan")
+
+
+# -- sign-off: the tags, what you accept, what you cannot ------------------------------------------------------------------------------------
+
+def test_a_failure_mode_tag_is_linked_to_the_check_behind_it(tmp_path):
+    from q3tui.flows.dv.plain import activity
+
+    text = ('// TC-001 | REQ-001\n// Failure modes: FM9 x\n'
+            'task automatic tc001_ill(input int v);\n  if (v) begin\n    `TC_CHECK(err === 1, "e")\n  end else\n    `TC_CHECK(ok, "o")\nendtask\n'   # 3-8
+            'task automatic tc_001_a();\n  `TC_CASE("c1")  // FM1: too loose -> accepted\n  tc001_ill(1);\n'                                          # 9-11
+            '  // FM2/FM3: lost -> 0\n  `TC_CHECK(a, "a")\n  // FM4: x -> 1; FM5: y -> 2\n  `TC_CHECK(b,\n    "b")  // FM6: late -> 3\n'            # 12-16
+            '  // precondition for FM7: setup\n  // FM8: model differs\n  sb_compare(3);\n  // FM7: nothing follows\nendtask\n// FM9: after the end\n')
+    links, loose = activity.fm_links(text)
+    assert links == {1: [5, 7], 2: [13], 3: [13], 4: [15], 5: [15], 6: [15]} and loose == {7, 8}
+    env = tmp_path / "env"
+    env.mkdir()
+    (tmp_path / "tb_top.sv").write_text("module tb_top;\nendmodule\n")
+    (env / "sb.svh").write_text('task automatic sb_compare(input int n);\n  `TC_CHECK(n == m, "sb")\nendtask\n')
+    links, loose = activity.fm_links(text, activity.env_checkers(tmp_path))
+    assert links[8] == ["sb.svh:2"] and loose == {7}
+
+    (tmp_path / "tests").mkdir()
+    f = tmp_path / "tests" / "tc_001_a.sv"
+    f.write_text(text)
+    log = "TC_CHECKS TC-001 n=4\nTC_HIT TC-001 tests/tc_001_a.sv:7 1\nTC_HIT TC-001 tests/tc_001_a.sv:13 1\nTC_HIT TC-001 env/sb.svh:2 2\n"
+    a = activity.parse(log, "TC-001", f, [f"m{k}" for k in range(1, 10)])
+    assert a["fm_unchecked"] == ["FM4 (m4)", "FM5 (m5)", "FM6 (m6)"] and a["fm_unlinked"] == ["FM7 (m7)", "FM9 (m9)"]
+
+
+def test_an_existing_test_is_not_sent_back_for_an_unlinked_tag_and_code_fixes_its_header():
+    c = {"tc_id": "TC-001", "name": "a", "req_ids": ["REQ-001"], "failure_modes": ["stuck"]}
+    text = '// TC-001 | REQ-001, REQ-002\ntask automatic tc_001_a();\n  `TC_CHECK(q, "x")\n  // FM1: stuck -> 0\n  other_check(1);\nendtask\n'
+    fixed = tb_plan.fixed_header(c, text)
+    assert fixed.startswith("// TC-001 | REQ-001\ntask") and tb_plan.fixed_header(c, fixed) is None
+    assert tb_plan.source_problems(c, fixed) == [] and any("FM1" in p for p in tb_plan.source_problems(c, fixed, strict=True))
+    assert tb_plan.source_problems(c, fixed, strict=True, env={"other_check": ["sb.svh:2"]}) == []
+    assert tb_plan.fixed_header(c, "// a test\n" + text) is None and tb_plan.fixed_header(c, text.replace("TC-001 |", "TC-002 |")) is None
+
+
+def test_short_quotes_are_a_warning_and_wrong_ones_block(tmp_path):
+    from q3tui.flows.dv.plain import conformance, rigor
+
+    cases = [{"tc_id": "TC-001", "rows": [{"id": "c1", "spec_quote": "`o_q`=0"}, {"id": "c2", "spec_quote": "o_q goes to one after reset"}]}]
+    corpus = rigor.corpus_of(["The reset value of o_q is 1."])
+    found = conformance.quote_issues(cases, corpus, strict=False)
+    assert len(found) == 1 and found[0].startswith("TC-001 c2") and found[0].tc == "TC-001"
+    assert conformance.short_quotes(cases) == ["TC-001 c1"] and len(conformance.quote_issues(cases, corpus, strict=True)) == 2
+    (tmp_path / "schemas").mkdir()
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: dv}\n")
+    (tmp_path / "schemas/test_plan.json").write_text(json.dumps({"test_cases": cases}))
+    (tmp_path / "schemas/dv_check_activity.json").write_text(json.dumps({"tests": [{"tc_id": "TC-001", "fm_unlinked": ["FM2 (late)"]}]}))
+    from types import SimpleNamespace
+    said = conformance.notes(Project.open(tmp_path), SimpleNamespace(schemas=tmp_path / "schemas"))
+    assert len(said) == 2 and "TC-001 c1" in said[0] and "FM2 (late)" in said[1]
+
+
+def test_you_accept_a_finding_with_a_reason_until_its_test_changes(tmp_path, tools_dir, llm):
+    from q3tui.core.ops import Ops
+    from q3tui.flows.dv.plain import accept
+
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 0, coverage: false}\n")
+    data = artifacts.read(eng.project, "selected_testplan.json")
+    data["test_cases"][0]["quality_findings"] = [{"tc_id": "TC-001", "severity": "must", "problem": "wrong oracle"}]
+    artifacts.write(eng.project, "selected_testplan.json", data, check=False)
+    step, ops, md = eng.by_name["signoff"], Ops(eng), tmp_path / "reports/dv_verification_report.md"
+    run_step(eng, "signoff")
+    row, = artifacts.read(eng.project, "dv_verification_report.json")["signoff_acceptable"]
+    assert "wrong oracle" in row["text"] and f"`{row['id']}`" in md.read_text() and step.approval_blocker(eng)
+    for bad in [(row["id"], " "), ("00000000", "fine")]:
+        with pytest.raises(EngineError):
+            ops.accept_finding(*bad)
+    assert step.approval_blocker(eng)
+    ops.accept_finding(row["id"], "the spec allows both")
+    run_step(eng, "signoff")
+    assert step.approval_blocker(eng) is None and "Accepted by you" in md.read_text() and "the spec allows both" in md.read_text()
+    ops.withdraw_acceptance(row["id"])
+    assert "wrong oracle" in step.approval_blocker(eng)
+    ops_row = {**row, "subject": "another version of the test"}
+    accept.accept(eng.project, ops_row, "old")
+    assert "wrong oracle" in step.approval_blocker(eng)  # (accepted for the test as it was: not for this one)
+
+
+def test_evidence_cannot_be_accepted(tmp_path, tools_dir, llm):
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 0, coverage: false}\n")
+    log = tmp_path / "build/sim/tb/run_TC-001.log"
+    log.write_text(log.read_text() + "TC-001 UNCHECKED latency: not pinned\n")
+    run_step(eng, "signoff")
+    rep = artifacts.read(eng.project, "dv_verification_report.json")
+    assert any("UNCHECKED" in x for x in rep["signoff_blockers"]) and rep["signoff_acceptable"] == []
+
+
+def test_a_partial_requirement_names_what_is_missing(tmp_path, tools_dir, llm, monkeypatch):
+    from types import SimpleNamespace
+
+    from q3tui.flows.dv.plain import conformance, coverage
+
+    proj = SimpleNamespace(cfg=SimpleNamespace(tb=SimpleNamespace(mutants=0, coverage_goal=100.0)))
+    group = {"group": "g", "req_ids": ["REQ-001"], "pct": 99.0, "items": [{"name": "p", "hit": 1, "bins": 2, "holes": ["b"]}]}
+    monkeypatch.setattr(coverage, "enabled", lambda p: True)
+    monkeypatch.setattr(coverage, "model", lambda p: [])
+    monkeypatch.setattr(coverage, "current", lambda p: {"groups": [group], "below": ["g"], "mismatches": [], "score": 99.0, "goal": 100.0})
+    rows = [{"req_id": r, "status": "partial", "mutation_score": m} for r, m in (("REQ-001", None), ("REQ-002", 0.5), ("REQ-003", None))]
+    out = conformance.closure_issues(proj, None, {"coverage_summary": rows, "tc_results": []}, {"score": {"threshold": 0.85}})
+    can = [x for x in out if isinstance(x, conformance.Issue)]
+    assert len(out) == 3 and [x for x in out if x not in can] == ["REQ-003: partial"]  # (no reason known: it blocks)
+    assert any("REQ-002" in x and "0.5" in x for x in can) and any("functional coverage of g" in x and "p (1/2 hit): b" in x for x in can)

@@ -355,3 +355,39 @@ async def test_the_simulate_step_shows_the_functional_coverage_by_group_with_its
         assert "1/3 bins hit" in d and "`one` 3" in d and "Holes: `mid`, `max`" in d and "burst length" in d
         r = {k: v for k, v in zip(["name", "kind", "hit", "pct", "holes"], [x for x in panels._covitem_rows(app)[0][1:]])}
         assert (r["name"], r["kind"], r["hit"], str(r["pct"]), r["holes"]) == ("cp_len", "point", "1/3", "33.33%", "mid, max")
+
+
+async def test_you_accept_a_sign_off_finding_with_a_reason_and_take_it_back(tmp_path):
+    from textual.widgets import TextArea
+
+    from q3tui.flows.dv.plain import accept
+    from q3tui.tui.screens import TextPromptScreen
+
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: dv}\n")
+    (tmp_path / "schemas").mkdir()
+    row = {"id": "ab12cd34", "text": "TC-001: mandatory testbench review: weak check", "tc_id": "TC-001", "subject": "s"}
+    (tmp_path / "schemas" / "dv_verification_report.json").write_text(json.dumps(
+        {"signoff_blockers": [row["text"], "TC-002: stale simulation inputs"], "signoff_acceptable": [row], "signoff_accepted": []}))
+    proj = Project.open(tmp_path)
+    app = Q3TUIApp(proj)
+    async with app.run_test(size=(180, 50)) as pilot:
+        await pilot.pause()
+        tab = _tabs(app, "signoff")["blockers"]
+        assert _rows(tab)["ab12cd34"][1] == "yours to judge" and _rows(tab)["TC-002: stale simulation inputs"][1] == "fix / run again"
+        table = tab.query_one(DataTable)
+        table.move_cursor(row=1)
+        tab.action_accept()
+        await pilot.pause()
+        assert not isinstance(app.screen, TextPromptScreen)  # (evidence: nothing to accept)
+        table.move_cursor(row=0)
+        tab.action_accept()
+        await pilot.pause()
+        assert isinstance(app.screen, TextPromptScreen)
+        app.screen.query_one(TextArea).text = "the spec allows it"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert accept.load(proj)["ab12cd34"]["reason"] == "the spec allows it"
+        tab.refresh_view()
+        assert _rows(tab)["ab12cd34"][1] == "accepted (run signoff)"
+        tab.action_withdraw()
+        assert accept.load(proj) == {}

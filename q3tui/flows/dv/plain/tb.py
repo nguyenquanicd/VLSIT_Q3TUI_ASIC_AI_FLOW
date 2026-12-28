@@ -28,6 +28,7 @@ from q3tui.steps.common import (Question, assign_question_ids, drop_settled, kee
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.dv.plain import gen as tb_gen
 from q3tui.flows.dv.plain import topapi
+from q3tui.flows.dv.plain.activity import env_checkers
 from q3tui.flows.dv.plain import dvspec as tb_dvspec
 from q3tui.flows.dv.plain import context as tc_context
 from q3tui.flows.dv.plain import plan as tb_plan
@@ -500,7 +501,7 @@ class PlainTb(VlsitStep):
         if not p.is_file() or not p.read_text().strip():
             return [f"{p.name} was not written"]
         text = p.read_text()
-        out = [f"{p.name}: {q}" for q in tb_plan.source_problems(c, text, strict=strict)]
+        out = [f"{p.name}: {q}" for q in tb_plan.source_problems(c, text, strict=strict, env=env_checkers(run.lay.tb))]
         env = set(tb_gen.top_interface(tb_gen.env_text(run.lay.tb)))
         foreign = tb_gen.foreign_helpers(p, run.lay.tb / "tests", env)
         if foreign:
@@ -521,6 +522,11 @@ class PlainTb(VlsitStep):
             scoped = c["tc_id"] in run.by_unit or tb_plan.file_name(c) in run.by_unit
             if ctx.regenerate or run.general or scoped or not run.tc_path(c).is_file() or hashes.get(c["tc_id"]) not in (h, self._tc_hash(run, c, legacy=True)) or self._top_touches(run, c):
                 todo.append((c, h))
+        for c in selected:  # (a first line with another requirement list than the plan's: code writes it)
+            p = run.tc_path(c)
+            if p.is_file() and (fixed := tb_plan.fixed_header(c, p.read_text())) is not None:
+                p.write_text(fixed)
+                ctx.emit("log", message=f"{p.name}: first line set to the plan's requirements ({', '.join(c['req_ids'])})")
         # (a test case file that changed outside this step or fails the code checks is repaired too)
         for c in selected:
             if c not in [t[0] for t in todo] and self._tc_problems(run, c):

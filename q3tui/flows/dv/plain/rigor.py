@@ -27,6 +27,12 @@ def norm_text(s: str) -> str:
     return _SPACE.sub(" ", _MARK.sub(" ", (s or "").translate(_QUOTES).lower())).strip()
 
 
+def too_short(quote: str) -> bool:
+    """A quote with too few characters to look for in the spec (`o_prdata=0`): nothing can be said about it."""
+    parts = [norm_text(p) for p in re.split(r"…|\.\.\.", (quote or "").strip().strip('"').strip())]
+    return 0 < sum(map(len, parts)) < MIN_QUOTE
+
+
 def quote_problem(quote: str, corpus: str) -> str | None:
     """None when `quote` is in the (normalised) corpus; a part cut out with "…" / "..." may be skipped, each part must be there, in order."""
     q = (quote or "").strip().strip('"').strip()

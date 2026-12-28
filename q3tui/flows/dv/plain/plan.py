@@ -626,7 +626,18 @@ def task_name(c: TbCase | dict) -> str:
 _ALWAYS_TRUE = re.compile(r"`TC_CHECK\s*\(\s*(?:1'b1|1'h1|1'd1|'1|1|\(1\))\s*,")
 
 
-def source_problems(c: dict, text: str, strict: bool = False) -> list[str]:
+def fixed_header(c: dict, text: str) -> str | None:
+    """The file with its first line's requirement list as the plan has it; None when it is right already, or is not this test's header (then the
+    writer fixes it). Code does it: a wrong list is no reason to pay a writer."""
+    first, nl, rest = text.partition("\n")
+    want = f"// {c['tc_id']} | {', '.join(c['req_ids'])}"
+    if not re.match(rf"//\s*{re.escape(c['tc_id'])}\s*\|", first.strip()):
+        return None
+    refs = [r.strip() for r in first.split("|", 1)[1].split(",")]
+    return None if sorted(refs) == sorted(c["req_ids"]) else want + nl + rest
+
+
+def source_problems(c: dict, text: str, strict: bool = False, env: dict | None = None) -> list[str]:
     """Checks shared by the writer, repairs, and independent sign-off verification."""
     from q3tui.flows.dv.plain.activity import SV_TOKEN
 
@@ -642,32 +653,32 @@ def source_problems(c: dict, text: str, strict: bool = False) -> list[str]:
         out.append("no `TC_CHECK in the test case (every test case must check something)")
     if re.search(r"`TC_(?:REPORT|SUMMARY)\b|\$(?:finish|fatal|stop)\b", code):
         out.append("only the framework may report results or stop simulation (`TC_REPORT, `TC_SUMMARY, $finish, $fatal, $stop)")
-    return out + quality_problems(c, text, strict=strict)
+    return out + quality_problems(c, text, strict=strict, env=env)
 
 
-def quality_problems(c: TbCase | dict, text: str, strict: bool = False) -> list[str]:
+def quality_problems(c: TbCase | dict, text: str, strict: bool = False, env: dict | None = None) -> list[str]:
     """The checks code can make on a test case file (the tc-quality skill): a check that is always true, a planned failure mode without its
     `// FM<k>:` tag (the check that catches it). The rest is the reviewer stage's judgment. `strict` (a test just written): each tag also
     says what the buggy DUT shows instead (`// FM<k>: <bug> → <seen> instead of <right>`), so the writer has shown its stimulus separates
     them (rv32iv: ~35 musts were a stimulus with which the buggy and the right DUT gave the same value). Not for files written before the rule:
     they would all be sent back."""
-    from q3tui.flows.dv.plain.activity import SV_TOKEN, fm_checks
+    from q3tui.flows.dv.plain.activity import SV_TOKEN, fm_comments, fm_links, fm_tags
 
     fms = c.get("failure_modes") if isinstance(c, dict) else c.failure_modes  # (a plan made before failure modes existed has none)
     out = []
     code = SV_TOKEN.sub(" ", text)
-    # Retain real line comments for FM tags, and literal strings only as TC_CASE arguments.
-    comments = "\n".join(m[0] for m in SV_TOKEN.finditer(text) if m[0].startswith("//"))
     if _ALWAYS_TRUE.search(code):
         out.append("a `TC_CHECK whose condition is a constant 1: it can never fail (check a value the DUT produced)")
-    tagged = fm_checks(text)
-    missing = [k for k in range(1, len(fms or []) + 1) if k not in tagged]
+    links, loose = fm_links(text, env)
+    # (a tag with no check found behind it: a file being written is fixed; one written before is kept, the sign-off report says it — sending
+    # rv32iv's 56 such tests back to a writer would have paid for tests that were right)
+    missing = [k for k in range(1, len(fms or []) + 1) if k not in links and (strict or k not in loose)]
     if missing:
         out.append("no `// FM<k>:` tag above the check that catches planned failure mode(s) "
                    + "; ".join(f"FM{k} ({fms[k - 1]})" for k in missing))
     if strict:
-        bare = [k for k in range(1, len(fms or []) + 1) if k not in missing
-                and not re.search(rf"//\s*FM{k}\b[^\n]*(→|->|instead of|thay vì)", comments, re.I)]
+        told = {k for _, c2 in fm_comments(text) if re.search(r"→|->|instead of|thay vì", c2, re.I) for k, _ in fm_tags(c2)}
+        bare = [k for k in range(1, len(fms or []) + 1) if k not in missing and k not in told]
         if bare:
             out.append("`// FM<k>:` tag(s) without what the buggy DUT shows: write `// FM<k>: <bug> → <what the buggy DUT shows> instead of "
                        "<the right value>` (if this stimulus gives both the same value, change the stimulus): " + ", ".join(f"FM{k}" for k in bare))

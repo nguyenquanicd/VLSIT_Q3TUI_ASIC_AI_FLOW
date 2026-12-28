@@ -755,6 +755,78 @@ def _cov_urgent(app: "Q3TUIApp") -> int:
     return sum(c["status"] in ("failing", "uncovered", "partial") for c in _report(app).get("coverage_summary") or [])
 
 
+# -- signoff: what blocks it, and what you accepted ---------------------------------------------------------------------------------------
+
+
+def _blocker_rows(app: "Q3TUIApp") -> list[tuple]:
+    from q3tui.flows.dv.plain import accept
+
+    d = _report(app)
+    mine = accept.load(app.engine.project)
+    ids = {r["text"]: r["id"] for r in d.get("signoff_acceptable") or []}
+    # (accepted or taken back since the report: shown at once, the gate follows when signoff ran again)
+    out = []
+    for x in d.get("signoff_blockers") or []:
+        i = ids.get(x)
+        state = Text("accepted (run signoff)", "cyan") if i in mine else Text("yours to judge", "yellow") if i else Text("fix / run again", "red")
+        out.append((i or x, i or "–", state, short(x, 110)))
+    return out + [(r["id"], r["id"], Text("accepted", "green") if r["id"] in mine else Text("taken back (run signoff)", "yellow"), short(r["text"], 110))
+                  for r in d.get("signoff_accepted") or []]
+
+
+def _blocker_detail(app: "Q3TUIApp", key: str) -> str:
+    from q3tui.flows.dv.plain import accept
+
+    d = _report(app)
+    row = next((r for r in [*(d.get("signoff_acceptable") or []), *(d.get("signoff_accepted") or [])] if r["id"] == key), None)
+    if row is None:
+        return f"{key}\n\nThis is about the evidence: fix it or run the step again. It cannot be accepted."
+    mine = accept.load(app.engine.project).get(key)
+    return f"**{key}**\n\n{row['text']}\n\n" + (f"Accepted {mine.get('at', '')}: {mine['reason']}" if mine else
+                                               "Fix it, or press a to accept it with your reason. It blocks again when the finding or its test changes.")
+
+
+def _blocker_urgent(app: "Q3TUIApp") -> int:
+    from q3tui.flows.dv.plain import accept
+
+    mine = accept.load(app.engine.project)
+    return sum(r["id"] not in mine for r in _report(app).get("signoff_acceptable") or [])
+
+
+class BlockersTab(DataTab):
+    """What blocks the sign-off: a accept a finding with your reason · w take an acceptance back."""
+
+    BINDINGS = [Binding("a", "accept", "Accept"), Binding("w", "withdraw", "Take back")]
+
+    def _do(self, fn) -> None:
+        try:
+            self.app.log_info(fn())  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 - friendly message, never a traceback
+            self.notify_error(exc)
+        self.capp.refresh_all()
+
+    def action_accept(self) -> None:
+        from q3tui.tui.screens import TextPromptScreen
+
+        key = self.current_key()
+        if key is None:
+            return
+        if key not in {r["id"] for r in _report(self.capp).get("signoff_acceptable") or []}:
+            self.capp.notify("this one cannot be accepted: fix it or run the step again")
+            return
+
+        def done(text: str | None) -> None:
+            if text and text.strip():
+                self._do(lambda: self.capp.ops.accept_finding(key, text))
+
+        self.app.push_screen(TextPromptScreen(f"Accept {key}: why?", _blocker_detail(self.capp, key)), done)
+
+    def action_withdraw(self) -> None:
+        key = self.current_key()
+        if key is not None:
+            self._do(lambda: self.capp.ops.withdraw_acceptance(key))
+
+
 # -- dvspec: the DV spec's test plan groups and the traceability -------------------------------------------------------------------------
 
 
@@ -1081,6 +1153,10 @@ def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
                         "verified: every test passed, every planned failure mode was checked, mutation at the threshold · partial: a check never ran or too few bugs caught · "
                         "the whole report: reports/dv_verification_report.md (with what was not verified) — approve the step to sign it off",
                         urgent=_cov_urgent, empty="no dv_verification_report.json yet — run (r)"),
+                TabSpec("blockers", "Blockers", ("ID", "State", "Finding"), _blocker_rows, _blocker_detail,
+                        "what blocks the sign-off · a accept a finding with your reason (it stays in the report) · w take it back · then run signoff again · "
+                        "evidence that is missing or stale cannot be accepted",
+                        urgent=_blocker_urgent, widget=BlockersTab, empty="nothing blocks the sign-off — or it has not run yet (r)"),
                 TabSpec("mutants", "Mutants", ("Mutant", "REQs", "Result", "Caught by", "Bug"), _mutant_rows, _mutant_detail,
                         "bugs injected into a copy of the RTL (never src/rtl): caught by a test, or survived — a missing check (handed back to tb) or equivalent (AI review, advisory)",
                         urgent=_mutant_urgent, summary=_mutant_summary, empty="no mutants yet — the tests must pass first (tb.mutants: 0 switches it off)"))

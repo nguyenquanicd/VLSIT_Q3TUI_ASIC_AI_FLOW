@@ -617,6 +617,38 @@ class Ops:
         review.decide(self.project, cases, "dropped", comment)
         return self._log(name, f"{tc_id} dropped" + (f": {comment.strip()[:120]}" if comment.strip() else ""))
 
+    def _signoff_report(self) -> tuple[str, dict]:
+        from q3tui.flows.dv.plain import report
+        from q3tui.flows.spec.lib import artifacts
+
+        name = next((s.name for s in self.engine.pipeline_steps if s.kind == "dv_signoff"), None)
+        if name is None:
+            raise EngineError("this flow has no sign-off step")
+        return name, artifacts.read(self.project, report.JSON) or {}
+
+    def accept_finding(self, finding: str, reason: str) -> str:
+        """dv sign-off: accept a finding of the last report (its id) with your reason: it stops blocking while the finding and its test stay as
+        they are, and the report keeps it. Evidence that is missing or stale has no id: it cannot be accepted. Yours alone (no LLM tool)."""
+        from q3tui.flows.dv.plain import accept
+
+        if not reason.strip():
+            raise EngineError("say why this finding is acceptable (the reason goes into the verification report)")
+        name, data = self._signoff_report()
+        row = next((r for r in data.get("signoff_acceptable") or [] if r["id"] == finding), None)
+        if row is None:
+            raise EngineError(f"no finding {finding} to accept in the last sign-off report (reports/dv_verification_report.md, \"Sign-off blocked\")")
+        accept.accept(self.project, row, reason)
+        return self._log(name, f"accepted {finding} ({row['text'][:100]}): {reason.strip()[:120]} — run {name} again")
+
+    def withdraw_acceptance(self, finding: str) -> str:
+        """dv sign-off: take back an acceptance: the finding blocks again."""
+        from q3tui.flows.dv.plain import accept
+
+        name, _ = self._signoff_report()
+        if not accept.withdraw(self.project, finding):
+            raise EngineError(f"{finding} is not accepted")
+        return self._log(name, f"{finding} is no longer accepted — run {name} again")
+
     def set_gate_mode(self, step: str, mode: str, save: bool = False) -> str:
         """A step's review gate: human (stops for you), auto (approves itself unless a blocking question is open),
         auto_answer (unattended: also takes every default), none (no gate). `step` = "all": every gated step."""

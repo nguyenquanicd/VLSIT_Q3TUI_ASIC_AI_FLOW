@@ -52,8 +52,8 @@ class SignoffStep(VlsitStep):
         sim = engine.by_name.get("simulate")
         extra = []
         if self._plain(engine):
-            from q3tui.flows.dv.plain import coverage, simulate
-            extra = [*p.spec_documents(), lay.rtl / "filelist.f", *(lay.schemas / f for f in
+            from q3tui.flows.dv.plain import accept, coverage, simulate
+            extra = [accept.path(p), *p.spec_documents(), lay.rtl / "filelist.f", *(lay.schemas / f for f in
                      ("dv_spec.json", "final_config.json", "dv_evidence.json", "sw_manifest.json",
                       coverage.MODEL, coverage.RESULTS, coverage.EXCLUDED)),
                      *(lay.sim / "tb" / f"run_{c['tc_id']}.log" for c in simulate.plan_cases(p))]
@@ -65,7 +65,7 @@ class SignoffStep(VlsitStep):
         """Also applies to an existing, imported, automatically approved or forced gate."""
         if not self._plain(engine):
             return None
-        from q3tui.flows.dv.plain import conformance, report
+        from q3tui.flows.dv.plain import accept, conformance, report
 
         lay = self.lay(engine)
         try:
@@ -78,7 +78,8 @@ class SignoffStep(VlsitStep):
                 current = report.build(engine.project, lay, mutation)
                 if any(current[k] != data.get(k) for k in current if k != "metadata"):
                     return "verification report no longer matches the evidence; rerun signoff"
-                blockers = conformance.inspect(engine, lay) + conformance.closure_issues(engine.project, lay, current, mutation)
+                blockers, _, _ = accept.split(engine.project, lay.tb, conformance.inspect(engine, lay)
+                                              + conformance.closure_issues(engine.project, lay, current, mutation))
             if blockers:
                 return f"{len(blockers)} sign-off blocker(s): {blockers[0][:220]} (reports/{report.MD})"
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
@@ -138,10 +139,11 @@ class SignoffStep(VlsitStep):
             dvspec_doc.refresh(ctx.engine)  # (the DV spec's mutation and "not verified" follow the sign-off)
 
     async def _run_plain(self, ctx: StepContext, lay) -> None:
-        from q3tui.flows.dv.plain import conformance, report
+        from q3tui.flows.dv.plain import accept, conformance, report
 
         before = read_json(lay.schemas / MUTATION, default={}) or {}
-        blockers = conformance.inspect(ctx.engine, lay)
+        found = conformance.inspect(ctx.engine, lay)
+        blockers, _, _ = accept.split(ctx.project, lay.tb, found)  # (what you accepted does not hold the mutation back)
         if blockers and ctx.cfg.tb.mutants:
             mutation = {"status": "not_run", "note": "; ".join(blockers[:3]),
                         "mutants": before.get("mutants", []), "results": {}, "at": artifacts.now()}
@@ -152,7 +154,7 @@ class SignoffStep(VlsitStep):
         lay.reports.mkdir(parents=True, exist_ok=True)
         (lay.reports / MUTATION_MD).write_text(render_mutation(mutation))
         old_report = read_json(lay.schemas / report.JSON, default={}) or {}
-        data = report.write(ctx.project, lay, mutation, blockers=blockers)
+        data = report.write(ctx.project, lay, mutation, blockers=found, notes=conformance.notes(ctx.project, lay))
         same = {k: v for k, v in old_report.items() if k != "metadata"} == {k: v for k, v in data.items() if k != "metadata"}
         ctx.unchanged = same and kept and not data["signoff_blockers"] and not (ctx.engine.state.step_meta.get(self.name) or {}).get("loop")
         s = data["summary"]

@@ -1,4 +1,6 @@
-"""Deterministic checks for plain DV sign-off. Never ask a model or edit a design."""
+"""Deterministic checks for plain DV sign-off. Never ask a model or edit a design.
+
+A plain string blocks until the evidence is right (run the step again); an `accept.Issue` is a judgement you may accept with a reason."""
 from __future__ import annotations
 
 import re
@@ -6,6 +8,7 @@ from collections import Counter
 
 from q3tui.core.project import read_json, sha256_json
 from q3tui.flows.dv.plain import activity, coverage, gen, plan, review, rigor, simulate
+from q3tui.flows.dv.plain.accept import Issue
 from q3tui.flows.spec.lib import artifacts
 
 
@@ -16,13 +19,30 @@ def inventory_gaps(dv: dict, proposed: dict) -> list[str]:
 
 
 def quote_issues(cases: list[dict], corpus: str, strict: bool) -> list[str]:
-    """Normal mode permits omitted quotes. A supplied quote must be traceable in either mode."""
+    """Normal mode permits omitted quotes and leaves ones too short to check to `short_quotes`. A quote long enough to check must be
+    traceable in either mode."""
     out = []
     for c in cases:
         for row in c.get("rows") or []:
             quote = row.get("spec_quote", "")
-            if (strict or quote) and (why := rigor.quote_problem(quote, corpus)):
-                out.append(f"{c['tc_id']} {row['id']}: {why}")
+            if (strict or (quote and not rigor.too_short(quote))) and (why := rigor.quote_problem(quote, corpus)):
+                out.append(Issue(f"{c['tc_id']} {row['id']}: {why}", c["tc_id"]))
+    return out
+
+
+def short_quotes(cases: list[dict]) -> list[str]:
+    return [f"{c['tc_id']} {r['id']}" for c in cases for r in c.get("rows") or [] if r.get("spec_quote") and rigor.too_short(r["spec_quote"])]
+
+
+def notes(project, lay) -> list[str]:
+    """Warnings of the report: worth a look, not a blocker."""
+    out = []
+    cases = (artifacts.read(project, "test_plan.json") or {}).get("test_cases") or []  # (the built plan's rows have no quotes)
+    acts = (read_json(lay.schemas / simulate.ACTIVITY, default={}) or {}).get("tests") or []
+    if project.cfg.tb.rigor != "strict" and (short := short_quotes(cases)):
+        out.append(f"{len(short)} spec quote(s) too short to check: {', '.join(short[:12])}{' …' if len(short) > 12 else ''}")
+    out += [f"{a['tc_id']}: no check found behind the tag of {', '.join(a['fm_unlinked'])} — whether it was checked is not known"
+            for a in acts if a.get("fm_unlinked")]
     return out
 
 
@@ -37,13 +57,14 @@ def planning_issues(dv: dict, proposed: dict, cases: list[dict]) -> list[str]:
             out.append(f"{rid}: simulation exclusion absent from the DV spec")
     inventory = plan.preserve_inventory(dv.get("inventory") or [], proposed.get("inventory") or [])
     for rid, missing in plan.function_gaps(cases, inventory, excluded).items():
-        out.append(f"{rid}: no directed test for {', '.join(missing)}")
+        out.append(Issue(f"{rid}: no directed test for {', '.join(missing)}"))
     matrix = plan.matrix(cases, groups, inventory, excluded)
     for group, missing in plan.matrix_gaps(matrix).items():
-        out.append(f"{group}: {len(missing)} missing matrix cells: {', '.join(missing[:5])}")
+        out.append(Issue(f"{group}: {len(missing)} missing matrix cells: {', '.join(missing)}"))
     for finding in proposed.get("review") or []:
         if finding.get("severity") == "must":
-            out.append(f"{finding.get('tc_id', 'plan')}: mandatory plan review: {finding.get('problem', '')}")
+            tc = finding.get("tc_id") or ""
+            out.append(Issue(f"{tc or 'plan'}: mandatory plan review: {finding.get('problem', '')}", tc))
     return out
 
 
@@ -65,7 +86,7 @@ def run_issues(case: dict, file, text: str, evidence: dict, ok_codes: list[int],
     if missed:
         out.append(f"{tc}: planned rows never run: {', '.join(sorted(missed))}")
     if act.get("fm_unchecked"):
-        out.append(f"{tc}: failure modes never checked: {', '.join(act['fm_unchecked'])}")
+        out.append(Issue(f"{tc}: failure modes never checked: {', '.join(act['fm_unchecked'])}", tc))
     if case.get("random") and not act.get("seeds"):
         out.append(f"{tc}: random run has no TC_SEED")
     if re.search(rf"^(?:{re.escape(tc)}\s+)?UNCHECKED\b", text, re.M):
@@ -117,7 +138,7 @@ def inspect(engine, lay) -> list[str]:
     for t in selected:
         for finding in t.get("quality_findings") or []:
             if finding.get("severity") == "must":
-                out.append(f"{t['tc_id']}: mandatory testbench review: {finding.get('problem', '')}")
+                out.append(Issue(f"{t['tc_id']}: mandatory testbench review: {finding.get('problem', '')}", t["tc_id"]))
     live = read_json(lay.schemas / simulate.LIVE, default={}) or {}
     entries = (read_json(lay.schemas / "dv_evidence.json", default={}) or {}).get("entries", [])
     evidence = [e for e in entries if e.get("kind") == "run"]
@@ -154,6 +175,7 @@ def inspect(engine, lay) -> list[str]:
     if (gen.read_stamp(work) != gen.sources_hash(project.root, lay.tb, lay.rtl)
             or gen.read_stamp_cmd(work) != tools.roles["sim"].cmd):
         out.append("missing or stale compilation record; rerun simulate")
+    env = activity.env_checkers(lay.tb)
     fps = simulate.current_fingerprints(engine, lay, selected, tools)
     for t in selected:
         tc = t["tc_id"]
@@ -167,7 +189,7 @@ def inspect(engine, lay) -> list[str]:
         if not file.is_file():
             out.append(f"{tc}: missing {file.name}")
             continue
-        out += [f"{tc}: {why}" for why in plan.source_problems(c, file.read_text())]
+        out += [f"{tc}: {why}" for why in plan.source_problems(c, file.read_text(), env=env)]
         result, entry = results.get(tc, {}), runs.get(tc, {})
         if result.get("status") != "PASS" or entry.get("status") != "PASS":
             out.append(f"{tc}: no passing result and evidence")
@@ -195,11 +217,27 @@ def mutation_inputs(lay) -> str:
 
 
 def closure_issues(project, lay, data: dict, mutation: dict) -> list[str]:
-    out = [f"{r['req_id']}: {r['status']}" for r in data["coverage_summary"] if r["status"] not in ("verified", "excluded")]
+    out = [f"{r['req_id']}: {r['status']}" for r in data["coverage_summary"] if r["status"] not in ("verified", "excluded", "partial")]
+    # (why a requirement is partial, once each: its mutation score here, its coverage holes below, its failure modes never checked in `inspect`)
+    threshold = (mutation.get("score") or {}).get("threshold")
+    fc = coverage.current(project) if coverage.enabled(project) else None
+    said = {r for t in data["tc_results"] if t["fm_unchecked"] for r in t["req_ids"]}
+    said |= {r for g in (fc or {}).get("groups") or [] if g["group"] in fc["below"] for r in g["req_ids"]}
+    for r in data["coverage_summary"]:
+        if r["status"] != "partial":
+            continue
+        if None not in (r["mutation_score"], threshold) and r["mutation_score"] < threshold:
+            out.append(Issue(f"{r['req_id']}: partial: mutation score {r['mutation_score']} below {threshold}"))
+        elif r["req_id"] not in said:
+            out.append(f"{r['req_id']}: partial")
     if coverage.enabled(project):
-        fc = coverage.current(project)
-        if not fc or fc["below"] or fc["mismatches"] or fc["score"] is None or fc["score"] < project.cfg.tb.coverage_goal:
-            out.append("functional coverage missing, inconsistent or below goal")
+        if not fc or fc["mismatches"] or fc["score"] is None:
+            out.append("functional coverage missing or inconsistent")
+        else:
+            groups = {g.name: g for g in coverage.model(project)}
+            out += [Issue(f"functional coverage of {g['group']} ({', '.join(g['req_ids']) or 'no REQ'}) below the goal {fc['goal']}%: "
+                          + (coverage.holes_text(g, groups.get(g["group"]), limit=10**6) or f"{g['pct']}%"))
+                    for g in fc["groups"] if g["group"] in fc["below"]]
     if project.cfg.tb.mutants:
         from q3tui.flows.dv.plain import mutation as mut
 

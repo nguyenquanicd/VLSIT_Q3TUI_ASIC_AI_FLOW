@@ -548,6 +548,20 @@ def send_back_test(c: Ctx, tc_id: str, comment: str) -> None:
     console.print(Ops(c.engine()).send_back_test(tc_id, comment))
 
 
+@main.command("accept-finding")
+@click.argument("finding")
+@click.option("-m", "--message", "reason", default="", help="Why it is acceptable (goes into the verification report).")
+@click.option("--withdraw", is_flag=True, help="Take your acceptance back: the finding blocks again.")
+@pass_ctx
+def accept_finding(c: Ctx, finding: str, reason: str, withdraw: bool) -> None:
+    """dv sign-off: accept a finding by its id (reports/dv_verification_report.md, "Sign-off blocked") with your reason; then run signoff again
+    (signoff → Blockers in the TUI)."""
+    from q3tui.core.ops import Ops
+
+    ops = Ops(c.engine())
+    console.print(ops.withdraw_acceptance(finding) if withdraw else ops.accept_finding(finding, reason))
+
+
 @main.command("drop-test")
 @click.argument("tc_id")
 @click.option("-m", "--message", "comment", default="", help="Why (the planner is told not to plan it again the same way).")
