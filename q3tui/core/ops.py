@@ -770,6 +770,15 @@ class Ops:
             added, notes = toolmod.add_roles(tools, path, [str(n) for n in names or []])
         except toolmod.ToolUnavailable as exc:
             raise EngineError(str(exc)) from exc
+        if "wave" in added:
+            from q3tui.eda import fsdb
+            from q3tui.eda.base import ToolEnv
+            from q3tui.flows.dv.debug import with_verdi
+
+            now = with_verdi(self.project.cfg, toolmod.load_tools(self.project.cfg, self.project.root))
+            verdi = fsdb.found(ToolEnv(now.env.setup_script, tuple(dict.fromkeys([*now.env.modules, *now.roles["wave"].modules])), now.env.modules_init))
+            notes.append("Verdi is set up: the debug runs dump an FSDB, read with its tools" if verdi else
+                         "the debug runs dump a VCD; set up Verdi (`tools.debug.modules` in q3tui.yaml) and they dump an FSDB instead")
         head = f"tools: added {', '.join(added)} to {self.project.rel(path)} (your own roles are unchanged)" if added else "tools: no role to add"
         return self._log(None, "\n".join([head, *(f"note: {n}" for n in notes)]))
 

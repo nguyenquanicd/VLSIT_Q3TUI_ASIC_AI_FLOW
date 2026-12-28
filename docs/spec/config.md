@@ -142,7 +142,7 @@ tools:
   syntax:    {adapter: slang}
   simulator: {adapter: vcs, bin: vcs, extra_args: [], modules: []}
   lint:      {adapter: spyglass, bin: sg_shell, rules_file: null, modules: []}
-  debug:     {adapter: verdi, bin: verdi, modules: []}
+  debug:     {adapter: verdi, bin: verdi, modules: []}   # Verdi set up here (or in simulator.modules): the dv triage's debug runs dump FSDB
 
 mcp_servers: []                   # extra MCP servers available to LLM stages
 ```

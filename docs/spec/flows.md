@@ -200,12 +200,12 @@ several arguments). `parse`: `vcs | dc | verilator | yosys | iverilog | vivado |
 words) — e.g. the dv triage's debug role `wave` ([dv-flow.md](dv-flow.md) "Evidence from a run"):
 
 ```json
-"wave": {"cmd": "sh -c \"{workdir}/simv +TC={tc} -ucli -do {script} && vpd2vcd {dump} {vcd}\"", "parse": "vcs",
+"wave": {"cmd": "sh -c \"{workdir}/simv +TC={tc} -ucli -do {script} </dev/null && vpd2vcd {dump} {vcd}\"", "parse": "vcs",
          "script": "dump -file {dump} -type VPD\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n"}
 ```
 
-(its placeholders: those of `run`, plus `{script} {dump} {vcd}` — the files of the debug run —, `{scopes}`, `{depth}`, `{until}` (`<n>ns`, or empty: to the end); the
-command must leave a VCD at `{vcd}`). An optional `sim_debug` role — the `sim` role's compile command with the simulator's debug access — gives
+(its placeholders: those of `run`, plus `{script} {dump} {vcd} {fsdb}` — the files of the debug run —, `{scopes}`, `{depth}`, `{until}` (`<n>ns`, or empty: to the end); the
+command must leave an FSDB at `{fsdb}`, read with Verdi's tools, or a VCD at `{vcd}`; the preset's role does the first when Verdi is set up). An optional `sim_debug` role — the `sim` role's compile command with the simulator's debug access — gives
 those debug runs a build of their own (`{workdir}` = `build/sim/<tb>/dbg`, compiled when a triage first needs it), so the `sim` build every
 test runs on needs none ([dv-flow.md](dv-flow.md) "Evidence from a run"). `supports: ["sva"]` declares a capability; a step that needs one the role lacks reports the check as **N/A**, never as
 passed. `q3tui.eda.tools.run_role` runs a role (modules / setup script wrapped like the vendor adapters), keeps the log

@@ -12,8 +12,8 @@
     "sim_debug": {"cmd": "vcs -full64 -sverilog -timescale=1ns/1ps -debug_access+all -top {top} -f {filelist} -Mdir={workdir}/csrc -o {workdir}/simv", "parse": "vcs",
               "description": "the same compile with debug access: a second build ({workdir} = build/sim/<tb>/dbg) the `wave` role's debug runs use, compiled when the dv triage first needs a dump"},
     "run":   {"cmd": "{workdir}/simv +TC={tc} -assert nopostproc", "parse": "vcs", "description": "run one test case"},
-    "wave":  {"cmd": "sh -c \"{workdir}/simv +TC={tc} {plusargs} -ucli -do {script} && vpd2vcd {dump} {vcd}\"", "parse": "vcs",
-              "script": "{start}\ndump -file {dump} -type VPD\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n",
-              "description": "debug run of one test case (the dv triage's sim_probe): UCLI dumps the signals of {scopes} (instance paths from tb_top, {depth} levels; 0: all below) to a VPD (from {start} when the triage asks for a late window), vpd2vcd makes the VCD Q3TUI reads. Needs a simv compiled with -debug_access+all: the `sim_debug` role's (without that role: the `sim` role's own, which then needs the option)"}
+    "wave":  {"cmd": "sh -c \"{workdir}/simv +TC={tc} {plusargs} +fsdb+struct +fsdb+packedmda -ucli -do {script} </dev/null && if [ ! -s {fsdb} ]; then vpd2vcd {dump} {vcd}; fi\"", "parse": "vcs",
+              "script": "{start}\nif {[auto_execok fsdbreport] eq \"\" || [catch {dump -file {fsdb} -type FSDB}]} {dump -file {dump} -type VPD}\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n",
+              "description": "debug run of one test case (the dv triage's sim_probe): UCLI dumps the signals of {scopes} (instance paths from tb_top, {depth} levels; 0: all below; from {start} when the triage asks for a late window). With Verdi among this role's modules: an FSDB, read with Verdi's fsdbreport; without: a VPD that vpd2vcd makes the VCD of. Needs a simv compiled with -debug_access+all: the `sim_debug` role's (without that role: the `sim` role's own, which then needs the option)"}
   }
 }

@@ -423,8 +423,6 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   Strict mode blocks on short quotes and requires missing ones to be supplied. Mandatory plan and testbench findings stay open until fixed or accepted. The current plan, selection, compile status, logs, activity and coverage must agree,
   and enabled coverage and mutation goals must be met. A log that says `UNCHECKED` blocks although the test passed. Stale inputs or changed logs require rerunning simulation; unchanged passing cases retain their logs.
   A diagnostic report remains available when approval is blocked.
-
-## Functional coverage (`flows/dv/plain/coverage.py`, plain testbench; `tb.coverage`)
 - **Accepting a finding** (`plain/accept.py`, `schemas/dv_signoff_accepted.json`): a judgement — a `must` finding, a quote not in the spec, a planned function or
   matrix cell without a test, a failure mode never checked, a requirement below the mutation threshold, a coverage group's holes — has an id in the report and can be
   accepted with a reason: `q3tui accept-finding <id> -m "…"` (`--withdraw` takes it back), or sign-off → Blockers in the TUI (`a` / `w`); then run `signoff` again.
@@ -433,6 +431,8 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
 - **Failure-mode tags** (`activity.fm_links`): a `// FM<k>:` tag (also `// FM1/FM4: …`, `// FM1: …; FM4: …`) belongs to the first check at or after it in its task: a
   `TC_CHECK`, a macro that checks, or a call of a helper that checks (the test file's or the environment's: reached when any of its checks ran). A tag with no check behind it is an error in a
   file being written; in an existing file it is a warning of the report, and the file is not sent back to a writer. A first line with another requirement list than the plan's is rewritten by code.
+
+## Functional coverage (`flows/dv/plain/coverage.py`, plain testbench; `tb.coverage`)
 
 Do the tests exercise enough of each group's stimulus space and behaviour? A covergroup per test plan group, native SystemVerilog (any simulator's database,
 GUI and reports see it), measured from the simulation logs by code — no vendor report parser — and closed in a bounded loop.
@@ -558,13 +558,18 @@ the whole path of an illegal flag, found "no wrong gate", and still named a modu
 | `wave_values(dump, signals, start_ns, end_ns)` | each signal's value at the start and its changes in the window (a signal: its full name or the end of it) |
 | `wave_find(dump, signal, value, after_ns, nth)` | when a signal takes a value |
 
-The VCD is read by code (`eda/vcd.py`, vendor-agnostic); the role's command makes it (the Synopsys preset: VCS UCLI dumps a VPD from the `script` the role gives, `vpd2vcd`
-converts it; it needs a simv compiled with `-debug_access+all`). **The build the debug runs use**: with a `sim_debug` role (the compile command
+**FSDB or VCD**: when the run wrote an FSDB (`{fsdb}`), Verdi's own tools read it (`eda/fsdb.py`: `fsdbdebug` for the signals and the time range, `fsdbreport` for the
+values of the window asked for; no VCD is made), in the `wave` role's environment; else the VCD (`{vcd}`) is read by code (`eda/vcd.py`, vendor-agnostic). Both answer the three
+tools above alike; an FSDB lists a packed array's elements and a struct's fields one by one. An FSDB without Verdi's tools in the role's modules is said, with what to add.
+The Synopsys preset picks by itself: with Verdi set up beside VCS, UCLI dumps an FSDB, without it a VPD that `vpd2vcd` converts; the simv needs
+`-debug_access+all`, not Verdi. **Set up** (`debug.with_verdi`): Verdi's tools are found in the role's environment, or with the modules of `tools.debug` /
+`tools.simulator` in q3tui.yaml or of any role that loads Verdi; nothing goes into the `wave` role by hand. A `wave` role written before (VPD → VCD) dumps an
+FSDB then too: only its dump command changes, for the run; the project's file does not. A command of your own is left alone. Of several instances, one with an index (`gen_l[0].u_l`) is given to the role's Tcl script in braces of its own. **The build the debug runs use**: with a `sim_debug` role (the compile command
 with the simulator's debug access; the Synopsys preset has one) they run a second build, `build/sim/tb/dbg/`, compiled from the regression's
 filelist the first time a triage makes a dump and again when the sources changed (its stamp against the regression build's) — so the `sim`
 role's build, the one every test runs on, needs no debug access (rv32iv, VCS, 341 tests, the same results: 182 CPU minutes with it, 81 without; the longest
 test 43 → 17 minutes). Without the role the debug runs use the regression's build, as before; a project whose tools file predates the role is told
-once per run (`debug.build_hint`); `q3tui tools add wave` / `sim_debug` adds the roles ([flows.md](flows.md) "Tools by role"). Files: `build/sim/tb/debug/` (D*.log / .vcd). An `rtl_bug`, `tb_bug` or `prepare_bug` hands a fix over only when its
+once per run (`debug.build_hint`); `q3tui tools add wave` / `sim_debug` adds the roles ([flows.md](flows.md) "Tools by role"). Files: `build/sim/tb/debug/` (D*.log / .fsdb / .vcd). An `rtl_bug`, `tb_bug` or `prepare_bug` hands a fix over only when its
 `evidence` names a dump of this triage (the signals, times and values against the spec's; an RTL change request carries it to the owner, a testbench / program one does not: it names the RTL's signals, which the testbench side never sees). One without is asked once more, in
 the same session, to show it on a run (or change the verdict); its answer replaces the verdicts it gives again, the others stand; what still has
 none becomes `unsure` (a question, nothing handed over). An RTL hand-off names the other modules handed the same failing tests (pending in the owner

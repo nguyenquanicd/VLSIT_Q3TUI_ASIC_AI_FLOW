@@ -1,7 +1,9 @@
 """Reading a VCD waveform (IEEE 1364 value change dump) by code: the signals it has, their values in a time window, when one takes a value.
 
 Vendor-agnostic: a simulator dumps VCD itself, or its own format is converted (the `wave` tool role's command, e.g. VCS: VPD → `vpd2vcd`). Times are given and
-returned in ns. A dump is read line by line (big dumps are not held in memory); the header is cached by file and mtime."""
+returned in ns. A dump is read line by line (big dumps are not held in memory); the header is cached by file and mtime.
+
+`values` and `find` read any dump that has `header()` and `changes(codes, t0, t1)`: a VCD by this module, an FSDB by `eda/fsdb.py` (Verdi's tools)."""
 
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ class Header:
     vars: list[Var] = field(default_factory=list)
     ns_per_tick: float = 1.0
     end_tick: int = 0  # the last time in the dump
+    start_tick: int = 0  # its first (known for an FSDB; a VCD's values say it)
 
     def end_ns(self) -> float:
         return self.end_tick * self.ns_per_tick
@@ -87,6 +90,14 @@ def resolve(h: Header, name: str) -> list[Var]:
         return exact[:1]
     tail = "." + name.lstrip(".")
     return [v for v in h.vars if v.name.endswith(tail)]
+
+
+def _absent(h: Header, name: str) -> str:
+    """A name with no signal of its own: said, with its parts when the dump holds them one by one (an FSDB: a packed array's elements, a struct's fields)."""
+    tail = name.strip().lstrip(".")
+    rx = re.compile(rf"(?:^|\.){re.escape(tail)}[.\[]")
+    parts = [v.name for v in h.vars if rx.search(v.name)]
+    return f"{name}: not in this dump" + (f" as one signal; its parts: {', '.join(parts[:12])}{' …' if len(parts) > 12 else ''}" if parts else "")
 
 
 def find_vars(h: Header, pattern: str) -> list[Var]:
@@ -159,15 +170,29 @@ def _changes(path: Path, codes: set[str]):
                     yield tick, line[1:], c.lower()
 
 
-def values(path: Path, names: list[str], start_ns: float = 0.0, end_ns: float | None = None, max_changes: int = 60) -> str:
-    """Each signal's value at `start_ns` and its changes up to `end_ns`, as text."""
-    h = header(path)
+class Vcd:
+    """A VCD file as `values` / `find` read it (an FSDB: `fsdb.Fsdb`)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def header(self) -> Header:
+        return header(self.path)
+
+    def changes(self, codes: set[str], t0: int = 0, t1: int | None = None):
+        return _changes(self.path, codes)  # (from the start: a VCD holds changes, so a value at t0 is known only from those before it)
+
+
+def values(dump, names: list[str], start_ns: float = 0.0, end_ns: float | None = None, max_changes: int = 60) -> str:
+    """Each signal's value at `start_ns` and its changes up to `end_ns`, as text. `dump`: a `Vcd`, an `Fsdb`, or a VCD's path."""
+    dump = Vcd(dump) if isinstance(dump, (str, Path)) else dump
+    h = dump.header()
     picked: list[Var] = []
     out: list[str] = []
     for n in names:
         found = resolve(h, n)
         if not found:
-            out.append(f"{n}: not in this dump")
+            out.append(_absent(h, n))
         elif len(found) > 1:
             out.append(f"{n}: ambiguous, one of: {', '.join(v.name for v in found[:12])}")
         else:
@@ -179,7 +204,7 @@ def values(path: Path, names: list[str], start_ns: float = 0.0, end_ns: float | 
     codes = {v.code for v in picked}
     at_start: dict[str, str] = {}
     seen: dict[str, list[tuple[int, str]]] = {c: [] for c in codes}
-    for tick, code, value in _changes(path, codes):
+    for tick, code, value in dump.changes(codes, t0, t1):
         if t1 is not None and tick > t1:
             break
         if tick <= t0:
@@ -201,17 +226,18 @@ def values(path: Path, names: list[str], start_ns: float = 0.0, end_ns: float | 
     return "\n".join(out)
 
 
-def find(path: Path, name: str, value: str, after_ns: float = 0.0, nth: int = 1) -> str:
+def find(dump, name: str, value: str, after_ns: float = 0.0, nth: int = 1) -> str:
     """The time the signal takes `value` (the nth time after `after_ns`), as text."""
-    h = header(path)
+    dump = Vcd(dump) if isinstance(dump, (str, Path)) else dump
+    h = dump.header()
     found = resolve(h, name)
     if len(found) != 1:
-        return f"{name}: not in this dump" if not found else f"{name}: ambiguous, one of: {', '.join(v.name for v in found[:12])}"
+        return _absent(h, name) if not found else f"{name}: ambiguous, one of: {', '.join(v.name for v in found[:12])}"
     var = found[0]
     want = _normal(value)
     t0 = int(after_ns / h.ns_per_tick)
     count = 0
-    for tick, _, val in _changes(path, {var.code}):
+    for tick, _, val in dump.changes({var.code}, max(0, t0 - 1)):  # (from just before: a value already there is not a change)
         if tick < t0:
             continue
         if _as(val) == want:

@@ -219,7 +219,7 @@ def test_a_late_window_runs_to_from_ns_without_a_dump_and_an_old_script_says_how
                 assert want in out and not seen
             else:
                 assert seen["start"] == "run 1150000ns" and seen["until"] == "50000ns"
-                assert (tmp_path / "debug" / "D1.script").read_text().startswith("run 1150000ns\ndump -file")
+                assert (tmp_path / "debug" / "D1.script").read_text().startswith("run 1150000ns\nif {[auto_execok fsdbreport]")
         assert "must be after" in debug.Probe(SimpleNamespace(rel=str), SimpleNamespace(roles={"wave": SimpleNamespace(script=preset, cmd="")}),
                                               tmp_path, lambda t: {}, None).run("TC-1", ["a"], 1, until_ns=10, from_ns=20)
     finally:
@@ -255,6 +255,8 @@ def test_the_evidence_re_ask_keeps_the_verdicts_it_does_not_give_again():
 def test_a_test_with_plusargs_is_debugged_with_them_and_one_no_debug_run_can_run_needs_no_dump(tmp_path):
     """rv32iv: 15 firmware tests judged a testbench bug became questions — the `wave` role (written before tests had plusargs) could not pass them,
     so no debug run could show anything, yet the triage was held to one."""
+    from q3tui.core.config import Config
+
     import json
     from types import SimpleNamespace
 
@@ -270,7 +272,7 @@ def test_a_test_with_plusargs_is_debugged_with_them_and_one_no_debug_run_can_run
     (prog / "imem.hex").write_text("0\n")
     (root / "schemas" / "sw_manifest.json").write_text(json.dumps({"prog_dir": "build/tb/programs", "tests": [
         {"tc_id": "TC-049", "files": ["imem.hex"], "plusargs": ["+IMEM_HEX=imem.hex"]}]}))
-    project = SimpleNamespace(root=root, schemas_dir=root / "schemas")
+    project = SimpleNamespace(root=root, schemas_dir=root / "schemas", cfg=Config())
     old = ToolRole(cmd='sh -c "{workdir}/simv +TC={tc} -ucli -do {script}"')
     import dataclasses
 
@@ -330,3 +332,154 @@ def test_a_fix_your_answer_asked_for_is_handed_over_without_a_dump_and_a_made_up
     out = asyncio.run(triage._require_evidence(Ctx(), Stage(name="dv_triage", system_prompt="", prompt="", cwd=Path(".")), SimpleNamespace(session_id="s"),
                                                probe, vs, decided={"SIM18"}))
     assert {v.id: v.verdict for v in out} == {"TC-049": "tb_bug", "TC-050": "unsure"} and out[0].request == "race-free mc_latency"
+
+
+# -- an FSDB is read with Verdi's own tools; anything else as a VCD ---------------------------------------------------------------------------
+
+FAKE_FSDBDEBUG = """#!/bin/sh
+echo "   fsdbdebug (R) banner"
+case "$1" in
+-info) printf 'scale unit               : 1ps\\nminimum xtag             : (0 0) or (0ps)\\nmaximum xtag             : (0 60000) or (60000ps)\\n' ;;
+*) cat <<'E'
+Begin Tree:
+Scope: vcd_module tb_top tb_top
+Scope: vcd_generate gen_l[0] gen_l[0]
+Scope: vcd_module u_l leaf Has_mem_var
+Var: vcd_reg tb_top.gen_l[0].u_l.o_v l:0 r:0 output 5 1B 0
+Var: vcd_reg tb_top.gen_l[0].u_l.o_q[7:0] l:7 r:0 output 4 1B 0
+Var: vcd_reg tb_top.gen_l[0].u_l.pk[1][7:0] l:7 r:0 implicit 7 1B 0
+Var: vcd_reg tb_top.gen_l[0].u_l.pk[0][7:0] l:7 r:0 implicit 7 1B 0
+Var: vcd_real tb_top.gen_l[0].u_l.r l:0 r:0 implicit 8 8B 0
+Var: vcd_reg tb_top.gen_l[0].u_l.\\odd.name l:0 r:0 implicit 13 1B 0
+Upscope:
+Upscope:
+Upscope:
+End Tree:
+E
+;; esac
+"""
+FAKE_FSDBREPORT = r"""
+import sys
+a = sys.argv[1:]
+open(a[0] + ".calls", "a").write(" ".join(a) + "\n")
+assert a.count("-s") == 1                      # (the real one keeps only the last -s)
+ps = lambda o: int(a[a.index(o) + 1].removesuffix("ps"))
+bt, et, names = ps("-bt"), ps("-et"), a[a.index("-s") + 1:]
+data = {"o_v": [(0, "x"), (12000, "0"), (35000, "1"), (45000, "0"), (55000, "1")], "o_q[7:0]": [(0, "x" * 8), (12000, "0" * 8), (35000, "00010001"), (55000, "00011111")],
+        "r": [(0, "0.00"), (35000, "500.0m"), (45000, "1.00")], "\\odd.name ": [(0, "0"), (35000, "1")]}
+rows = [data[n.split("/")[-1]] for n in names]
+at = lambda r, t: [v for x, v in r if x <= t][-1]
+if bt > 60000:
+    print("*WARN* nothing there"); sys.exit(0)
+with open(a[a.index("-o") + 1], "w") as f:
+    f.write("Time(1ps)," + ",".join(names) + "\n")
+    for t in sorted({bt, et, *(x for r in rows for x, _ in r if bt < x < et)}):
+        f.write(f"{t}," + ",".join(at(r, t) for r in rows) + "\n")
+"""
+
+
+def _verdi(tmp_path, tools=True):
+    """The environment of a role whose setup brings (stand-ins of) Verdi's tools."""
+    from q3tui.eda.base import ToolEnv
+
+    d = tmp_path / "verdi"
+    d.mkdir(exist_ok=True)
+    if tools:
+        (d / "fsdbdebug").write_text(FAKE_FSDBDEBUG)
+        (d / "report.py").write_text(FAKE_FSDBREPORT)
+        (d / "fsdbreport").write_text(f"#!/bin/sh\nexec {sys.executable} {d}/report.py \"$@\"\n")
+        for n in ("fsdbdebug", "fsdbreport"):
+            (d / n).chmod(0o755)
+    (tmp_path / "setup.sh").write_text(f"export PATH={d}:/usr/bin:/bin\n")
+    return ToolEnv(str(tmp_path / "setup.sh"))
+
+
+def _probe(tmp_path, env, cmd, script=""):
+    from types import SimpleNamespace as NS
+
+    from q3tui.core.config import ToolRole
+    from q3tui.eda.tools import ToolSet
+    from q3tui.flows.dv import debug
+
+    return debug.Probe(NS(rel=str, root=tmp_path), ToolSet({"wave": ToolRole(cmd=cmd, script=script)}, env, 60), tmp_path, lambda t: {"tc": t, "plusargs": []}, None)
+
+
+def test_an_fsdb_dump_is_read_with_verdis_tools(tmp_path):
+    p = _probe(tmp_path, _verdi(tmp_path), "sh -c 'echo x > {fsdb}; echo bad > {vcd}'")          # (both written: the FSDB is the one read)
+    said = p.run("TC-001", ["tb_top.gen_l[0].u_l"])
+    assert said.startswith("D1:") and "6 signal(s), the run ends at 60 ns" in said and p.runs["D1"]["file"].endswith("D1.fsdb")
+    assert "tb_top.gen_l[0].u_l.o_q [8]" in p.list("D1", "o_q") and "u_l.odd.name [1]" in p.list("D1", "odd")
+    assert p.values("D1", ["u_l.o_q", "o_v", "odd.name"], 30, 50) == (
+        "tb_top.gen_l[0].u_l.o_q [8]: 'h00 at 30 ns; then 35: 'h11\ntb_top.gen_l[0].u_l.o_v [1]: 0 at 30 ns; then 35: 1, 45: 0\n"
+        "tb_top.gen_l[0].u_l.odd.name [1]: 0 at 30 ns; then 35: 1")
+    assert "r0 at 30 ns; then 35: r0.5, 45: r1" in p.values("D1", ["u_l.r"], 30)                 # (500.0m)
+    assert "'h1f at 900 ns; no change" in p.values("D1", ["u_l.o_q"], 900)                       # (past the end: the last value)
+    assert "pk[1], tb_top.gen_l[0].u_l.pk[0]" in p.values("D1", ["u_l.pk"]) and "not in this dump" in p.find("D1", "nope", "1")
+    assert p.find("D1", "o_v", "1", 35).endswith("= 1 at 35 ns") and " at 55 ns" in p.find("D1", "o_v", "1", 36) and " at 55 ns" in p.find("D1", "o_q", "0x1f")
+    assert "never becomes 0x77" in p.find("D1", "o_q", "0x77")
+    calls = Path(p.runs["D1"]["file"] + ".calls").read_text()
+    assert "-bt 30000ps -et 50000ps" in calls and not (tmp_path / "debug" / "fsdbreportLog").exists()
+
+
+def test_without_an_fsdb_or_without_verdi_the_vcd_is_read(tmp_path):
+    (tmp_path / "ok.vcd").write_text(VCD)
+    assert _probe(tmp_path, _verdi(tmp_path), f"cp {tmp_path}/ok.vcd {{vcd}}").run("TC-001", ["tb_top"]).startswith("D1:")
+    bare = _verdi(tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path, tools=False)
+    p = _probe(tmp_path, bare, f"sh -c 'echo x > {{fsdb}}; cp {tmp_path}/ok.vcd {{vcd}}'")
+    assert p.run("TC-001", ["tb_top"]).startswith("D1:") and p.runs["D1"]["file"].endswith(".vcd")
+    said = _probe(tmp_path, bare, "sh -c 'echo x > {fsdb}'").run("TC-001", ["tb_top"])
+    assert "made no waveform" in said and "set up Verdi" in said
+
+
+def test_a_tool_that_cannot_read_the_fsdb_is_said_not_raised(tmp_path):
+    env = _verdi(tmp_path)
+    p = _probe(tmp_path, env, "sh -c 'echo x > {fsdb}'")
+    p.run("TC-001", ["tb_top"])
+    (tmp_path / "verdi" / "fsdbreport").write_text("#!/bin/sh\necho '*WARN*  no license'\n")
+    assert "no license" in p.values("D1", ["o_v"]) and "no license" in p.find("D1", "o_v", "1")
+
+
+def test_an_indexed_instance_among_several_reaches_the_script_whole(tmp_path):
+    """VCS UCLI: `dump -add {tb_top.u_dut tb_top.gen_l[0].u_l}` ran `0` as a Tcl command and dumped nothing."""
+    p = _probe(tmp_path, _verdi(tmp_path), "sh -c 'echo x > {fsdb}'", "dump -add {{scopes}} -depth {depth}")
+    p.run("TC-001", ["tb_top.u_dut", "tb_top.gen_l[0].u_l"])
+    p.run("TC-001", ["tb_top.gen_l[0].u_l"])
+    assert (tmp_path / "debug" / "D1.script").read_text() == "dump -add {tb_top.u_dut {tb_top.gen_l[0].u_l}} -depth 1"
+    assert (tmp_path / "debug" / "D2.script").read_text() == "dump -add {tb_top.gen_l[0].u_l} -depth 1"
+
+
+OLD_WAVE = {"cmd": 'sh -c "{workdir}/simv +TC={tc} +mine -ucli -do {script} && vpd2vcd {dump} {vcd}"', "parse": "vcs",
+            "script": "{start}\ndump -file {dump} -type VPD\ndump -add {{scopes}} -depth {depth}\nrun {until}\nquit\n"}
+
+
+def test_verdi_set_up_beside_vcs_makes_the_debug_runs_dump_fsdb(tmp_path):
+    """rv32iv: `tools.debug` of ~/.q3tui/q3tui.yaml named the Verdi module, its `wave` role predates FSDB: nothing else to set."""
+    import json
+
+    from q3tui.core.config import Config, ToolRole
+    from q3tui.eda.base import ToolEnv
+    from q3tui.eda.tools import ToolSet
+
+    (tmp_path / "bin").mkdir()
+    for n in ("fsdbdebug", "fsdbreport"):
+        (tmp_path / "bin" / n).write_text("#!/bin/sh\n")
+        (tmp_path / "bin" / n).chmod(0o755)
+    (tmp_path / "init").write_text(f"PATH=/usr/bin:/bin\nmodule() {{ case \"$*\" in *my/verdi*) export PATH={tmp_path}/bin:$PATH;; esac; }}\n")
+    env = ToolEnv(None, ("my/vcs",), str(tmp_path / "init"))
+    preset = json.loads((Path(debug.__file__).parents[2] / "eda" / "presets" / "synopsys.json").read_text())["roles"]["wave"]
+    verdi = Config.model_validate({"tools": {"debug": {"adapter": "verdi", "modules": ["my/verdi"]}}})
+    both = Config.model_validate({"tools": {"simulator": {"adapter": "vcs", "modules": ["my/vcs", "my/verdi"]}}})
+    none = Config.model_validate({"tools": {"debug": {"adapter": "verdi", "modules": ["my/verd1"]}}})
+
+    def wave(cfg, role, **more):
+        return debug.with_verdi(cfg, ToolSet({"wave": ToolRole(**role), **more}, env, 60)).roles["wave"]
+
+    for cfg in (verdi, both):
+        new = wave(cfg, OLD_WAVE)
+        assert new.modules == ["my/verdi"] and new.script == preset["script"]                    # (the old role now dumps as the preset's does)
+        assert "+mine +fsdb+struct" in new.cmd and "</dev/null" in new.cmd and "[ ! -s {fsdb} ]" in new.cmd
+        assert wave(cfg, preset).cmd == preset["cmd"] and wave(cfg, preset).modules == ["my/verdi"]
+    assert wave(Config(), OLD_WAVE, verdi=ToolRole(cmd="verdi", modules=["my/verdi"])).modules == ["my/verdi"]   # (a role of tools.json loads it)
+    assert wave(Config(), OLD_WAVE) == ToolRole(**OLD_WAVE) and wave(none, OLD_WAVE) == ToolRole(**OLD_WAVE)     # (no Verdi: as it was)
+    own = {"cmd": "python my_dump.py {tc} {vcd}", "parse": "vcs"}
+    assert wave(verdi, own) == ToolRole(**own)
