@@ -7,6 +7,12 @@ type Layout = {
   h: number
   children: { item: Item; box: Layout; x: number; y: number }[]
 }
+type BlockOptions = {
+  openGroups?: boolean
+  roomy?: boolean | 'wide'
+  indexedLinks?: boolean
+  outboardLinks?: ReadonlySet<number>
+}
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -95,9 +101,9 @@ function layout(
   group: Group,
   demand: Map<string, Demand>,
   openGroups = false,
-  roomy = false,
+  roomy: BlockOptions['roomy'] = false,
 ): Layout {
-  const gap = roomy ? 8 : 5
+  const gap = roomy === 'wide' ? 15 : roomy ? 8 : 5
   const rowGap = roomy ? 4 : 2
   const cols = group.columns || group.items.reduce((a, b) => a + b.span, 0)
   check(cols > 0 && cols <= 128, 'Invalid grid width')
@@ -127,7 +133,7 @@ function layout(
     )
     if (openGroups && item.group) {
       box.w = Math.max(
-        innerWidth + (roomy ? 12 : 8),
+        innerWidth + (roomy === 'wide' ? 18 : roomy ? 12 : 8),
         2 * Bun.stringWidth(item.label) + 10,
       )
       for (const child of box.children)
@@ -185,10 +191,7 @@ export function renderBlock(
   return drawBlock(source, allowCrossings, retry).art
 }
 
-export function layoutBlock(
-  source: string,
-  options?: { openGroups?: boolean; roomy?: boolean; indexedLinks?: boolean },
-) {
+export function layoutBlock(source: string, options?: BlockOptions) {
   const paths = new Map<string, number[]>()
   const { art, nodes, stride, offset, top } = drawBlock(
     source,
@@ -218,7 +221,12 @@ function drawBlock(
   allowCrossings: boolean,
   retry: boolean,
   paths?: Map<string, number[]>,
-  { openGroups = false, roomy = false, indexedLinks = false } = {},
+  {
+    openGroups = false,
+    roomy = false,
+    indexedLinks = false,
+    outboardLinks,
+  }: BlockOptions = {},
 ) {
   const { root, edges } = parse(source)
   const demand = new Map<string, Demand>()
@@ -226,7 +234,7 @@ function drawBlock(
   const offsets = new Map<Edge, number>()
   const indices = new Map<Edge, number>()
   for (const [i, edge] of edges.entries()) {
-    if (indexedLinks) indices.set(edge, i)
+    if (indexedLinks || outboardLinks) indices.set(edge, i)
     const { from, to } = edge
     const pair = [from, to].sort().join(':')
     const links = pairs.get(pair) ?? []
@@ -351,9 +359,39 @@ function drawBlock(
   }
   // Only wire interiors may be crossed. Borders and labels use the same glyphs.
   const wires = new Map<number, number>()
-  function route(a: Rect, b: Rect, offset: number) {
+  function route(a: Rect, b: Rect, offset: number, outboard: boolean) {
     const origins = ports(a, b, offset),
       destinations = ports(b, a, offset)
+    // Backward links can bypass the whole fan-out instead of threading back
+    // through its forward paths. Group frames are painted behind links.
+    if (outboard && a.y >= b.y + b.h) {
+      let left = Math.min(a.x, b.x)
+      let right = Math.max(a.x + a.w - 1, b.x + b.w - 1)
+      for (const [id, box] of nodes) {
+        if (frames.has(id) || box.y >= a.y + a.h || box.y + box.h <= b.y)
+          continue
+        left = Math.min(left, box.x)
+        right = Math.max(right, box.x + box.w - 1)
+      }
+      const leftReach = a.x + b.x - 2 * left
+      const rightReach = 2 * right - (a.x + a.w - 1) - (b.x + b.w - 1)
+      // Opposite port offsets let parallel returns nest without crossing.
+      const opposite = ports(b, a, -offset)
+      for (const side of leftReach <= rightReach ? [2, 0] : [0, 2]) {
+        for (const inset of [3, 5, 7]) {
+          const track = side === 2 ? left - inset : right + inset
+          if (track < 0 || track >= stride) continue
+          const path = via(
+            side,
+            side,
+            track,
+            required(origins[side]),
+            required(opposite[side]),
+          )
+          if (path) return path
+        }
+      }
+    }
     for (let i = 0; i < 4; i++) {
       const start = required(origins[i]),
         end = required(destinations[(i + 2) % 4]),
@@ -381,9 +419,13 @@ function drawBlock(
       destinations[i] = required(ends[i])[0] ?? -1
     }
     // Prefer aligned links and centered elbows before searching around obstacles.
-    function via(i: number, j: number, track: number) {
-      const start = required(origins[i]),
-        end = required(destinations[j])
+    function via(
+      i: number,
+      j: number,
+      track: number,
+      start = required(origins[i]),
+      end = required(destinations[j]),
+    ) {
       if (at(start) !== '│─│─'[i] || at(end) !== '│─│─'[j]) return
       const project = (p: number) =>
         i % 2
@@ -497,12 +539,15 @@ function drawBlock(
     const a = nodes.get(edge.from),
       b = nodes.get(edge.to)
     check(a && b && a !== b, 'Unknown or repeated block')
-    const path = route(a, b, offsets.get(edge) ?? 0)
-    if (!path) return 'No clear path between blocks'
-    paths?.set(
-      indexedLinks ? String(indices.get(edge)) : `${edge.from}:${edge.to}`,
-      path,
+    const index = indices.get(edge)
+    const path = route(
+      a,
+      b,
+      offsets.get(edge) ?? 0,
+      roomy === 'wide' && index !== undefined && !!outboardLinks?.has(index),
     )
+    if (!path) return 'No clear path between blocks'
+    paths?.set(indexedLinks ? String(index) : `${edge.from}:${edge.to}`, path)
     const last = path.length - 1
     const firstDir = steps.indexOf(required(path[1]) - required(path[0]))
     const finalDir = steps.indexOf(

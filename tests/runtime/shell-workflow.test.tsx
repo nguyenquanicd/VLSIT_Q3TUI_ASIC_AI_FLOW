@@ -2228,6 +2228,144 @@ test('Flow Manager distinguishes conditional, return, feedback and terminal link
   }
 })
 
+test('Dependencies separates return and feedback tracks around a parallel join', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const preview = client.workflow.previewFlow
+  client.workflow.previewFlow = async (request, options) => {
+    const result = await preview(request, options)
+    const flow = result.resolved
+    const stage = flow?.stages[0]
+    const step = stage?.steps[0]
+    if (!flow || !stage || !step || request.flow.id !== 'uart') return result
+    const ids = [
+      'rtl.spec',
+      'rtl.build',
+      'rtl.sim',
+      'rtl.lint',
+      'rtl.check',
+    ] as const
+    const [spec, build, sim, lint, check] = ids
+    return {
+      ...result,
+      resolved: {
+        ...flow,
+        stages: [
+          {
+            ...stage,
+            steps: ids.map((id) => ({
+              ...step,
+              id,
+              inputs:
+                id === build
+                  ? [
+                      {
+                        id: 'fix',
+                        feedbackFrom: check,
+                        required: false,
+                        invalidateOnChange: false,
+                      },
+                    ]
+                  : [],
+              next:
+                id === check
+                  ? [
+                      {
+                        target: build,
+                        returning: true,
+                        reason: 'Run the checks again',
+                      },
+                      { target: '$end', reason: 'Checks complete' },
+                    ]
+                  : [],
+            })),
+          },
+        ],
+        dependencies: [
+          { from: spec, to: build, reason: 'run_after' },
+          { from: build, to: sim, reason: 'run_after' },
+          { from: build, to: lint, reason: 'run_after' },
+          { from: sim, to: check, reason: 'run_after' },
+          { from: lint, to: check, reason: 'run_after' },
+        ],
+      },
+    }
+  }
+  const { resolved } = await client.workflow.previewFlow({ flow: uartFlow })
+  if (!resolved) throw Error('Missing parallel join fixture')
+  const diagram = dependencyDiagram(resolved)
+  if (!diagram.targets) throw Error(diagram.error)
+  const y = diagram.targets.find(
+    ({ node, edge }) => !edge && node.id === 'rtl.sim',
+  )?.y
+  if (y === undefined) throw Error('Missing parallel row')
+  const row = diagram.rows[y] ?? ''
+  const simLeft = row.indexOf(' rtl.sim ') - 1
+  const simRight = simLeft + '│ rtl.sim '.length
+  const lintLeft = row.indexOf(' rtl.lint ') - 1
+  expect(lintLeft - simRight - 1).toBeGreaterThanOrEqual(14)
+  expect(diagram.source.match(/-->/g)).toHaveLength(7)
+  expect(diagram.rows.join('\n')).not.toContain('╪')
+  const dashed = row.indexOf('┆')
+  const solid = row.lastIndexOf('│', dashed)
+  expect(solid).toBeGreaterThan(0)
+  expect(row.slice(solid + 1, dashed)).toMatch(/^ +$/)
+  expect(row.slice(dashed + 1, simLeft)).toMatch(/^ +$/)
+  for (const [x, kind] of [
+    [dashed, 'feedback'],
+    [solid, 'branch'],
+  ] as const) {
+    expect(diagram.cells.get(y * diagram.width + x)).toEqual([
+      expect.objectContaining({
+        edge: expect.objectContaining({
+          from: 'rtl.check',
+          to: 'rtl.build',
+          kind,
+        }),
+      }),
+    ])
+  }
+
+  const s = await renderShell(projectManifest(client), 80, 56)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.waitFor(' rtl.sim ')
+    await s.click(' rtl.sim ')
+    await s.waitFor(/Type +Step/)
+    expect(s.screen()).not.toContain(' rtl.lint ')
+    await s.key('ARROW_RIGHT')
+    await s.waitFor(' rtl.lint ')
+    await s.key('ARROW_LEFT')
+    await s.waitFor(' rtl.sim ')
+    const canvas = s.ui.renderer.currentFocusedRenderable
+    if (!canvas) throw Error('Missing Dependencies canvas focus')
+    for (const [x, glyph, name] of [
+      [solid, '│', 'Loop return'],
+      [dashed, '┆', 'Feedback'],
+    ] as const) {
+      const col = canvas.screenX + x
+      const line = canvas.screenY + y
+      expect(
+        Bun.sliceAnsi(s.screen().split('\n')[line] ?? '', col, col + 1),
+      ).toBe(glyph)
+      await act(async () => {
+        await s.ui.mockMouse.click(col, line)
+      })
+      await s.waitFor(new RegExp(`Type +${name}`))
+      expect(s.screen()).toMatch(/Name +rtl\.check → rtl\.build/)
+    }
+    expect(s.screen()).toMatch(/Artifacts +fix/)
+    await s.key('e')
+    await s.waitFor(/Type +Loop return/)
+    await s.key('e')
+    await s.waitFor(/Type +End/)
+    expect(s.screen()).toContain('uart/FLOW.md')
+  } finally {
+    s.close()
+  }
+})
+
 test('Stage diagram keeps authored links that cannot be wired to local steps', () => {
   const diagram = dependencyDiagram({
     steps: [
@@ -2359,7 +2497,13 @@ test('A stage beyond the roomy grid limit keeps every node and a clickable termi
               ...step,
               id,
               inputs: [],
-              next: i === 0 ? [{ target: '$end', reason: 'Done' }] : [],
+              next:
+                i === 0
+                  ? [
+                      { target: '$end', reason: 'Done' },
+                      { target: 'rtl.parallel-step001', reason: 'Next' },
+                    ]
+                  : [],
             })),
           },
         ],
@@ -2371,6 +2515,7 @@ test('A stage beyond the roomy grid limit keeps every node and a clickable termi
   if (!resolved) throw Error('Missing wide-stage fixture')
   const diagram = dependencyDiagram(resolved)
   expect(diagram.error).toBeUndefined()
+  expect(diagram.source).toContain('n0 --> n1')
   expect(
     diagram.targets
       ?.filter(({ node, edge }) => !edge && !('steps' in node))

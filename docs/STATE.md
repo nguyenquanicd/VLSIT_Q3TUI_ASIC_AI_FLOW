@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `0422cef` (editor wrapping).
+Updated 2026-12-28. Tracked checkpoint: `b67fda1` (Flow Manager diagrams).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -59,7 +59,8 @@ at `347b37e`. QC accepted the local [Assistant selection tests](verification/rev
 at `dba21fb` and [companion text files](verification/reviews/S06.md#companion-text-files)
 at `4d5f50c`. QC accepted [Task Details](verification/reviews/S06.md#task-details)
 at `fa23284` and [editor wrapping](verification/reviews/S06.md#editor-wrapping)
-at `0422cef`. Next: verify [Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability).
+at `0422cef`. QC accepted [Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability)
+at `b67fda1`. Next: verify [connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing).
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

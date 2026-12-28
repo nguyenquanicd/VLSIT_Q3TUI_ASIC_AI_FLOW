@@ -502,8 +502,11 @@ affected work after the user's decision.
 
 In Dependencies, Sequence and Task Flow, keep the diagram to named nodes,
 stage frames and directional connectors. Leave space between rows, parallel
-branches and the inside of stage frames. Allow scrolling and expansion
-rather than squeezing the diagram to fit. Use dashed lines for feedback
+branches and the inside of stage frames. Leave horizontal room for separate
+connectors. Where space permits, route returns and feedback around the
+outside of parallel branches, clear of unrelated node borders and forward
+paths. Allow scrolling and expansion rather than squeezing the diagram to
+fit. Use dashed lines for feedback
 and solid lines for all other links, including loop returns. Use neutral
 colors except for the selected item, which uses the theme's primary color.
 Hover and selection do not recolor neighboring items or dim the diagram.

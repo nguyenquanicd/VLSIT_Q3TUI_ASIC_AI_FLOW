@@ -251,22 +251,30 @@ function renderRoutes(
     ...(routable.length ? [[]] : []),
   ].map((wired) => ({
     wired,
+    outboardLinks: new Set(
+      wired.flatMap((edge, index) =>
+        'kind' in edge && (edge.kind === 'feedback' || edge.rule.returning)
+          ? [index]
+          : [],
+      ),
+    ),
     source: [
       ...lines,
       ...wired.map((edge) => `${ids.get(edge.from)} --> ${ids.get(edge.to)}`),
     ].join('\n'),
   }))
   let failure: DiagramFailure | undefined
-  // Even without wires, extra spacing can put a valid graph over the grid
-  // limits. Retry with the original spacing before falling back to source.
-  for (const roomy of [true, false]) {
-    for (const { source, wired } of plans) {
+  // Prefer complete wiring at tighter spacing to replacing wires with stubs.
+  // Keep both prior spacings for graphs near a routing or grid limit.
+  for (const { source, wired, outboardLinks } of plans) {
+    for (const roomy of ['wide', true, false] as const) {
       let layout: ReturnType<typeof layoutBlock>
       try {
         layout = layoutBlock(source, {
           openGroups: true,
           roomy,
           indexedLinks: true,
+          outboardLinks,
         })
       } catch (error) {
         failure = { source, error: String(error) }

@@ -31,7 +31,8 @@ at `347b37e`. [FB-011 Assistant continuity](verification/reviews/S06.md#active-a
 verified locally at `dba21fb`. [FB-008 companion text files](verification/reviews/S06.md#companion-text-files)
 delivered locally at `4d5f50c` and [FB-009 Task Details](verification/reviews/S06.md#task-details)
 at `fa23284`. [FB-010 editor wrapping](verification/reviews/S06.md#editor-wrapping)
-delivered locally at `0422cef`. Next: verify [FB-012 Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability).
+delivered locally at `0422cef` and [FB-012 Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability)
+at `b67fda1`. Next: verify [FB-013 connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing).
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.

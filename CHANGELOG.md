@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Spaced out Flow Manager diagrams and moved route information into Details.
+- Widened the gaps between parallel branches in Flow Manager diagrams
+  and separated return and feedback lines from forward paths where possible.
+  Moved route information into Details.
   Select a connector to inspect it. Feedback uses dashed lines and only
   the selected item changes color.
 - Added Wrap to Flow Manager's definition and companion editors. It starts
