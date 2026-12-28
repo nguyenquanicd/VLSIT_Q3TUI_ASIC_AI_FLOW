@@ -12,7 +12,7 @@ local evidence from hosted rollout. No product behavior changes.
 | S09-N | S09-M | DEV_BE | Release notes | Extract one nonempty dated section for a stable version. Reject absent or ambiguous content. | Delivered locally at `8e1927d` |
 | S09-V | S09-C | DEV_BE | Tag workflow | Verify the tagged main revision and successful push run; rebuild, verify and draft only on a new version tag. | Delivered locally at `8e1927d` |
 | S09-G | S09-D | LEAD | Contributor policy | Align contributor and agent instructions, version preparation, QC and publication authority. | Delivered locally at `8e1927d` |
-| S09-R | S09-N, S09-V, S09-G, S09-T | LEAD | Hosted rollout | After authorization, confirm hosted permissions, actual branch runs and artifact integrity. Coordinate the shared branch with maintainers. | Pending |
+| S09-R | S09-N, S09-V, S09-G, S09-T | LEAD | Hosted rollout | Confirm hosted permissions, actual branch runs and artifact integrity. Coordinate the shared branch with maintainers. | In progress; [first push failed](../verification/reviews/S09.md#pipeline) |
 
 ## Assignment and handoff
 

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `ecd142e` (FB-003).
+Updated 2026-12-28. Tracked checkpoint: `7cef40d` (FB-004 and FB-004-1).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -45,12 +45,12 @@ Independent QC accepted [subscription sign-in choices](verification/reviews/S06.
 offline at `35c18bc`. No live subscription trial is authorized.
 Independent QC accepted [Assistant Markdown readability](verification/reviews/S06.md#assistant-markdown-readability)
 at `30d5f2e` and [user message padding](verification/reviews/S06.md#assistant-user-message-padding)
-at `ecd142e`. FB-004 and FB-004-1 cover [Assistant model switching and reasoning](verification/reviews/S06.md#assistant-reasoning-levels).
-Address recovery precedence and read-only selection updates from the first
-review, then verify the combined change.
+at `ecd142e`. QC accepted [Assistant model switching and reasoning](verification/reviews/S06.md#assistant-reasoning-levels)
+offline at `7cef40d`.
 The owner approved scoped local commits. The [S09 activation checklist](planning/S09-verification-delivery.md#activation-checklist)
-remains open. Continue through independent review; delivery is blocked
-while the required transition hook is inactive and hosted checks remain unconfirmed.
+remains open. LEAD must verify the wrapped worktree path check on the next
+development push. Keep using the full staged hook until hosted confirmation
+and migration review are complete.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

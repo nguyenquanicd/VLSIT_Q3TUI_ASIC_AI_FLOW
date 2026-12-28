@@ -12,6 +12,25 @@ import { openTestProject } from '../fixtures/project'
 import { setup, until } from '../integration/runtime-fixture'
 import { renderTui } from './render-tui'
 
+function showsWorktree(frame: string, path: string) {
+  const rows = frame.split('\n')
+  for (const [start, row] of rows.entries()) {
+    const column = row.length - row.trimStart().length
+    if (row[column] !== '/') continue
+    let remaining = path
+    for (const line of rows.slice(start)) {
+      const content = line.trimStart()
+      if (line.length - content.length !== column) break
+      // The overview's scrollbar can share a row with the wrapped path.
+      const fragment = content.replace(/ +█ *$/, '').trimEnd()
+      if (!fragment || !remaining.startsWith(fragment)) break
+      remaining = remaining.slice(fragment.length)
+      if (!remaining) return true
+    }
+  }
+  return false
+}
+
 async function render(client: ProjectClient, width = 94) {
   const manifest = {
     ...routeManifest,
@@ -40,9 +59,12 @@ async function render(client: ProjectClient, width = 94) {
       })
   }
   await frame()
-  async function waitFor(label: string) {
+  async function waitFor(
+    label: string,
+    matches = (frame: string) => frame.includes(label),
+  ) {
     for (let attempt = 0; attempt < 100; attempt++) {
-      if (screen().includes(label)) return
+      if (matches(screen())) return
       await frame()
     }
     throw Error(`Missing ${label} in ${screen()}`)
@@ -75,6 +97,23 @@ async function render(client: ProjectClient, width = 94) {
 }
 
 const test = bunTest.skipIf(process.platform !== 'linux')
+
+bunTest('matches only the exact path across wrapped rows', () => {
+  const path = '/tmp/project/.q3studio/state/worktrees/abcd-1234'
+  const prefix = [
+    '   /tmp/project/.                         █ ',
+    '   q3studio/state/worktrees/              █ ',
+    '   abcd-',
+  ].join('\n')
+  const wrapped = `${prefix}\n   1234`
+  expect(showsWorktree(`   ${path}  `, path)).toBe(true)
+  expect(showsWorktree(wrapped, path)).toBe(true)
+  expect(showsWorktree('   worktrees/abcd-1234', path)).toBe(false)
+  expect(showsWorktree(wrapped.replace('/tmp/', '/var/'), path)).toBe(false)
+  expect(showsWorktree(`${prefix}\n\n   1234`, path)).toBe(false)
+  expect(showsWorktree(`${prefix}\n    1234`, path)).toBe(false)
+  expect(showsWorktree(`${wrapped}-extra`, path)).toBe(false)
+})
 
 test('observer gets a dismissible notice, no End Session and exits on manager closure', async () => {
   await using project = await openTestProject()
@@ -125,7 +164,9 @@ test('End Session confirms the exact execution, supports cancellation and keeps 
         await viewer.click('Flow execution')
         await viewer.click(`${cod.play_circle} chip`)
         await viewer.waitFor('chip / chip')
-        await viewer.waitFor(`worktrees/${run.workId.slice(0, 8)}`)
+        await viewer.waitFor(run.worktree, (frame) =>
+          showsWorktree(frame, run.worktree),
+        )
         await viewer.waitFor('Read only')
         expect(viewer.screen()).toContain(`${cod.play_circle} Running`)
         for (const command of ['execute', 'pause', 'resume', 'end session']) {
