@@ -1773,7 +1773,8 @@ tasks:
     const sameId = taskDetails('generate')
     expect(sameId).toMatch(/tool +generate\b/)
     expect(sameId).toMatch(/Next +route\b/)
-    await s.click('revise (verify)')
+    expect(s.screen()).not.toContain('revise (verify)')
+    await s.click(' revise ')
     const alias = taskDetails('revise', 'verify')
     expect(alias).toMatch(/Next +generate\b/)
     expect(alias).toMatch(/tool +generate\b/)
@@ -1813,11 +1814,12 @@ test('Task diagram keeps an aliased invocation without a declaration to display'
     },
   })
   expect(diagram.error).toBeUndefined()
-  expect(diagram.source).toContain('skipped (missing)')
+  expect(diagram.rows?.join('\n')).toContain(' skipped ')
+  expect(diagram.rows?.join('\n')).not.toContain('missing')
   expect(diagram.targets?.map(({ node }) => node)).toEqual([
     {
       id: 'skipped',
-      label: 'skipped (missing)',
+      label: 'skipped',
       fields: {
         Task: 'missing',
         Arguments: {},
@@ -1891,7 +1893,7 @@ test('Dependencies preserves the step and inspects separate constraints on one p
       { ...pair, reason: 'artifact', artifactId: 'lint' },
     ]),
   )
-  const s = await renderShell(projectManifest(client), 170, 57)
+  const s = await renderShell(projectManifest(client), 170, 74)
   try {
     await s.click('View')
     await s.click('Flow Manager')
@@ -1937,32 +1939,36 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     const active = cellsAt(center)[left + 2]
     const background = cellsAt(center)[left - 1]?.bg
     expect(active?.fg).toBeDefined()
-    for (let y = center - 1; y <= center + 1; y++) {
+    expect(center).toBeGreaterThan(0)
+    for (let y = center - 2; y <= center + 2; y++) {
       const cells = cellsAt(y)
       for (let col = left; col < left + 16; col++) {
         expect(cells[col]?.bg).toEqual(background)
-        expect(cells[col]?.fg).toEqual(active.fg)
+        if (!'├┬┤┴▶▼◀▲'.includes(Bun.sliceAnsi(rows[y] ?? '', col, col + 1)))
+          expect(cells[col]?.fg).toEqual(active.fg)
       }
     }
     const y = rows.findIndex((line) => line.includes('rtl.spec'))
     const row = rows[y] ?? ''
     const x = Bun.stringWidth(row.slice(0, row.indexOf('rtl.spec'))) + 4
-    const idle = cellsAt(y + 2)[x]
+    const wireY = y + 3
+    const idle = cellsAt(wireY)[x]
     await act(async () => {
-      await s.ui.mockMouse.moveTo(x, y + 2)
+      await s.ui.mockMouse.moveTo(x, wireY)
     })
     await s.frame()
-    const hovered = cellsAt(y + 2)[x]
-    expect(hovered.fg).not.toEqual(idle.fg)
+    const hovered = cellsAt(wireY)[x]
+    expect(hovered.fg).toEqual(idle.fg)
     expect(hovered.fg).not.toEqual(active.fg)
     expect(hovered.bg).toEqual(background)
     await act(async () => {
-      await s.ui.mockMouse.click(x, y + 2)
+      await s.ui.mockMouse.click(x, wireY)
     })
     await s.frame()
     expect(s.screen()).toContain('Stage order')
-    expect(cellsAt(y + 2)[x].fg).toEqual(active.fg)
-    expect(cellsAt(y + 2)[x].bg).toEqual(background)
+    expect(cellsAt(wireY)[x].fg).toEqual(active.fg)
+    expect(cellsAt(wireY)[x].bg).toEqual(background)
+    expect(cellsAt(center)[left + 2].fg).toEqual(idle.fg)
     await s.click('dv.sim')
     expect(s.screen()).toContain('dv.sim')
     await s.key('ARROW_UP')
@@ -1990,7 +1996,15 @@ test('Dependencies preserves the step and inspects separate constraints on one p
     expect(details).toContain('run_after')
     expect(s.screen()).toContain('uart/FLOW.md')
     await s.click(cod.screen_full)
+    expect(
+      s
+        .screen()
+        .split('\n')
+        .filter((row) => row.includes('Artifact: lint')),
+    ).toHaveLength(0)
+    await s.key('RETURN')
     expect(s.screen()).toContain('Artifact: lint')
+    await s.click(cod.screen_full)
     await s.key('ESCAPE')
     expect(s.screen()).toContain('uart/FLOW.md')
     await s.click('dv.lint')
@@ -2081,13 +2095,49 @@ test('Flow Manager distinguishes conditional, return, feedback and terminal link
       },
     }
   }
+  const { resolved } = await client.workflow.previewFlow({ flow: uartFlow })
+  if (!resolved) throw Error('Missing routing fixture')
+  const diagram = dependencyDiagram(resolved)
+  if (!diagram.targets) throw Error(diagram.error)
+  const spec = diagram.targets.find((t) => !t.edge && t.node.id === 'rtl.spec')
+  const build = diagram.targets.find(
+    (t) => !t.edge && t.node.id === 'rtl.generate',
+  )
+  expect((build?.y ?? 0) - (spec?.y ?? 0)).toBeGreaterThan(5)
+  expect(spec?.y).toBeGreaterThan(3)
+  const routeCell = (type: string, glyph: RegExp) => {
+    for (const [pos, choices] of diagram.cells) {
+      const edge = choices[0]?.edge
+      if (!edge || !('kind' in edge) || choices.length !== 1) continue
+      const meaning =
+        edge.kind === 'feedback'
+          ? 'Feedback'
+          : edge.rule.returning
+            ? 'Loop return'
+            : edge.to === '$fail'
+              ? 'Fail'
+              : edge.to === '$end'
+                ? 'End'
+                : 'Conditional'
+      if (type !== meaning) continue
+      const x = pos % diagram.width
+      const y = Math.floor(pos / diagram.width)
+      const char = Bun.sliceAnsi(diagram.rows[y] ?? '', x, x + 1)
+      if (glyph.test(char)) return { x, y, char }
+    }
+    throw Error(`Missing unique ${type} path cell`)
+  }
   for (const width of [160, 84]) {
     const s = await renderShell(projectManifest(client), width, 56)
     try {
       await s.click('View')
       await s.click('Flow Manager')
       await s.waitFor(' rtl.spec ')
+      expect(s.screen()).not.toMatch(/Conditional:|Feedback:|Loop return:/)
+      expect(s.screen()).not.toContain('Build the design')
+      await s.click('Problems')
       await s.click(' rtl.spec ')
+      await s.waitFor(/Type +Step/)
       // The dependency and conditional rule share endpoints, as do the
       // reverse feedback and return links. Each keeps its own selection.
       const selections = [
@@ -2112,10 +2162,66 @@ test('Flow Manager distinguishes conditional, return, feedback and terminal link
           expect(s.screen()).toMatch(/Artifacts +repair/)
       }
       expect(s.screen()).toContain('Revise the specification')
-      await s.click('End: rtl.generate')
-      await s.waitFor(/Type +End/)
+      const canvas = s.ui.renderer.currentFocusedRenderable
+      const main = s.ui.renderer.root.findDescendantById('MainPanel')
+      if (!canvas || !main) throw Error('Missing dependency canvas')
+      const surface = { canvas, main }
+      async function clickPath(type: string, glyph: RegExp) {
+        const { canvas, main } = surface
+        const cell = routeCell(type, glyph)
+        const visible = () =>
+          Bun.sliceAnsi(
+            s.screen().split('\n')[canvas.screenY + cell.y] ?? '',
+            canvas.screenX + cell.x,
+            canvas.screenX + cell.x + 1,
+          )
+        for (let i = 0; i < 16 && visible() !== cell.char; i++) {
+          const direction =
+            canvas.screenX + cell.x < main.screenX + 2 ? 'left' : 'right'
+          await act(async () => {
+            await s.ui.mockMouse.scroll(
+              main.screenX + 5,
+              main.screenY + 6,
+              direction,
+            )
+          })
+          await s.frame()
+        }
+        expect(visible()).toBe(cell.char)
+        await act(async () => {
+          await s.ui.mockMouse.click(
+            canvas.screenX + cell.x,
+            canvas.screenY + cell.y,
+          )
+        })
+        await s.frame()
+        await s.waitFor(new RegExp(`Type +${type}`))
+      }
+      await clickPath('Feedback', /[┄┆]/)
+      await clickPath('Loop return', /[─│]/)
+      await clickPath('Conditional', /[─│]/)
+      await clickPath('Fail', /▶/)
+      const bottom = s.ui.renderer.root.findDescendantById('BottomPanel')
+      if (!bottom) throw Error('Missing Details panel')
+      const header = s.screen().split('\n')[bottom.screenY] ?? ''
+      const close = Bun.stringWidth(
+        header.slice(0, header.lastIndexOf(cod.close)),
+      )
+      await act(async () => {
+        await s.ui.mockMouse.click(close, bottom.screenY)
+      })
+      await s.frame()
+      expect(
+        s.ui.renderer.root.findDescendantById('BottomPanel'),
+      ).toBeUndefined()
+      await clickPath('End', /▶/)
       expect(s.screen()).toContain('Design complete')
       expect(s.screen()).toContain('uart/FLOW.md')
+      await s.click(cod.screen_full)
+      await s.click(' rtl.spec ')
+      await s.key('ARROW_DOWN')
+      await s.click('Details')
+      await s.waitFor(/Name +RTL Generation/)
     } finally {
       s.close()
     }
@@ -2137,19 +2243,25 @@ test('Stage diagram keeps authored links that cannot be wired to local steps', (
     ],
   })
   expect(diagram.error).toBeUndefined()
-  expect(diagram.rows).toEqual(
-    expect.arrayContaining([
-      'Conditional: build → build [1]',
-      'Otherwise: build → review.signoff [2]',
-    ]),
+  expect(diagram.rows?.find((row) => row.includes('│ build '))).toMatch(
+    /──▶ build .*──▶ review\.signoff/,
   )
+  expect(diagram.rows?.join('\n')).not.toMatch(
+    /exit_code|Send to review|Otherwise/,
+  )
+  if (!diagram.targets) throw Error(diagram.error)
   expect(diagram.source).not.toContain('-->')
-  expect(diagram.targets?.filter((target) => target.edge)).toHaveLength(2)
+  const edges = diagram.targets.filter((target) => target.edge)
+  expect(edges).toHaveLength(2)
+  for (const target of edges)
+    expect(diagram.cells.get(target.y * diagram.width + target.x)).toEqual([
+      target,
+    ])
 })
 
-test('Stage diagram keeps choices when the wire layout rejects a dense graph', () => {
+function denseStage() {
   const ids = Array.from({ length: 24 }, (_, i) => `step${i}`)
-  const diagram = dependencyDiagram({
+  return {
     steps: ids.map((id) => ({
       id,
       step: id,
@@ -2161,15 +2273,157 @@ test('Stage diagram keeps choices when the wire layout rejects a dense graph', (
             : { when: `invocation.exit_code == ${i}`, step: target },
         ),
     })),
-  })
+  }
+}
+
+test('Stage diagram keeps choices when the wire layout rejects a dense graph', () => {
+  const diagram = dependencyDiagram(denseStage())
   expect(diagram.error).toBeUndefined()
   expect(diagram.source).not.toContain('-->')
-  expect(diagram.targets?.filter((target) => target.edge)).toHaveLength(552)
+  if (!diagram.targets) throw Error(diagram.error)
+  const targets = diagram.targets.filter((target) => target.edge)
+  expect(targets).toHaveLength(552)
+  expect(diagram.rows?.filter((row) => row.includes('──▶ …'))).toHaveLength(24)
+  expect(diagram.rows?.length).toBeLessThan(200)
+  for (const target of targets)
+    expect(diagram.cells.get(target.y * diagram.width + target.x)).toContain(
+      target,
+    )
+})
+
+test('A compact Stage connector cycles its hidden routes by mouse and keyboard', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const preview = client.workflow.previewStage
+  client.workflow.previewStage = async (request, options) => {
+    const result = await preview(request, options)
+    return request.stage.id === 'rtl'
+      ? { ...result, resolved: denseStage() }
+      : result
+  }
+  const s = await renderShell(projectManifest(client), 136, 52)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click('Flows')
+    await s.click('Stages')
+    await s.click('RTL Design')
+    await s.waitFor(' step0 ')
+    const findFirstStub = /step0 +├──▶ …/
+    expect(s.screen()).toMatch(findFirstStub)
+    async function clickStub() {
+      const rows = s.screen().split('\n')
+      const y = rows.findIndex((row) => findFirstStub.test(row))
+      const row = rows[y] ?? ''
+      const x = Bun.stringWidth(row.slice(0, row.indexOf('▶')))
+      await act(async () => {
+        await s.ui.mockMouse.click(x, y)
+      })
+      await s.frame()
+    }
+    await clickStub()
+    await s.waitFor(/Name +step0 → step1/)
+    await clickStub()
+    await s.waitFor(/Name +step0 → step2/)
+    await s.key('e')
+    await s.waitFor(/Name +step0 → step3/)
+    expect(s.screen()).toMatch(/Criterion +invocation\.exit_code == 2/)
+    expect(s.screen()).toContain('rtl/STAGE.md')
+  } finally {
+    s.close()
+  }
+})
+
+test('A stage beyond the roomy grid limit keeps every node and a clickable terminal', async () => {
+  await using project = await openUartAuthoringProject()
+  const { client } = project
+  const ids = Array.from(
+    { length: 128 },
+    (_, i) => `rtl.parallel-step${String(i).padStart(3, '0')}` as const,
+  )
+  const preview = client.workflow.previewFlow
+  client.workflow.previewFlow = async (request, options) => {
+    const result = await preview(request, options)
+    const flow = result.resolved
+    const stage = flow?.stages[0]
+    const step = stage?.steps[0]
+    if (!flow || !stage || !step || request.flow.id !== 'uart') return result
+    return {
+      ...result,
+      resolved: {
+        ...flow,
+        stages: [
+          {
+            ...stage,
+            steps: ids.map((id, i) => ({
+              ...step,
+              id,
+              inputs: [],
+              next: i === 0 ? [{ target: '$end', reason: 'Done' }] : [],
+            })),
+          },
+        ],
+        dependencies: [],
+      },
+    }
+  }
+  const { resolved } = await client.workflow.previewFlow({ flow: uartFlow })
+  if (!resolved) throw Error('Missing wide-stage fixture')
+  const diagram = dependencyDiagram(resolved)
+  expect(diagram.error).toBeUndefined()
+  expect(
+    diagram.targets
+      ?.filter(({ node, edge }) => !edge && !('steps' in node))
+      .map(({ node }) => node.id),
+  ).toEqual(ids)
+  const s = await renderShell(projectManifest(client), 192, 52)
+  try {
+    await s.click('View')
+    await s.click('Flow Manager')
+    await s.click(' rtl.parallel-step000 ')
+    await s.waitFor(/Type +Step/)
+    await s.key('e')
+    await s.waitFor('──▶ $end')
+    expect(s.screen()).toContain(' rtl.parallel-step127 ')
+    await s.click('Problems')
+    await s.click('──▶ $end')
+    await s.waitFor(/Type +End/)
+    expect(s.screen()).toMatch(/Name +rtl\.parallel-step000 → \$end/)
+    expect(s.screen()).toContain('uart/FLOW.md')
+  } finally {
+    s.close()
+  }
 })
 
 test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async () => {
   await using project = await openUartAuthoringProject()
   const { client } = project
+  const { resolved } = await client.workflow.previewFlow({ flow: uartFlow })
+  if (!resolved) throw Error('Missing parallel-node fixture')
+  const stage = resolved.stages.find(({ id }) => id === 'dv')
+  if (!stage) throw Error('Missing DV stage')
+  const diagram = dependencyDiagram({
+    ...resolved,
+    stages: [{ ...stage, displayName: '検証' }],
+    dependencies: [],
+  })
+  if (!diagram.targets) throw Error(diagram.error)
+  const frame = diagram.targets.find(({ node }) => 'steps' in node)
+  if (!frame) throw Error('Missing stage frame')
+  const title = diagram.rows[frame.y] ?? ''
+  const x = Bun.stringWidth(title.split('検')[0] ?? '')
+  expect(title).toContain('検証')
+  expect(diagram.cells.get(frame.y * diagram.width + x)).toEqual([frame])
+  expect(diagram.cells.get(frame.y * diagram.width + x + 1)).toEqual([frame])
+  const branches = diagram.targets.filter(
+    ({ edge, node }) =>
+      !edge && (node.id === 'dv.sim' || node.id === 'dv.formal'),
+  )
+  const [sim, formal] = branches
+  expect(branches).toHaveLength(2)
+  if (!sim || !formal) throw Error('Missing branches')
+  expect(sim.y).toBe(formal.y)
+  expect(Math.abs(sim.x - formal.x)).toBeGreaterThan(18)
   const s = await renderShell(projectManifest(client), 80, 30)
   try {
     await s.click('View')
@@ -2177,10 +2431,14 @@ test('Dependencies scrolls to reveal parallel nodes on narrow terminals', async 
     await s.waitFor(' rtl.spec ')
     expect(s.screen()).toContain(' rtl.spec ')
     await act(async () => {
-      for (let i = 0; i < 25; i++) await s.ui.mockMouse.scroll(37, 8, 'down')
       for (let i = 0; i < 30; i++) await s.ui.mockMouse.scroll(37, 8, 'right')
     })
-    await s.frame()
+    for (let i = 0; i < 12 && !s.screen().includes('dv.formal'); i++) {
+      await act(async () => {
+        for (let j = 0; j < 4; j++) await s.ui.mockMouse.scroll(37, 8, 'down')
+      })
+      await s.frame()
+    }
     expect(s.screen()).toContain('dv.formal')
   } finally {
     s.close()

@@ -4,7 +4,7 @@ import {
   type MouseEvent,
   type ScrollBoxRenderable,
 } from '@opentui/core'
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef } from 'react'
 import { useFocusInfo } from '@tui/hooks/use-focus-info'
 import { useShortcuts } from '@tui/hooks/use-shortcut'
 import { useFocusable } from '@tui/lib/ui/focus/use-focusable'
@@ -31,13 +31,15 @@ export function DependencyCanvas({
   const theme = useTheme()
   const { setFocusInfo } = useFocusInfo()
   const { rows, width, targets, cells } = diagram
-  const [hover, setHover] = useState<Target>()
-  const pressed = useRef<Target | undefined>(undefined)
+  const pressed = useRef<readonly Target[] | undefined>(undefined)
   const viewport = useRef<ScrollBoxRenderable>(null)
   const focus = useFocusable<BoxRenderable>({
     label: title,
     autoFocus: expanded,
     onFocus: () => setFocusInfo(workflowFocus.diagram(title)),
+    onBlur: () => {
+      pressed.current = undefined
+    },
   })
   const props = focus.getFocusProps()
   const nodes = targets.filter((t) => !t.edge && !('steps' in t.node))
@@ -134,7 +136,6 @@ export function DependencyCanvas({
     if (x >= 0 && x < width && y >= 0 && y < rows.length)
       return cells.get(y * width + x)
   }
-  const highlight = current ?? (focus.focused ? active : undefined)
   return (
     <scrollbox
       ref={viewport}
@@ -146,7 +147,7 @@ export function DependencyCanvas({
       scrollY
     >
       {/* biome-ignore lint/a11y/noStaticElementInteractions: The focus scope and diagram shortcuts handle keyboard navigation. */}
-      {/* biome-ignore lint/a11y/useKeyWithMouseEvents: Pointer hover is independent of keyboard selection. */}
+      {/* biome-ignore lint/a11y/useKeyWithMouseEvents: TCN's focus registration supplies the blur handler. */}
       <box
         {...props}
         width={width}
@@ -158,21 +159,21 @@ export function DependencyCanvas({
           if (event.button === MouseButton.LEFT) pressed.current = hit(event)
         }}
         onMouseUp={(event) => {
-          const target = hit(event)
+          const choices = hit(event)
           if (
             event.button === MouseButton.LEFT &&
             !event.isDragging &&
-            target &&
-            target === pressed.current
+            choices &&
+            choices === pressed.current
           ) {
             origin.current = undefined
-            choose(target)
+            const index = current ? choices.indexOf(current) + 1 : 0
+            const target = choices[index % choices.length]
+            if (target) choose(target)
           }
           pressed.current = undefined
         }}
-        onMouseMove={(event) => setHover(hit(event))}
         onMouseOut={() => {
-          setHover(undefined)
           pressed.current = undefined
         }}
       >
@@ -182,28 +183,12 @@ export function DependencyCanvas({
           selectable={false}
           wrapMode="none"
         >
-          {diagram.runs.map(({ text, position, target, block }) => {
-            const selected =
-              highlight && (target === highlight || block === highlight)
-            const over = hover && (target === hover || block === hover)
+          {diagram.runs.map(({ text, position, choices }) => {
+            const selected = current && choices?.includes(current)
             return (
               <span
                 key={position}
-                fg={
-                  selected
-                    ? theme.chart2
-                    : over
-                      ? theme.chart1
-                      : target?.edge && 'kind' in target.edge
-                        ? target.edge.kind === 'feedback'
-                          ? theme.chart3
-                          : target.edge.rule.returning
-                            ? theme.chart4
-                            : theme.chart1
-                        : target && 'steps' in target.node
-                          ? theme.mutedForeground
-                          : theme.foreground
-                }
+                fg={selected ? theme.primary : theme.foreground}
               >
                 {text}
               </span>

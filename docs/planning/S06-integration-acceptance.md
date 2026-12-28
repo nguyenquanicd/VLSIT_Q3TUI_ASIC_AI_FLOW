@@ -150,7 +150,8 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-FB-011 | S06-FB-007 | DEV_BE | [Active Assistant selection changes](../verification/reviews/S06.md#active-assistant-selection-changes) | Check active and queued turns with local IPC and simulated providers. | Delivered locally at `dba21fb` |
 | S06-FB-008 | S06-FB-011 | DEV_BE, DEV_UI | [Companion text files](../verification/reviews/S06.md#companion-text-files) | Create, edit and confirm deletion in definition directories and subdirectories in Flow Manager. Protect primary files, read-only sources and paths outside the definition. | Delivered locally at `4d5f50c` |
 | S06-FB-009 | S06-FB-008 | DEV_UI | [Task Details](../verification/reviews/S06.md#task-details) | Remove repeated information from Flow Manager Task Details without losing distinct values. | Delivered locally at `fa23284` |
-| S06-FB-010 | S06-FB-009 | DEV_BE, DEV_UI | [Editor wrapping](../verification/reviews/S06.md#editor-wrapping) | Default off, toggle in the editor, remember per user and preserve file contents. | In progress |
+| S06-FB-010 | S06-FB-009 | DEV_BE, DEV_UI | [Editor wrapping](../verification/reviews/S06.md#editor-wrapping) | Default off, toggle in the editor, remember per user and preserve file contents. | Delivered locally at `0422cef` |
+| S06-FB-012 | S06-FB-010 | DEV_UI | [Flow Manager diagrams](../verification/reviews/S06.md#flow-manager-diagram-readability) | Space out nodes and stages, remove route lists, show connector information in Details, dash feedback and color only the selection. | In progress |
 
 ## Exit criteria
 

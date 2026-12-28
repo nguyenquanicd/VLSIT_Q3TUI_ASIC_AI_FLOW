@@ -90,13 +90,15 @@ function parse(source: string) {
   return { root, edges }
 }
 
-const gap = 5
 type Demand = { degree: number; parallel: number }
 function layout(
   group: Group,
   demand: Map<string, Demand>,
   openGroups = false,
+  roomy = false,
 ): Layout {
+  const gap = roomy ? 8 : 5
+  const rowGap = roomy ? 4 : 2
   const cols = group.columns || group.items.reduce((a, b) => a + b.span, 0)
   check(cols > 0 && cols <= 128, 'Invalid grid width')
   const widths = Array<number>(cols).fill(3)
@@ -110,7 +112,7 @@ function layout(
       col = 0
     }
     const box: Layout = item.group
-      ? layout(item.group, demand, openGroups)
+      ? layout(item.group, demand, openGroups, roomy)
       : { w: 0, h: 0, children: [] }
     const { degree, parallel } = demand.get(item.id) ?? {
       degree: 0,
@@ -124,11 +126,14 @@ function layout(
       2 * slots + 1,
     )
     if (openGroups && item.group) {
-      box.w = Math.max(innerWidth + 8, 2 * Bun.stringWidth(item.label) + 10)
+      box.w = Math.max(
+        innerWidth + (roomy ? 12 : 8),
+        2 * Bun.stringWidth(item.label) + 10,
+      )
       for (const child of box.children)
         child.x += Math.floor((box.w - innerWidth) / 2)
     }
-    box.h += item.group ? 4 : 3
+    box.h += item.group ? (openGroups && roomy ? 6 : 4) : 3
     box.h = Math.max(box.h, 2 * slots + 1)
     heights[row] = Math.max(heights[row] ?? 1, item.id === 'space' ? 1 : box.h)
     const cell = { item, box, row, col }
@@ -152,7 +157,7 @@ function layout(
       const available = width(col, item.span)
       if (item.span > 1) box.w = available
       const y =
-        heights.slice(0, row).reduce((a, b) => a + b + 2, 0) +
+        heights.slice(0, row).reduce((a, b) => a + b + rowGap, 0) +
         Math.floor((required(heights[row]) - box.h) / 2)
       return {
         item,
@@ -167,7 +172,7 @@ function layout(
     })
   return {
     w: width(0, cols),
-    h: heights.reduce((a, b) => a + b + 2, -2),
+    h: heights.reduce((a, b) => a + b + rowGap, -rowGap),
     children,
   }
 }
@@ -182,7 +187,7 @@ export function renderBlock(
 
 export function layoutBlock(
   source: string,
-  options?: { openGroups?: boolean },
+  options?: { openGroups?: boolean; roomy?: boolean; indexedLinks?: boolean },
 ) {
   const paths = new Map<string, number[]>()
   const { art, nodes, stride, offset, top } = drawBlock(
@@ -190,7 +195,7 @@ export function layoutBlock(
     true,
     true,
     paths,
-    options?.openGroups,
+    options,
   )
   for (const rect of nodes.values()) {
     rect.x -= offset
@@ -213,13 +218,15 @@ function drawBlock(
   allowCrossings: boolean,
   retry: boolean,
   paths?: Map<string, number[]>,
-  openGroups = false,
+  { openGroups = false, roomy = false, indexedLinks = false } = {},
 ) {
   const { root, edges } = parse(source)
   const demand = new Map<string, Demand>()
   const pairs = new Map<string, Edge[]>()
   const offsets = new Map<Edge, number>()
-  for (const edge of edges) {
+  const indices = new Map<Edge, number>()
+  for (const [i, edge] of edges.entries()) {
+    if (indexedLinks) indices.set(edge, i)
     const { from, to } = edge
     const pair = [from, to].sort().join(':')
     const links = pairs.get(pair) ?? []
@@ -238,7 +245,7 @@ function drawBlock(
         offsets.set(link, 2 * i + 1 - links.length)
       })
   }
-  const grid = layout(root, demand, openGroups)
+  const grid = layout(root, demand, openGroups, roomy)
   check(
     grid.w <= 4096 && grid.h <= 4096 && grid.w * grid.h <= 500000,
     'Grid too large',
@@ -268,7 +275,7 @@ function drawBlock(
         // Reserve the title, including its spaces, but leave the rails routable.
         const title = ` ${item.label} `.replaceAll(' ', '\u00a0')
         write(x + 2, y, title)
-        paint(box, x, y + 2)
+        paint(box, x, y + (roomy ? 3 : 2))
         continue
       }
       const rail = '─'.repeat(w - 2)
@@ -492,7 +499,10 @@ function drawBlock(
     check(a && b && a !== b, 'Unknown or repeated block')
     const path = route(a, b, offsets.get(edge) ?? 0)
     if (!path) return 'No clear path between blocks'
-    paths?.set(`${edge.from}:${edge.to}`, path)
+    paths?.set(
+      indexedLinks ? String(indices.get(edge)) : `${edge.from}:${edge.to}`,
+      path,
+    )
     const last = path.length - 1
     const firstDir = steps.indexOf(required(path[1]) - required(path[0]))
     const finalDir = steps.indexOf(

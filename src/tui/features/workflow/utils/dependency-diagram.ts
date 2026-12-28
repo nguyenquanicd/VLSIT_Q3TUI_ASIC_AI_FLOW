@@ -98,7 +98,7 @@ function standalone(data: StageDeclaration | StepDeclaration) {
     for (const [i, s] of data.steps.entries()) {
       blocks.push({
         id: s.id,
-        label: s.when ? `${s.id} (when)` : s.id,
+        label: s.id,
         fields: {
           Instance: s.id,
           Step: s.step,
@@ -140,7 +140,7 @@ function standalone(data: StageDeclaration | StepDeclaration) {
         const { id, taskId, next } = item
         blocks.push({
           id,
-          label: id === taskId ? id : `${id} (${taskId})`,
+          label: id,
           fields: {
             ...(id === taskId ? {} : { Task: taskId }),
             Arguments: item.arguments,
@@ -158,16 +158,12 @@ function standalone(data: StageDeclaration | StepDeclaration) {
       }
     }
   }
-  const ids = new Map(blocks.map((b, i) => [b.id, `n${i}`]))
   const lines = [
     'block',
     'columns 1',
     ...blocks.map((b, i) => `n${i}["${label(b.label)}"]`),
   ]
-  const pairs = new Map(
-    links.map((link) => [`${ids.get(link.from)}:${ids.get(link.to)}`, link]),
-  )
-  return renderRoutes(lines, blocks, [], pairs, routes)
+  return renderRoutes(lines, blocks, [], links, routes)
 }
 export function dependencyDiagram(flow: DiagramData) {
   if (!('stages' in flow)) return standalone(flow)
@@ -180,11 +176,12 @@ export function dependencyDiagram(flow: DiagramData) {
     steps.map((step) => [step.id, new Set<ResolvedStep['id']>()]),
   )
   for (const edge of flow.dependencies) {
-    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to)
-      continue
-    const key = `${ids.get(edge.from)}:${ids.get(edge.to)}`
+    if (!ids.has(edge.from) && !ids.has(edge.to)) continue
+    const key = JSON.stringify([edge.from, edge.to])
     if (pairs.has(key)) continue
     pairs.set(key, edge)
+    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to)
+      continue
     next.get(edge.from)?.add(edge.to)
     incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1)
   }
@@ -223,151 +220,237 @@ export function dependencyDiagram(flow: DiagramData) {
     }
     lines.push('end')
   }
-  return renderRoutes(lines, steps, stages, pairs, routes)
+  return renderRoutes(lines, steps, stages, [...pairs.values()], routes)
 }
+
+const feedback = (edge: DiagramEdge | undefined) =>
+  !!edge && 'kind' in edge && edge.kind === 'feedback'
+
+type DiagramFailure = { source: string; error: string } & Partial<
+  Record<keyof ReturnType<typeof render>, never>
+>
+
 function renderRoutes(
   lines: string[],
   steps: (Block | ResolvedStep)[],
   stages: ResolvedStage[],
-  dependencies: ReadonlyMap<string, DiagramEdge>,
+  dependencies: DiagramEdge[],
   routes: RoutingEdge[],
-) {
+): DependencyDiagram | DiagramFailure {
   const ids = new Map(steps.map((s, i) => [s.id, `n${i}`]))
-  const pairs = new Map(dependencies)
-  for (const edge of routes) {
-    const from = ids.get(edge.from)
-    const to = ids.get(edge.to)
-    if (!from || !to || from === to) continue
-    const key = `${from}:${to}`
-    if (!pairs.has(key)) pairs.set(key, edge)
+  const edges = [...dependencies, ...routes]
+  const routable = edges.filter(
+    ({ from, to }) => from !== to && ids.has(from) && ids.has(to),
+  )
+  const base = routable.filter((edge) => !('kind' in edge))
+  // Give parallel meanings separate paths when they fit. If adding the
+  // optional routes overfills the grid, keep base paths and use inline stubs.
+  const plans = [
+    routable,
+    ...(base.length && base.length < routable.length ? [base] : []),
+    ...(routable.length ? [[]] : []),
+  ].map((wired) => ({
+    wired,
+    source: [
+      ...lines,
+      ...wired.map((edge) => `${ids.get(edge.from)} --> ${ids.get(edge.to)}`),
+    ].join('\n'),
+  }))
+  let failure: DiagramFailure | undefined
+  // Even without wires, extra spacing can put a valid graph over the grid
+  // limits. Retry with the original spacing before falling back to source.
+  for (const roomy of [true, false]) {
+    for (const { source, wired } of plans) {
+      let layout: ReturnType<typeof layoutBlock>
+      try {
+        layout = layoutBlock(source, {
+          openGroups: true,
+          roomy,
+          indexedLinks: true,
+        })
+      } catch (error) {
+        failure = { source, error: String(error) }
+        continue
+      }
+      return { source, ...render(layout, ids, steps, stages, edges, wired) }
+    }
   }
-  const diagram = render(lines, steps, stages, pairs, routes)
-  // Optional routing overlays can make dense diagrams impossible to wire.
-  // Keep their independently selectable links even when only the DAG fits.
-  return diagram.error && pairs.size > dependencies.size
-    ? render(lines, steps, stages, dependencies, routes)
-    : diagram
+  return failure ?? { source: '', error: 'No diagram layout' }
 }
+
 function render(
-  lines: string[],
+  { art, nodes, links }: ReturnType<typeof layoutBlock>,
+  ids: Map<string, string>,
   steps: (Block | ResolvedStep)[],
   stages: ResolvedStage[],
-  pairs: ReadonlyMap<string, DiagramEdge>,
-  routes: RoutingEdge[] = [],
+  edges: DiagramEdge[],
+  wired: DiagramEdge[],
 ) {
-  const ids = new Map(steps.map((s, i) => [s.id, `n${i}`]))
-  const source = [
-    ...lines,
-    ...Array.from(pairs.keys(), (key) => key.replace(':', ' --> ')),
-  ].join('\n')
-  try {
-    const { art, nodes, links } = layoutBlock(source, { openGroups: true })
-    const rows = art.split('\n')
-    // Parallel meanings, terminals and self-returns need independent hit targets
-    // even when there is no distinct spatial wire for each one.
-    const routeRows = routes.map((edge) => {
-      const choice = edge.kind === 'branch' ? ` [${edge.order + 1}]` : ''
-      return label(`${routeLabel(edge)}: ${edge.from} → ${edge.to}${choice}`)
-    })
-    if (routeRows.length) rows.push('', ...routeRows)
-    const width = rows.reduce(
-      (widest, row) => Math.max(widest, Bun.stringWidth(row)),
-      0,
-    )
-    const targets: Target[] = []
-    const cells = new Map<number, Target>()
-    const ports = new Map<number, Target>()
-    const byId = new Map(steps.map((s) => [s.id, s]))
-    const routeTargets = new Map<RoutingEdge, Target>()
-    for (const [i, edge] of routes.entries()) {
-      const node = byId.get(edge.from)
-      if (!node) continue
-      const y = rows.length - routes.length + i
-      const target = { node, edge, x: 0, y }
-      routeTargets.set(edge, target)
-      for (let x = 0; x < Bun.stringWidth(rows[y] ?? ''); x++)
-        cells.set(y * width + x, target)
+  const rows = art.split('\n')
+  const hits = rows.map(() => new Map<number, readonly Target[]>())
+  const targets: Target[] = []
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const edgeTargets = new Map<DiagramEdge, Target>()
+  const stubs = new Map<string, Target[]>()
+  const paths = new Map(wired.map((edge, i) => [edge, links.get(String(i))]))
+  for (const edge of edges) {
+    const node = byId.get(edge.from) ?? byId.get(edge.to)
+    if (!node) continue
+    const path = paths.get(edge)
+    const mid = path?.[Math.floor(path.length / 2)]
+    const target = { node, edge, x: mid?.x ?? 0, y: mid?.y ?? 0 }
+    edgeTargets.set(edge, target)
+    targets.push(target)
+    if (!mid) {
+      const pending = stubs.get(node.id) ?? []
+      pending.push(target)
+      stubs.set(node.id, pending)
     }
-    for (const [key, edge] of pairs) {
-      const path = links.get(key)
-      const mid = path?.[Math.floor(path.length / 2)]
-      const step = byId.get(edge.from)
-      if (!path || !mid || !step) continue
-      const target =
-        'kind' in edge ? routeTargets.get(edge) : { node: step, edge, ...mid }
-      if (!target) continue
-      if (!('kind' in edge)) targets.push(target)
-      for (const p of path) cells.set(p.y * width + p.x, target)
-    }
-    for (const target of routeTargets.values()) targets.push(target)
-    for (const step of steps) {
-      const rect = nodes.get(ids.get(step.id) ?? '')
-      if (!rect) continue
-      const { x, y, w, h } = rect
-      const target = {
-        node: step,
-        x: x + Math.floor(w / 2),
-        y: y + Math.floor(h / 2),
-      }
-      targets.push(target)
-      for (let dy = 0; dy < h; dy++)
-        for (let dx = 0; dx < w; dx++) {
-          const pos = (y + dy) * width + x + dx
-          // A connector belongs to the wire for clicks and the block for fill.
-          if (cells.has(pos)) ports.set(pos, target)
-          else cells.set(pos, target)
-        }
-    }
-    for (const [index, stage] of stages.entries()) {
-      const rect = nodes.get(`g${index}`)
-      if (!rect) continue
-      const { x, y, w, h } = rect
-      const target = {
-        node: stage,
-        x: x + 3 + Math.floor(Bun.stringWidth(stage.displayName) / 2),
-        y,
-      }
-      targets.push(target)
-      const mark = (x: number, y: number) => {
-        const pos = y * width + x
-        if (!cells.has(pos)) cells.set(pos, target)
-      }
-      for (let i = 0; i < w; i++) {
-        mark(x + i, y)
-        mark(x + i, y + h - 1)
-      }
-      for (let i = 1; i < h - 1; i++) {
-        mark(x, y + i)
-        mark(x + w - 1, y + i)
-      }
-    }
-    const runs = rows.flatMap((row, y) => {
-      const parts: {
-        text: string
-        position: number
-        target?: Target
-        block?: Target
-      }[] = []
-      let x = 0
-      for (const char of row) {
-        const position = y * width + x
-        const target = cells.get(position)
-        const block = ports.get(position)
-        const last = parts.at(-1)
-        if (last && last.target === target && last.block === block)
-          last.text += char
-        else parts.push({ text: char, position, target, block })
-        x += Bun.stringWidth(char)
-      }
-      if (y < rows.length - 1) parts.push({ text: '\n', position: -y - 1 })
-      return parts
-    })
-    return { rows, width, targets, cells, source, runs }
-  } catch (error) {
-    return { source, error: String(error) }
   }
+  for (const [edge, path] of paths) {
+    const target = edgeTargets.get(edge)
+    if (!path || !target) continue
+    const choices = [target]
+    for (const { x, y } of path) {
+      const entry = hits[y]?.get(x)
+      hits[y]?.set(x, entry ? [...entry, target] : choices)
+    }
+  }
+  function mark(x: number, y: number, choices: readonly Target[]) {
+    const row = hits[y]
+    if (!row?.has(x)) row?.set(x, choices)
+  }
+  for (const step of steps) {
+    const rect = nodes.get(ids.get(step.id) ?? '')
+    if (!rect) continue
+    const { x, y, w, h } = rect
+    const target = {
+      node: step,
+      x: x + Math.floor(w / 2),
+      y: y + Math.floor(h / 2),
+    }
+    targets.push(target)
+    const choices = [target]
+    for (let dy = 0; dy < h; dy++)
+      for (let dx = 0; dx < w; dx++) mark(x + dx, y + dy, choices)
+    appendStubs(rect, stubs.get(step.id) ?? [])
+  }
+  for (const [index, stage] of stages.entries()) {
+    const rect = nodes.get(`g${index}`)
+    if (!rect) continue
+    const { x, y, w, h } = rect
+    const target = {
+      node: stage,
+      x: x + 3 + Math.floor(Bun.stringWidth(stage.displayName) / 2),
+      y,
+    }
+    targets.push(target)
+    const choices = [target]
+    for (let i = 0; i < w; i++) {
+      mark(x + i, y, choices)
+      mark(x + i, y + h - 1, choices)
+    }
+    for (let i = 1; i < h - 1; i++) {
+      mark(x, y + i, choices)
+      mark(x + w - 1, y + i, choices)
+    }
+  }
+  function appendStubs(
+    rect: { x: number; y: number; w: number; h: number },
+    pending: Target[],
+  ) {
+    if (!pending.length) return
+    // Keep dense diagrams compact: a shared arrow cycles through the exact
+    // targets in Details. Keep dashed and solid paths separately selectable.
+    const groups = Map.groupBy(pending, ({ node, edge }) =>
+      JSON.stringify([
+        feedback(edge),
+        edge?.to === node.id && edge.from !== node.id,
+        pending.length > 3 &&
+        edge?.to !== '$end' &&
+        edge?.to !== '$fail' &&
+        edge?.from !== edge?.to
+          ? ''
+          : [edge?.from, edge?.to],
+      ]),
+    )
+    const y = rect.y + Math.floor(rect.h / 2)
+    const port = rect.x + rect.w - 1
+    for (const choices of groups.values()) {
+      const first = choices[0]
+      const edge = first?.edge
+      if (!edge) continue
+      const incoming = edge.to === first.node.id && edge.from !== first.node.id
+      const other = incoming ? edge.from : edge.to
+      const endpoint = choices.every(
+        (t) => t.edge?.from === edge.from && t.edge?.to === edge.to,
+      )
+        ? shortId(other)
+        : '…'
+      const line = feedback(edge) ? '┄┄' : '──'
+      const arrow = incoming ? `◀${line}` : `${line}▶`
+      const row = rows[y] ?? ''
+      const end = port + 1 + Bun.stringWidth(`${arrow} ${endpoint}`)
+      const attached =
+        Bun.sliceAnsi(row, port, port + 1) === '│' &&
+        !Bun.sliceAnsi(row, port + 1, end).trim()
+      const x = attached ? port : Bun.stringWidth(row) + 2
+      const text = attached
+        ? `├${arrow} ${endpoint}`
+        : `${shortId(first.node.id)} ${arrow} ${endpoint}`
+      const count = Bun.stringWidth(text)
+      rows[y] =
+        Bun.sliceAnsi(row, 0, x) +
+        ' '.repeat(Math.max(0, x - Bun.stringWidth(row))) +
+        text +
+        Bun.sliceAnsi(row, x + count)
+      for (const target of choices) {
+        target.x =
+          x + (attached ? 2 : Bun.stringWidth(shortId(first.node.id)) + 2)
+        target.y = y
+      }
+      for (let i = 0; i < count; i++) hits[y]?.set(x + i, choices)
+    }
+  }
+  const width = rows.reduce(
+    (max, row) => Math.max(max, Bun.stringWidth(row)),
+    0,
+  )
+  const cells = new Map<number, readonly Target[]>()
+  for (const [y, row] of hits.entries())
+    for (const [x, choices] of row) cells.set(y * width + x, choices)
+  const runs = rows.flatMap((row, y) => {
+    const parts: {
+      text: string
+      position: number
+      choices?: readonly Target[]
+    }[] = []
+    let x = 0
+    let painted = ''
+    for (const glyph of row) {
+      const position = y * width + x
+      const choices = hits[y]?.get(x)
+      const dash = choices?.length === 1 && feedback(choices[0]?.edge)
+      const text =
+        dash && glyph === '─' ? '┄' : dash && glyph === '│' ? '┆' : glyph
+      painted += text
+      const last = parts.at(-1)
+      if (last && last.choices === choices) last.text += text
+      else parts.push({ text, position, choices })
+      x += Bun.stringWidth(glyph)
+    }
+    rows[y] = painted
+    if (y < rows.length - 1) parts.push({ text: '\n', position: -y - 1 })
+    return parts
+  })
+  return { rows, width, targets, cells, runs }
 }
-export type DependencyDiagram = Extract<
-  ReturnType<typeof dependencyDiagram>,
-  { width: number }
->
+
+function shortId(id: string) {
+  const text = label(id)
+  return Bun.stringWidth(text) <= 20 ? text : `${Bun.sliceAnsi(text, 0, 19)}…`
+}
+export type DependencyDiagram = ReturnType<typeof render> & {
+  source: string
+  error?: never
+}

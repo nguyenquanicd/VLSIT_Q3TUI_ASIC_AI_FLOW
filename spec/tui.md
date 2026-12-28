@@ -500,10 +500,21 @@ affected work after the user's decision.
 
 ### Flow Manager workbench
 
-In Dependencies and Details, distinguish conditional routes, returns and
-`$end`/`$fail` from ordinary prerequisites. Show the resolved targets,
-conditions, reasons and feedback relationships without traversing loops
-indefinitely. Offer `next` targets in the definition editor.
+In Dependencies, Sequence and Task Flow, keep the diagram to named nodes,
+stage frames and directional connectors. Leave space between rows, parallel
+branches and the inside of stage frames. Allow scrolling and expansion
+rather than squeezing the diagram to fit. Use dashed lines for feedback
+and solid lines for all other links, including loop returns. Use neutral
+colors except for the selected item, which uses the theme's primary color.
+Hover and selection do not recolor neighboring items or dim the diagram.
+
+Click a node or connector to show Details. Keep keyboard navigation and
+edge cycling available. Do not append a route list or print conditions
+and reasons on the canvas. Preserve access to distinct choices even when
+they share endpoints. In Details, distinguish conditional routes, returns
+and `$end`/`$fail` from ordinary prerequisites. Show targets, conditions,
+reasons and feedback relationships without traversing loops indefinitely.
+Offer `next` targets in the definition editor.
 
 Explorer selects a Flow, Stage or Step by source without changing the project's
 execution flow. Split MainPanel evenly between Diagram and Editor by default.
@@ -520,7 +531,7 @@ BottomPanel also provides Problems.
 
 | Definition | Diagram | Editor |
 | --- | --- | --- |
-| Flow | Dependencies between [resolved](flow.md#validation-and-completion) step instances, grouped by stage after overrides and drops. Show all reasons for each edge, including stage order, artifacts and run_after. | FLOW.md |
+| Flow | Dependencies between [resolved](flow.md#validation-and-completion) step instances, grouped by stage after overrides and drops. Show all reasons for each edge in Details, including stage order, artifacts and run_after. | FLOW.md |
 | Stage | Sequence in declaration order before flow overrides. Show conditional entries and their declared settings. | STAGE.md |
 | Step | Task Flow with default invocations, [choices](step.md#runtime-branching) and loops. For an extension runner, show tasks without edges and indicate that the addon determines execution order. | STEP.md |
 

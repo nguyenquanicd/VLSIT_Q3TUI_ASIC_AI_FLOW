@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Spaced out Flow Manager diagrams and moved route information into Details.
+  Select a connector to inspect it. Feedback uses dashed lines and only
+  the selected item changes color.
 - Added Wrap to Flow Manager's definition and companion editors. It starts
   off and remembers your choice without changing the file.
 - Removed repeated IDs from Task Details in Flow Manager. Invocations
