@@ -55,12 +55,10 @@ alone may commit accepted work. Inspect the index first. If unrelated changes
 are staged, preserve them and defer the commit. Stage only reviewed paths or
 hunks and compare the staged diff with the accepted candidate. Recheck
 the selected L2 reports and commit each accepted feedback unit separately.
-During the [S09 transition](../decisions/ADR-0006-scoped-delivery.md#transition)
-the pre-commit hook must run full regression on the unchanged staged tree.
-Stop if a required hook is missing or any hook fails. Never bypass a hook.
-After migration, full regression belongs to integration CI rather than
-each local commit. The [activation checklist](../planning/S09-verification-delivery.md#activation-checklist)
-tracks the cutover. Under the scoped policy, inspect the affected plan,
+The [S09 migration](../planning/S09-verification-delivery.md#activation-checklist)
+itself requires the full staged hook. From the following commit, full
+regression belongs to integration CI. No local hook is required. Stop if
+an installed hook fails; never bypass it. Inspect the affected plan,
 verify coverage of every changed path, and recheck the accepted reports
 against the exact staged candidate. Do not repeat passing suites merely
 because files moved into the index. A changed candidate requires

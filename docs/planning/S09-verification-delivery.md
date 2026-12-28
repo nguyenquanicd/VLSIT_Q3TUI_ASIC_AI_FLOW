@@ -12,7 +12,7 @@ local evidence from hosted rollout. No product behavior changes.
 | S09-N | S09-M | DEV_BE | Release notes | Extract one nonempty dated section for a stable version. Reject absent or ambiguous content. | Delivered locally at `8e1927d` |
 | S09-V | S09-C | DEV_BE | Tag workflow | Verify the tagged main revision and successful push run; rebuild, verify and draft only on a new version tag. | Delivered locally at `8e1927d` |
 | S09-G | S09-D | LEAD | Contributor policy | Align contributor and agent instructions, version preparation, QC and publication authority. | Delivered locally at `8e1927d` |
-| S09-R | S09-N, S09-V, S09-G, S09-T | LEAD | Hosted rollout | Confirm hosted permissions, actual branch runs and artifact integrity. Coordinate the shared branch with maintainers. | In progress; [first push failed](../verification/reviews/S09.md#pipeline) |
+| S09-R | S09-N, S09-V, S09-G, S09-T | LEAD | Hosted rollout | Confirm hosted permissions, actual branch runs and artifact integrity. Coordinate the shared branch with maintainers. | [Scoped push passed](../verification/reviews/S09.md#pipeline); integration and artifacts pending |
 
 ## Assignment and handoff
 
@@ -35,10 +35,11 @@ itself must pass the existing staged regression.
 
 - [x] Owner approved affected verification and independent QC for local
   commits, with full regression reserved for integration after activation.
-- [ ] Maintainers confirm the hosted checks with links to the relevant runs
-  in the [S09 review](../verification/reviews/S09.md).
-- [ ] Review the governing instructions and migration diff independently.
-  Verify the staged migration under the existing gate and record the commit.
+- [x] Owner confirmed team agreement following the successful
+  [hosted development check](../verification/reviews/S09.md#pipeline).
+- Migration gate: independently review the governing instructions and run
+  the full staged hook on this migration. Its commit activates scoped local
+  delivery for subsequent commits. Record the commit and verdict in the
+  next tracked review, not in the candidate under review.
 
-Until activation, a missing required hook blocks commits, not development
-or affected verification. Push, merge and release remain separate decisions.
+Push, merge and release remain separate decisions.

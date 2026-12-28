@@ -71,8 +71,8 @@ outcomes, observed results and limitations. The reviewer inspects the diff, chec
 architecture and regression risk, and independently evaluates the test design
 and evidence. QC does not rerun tests. Return missing or stale evidence to the
 developer. Developers run the affected feature suites during implementation.
-Reserve full regression for integration CI and the
-[transition gate](../decisions/ADR-0006-scoped-delivery.md#transition).
+Reserve full regression for integration CI after the one-time
+[migration gate](../decisions/ADR-0006-scoped-delivery.md#transition).
 Include typecheck, lint, tests and build as applicable. Report failures and skipped
 checks separately. Keep secrets out of records.
 

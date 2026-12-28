@@ -91,11 +91,10 @@ root, use [developer preflight](docs/guidelines/testing.md#developer-preflight)
 to fix scoped failures before READY. Run affected suites on the frozen
 candidate and report evidence for independent QC.
 Inspect `bun run verify --plan --affected` before running scoped checks.
-Keep a separate commit for each accepted feedback unit. The
-[delivery transition](docs/decisions/ADR-0006-scoped-delivery.md#transition)
-describes when integration CI takes over full regression. Check the
-[activation checklist](docs/planning/S09-verification-delivery.md#activation-checklist)
-before using scoped checks as the sole local test gate. Local commits
+Keep a separate commit for each accepted feedback unit. Compare staged
+changes to the accepted diff and recheck affected reports before committing.
+Under [S09](docs/planning/S09-verification-delivery.md#activation-checklist),
+integration CI runs full regression. Local commits
 do not trigger GitHub Actions or imply permission to push.
 
 | Command | Checks |
@@ -119,9 +118,8 @@ For [OpenCode team setup](docs/guidelines/ensemble.md), use the project role
 files and local provider settings. Review the effective hooks path with
 `git config --get core.hooksPath`. Preserve existing hooks. The
 [versioned transition hook](.githooks/pre-commit) runs `bun run check` on
-the staged tree. If the active delivery policy requires it and it is
-missing, stop and resolve checkout setup before committing. Never bypass
-a hook. The hosted policy requires no new client-side hooks.
+the staged tree when installed. It is not required for ordinary local
+commits. Never disable or bypass an installed hook.
 
 ## Linux CI
 

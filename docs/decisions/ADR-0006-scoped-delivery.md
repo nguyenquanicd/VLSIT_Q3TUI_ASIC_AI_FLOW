@@ -33,11 +33,12 @@ permission to push. This approval sets the target policy; it is not evidence
 that hosted checks have run. Record activation separately in the
 [S09 plan](../planning/S09-verification-delivery.md#activation-checklist).
 
-Apply the existing staged full regression to the migration itself. Do not
-disable or bypass installed hooks. Before retiring the mandatory local
-regression, maintainers must confirm hosted checks and adopt the new policy
-in the checkout's governing instructions. Until then retain the staged
-full gate. No new local hook is required by the hosted policy.
+The owner confirmed team agreement after the successful
+[development push](../verification/reviews/S09.md#pipeline). The migration
+adopts this policy in the governing instructions. It requires independent
+review and the existing full staged regression. Scoped delivery takes effect
+for subsequent commits. Do not disable or bypass installed hooks. No new
+local hook is required by the hosted policy.
 
 ## Rationale
 

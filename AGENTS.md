@@ -114,7 +114,9 @@ Developers submit verified work as Ready for Review. Only the independent review
 it Accepted. Follow the [delivery rules](docs/guidelines/conventions.md#delivery-and-review).
 QC reviews evidence without editing the candidate or running tests. Never discard,
 stash or commit unrelated work. Only LEAD may commit after independent acceptance
-and the [staged gate](docs/guidelines/workflow.md#review-and-delivery).
+and the [staged gate](docs/guidelines/workflow.md#review-and-delivery):
+match the staged diff to the accepted candidate and recheck fresh affected
+reports. Full regression belongs to integration CI, not every local commit.
 Never bypass hooks. Push and release each need separate owner approval.
 Follow the [branch and release checklist](CONTRIBUTING.md#branch-and-release-checklist).
 Use reviewed PRs from `dev/<topic>` to `dev/candidate` and from there to
