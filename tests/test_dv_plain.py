@@ -2605,6 +2605,46 @@ def test_a_passing_test_that_logs_unchecked_goes_to_the_planner(tmp_path, tools_
     assert _hand_unchecked(step, ctx, acts, status)                                       # (fixed in between: counted afresh)
 
 
+def test_the_status_keeps_the_signoff_check_until_something_it_reads_changes(tmp_path, tools_dir, llm, monkeypatch):
+    """rv32iv: 6.5 s at every status refresh. Approving never uses the kept answer."""
+    from q3tui.flows.dv.plain import conformance
+
+    eng = _signoff_engine(tmp_path, tools_dir, llm, extra_cfg="tb: {mutants: 0, coverage: false}\n")
+    run_step(eng, "signoff")
+    step, n = eng.by_name["signoff"], []
+    real = conformance.inspect
+    monkeypatch.setattr(conformance, "inspect", lambda *a: n.append(1) or real(*a))
+
+    def checks(do) -> int:
+        n.clear()
+        do()
+        return len(n)
+
+    def view():
+        return eng.evaluate(step)
+
+    checks(view)
+    assert checks(view) == 0 and checks(eng.status) == 0
+    assert checks(lambda: eng.approve("signoff")) >= 1 and view().ready
+    tb, rtl = tmp_path / "src/tb", next((tmp_path / "src/rtl").glob("*.sv"))
+    for f in (tmp_path / "build/sim/tb/run_TC-001.log", next((tb / "tests").glob("*.sv")), tb / "tb_top.sv", rtl, tmp_path / "spec/spec.md",
+              tmp_path / "schemas/test_plan.json"):
+        view()
+        old = f.read_bytes()
+        f.write_bytes(old + b"\n")
+        assert checks(view) == 1, f
+        f.write_bytes(old)
+        checks(view)
+    assert view().ready
+    log = tmp_path / "build/sim/tb/run_TC-001.log"
+    log.write_text(log.read_text() + "TC-001 UNCHECKED latency\n")
+    assert not view().ready and not view().ready
+    with pytest.raises(EngineError):
+        eng.approve("signoff", force=True)
+    eng.project.cfg.tb.coverage_goal = 50.0
+    assert checks(view) == 1                                                              # (a setting)
+
+
 def test_failures_are_judged_once_after_the_last_batch_not_after_each(tmp_path, tools_dir, llm):
     """While tb has batches to build, a failing test is recorded and the next batch built and run; the triage reads the failures once, after
     the last batch (rv32iv: the same RTL bug judged again every batch, a triage each time, then a "keeps failing" question that stops the run)."""

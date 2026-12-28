@@ -423,7 +423,8 @@ How strong the testbench is and what was verified (rules VER-11 and VER-12 of th
   A supplied quote must match the specification, a parsed requirement or a recorded answer; one too short to check (under 12 characters) is a warning.
   Strict mode blocks on short quotes and requires missing ones to be supplied. Mandatory plan and testbench findings stay open until fixed or accepted. The current plan, selection, compile status, logs, activity and coverage must agree,
   and enabled coverage and mutation goals must be met. A log that says `UNCHECKED` blocks although the test passed. Stale inputs or changed logs require rerunning simulation; unchanged passing cases retain their logs.
-  A diagnostic report remains available when approval is blocked.
+  A diagnostic report remains available when approval is blocked. The status views keep the check's last answer while no file or setting it reads changed
+  (`StepDef.shown_blocker`, `conformance.stamp`); approving and the end of a run always check the files themselves.
 - **Accepting a finding** (`plain/accept.py`, `schemas/dv_signoff_accepted.json`): a judgement — a `must` finding, a quote not in the spec, a planned function or
   matrix cell without a test, a failure mode never checked, a requirement below the mutation threshold, a coverage group's holes — has an id in the report and can be
   accepted with a reason: `q3tui accept-finding <id> -m "…"` (`--withdraw` takes it back), or sign-off → Blockers in the TUI (`a` / `w`); then run `signoff` again.

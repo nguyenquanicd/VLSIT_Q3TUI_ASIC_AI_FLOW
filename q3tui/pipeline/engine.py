@@ -451,9 +451,9 @@ class Engine:
                 status, detail = "missing_input", msg
         if status == "user":
             gate = "none" if gate == "none" else "approved"  # your own artifacts need no review
-        if status in ("done", "user") and (reason := step.approval_blocker(self)):
+        if status in ("done", "user") and (reason := step.shown_blocker(self)):
             gate, detail = "open", reason
-        elif status in ("stale", "missing_input") and gate == "approved" and step.approval_blocker(self):
+        elif status in ("stale", "missing_input") and gate == "approved" and step.shown_blocker(self):
             gate = "open"
         if status in ("pending", "missing_input", "unavailable", "failed") and gate == "open":
             gate = "none" if not rec else gate

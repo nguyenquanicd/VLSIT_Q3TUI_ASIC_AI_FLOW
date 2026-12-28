@@ -3,7 +3,7 @@
 A plain string blocks until the evidence is right (run the step again); an `accept.Issue` is a judgement you may accept with a reason."""
 from __future__ import annotations
 
-import re
+import os
 from collections import Counter
 
 from q3tui.core.project import read_json, sha256_json
@@ -208,6 +208,48 @@ def inspect(engine, lay) -> list[str]:
         if groups and cov.get(tc) != (coverage.parse(text, tc) or {"sim": {}, "bins": {}}):
             out.append(f"{tc}: stored functional coverage differs from the log")
     return out
+
+
+def stamp(engine, lay) -> str:
+    """Changes whenever something `inspect` / `closure_issues` read changes: the size and time of every file under the folders they read, the
+    simulator commands and the settings. Milliseconds, where the check itself reads and parses every test and log (rv32iv: 6.5 s, at every
+    status refresh). For showing the state only: an approval checks the files themselves."""
+    from q3tui.eda.tools import load_tools
+
+    project, st = engine.project, engine.state
+    seen: list[tuple] = []
+
+    def add(p) -> None:
+        try:
+            s = os.stat(p)
+            seen.append((str(p), s.st_mtime_ns, s.st_size, s.st_ino))
+        except OSError:
+            seen.append((str(p), None))
+
+    man = read_json(lay.schemas / "sw_manifest.json", default={}) or {}
+    prog = project.root / (man.get("prog_dir") or "build/tb/programs")
+    prep = next((x for x in engine.pipeline_steps if x.kind == "dv_prepare"), None)
+    for top in dict.fromkeys(p for p in (lay.schemas, lay.tb, lay.rtl, prog, prep.sw_dir(engine) if prep else None) if p):
+        for d, _, names in os.walk(top):
+            for n in names:
+                add(os.path.join(d, n))
+    work = lay.sim / "tb"
+    if work.is_dir():
+        for e in os.scandir(work):
+            if e.is_file():
+                add(e.path)
+    for p in project.spec_documents():
+        add(p)
+    for t in man.get("tests") or []:  # (files a test reads from elsewhere)
+        for x in t.get("external") or []:
+            add(prog / x)
+    for args, _ in simulate.test_plusargs(project).values():
+        for a in args:
+            if (v := a.partition("=")[2]).startswith("/"):
+                add(v)
+    tools = load_tools(project.cfg, project.root)
+    return sha256_json([sorted(seen, key=str), project.cfg.tb.model_dump(mode="json"), [tools.roles[r].model_dump(mode="json") for r in ("sim", "run") if r in tools.roles],
+                        st.accepted_defaults, st.closed_questions, (st.step_meta.get("testplan") or {}).get("plan")])
 
 
 def mutation_inputs(lay) -> str:

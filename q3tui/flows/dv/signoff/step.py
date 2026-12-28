@@ -86,6 +86,19 @@ class SignoffStep(VlsitStep):
             return f"cannot validate sign-off evidence: {exc}"
         return None
 
+    def shown_blocker(self, engine) -> str | None:
+        if not self._plain(engine):
+            return None
+        from q3tui.flows.dv.plain import conformance
+
+        try:
+            now = conformance.stamp(engine, self.lay(engine))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            return self.approval_blocker(engine)
+        if getattr(self, "_shown", (None, None))[0] != now:
+            self._shown = (now, self.approval_blocker(engine))  # (the stamp is from before the check: a file changed meanwhile asks again)
+        return self._shown[1]
+
     def outputs(self, engine) -> list[Path]:
         from q3tui.flows.dv.plain import report
 

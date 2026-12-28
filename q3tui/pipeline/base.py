@@ -213,6 +213,11 @@ class StepDef:
         """An evidence defect that manual approval, --force and unattended runs cannot waive."""
         return None
 
+    def shown_blocker(self, engine: "Engine") -> str | None:
+        """`approval_blocker` for the status views, asked at every refresh: a step whose check is slow may keep its answer while nothing it
+        reads changed. Approving, and the end of a run, always ask `approval_blocker` itself."""
+        return self.approval_blocker(engine)
+
     def pending_reviews(self, engine: "Engine") -> list[str]:
         """Ids of this step's own reviewable items (an SVA assertion, a flagged requirement, …) you have not yet
         confirmed or rejected — distinct from blocking questions (a gap only you can decide). Non-empty: `approve()`
