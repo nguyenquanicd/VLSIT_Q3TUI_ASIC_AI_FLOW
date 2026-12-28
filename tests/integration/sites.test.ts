@@ -363,7 +363,8 @@ test.skipIf(process.platform !== 'linux')(
       const home = join(root, 'user')
       const projectRoot = join(root, '.q3studio')
       const { install, publish } = repository(t)
-      const rules = 'assets/rules.md'
+      const rules = 'templates/report.md'
+      const reference = 'reference.md'
       const guide = 'skills/guide/SKILL.md'
       const schema = {
         type: 'object',
@@ -376,10 +377,16 @@ test.skipIf(process.platform !== 'linux')(
         [home, 'user'],
         [install.source, 'bundled'],
       ] as const) {
-        mkdirSync(join(directory, 'assets'), { recursive: true })
+        mkdirSync(join(directory, 'templates'), { recursive: true })
         mkdirSync(join(directory, 'skills', 'guide'), { recursive: true })
         writeFileSync(join(directory, rules), `${label} asset`)
+        writeFileSync(join(directory, reference), `${label} reference`)
         writeFileSync(join(directory, guide), `${label} skill`)
+        writeFileSync(
+          join(directory, 'templates/unused.md'),
+          'Unselected asset',
+        )
+        writeFileSync(join(directory, 'skills/guide/extra.md'), 'Skill sibling')
       }
       writeFileSync(
         join(home, 'config.yaml'),
@@ -391,13 +398,13 @@ test.skipIf(process.platform !== 'linux')(
       )
       const content = `${definition(`gate: manual
 model: team/vendor/model
-assets: {rules: ${rules}}
-skills: {guide: ${guide}}
+assets: {rules: ${rules}, reference: ${reference}, unused: templates/unused.md}
+skills: {review: ${guide}}
 tasks:
   - assess:
       type: llm
-      assets: [rules]
-      skills: [guide]
+      assets: [rules, reference]
+      skills: [review]
       output_format: json
       output_schema: response.json`)}
 <!-- assess -->
@@ -449,15 +456,21 @@ Assess these inputs.
         })
         expect(request.access.assets).toEqual([
           { id: 'rules', content: `${label} asset` },
+          { id: 'reference', content: `${label} reference` },
         ])
         expect(request.access.skills).toEqual([
-          { id: 'guide', content: `${label} skill` },
+          { id: 'review', content: `${label} skill` },
         ])
         expect(request.assignment.output_schema).toEqual(schema)
+        expect(prompt).not.toContain('Unselected asset')
+        expect(prompt).not.toContain('Skill sibling')
+        expect(prompt).not.toContain(rules)
+        expect(prompt).not.toContain(guide)
         for (const other of ['project', 'user', 'bundled'].filter(
           (tier) => tier !== label,
         )) {
           expect(prompt).not.toContain(`${other} asset`)
+          expect(prompt).not.toContain(`${other} reference`)
           expect(prompt).not.toContain(`${other} skill`)
         }
         const { items } = await observer.execution.listStepRuns({ executionId })
@@ -481,7 +494,7 @@ Assess these inputs.
           { ...project, commit, status: 'installed', links: [alias] },
         ])
         if (label !== 'bundled')
-          for (const file of [rules, guide])
+          for (const file of [rules, reference, guide])
             rmSync(join(label === 'project' ? projectRoot : home, file))
       }
     } finally {
@@ -520,9 +533,12 @@ for (const tamper of [false, true])
           'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
         )
         const { install, publish } = repository(t)
-        const rules = join(install.source, 'assets', 'rules.md')
-        mkdirSync(join(install.source, 'assets'))
+        const rules = join(install.source, 'templates', 'rules.md')
+        const guide = join(install.source, 'skills', 'guide', 'SKILL.md')
+        mkdirSync(join(install.source, 'templates'))
+        mkdirSync(join(install.source, 'skills', 'guide'), { recursive: true })
         writeFileSync(rules, 'Bundled rules')
+        writeFileSync(guide, 'Bundled skill')
         const content = `---
 schema_version: 1
 version: "1.0.0"
@@ -530,7 +546,9 @@ description: Original
 gate: manual
 model: team/vendor/model
 assets:
-  rules: assets/rules.md
+  rules: templates/rules.md
+skills:
+  review: skills/guide/SKILL.md
 outputs:
   report:
     paths: [report.md]
@@ -539,9 +557,11 @@ tasks:
       type: llm
       output_format: text
       assets: [rules]
+      skills: [review]
   - draft:
       type: llm
       assets: [rules]
+      skills: [review]
       output_format: markdown
       write:
         - report: {from: response}
@@ -576,7 +596,9 @@ Original instructions.
         const status = () => snapshot().state.execution.status
         await until(() => prompts.length === 1)
         expect(prompts[0]).toContain('Bundled rules')
+        expect(prompts[0]).toContain('Bundled skill')
         writeFileSync(rules, 'Replacement rules')
+        writeFileSync(guide, 'Replacement skill')
         await update(
           'New prompt',
           content.replace('Original instructions', 'Revised instructions'),
@@ -600,8 +622,13 @@ Original instructions.
         }
         expect(status()).toBe('waiting')
         expect(prompts[1]).toContain('Bundled rules')
+        expect(JSON.parse(prompts[1] ?? '{}').access.skills).toEqual([
+          { id: 'review', content: 'Bundled skill' },
+        ])
         expect(prompts[1]).not.toContain('Replacement rules')
+        expect(prompts[1]).not.toContain('Replacement skill')
         writeFileSync(rules, 'Bundled rules')
+        writeFileSync(guide, 'Bundled skill')
         expect(JSON.parse(prompts[1] ?? '{}').assignment.prompt).toBe(
           'Original instructions.',
         )

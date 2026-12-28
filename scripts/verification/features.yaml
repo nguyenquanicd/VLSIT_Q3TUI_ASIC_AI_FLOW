@@ -145,6 +145,7 @@ workflow:
       src/api/workflow.ts,
       src/api/definition*.ts,
       src/api/stage-condition.ts,
+      src/server/definitions/resources.ts,
       src/server/definitions/workflow.ts,
       src/tui/features/workflow/**,
       spec/schemas/flow.schema.json,
@@ -155,6 +156,7 @@ workflow:
     - tests/integration/workflow.test.ts
     - tests/integration/edit-errors.test.ts
     - tests/integration/definition-resources.test.ts
+    - tests/integration/sites.test.ts
     - tests/api/definition-preview.test.ts
     - tests/api/definition-completions.test.ts
     - tests/runtime/assistant-definition-refresh.test.tsx
@@ -315,6 +317,8 @@ assistant-persistence:
 models:
   paths:
     [
+      src/api/definition-resource-path.ts,
+      src/server/definitions/resources.ts,
       src/server/runtime/models/**,
       src/server/persistence/model-store.ts,
       src/server/runtime/opencode/inference.ts,

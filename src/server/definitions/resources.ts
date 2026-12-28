@@ -14,6 +14,7 @@ import {
 } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { inspect, same } from '../../api/definition-preview'
+import { isResourcePath } from '../../api/definition-resource-path'
 import { ApiError } from '../../api/error'
 import type {
   DefinitionDocument,
@@ -29,7 +30,7 @@ export type CapturedDocument = DefinitionDocument & {
   resourceHashes?: Record<string, string>
 }
 
-// Match the model reader's exclusions. Resource paths are not artifact globs.
+// Keep the existing rules for schemas and pinned content-addressed files.
 const privateName =
   /^(?:\.git|\.q3studio|\.ssh|\.aws|\.env(?:\..*)?|\.netrc|\.npmrc|credentials(?:\.json)?|id_(rsa|ed25519|ecdsa)|.*\.(pem|p12|pfx|key)|(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?)$/i
 
@@ -210,14 +211,7 @@ export function captureResources(
               paths && typeof paths === 'object' && Object.hasOwn(paths, id)
                 ? (paths as Record<string, unknown>)[id]
                 : undefined
-            add(
-              kind,
-              id,
-              typeof path === 'string' && path.startsWith(`${kind}/`)
-                ? path
-                : '',
-              shared,
-            )
+            add(kind, id, isResourcePath(kind, path) ? path : '', shared)
           }
         }
         if (task.outputSchema)

@@ -160,8 +160,18 @@ or cyclic link and identify the selected entry.
 Resolve relative `assets` and `skills` paths by looking under the project's `.q3studio/` first
 and then `Q3STUDIO_HOME`. For a step from an installed site, look under the root of the pinned
 site that supplied the resolved `STEP.md` after both of those roots. The first match supplies
-the resource. For example, a project can override a site's bundled `assets/lint-rules.md` by
-providing `.q3studio/assets/lint-rules.md`.
+the resource. Use the declared path directly, without prepending `assets/`
+or resolving it from `STEP.md`. For example, `.q3studio/templates/report.md`
+overrides a site's `templates/report.md`, just as `.q3studio/assets/lint-rules.md`
+overrides its `assets/lint-rules.md`. Only a missing file permits fallback.
+An unsafe or unreadable override must not silently select a different copy.
+
+[STEP resources](step.md#resources-and-work-units) name individual relative
+files, not absolute paths, parent traversals or globs. Do not follow resource
+links or read private files such as credentials and keys. Paths cannot address
+the lookup root's `state/`, `credentials/`, `config.yaml`, `sites.yaml` or
+`sites/` directly. The site lookup above selects the supplying site, not
+an arbitrary checkout. These restrictions do not change definition links.
 
 Resolve a relative schema path from the directory of the definition's Markdown file after
 following symbolic links. Resolve relative artifact paths from the root of the

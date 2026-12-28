@@ -342,8 +342,24 @@ with a valid result and the chosen successor is allowed by `next`.
 | `skills` | Map from ID to a `SKILL.md` path | No | Names reusable instructions for LLM tasks. |
 | `units` | Map describing the source and selection of IDs | No | Identifies work units such as RTL modules or test cases. |
 
-Q3 Studio resolves relative `assets` and `skills` paths using the
-[shared resource lookup rules](workspace.md#paths-and-resources).
+An asset path names a supporting file. `assets/` is a convention, not a
+required prefix. A skill path MUST have exactly the form
+`skills/<name>/SKILL.md`, with one directory between `skills` and the
+case-sensitive filename. The declaration ID is independent of that name.
+
+```yaml
+assets:
+  rules: rules.md
+  summary: templates/report.md
+  checklist: assets/lint.md
+skills:
+  review: skills/rtl-review/SKILL.md
+```
+
+Validate the declared paths before execution. For example, `skills/SKILL.md`,
+`skills/rtl/review/SKILL.md` and `skills/rtl-review/README.md` are invalid
+skill paths. Use the [shared resource lookup rules](workspace.md#paths-and-resources)
+for both maps. Only IDs selected by the LLM task supply its context.
 
 ### Work units
 

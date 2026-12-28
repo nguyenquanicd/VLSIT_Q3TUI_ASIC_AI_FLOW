@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   linkSync,
@@ -14,6 +15,7 @@ import { join } from 'node:path'
 import type { Question } from '../../src/api/tickets'
 import type { ResolvedArtifact, ResolvedStep } from '../../src/api/workflow'
 import { fingerprint } from '../../src/server/artifacts/evidence'
+import type { CapturedDocument } from '../../src/server/definitions/resources'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { Thread } from '../../src/server/persistence/ticket-store'
 import {
@@ -26,7 +28,7 @@ import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence
 import { toolFeedback, turnPrompt } from '../../src/server/runtime/models/turn'
 import type { ModelContext } from '../../src/server/runtime/models/types'
 import { checkedLog, openLog } from '../../src/server/runtime/tools/log'
-import { restoreUserHome } from '../fixtures/home'
+import { enterUserHome, restoreUserHome } from '../fixtures/home'
 
 let ctx: ModelContext
 let root: string
@@ -1169,6 +1171,128 @@ test('resource fallback is confined to the selected resource and rejects travers
     restoreUserHome(old)
   }
 })
+
+test('legacy model requests include selected root and custom assets and an independent skill ID', async () => {
+  const project = join(root, '.q3studio')
+  mkdirSync(join(project, 'templates'))
+  writeFileSync(join(project, 'templates/report.md'), 'Custom template')
+  writeFileSync(join(project, 'reference.md'), 'Root reference')
+  writeFileSync(join(project, 'skills/guide/SKILL.md'), 'Review instructions')
+  const doc = ctx.record.documents?.find((d) => d.key.kind === 'step')
+  if (!doc) throw Error('Missing step')
+  doc.content = doc.content
+    .replace(
+      '  other: assets/hidden.md',
+      `  template: templates/report.md
+  reference: reference.md
+  other: assets/hidden.md`,
+    )
+    .replace(
+      '  guide: skills/guide/SKILL.md',
+      '  review: skills/guide/SKILL.md',
+    )
+  ctx.task.assets = ['template', 'reference', 'rules']
+  ctx.task.skills = ['review']
+  const prompt = await buildPrompt(ctx)
+  expect(JSON.parse(prompt).access).toMatchObject({
+    assets: [
+      { id: 'template', content: 'Custom template' },
+      { id: 'reference', content: 'Root reference' },
+      { id: 'rules', content: 'Rules content' },
+    ],
+    skills: [{ id: 'review', content: 'Review instructions' }],
+  })
+  expect(prompt).not.toContain('Hidden resource')
+  expect(prompt).not.toContain('templates/report.md')
+})
+
+test.each([
+  ['assets', 'state/private.txt'],
+  ['assets', 'config.yaml'],
+  ['assets', 'sites.yaml'],
+  ['assets', 'sites/unrelated/reference.md'],
+  ['assets', 'credentials.json'],
+  ['assets', 'templates/.env.local'],
+  ['assets', 'templates/private.key'],
+  ['assets', 'templates/../reference.md'],
+  ['assets', '/reference.md'],
+  ['assets', 'C:/reference.md'],
+  ['assets', 'templates/*.md'],
+  ['skills', 'skills/SKILL.md'],
+  ['skills', 'skills/guide/nested/SKILL.md'],
+  ['skills', 'skills/guide/skill.md'],
+  ['skills', 'Skills/guide/SKILL.md'],
+  ['skills', 'skills/.ssh/SKILL.md'],
+] as const)(
+  'rejects forbidden %s path %s before ordinary or pinned lookup',
+  async (kind, path) => {
+    const doc: CapturedDocument | undefined = ctx.record.documents?.find(
+      (d) => d.key.kind === 'step',
+    )
+    if (!doc) throw Error('Missing step')
+    if (kind === 'skills') ctx.task.assets = []
+    const original =
+      kind === 'assets' ? 'assets/rules.md' : 'skills/guide/SKILL.md'
+    doc.content = doc.content.replace(original, JSON.stringify(path))
+    const denied = { code: 'PERMISSION_DENIED' }
+    await expect(buildPrompt(ctx)).rejects.toMatchObject(denied)
+
+    // A legacy pin is not authorization to use a now-forbidden resource.
+    const content = 'Do not send this fixture'
+    const hash = createHash('sha256').update(content).digest('hex')
+    const pins = join(root, '.q3studio/state/model-inputs')
+    mkdirSync(pins, { recursive: true })
+    writeFileSync(join(pins, hash), content)
+    doc.modelFiles = { [JSON.stringify([true, path])]: { hash } }
+    await expect(buildPrompt(ctx)).rejects.toMatchObject(denied)
+  },
+)
+
+test.each([
+  'link',
+  'dangling link',
+  'hard link',
+  'linked parent',
+  'directory',
+  'invalid UTF-8',
+] as const)(
+  'an unsafe project resource override (%s) stops lookup before the user file',
+  async (kind) => {
+    const home = join(root, 'user')
+    const restore = enterUserHome(home)
+    try {
+      const relative = 'templates/report.md'
+      const doc = ctx.record.documents?.find((d) => d.key.kind === 'step')
+      if (!doc) throw Error('Missing step')
+      doc.content = doc.content.replace('assets/rules.md', relative)
+      mkdirSync(join(home, 'templates'), { recursive: true })
+      writeFileSync(join(home, relative), 'Safe fallback')
+      expect(JSON.parse(await buildPrompt(ctx)).access.assets).toEqual([
+        { id: 'rules', content: 'Safe fallback' },
+      ])
+
+      const directory = join(root, '.q3studio/templates')
+      const file = join(directory, 'report.md')
+      const hidden = join(work, 'private.txt')
+      if (kind === 'linked parent')
+        symlinkSync(join(home, 'templates'), directory, 'dir')
+      else {
+        mkdirSync(directory)
+        if (kind === 'link') symlinkSync(hidden, file, 'file')
+        else if (kind === 'dangling link')
+          symlinkSync(join(work, 'missing'), file, 'file')
+        else if (kind === 'hard link') linkSync(hidden, file)
+        else if (kind === 'directory') mkdirSync(file)
+        else writeFileSync(file, Buffer.from([0xff]))
+      }
+      await expect(buildPrompt(ctx)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED',
+      })
+    } finally {
+      restore()
+    }
+  },
+)
 
 test('plugin lists and searches only permitted inputs and writes only direct grants', () => {
   const plugin = createTaskPlugin(ctx)

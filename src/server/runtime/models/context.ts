@@ -6,6 +6,7 @@ import Ajv from 'ajv'
 import Ajv2019 from 'ajv/dist/2019'
 import Ajv2020 from 'ajv/dist/2020'
 import { parse } from 'yaml'
+import { isResourcePath } from '../../../api/definition-resource-path'
 import { ApiError } from '../../../api/error'
 import type { TicketContext } from '../../../api/tickets'
 import type {
@@ -133,8 +134,11 @@ function resources(
     )
       invalid('Unknown model resource.')
     const path = (configured as Record<string, unknown>)[id]
-    if (typeof path !== 'string' || !path.startsWith(`${kind}/`))
-      invalid('Invalid model resource location.')
+    if (!isResourcePath(kind, path))
+      throw new ApiError(
+        'PERMISSION_DENIED',
+        'Cannot read declared model resource.',
+      )
     const captured = pinnedInput(ctx, path, true)
     if (captured !== undefined) return { id, content: captured }
     for (const root of roots) {

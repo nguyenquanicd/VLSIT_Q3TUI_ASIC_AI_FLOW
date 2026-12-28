@@ -142,7 +142,8 @@
         "$ref": "#/$defs/nonEmptyString"
       },
       "additionalProperties": {
-        "$ref": "#/$defs/nonEmptyString"
+        "type": "string",
+        "pattern": "^skills/(?![!]|[^/]*(?:[. ]/|[!+@]\\())[^/\\\\:\\u0000\\r\\n*?\\[{]+/SKILL\\.md(?![\\s\\S])"
       }
     },
     "units": {

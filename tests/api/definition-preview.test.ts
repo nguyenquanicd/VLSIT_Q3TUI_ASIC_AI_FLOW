@@ -81,6 +81,93 @@ test('Step preview follows declared task transitions and rejects malformed edits
   }
 })
 
+test('STEP and flow previews accept root-relative assets and skill paths independent of IDs', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const original = await workflow.getDefinition(step)
+  const content = original.content.replace(
+    '\n---\n',
+    `
+assets:
+  template: templates/report.md
+  reference: ./reference.md
+  legacy: assets/checklist.md
+skills:
+  signoff: skills/report-review/SKILL.md
+---
+`,
+  )
+  const draft = { key: step, content }
+  const drafts = [draft]
+  expect((await workflow.previewStep({ step, drafts })).diagnostics).toEqual([])
+  expect((await workflow.previewFlow({ flow, drafts })).diagnostics).toEqual([])
+  expect((await workflow.validateDefinition(draft)).valid).toBe(true)
+})
+
+test('Invalid resource declarations point to the STEP field and block flow resolution and save', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const doc = await workflow.getDefinition(step)
+  for (const [kind, value, remedy] of [
+    ...[
+      '../reference.md',
+      'templates/../reference.md',
+      '/reference.md',
+      'C:\\reference.md',
+      'templates/*.md',
+      'templates/@(draft|final).md',
+      'templates/{draft,final}.md',
+      'templates/',
+      'templates/.',
+      '././STATE/sessions.db',
+      './CONFIG.YAML',
+      './/SITES.YAML',
+      '././sites/other/reference.md',
+      'templates/./AUTH.JSON',
+      'templates/.ENV.dev',
+      'templates/Keys/public.txt',
+      'Credentials/opencode/profile',
+      'templates/deploy.PEM',
+    ].map((value) => ['assets', value, 'a safe relative file path'] as const),
+    ...[
+      'guide/SKILL.md',
+      'skills/SKILL.md',
+      'skills/team/guide/SKILL.md',
+      'skills/guide/skill.md',
+      './skills/guide/SKILL.md',
+      'skills/./SKILL.md',
+      'skills/.env/SKILL.md',
+      'skills/guide/SKILL.md\n',
+    ].map((value) => ['skills', value, 'skills/<directory>/SKILL.md'] as const),
+  ]) {
+    const content = definition(`${kind}:\n  bad: ${JSON.stringify(value)}`)
+    const line = content.split('\n').indexOf(`${kind}:`) + 1
+    const drafts = [{ key: step, content }]
+    for (const result of [
+      await workflow.previewStep({ step, drafts }),
+      await workflow.previewFlow({ flow, drafts }),
+    ]) {
+      expect(result.resolved).toBeNull()
+      expect(result.diagnostics).toMatchObject([
+        { code: 'INVALID_DEFINITION', location: { path: doc.path, line } },
+      ])
+      expect(result.diagnostics[0]?.message).toContain(
+        `${kind}.bad: Expected ${remedy}`,
+      )
+    }
+  }
+  await expect(
+    workflow.saveDefinition({
+      key: step,
+      revision: doc.revision,
+      content: definition('assets: {bad: ./sites/other/reference.md}'),
+    }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect((await workflow.getDefinition(step)).content).toBe(doc.content)
+})
+
 test('Standalone step preview does not choose conditional invocations using defaults', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client

@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -11,7 +14,10 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { captureResources } from '../../src/server/definitions/resources'
+import {
+  captureResources,
+  pinModelFiles,
+} from '../../src/server/definitions/resources'
 import { workflow } from '../../src/server/definitions/workflow'
 
 const key = { id: 'chip', source: { kind: 'project' } } as const
@@ -78,16 +84,16 @@ function capture() {
   return doc
 }
 test('captures only selected resources in lookup order and retains no raw contents', async () => {
-  await setupModel()
+  await setupModel(model.replace('assets/rules.md', 'templates/report.md'))
   const missing = capture()
   expect(missing.resourceHash).toMatch(/^[a-f0-9]{64}$/)
-  put(home, 'assets/rules.md', 'user rules')
+  put(home, 'templates/report.md', 'user rules')
   const fromUser = capture()
   expect(fromUser.resourceHash).not.toBe(missing.resourceHash)
-  const override = put(project, 'assets/rules.md', 'project rules')
+  const override = put(project, 'templates/report.md', 'project rules')
   const fromProject = capture()
   expect(fromProject.resourceHash).not.toBe(fromUser.resourceHash)
-  put(home, 'assets/rules.md', 'shadowed')
+  put(home, 'templates/report.md', 'shadowed')
   put(project, 'assets/unused.md', 'unused data')
   expect(capture()).toEqual(fromProject)
   put(home, 'skills/guide/SKILL.md', 'skill instructions')
@@ -106,6 +112,60 @@ test('captures only selected resources in lookup order and retains no raw conten
   rmSync(override)
   expect(capture().resourceHash).not.toBe(schema.resourceHash)
 })
+
+test('pins a root-level asset without rewriting its declared key', async () => {
+  await setupModel(model.replace('assets/rules.md', './reference.md'))
+  const asset = put(project, 'reference.md', 'snapshot content')
+  // A file beside the STEP is not looked up as a shared resource.
+  put(step, 'reference.md', 'not the shared resource')
+  const snapshot = capture()
+  const hash = createHash('sha256').update('snapshot content').digest('hex')
+  const resource = JSON.stringify([true, './reference.md'])
+  expect(snapshot.modelFiles?.[resource]).toEqual({ hash, root: project })
+  const state = join(project, 'state')
+  const pin = join(state, 'model-inputs', hash)
+  expect(existsSync(pin)).toBe(false)
+  mkdirSync(state)
+  pinModelFiles(root, [snapshot], new Set([snapshot.path]))
+  expect(snapshot.modelFiles?.[resource]).toEqual({ hash })
+  expect(readFileSync(pin, 'utf8')).toBe('snapshot content')
+  writeFileSync(asset, 'current content')
+  expect(capture().resourceHash).not.toBe(snapshot.resourceHash)
+  expect(readFileSync(pin, 'utf8')).toBe('snapshot content')
+})
+
+test('does not pin a shared asset changed between capture and confirmation', async () => {
+  await setupModel(model.replace('assets/rules.md', 'templates/report.md'))
+  const asset = put(project, 'templates/report.md', 'before')
+  const snapshot = capture()
+  const state = join(project, 'state')
+  mkdirSync(state)
+  writeFileSync(asset, 'after')
+  expect(() =>
+    pinModelFiles(root, [snapshot], new Set([snapshot.path])),
+  ).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  const hash = createHash('sha256').update('before').digest('hex')
+  expect(existsSync(join(state, 'model-inputs', hash))).toBe(false)
+})
+
+test('capture applies the declaration policy even to an already resolved snapshot', async () => {
+  await setupModel()
+  const { flow } = definitions.captureFlow(key)
+  const doc = capture()
+  const path = '././sites/other/reference.md'
+  const file = put(project, path, 'not a shared resource')
+  const altered = {
+    ...doc,
+    content: doc.content.replace('assets/rules.md', path),
+  }
+  const before = captureResources(root, home, flow, altered)
+  expect(before.modelFiles?.[JSON.stringify([true, path])]).toBeUndefined()
+  writeFileSync(file, 'new content')
+  expect(captureResources(root, home, flow, altered).resourceHash).toBe(
+    before.resourceHash,
+  )
+})
+
 test('conditional output schema changes only its active instance and the aggregate', async () => {
   await setup(
     'params:\n  mode: {type: string, default: "skip"}\noutputs:\n  report:\n    paths: [report.json]\n    schema: report.schema.json\n    when: \'mode == "emit"\'',

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed STEP asset lookup for relative paths such as `templates/report.md`
+  outside `assets/`. Skill paths must use `skills/<name>/SKILL.md`.
+
 - Added the product specification, workflow schemas and implementation guide.
 - Added a terminal preview that displays the Q3 Studio Home screen and exit shortcut.
 - Preserved unsaved Flow Manager edits when files change on disk and added

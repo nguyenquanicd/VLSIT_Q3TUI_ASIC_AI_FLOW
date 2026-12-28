@@ -2,6 +2,7 @@ import Ajv from 'ajv/dist/2020'
 import { parse } from 'yaml'
 import { artifactConflict } from './artifact-claims'
 import type { FlowKey } from './common'
+import { isResourcePath } from './definition-resource-path'
 import { definitionSchemas } from './definition-schemas'
 import { stageParameters, stageSelected } from './stage-condition'
 import type {
@@ -58,7 +59,9 @@ class DefinitionProblem extends Error {
 
 function fieldProblem(
   message: string,
-  doc: DefinitionDocument | undefined,
+  doc:
+    | (Pick<DefinitionDocument, 'content' | 'key'> & { path?: string })
+    | undefined,
   field: string,
 ): never {
   if (!doc) problem(message)
@@ -66,7 +69,7 @@ function fieldProblem(
     .split(/\r?\n/)
     .findIndex((line) => line.startsWith(`${field}:`))
   throw new DefinitionProblem(message, doc.key, {
-    path: doc.path,
+    path: doc.path ?? doc.key.id,
     line: Math.max(1, row + 1),
     column: 1,
   })
@@ -448,6 +451,24 @@ export function inspect<T>(
       problem('Invalid YAML frontmatter.')
     }
     if (!record(data)) problem('Expected a YAML mapping.')
+    if (validateSchema && doc.key.kind === 'step') {
+      for (const kind of ['assets', 'skills'] as const) {
+        const declarations = data[kind]
+        if (!record(declarations)) continue // The schema checks the mapping.
+        for (const [id, path] of Object.entries(declarations)) {
+          if (!isResourcePath(kind, path))
+            fieldProblem(
+              `${kind}.${id}: Expected ${
+                kind === 'skills'
+                  ? 'skills/<directory>/SKILL.md with one safe directory'
+                  : 'a safe relative file path'
+              }.`,
+              doc,
+              kind,
+            )
+        }
+      }
+    }
     const validate = validator.getSchema(`${doc.key.kind}.schema.json`)
     if (!validate) problem('Missing definition schema.')
     if (validateSchema && !validate(data)) {
