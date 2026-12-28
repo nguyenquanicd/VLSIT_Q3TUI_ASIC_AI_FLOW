@@ -478,6 +478,30 @@ async def test_enter_edits_a_tool_role(proj, monkeypatch):
     assert json.loads((proj.root / "config" / "tools.json").read_text())["roles"]["asic_lec"]["cmd"] == "fm_shell -f {script} -no_gui"
 
 
+async def test_the_tools_view_adds_the_missing_preset_roles(proj):
+    from q3tui.tui.screens import PickToolsScreen
+
+    proj.config_dir.mkdir(exist_ok=True)
+    f = proj.config_dir / "tools.json"
+    mine = {"sim": {"cmd": "vcs -debug_access+all {files}", "parse": "vcs"}, "run": {"cmd": "{workdir}/simv +TC={tc}", "parse": "vcs"}}
+    f.write_text(json.dumps({"roles": mine}))
+    app = Q3TUIApp(proj)
+    async with app.run_test(size=(150, 50)) as pilot:
+        await pilot.pause()
+        app._select_step("tools")
+        await pilot.pause()
+        _tab(app, "ToolsTab").action_preset()
+        await pilot.pause()
+        assert isinstance(app.screen, PickToolsScreen) and "missing here" in app.screen.title_text
+        from q3tui.eda import tools as toolmod
+
+        names = list(toolmod.missing_roles(toolmod.load_tools(proj.cfg, proj.root)))
+        app.screen.dismiss([names.index("wave")])
+        await pilot.pause()
+    roles = json.loads(f.read_text())["roles"]
+    assert set(roles) == {"sim", "run", "wave"} and {k: roles[k] for k in mine} == mine
+
+
 async def test_the_tools_view_checks_and_sets_modules(proj, monkeypatch):
     from textual.widgets import DataTable, Input
 

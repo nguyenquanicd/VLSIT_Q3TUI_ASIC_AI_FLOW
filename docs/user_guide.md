@@ -512,7 +512,7 @@ are recognised only to keep them out of the RTL; they are not taken yet. Nothing
 | `history …` | The project's versions. |
 | `gateway status` / `models` / `start` / `stop` / `login` / `install` | The LLM provider, the local gateway of the OpenAI providers, the ChatGPT login ([Provider](#provider)). |
 | `keys list` / `set NAME` / `clear NAME` | The providers' API keys, in `~/.q3tui/keys.env`. |
-| `tools init` / `tools check` | Write `config/tools.json` from a preset / check which tool roles are configured. |
+| `tools init` / `tools add [role …]` / `tools check` | Write `config/tools.json` from a preset / add preset roles it lacks (e.g. `wave`; yours never change) / check which tool roles are configured. |
 | `act [NAME key=value …]` | The flow's add-on actions (`q3tui act` lists them), e.g. `rtl_rules_init`, `csr_tool_install`. |
 | `design parse` / `design check` | Parse and compile-check a design, no LLM. |
 | `config show` | The effective configuration. |

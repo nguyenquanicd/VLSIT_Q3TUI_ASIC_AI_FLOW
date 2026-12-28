@@ -442,9 +442,15 @@ class DvSpecStep(SpecReview, VlsitStep):
         doc = engine.project.docs_dir / DOC
         return [*self.outputs(engine), *([doc] if doc.is_file() else []), *super().reset_files(engine)]
 
+    def _qa_output(self, engine) -> Path:
+        return artifacts.path(engine.project, DV_SPEC)
+
     def more_to_do(self, engine) -> str | None:
-        """Functional coverage switched on (or a DV spec made before it): its coverage model is still to make — the next run makes it only."""
+        """The questions are closed and the DV spec is still to write; or functional coverage was switched on (or a DV spec made before it): its
+        coverage model is still to make — the next run makes it only."""
         p = engine.project
+        if self.qa_closed(engine):
+            return "its questions are closed: the DV spec is still to write"
         if coverage.enabled(p) and artifacts.path(p, DV_SPEC).is_file() and not artifacts.path(p, coverage.MODEL).is_file():
             return "the functional coverage model is not made yet"
         return None
@@ -553,7 +559,7 @@ class DvSpecStep(SpecReview, VlsitStep):
         settled = settled_block(engine.settled_questions(self.name))
         _units, general = split_feedback(ctx.feedback, self.name)  # (`[dvspec:coverage] …`: a change of the coverage model)
         qtext = {q["id"]: q["question"] for q in read_json(q_json, default=[]) or []}
-        answers_view = {(f"{k} ({qtext[k]})" if k in qtext else k): v for k, v in answers.items()}
+        answers_view = {(f"{k} ({qtext[k]})" if k in qtext else k): v for k, v in self._qa_answers(engine, q_json, answers).items()}
         warnings: list[str] = []
         asked: list[Question] = []
         groups: list[dict] = list(old.get("groups") or [])

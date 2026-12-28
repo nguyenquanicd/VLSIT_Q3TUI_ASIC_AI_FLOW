@@ -1497,6 +1497,9 @@ class Engine:
                     return "restart"  # (the answers update the steps they belong to, then this step runs again)
             if not self._gate_ok(step, yes):
                 return "gate"
+            if step.qa_closed(self):  # (the step only asked, and the gate just took the defaults: its work is still to do — bounded by its Q&A rounds)
+                self.bus.emit("log", step.name, message=f"the questions of {step.name} are closed: running it again to do its work")
+                return "restart"
             if await self._unattended(step):
                 return "restart"
             earlier = self._decisions_waiting(selected, before=step)

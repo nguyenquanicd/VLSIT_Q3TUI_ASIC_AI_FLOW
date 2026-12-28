@@ -68,6 +68,9 @@ class PlanStep(VlsitStep):
     def more_to_do(self, engine) -> str | None:
         return plain.more_to_do(engine) if (plain := self._plain(engine)) is not None else None
 
+    def qa_closed(self, engine) -> bool:
+        return (plain := self._plain(engine)) is not None and plain.qa_closed(engine)
+
     def approval_blocker(self, engine) -> str | None:
         if self._plain(engine) is None:
             return None

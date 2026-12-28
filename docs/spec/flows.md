@@ -170,6 +170,9 @@ switches on top. Change a mode: `q3tui gate STEP MODE`, TUI `/gate STEP MODE` (o
 fallback: a role it does not define is *not configured*, and a step that needs it waits (`missing_input`) saying so. `q3tui tools init` writes a
 starting file with the roles of every flow (`q3tui/eda/presets/`): a **suggested reference set**, not a requirement. Q3TUI ships no EDA tool: use the set as
 a reference and adapt it, or source your own tools, for your site.
+`q3tui tools add [role …]` (Tools tab: `p`; action `tools_missing`) adds preset roles that an older file lacks, none named: every missing one. It never changes
+a role the file has, backs the file up first, leaves out roles for another simulator than your `run` role's, and gives `wave` / `sim_debug` the modules
+of your `run` / `sim` (`sim_debug` is your own compile command with the preset's debug option; without names it is added only when `sim` lacks that option).
 `q3tui tools check` and the Tools tab of the project flow list every role the flows need, found or not (`not configured` when the file lacks it).
 LLM stages that may run a tool get the in-process `mcp__q3tui__tools_available`, which names each role as available or not, and says
 "No tools are available" when none can run.

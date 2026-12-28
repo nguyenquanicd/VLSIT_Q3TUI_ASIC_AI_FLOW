@@ -846,6 +846,20 @@ def tools_init(c: Ctx, preset: str, force: bool) -> None:
     console.print(f"[green]✔[/green] wrote {c.project.rel(dest)} — set `modules` / the Design Compiler library for your site")
 
 
+@tools_group.command("add")
+@click.argument("roles", nargs=-1)
+@pass_ctx
+def tools_add(c: Ctx, roles: tuple[str, ...]) -> None:
+    """Add preset roles that tools.json lacks, e.g. `wave` (none named: every missing one). Your own roles are never changed."""
+    from q3tui.core.ops import Ops
+    from q3tui.pipeline.engine import EngineError
+
+    try:
+        console.print(Ops(c.engine()).add_tool_roles(list(roles)), markup=False)
+    except EngineError as exc:
+        raise click.ClickException(str(exc))
+
+
 @tools_group.command("check")
 @pass_ctx
 def tools_check(c: Ctx) -> None:

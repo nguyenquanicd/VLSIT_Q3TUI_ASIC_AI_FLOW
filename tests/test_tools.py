@@ -180,3 +180,58 @@ def test_with_no_tools_file_nothing_is_configured_and_init_writes_every_flow_rol
     assert set(ts.roles) == {"lint"}
     ts = T.load_tools(cfg(roles={"synth": {"cmd": "x {script}"}}), tmp_path / "other")  # inline roles count as configured too
     assert set(ts.roles) == {"synth"}
+
+
+def _own_tools(root, **roles):
+    base = {"sim": {"cmd": "vcs -full64 -assert svaext -debug_access+all -top {top} -f {filelist} -o {workdir}/simv", "parse": "vcs", "modules": ["my/vcs"]},
+            "run": {"cmd": "{workdir}/simv +TC={tc} +mine", "parse": "vcs", "modules": ["my/vcs"]}}
+    (root / "config").mkdir(exist_ok=True)
+    f = root / "config" / "tools.json"
+    f.write_text(json.dumps({"modules": ["base"], "roles": {**base, **roles}}))
+    return f
+
+
+def test_tools_add_brings_only_the_missing_preset_roles(tmp_path):
+    """The ASIC_TEST projects: a tools file older than the `wave` role, and `tools init --force` would replace all of it."""
+    from click.testing import CliRunner
+
+    from q3tui.core.cli import main
+
+    def add(*names):
+        return CliRunner().invoke(main, ["-C", str(tmp_path), "tools", "add", *names])
+
+    (tmp_path / "q3tui.yaml").write_text("pipeline: {flow: rtl}\n")
+    r = add("wave")
+    assert r.exit_code != 0 and "tools init" in r.output and not (tmp_path / "config" / "tools.json").exists()
+    f = _own_tools(tmp_path)
+    before = json.loads(f.read_text())
+    r = add("wave")
+    data = json.loads(f.read_text())
+    assert r.exit_code == 0 and set(data["roles"]) == {"sim", "run", "wave"} and data["modules"] == ["base"], r.output
+    assert {k: data["roles"][k] for k in ("sim", "run")} == before["roles"]
+    wave = data["roles"]["wave"]
+    assert wave["modules"] == ["my/vcs"] and wave["cmd"] == T.preset_data()["roles"]["wave"]["cmd"] and wave["script"]
+    assert list((tmp_path / ".q3tui" / "bkp").rglob("tools.json"))
+    assert "configured already" in add("wave").output and "has no role 'nope'" in add("nope").output and json.loads(f.read_text()) == data
+    r = add("sim_debug")                                                        # (your compile command, with your options)
+    assert json.loads(f.read_text())["roles"]["sim_debug"]["cmd"] == before["roles"]["sim"]["cmd"] and "drop it from `sim`" in " ".join(r.output.split())
+
+
+def test_tools_add_without_names_leaves_out_what_does_not_fit(tmp_path):
+    f = _own_tools(tmp_path)
+    ts = T.load_tools(cfg(), tmp_path)
+    added, notes = T.add_roles(ts, f, [])
+    assert {"wave", "lint", "asic_synth"} <= set(added) and "sim_debug" not in added and "debug build" in notes[0]
+    # `sim` without debug access: the dumps need the second build, made from your own command
+    f = _own_tools(tmp_path, sim={"cmd": "vcs -full64 +define+MINE -top {top}", "parse": "vcs"})
+    ts = T.load_tools(cfg(), tmp_path)
+    assert "sim_debug" in T.add_roles(ts, f, ["wave"])[1][0]
+    f = _own_tools(tmp_path, sim={"cmd": "vcs -full64 +define+MINE -top {top}", "parse": "vcs"})
+    assert "sim_debug" in T.add_roles(ts, f, [])[0]
+    assert json.loads(f.read_text())["roles"]["sim_debug"]["cmd"] == "vcs -debug_access+all -full64 +define+MINE -top {top}"
+    # another simulator: none of the preset's simulator roles
+    f = _own_tools(tmp_path, run={"cmd": "vvp {workdir}/x", "parse": "iverilog"}, sim={"cmd": "iverilog {files}", "parse": "iverilog"})
+    ts = T.load_tools(cfg(), tmp_path)
+    assert not {"wave", "sim_debug"} & set(T.missing_roles(ts))
+    with pytest.raises(ToolUnavailable, match="another simulator"):
+        T.add_roles(ts, f, ["wave"])

@@ -382,7 +382,7 @@ q3tui questions [--all]          # open questions from all steps
 q3tui answer [ID TEXT | all]     # answer one, all interactively, or `all`: every default
 q3tui gate STEP MODE             # human | auto | auto_answer | none
 q3tui flow list | check [FLOW]   # flows; validate one
-q3tui tools init | check         # tools by role
+q3tui tools init | add | check   # tools by role
 q3tui team [status | reset [ROLE]]   # persistent LLM sessions
 q3tui stats | cost | config show | design parse|check
 q3tui [tui] [--read-only]        # TUI (same engine)

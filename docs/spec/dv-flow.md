@@ -136,8 +136,10 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   on an answer are folded into the same question (its options answer the whole branch), and points a test can avoid needing are not asked. These
   questions are blocking (`code: qa` in the questions file): no plan is made and the gate cannot be approved until each one is answered (`q3tui
   answer all` takes the defaults). When all are answered, one more sweep asks only what the answers opened (`QA_ROUNDS` = 2 sweeps in all; a sweep
-  with nothing to ask ends it; a changed requirement or parameter starts it again); then the plan is made. The planner sees each answer with
-  its question. After the Q&A, the planner asks only when a test case cannot be written correctly without the answer, and the reviewer only when a
+  with nothing to ask ends it; a changed requirement or parameter starts it again); then the plan is made. The planner sees each answer — and each
+  accepted default — with its question. A run that ended at the questions leaves the step's work to do: once they are all closed, also by defaults
+  accepted at the gate (`--yes`, auto-answer), the step is out of date (`StepDef.qa_closed`), and the unattended run that accepted them runs it again
+  before the next step. The same holds for `dvspec`. After the Q&A, the planner asks only when a test case cannot be written correctly without the answer, and the reviewer only when a
   `must` finding depends on it.
   **Function inventory**: before the test cases the planner lists, per requirement, every function it names or implies (each instruction of an
   instruction set, each register, mode and error case: `inventory` in `test_plan.json`). Code checks that each one is in the `functions` of a test case
@@ -562,7 +564,7 @@ with the simulator's debug access; the Synopsys preset has one) they run a secon
 filelist the first time a triage makes a dump and again when the sources changed (its stamp against the regression build's) — so the `sim`
 role's build, the one every test runs on, needs no debug access (rv32iv, VCS, 341 tests, the same results: 182 CPU minutes with it, 81 without; the longest
 test 43 → 17 minutes). Without the role the debug runs use the regression's build, as before; a project whose tools file predates the role is told
-once per run (`debug.build_hint`). Files: `build/sim/tb/debug/` (D*.log / .vcd). An `rtl_bug`, `tb_bug` or `prepare_bug` hands a fix over only when its
+once per run (`debug.build_hint`); `q3tui tools add wave` / `sim_debug` adds the roles ([flows.md](flows.md) "Tools by role"). Files: `build/sim/tb/debug/` (D*.log / .vcd). An `rtl_bug`, `tb_bug` or `prepare_bug` hands a fix over only when its
 `evidence` names a dump of this triage (the signals, times and values against the spec's; an RTL change request carries it to the owner, a testbench / program one does not: it names the RTL's signals, which the testbench side never sees). One without is asked once more, in
 the same session, to show it on a run (or change the verdict); its answer replaces the verdicts it gives again, the others stand; what still has
 none becomes `unsure` (a question, nothing handed over). An RTL hand-off names the other modules handed the same failing tests (pending in the owner

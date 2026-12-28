@@ -15,7 +15,7 @@ from q3tui.flows.dv.plain import task as tb_prompts
 from q3tui.flows.dv.plain.plan import QuestionSweep, TbMatrix
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext
-from q3tui.steps.common import Question, assign_question_ids, keep_testbench_choices, render_questions, testbench_kind_for
+from q3tui.steps.common import Question, assign_question_ids, keep_testbench_choices, load_answers, render_questions, testbench_kind_for
 
 QA_ROUNDS = 2  # the question sweep: the whole spec, then once more for what the answers opened
 
@@ -30,6 +30,28 @@ class SpecReview:
 
     def qa_done(self, engine) -> bool:
         return bool((engine.state.step_meta.get(self.name, {}).get("qa") or {}).get("rounds"))
+
+    def _qa_output(self, engine) -> Path:
+        """The file this step writes once its questions are closed."""
+        raise NotImplementedError
+
+    def qa_closed(self, engine) -> bool:
+        """The last run ended at the Q&A and every question of it is closed now, by an answer or an accepted default. A default taken at the gate
+        changes no input, so without this the step stayed done with nothing written and the run stopped at the next step, every time
+        (aes, pwm, rv_timer, wdt: "the DV spec's test plan groups are needed first")."""
+        qa = (engine.state.step_meta.get(self.name) or {}).get("qa") or {}
+        if not qa.get("rounds"):
+            return False
+        if not qa.get("waiting") and self._qa_output(engine).is_file():
+            return False  # (no flag: a project stopped by a version before it — its output was never written)
+        q_json, answers_path, _md = self._q_paths(engine)
+        closed = set(load_answers(answers_path)) | set(engine.state.accepted_defaults.get(self.name, {}))
+        return all(q["id"] in closed for q in read_json(q_json, default=[]) or [] if q.get("code") == "qa")
+
+    def _qa_answers(self, engine, q_json: Path, answers: dict) -> dict:
+        """What the prompts say of the questions: your answers, and the defaults accepted for the Q&A's (`--yes`, auto_answer)."""
+        qa = {q["id"] for q in read_json(q_json, default=[]) or [] if q.get("code") == "qa"}
+        return {**{k: v for k, v in engine.state.accepted_defaults.get(self.name, {}).items() if k in qa}, **answers}
 
     async def _matrix(self, ctx: StepContext, lay, spec: dict, params: dict, top: str | None, spec_files: list[str], answers: dict, settled: str,
                       feedback: list[str], ungrouped: list[str] | None = None, groups: list[dict] | None = None, inventory: list[dict] | None = None,
@@ -92,6 +114,7 @@ class SpecReview:
                 open_qa = [q for q in prev if q.get("code") == "qa" and q["id"] not in done]
             else:
                 qa["rounds"] = QA_ROUNDS  # nothing more to ask
+        qa["waiting"] = bool(open_qa)
         if not open_qa:
             return False
         qs = [Question.model_validate(q) for q in prev]

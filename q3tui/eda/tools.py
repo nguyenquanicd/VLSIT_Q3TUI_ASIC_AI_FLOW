@@ -127,6 +127,56 @@ def write_preset(config_dir: Path, preset: str = "synopsys", force: bool = False
     return dest
 
 
+def missing_roles(tools: ToolSet, preset: str = "synopsys") -> dict[str, dict]:
+    """The preset's roles this project does not have (its tools file predates them), as `add_roles` writes them. Left out: the roles that read
+    the preset's simulator when the project's `run` uses another one."""
+    roles = preset_data(preset)["roles"]
+    run, theirs = tools.roles.get("run"), (roles.get("run") or {}).get("parse")
+    other = run is not None and run.parse != theirs
+    out = {n: dict(r) for n, r in roles.items() if n not in tools.roles and not (other and r.get("parse") == theirs)}
+    for name, like in (("wave", "run"), ("sim_debug", "sim")):  # (they run beside a role of yours: the same modules and environment)
+        if name in out and (mine := tools.roles.get(like)) is not None:
+            out[name].update({k: v for k, v in (("modules", list(mine.modules)), ("env", dict(mine.env)), ("timeout_s", mine.timeout_s)) if v})
+    if "sim_debug" in out and (sim := tools.roles.get("sim")) is not None:
+        # your own compile command (its defines, include folders, options) plus what the preset's debug build adds to the preset's
+        words, extra = sim.cmd.split(), debug_options(roles)
+        if words and words[0] == roles["sim"]["cmd"].split()[0]:
+            out["sim_debug"]["cmd"] = " ".join([words[0], *(w for w in extra if w not in words), sim.cmd.split(None, 1)[1] if len(words) > 1 else ""]).strip()
+    return out
+
+
+def debug_options(roles: dict) -> list[str]:
+    """The options a preset's `sim_debug` command has and its `sim` does not (VCS: -debug_access+all)."""
+    plain = str((roles.get("sim") or {}).get("cmd", "")).split()
+    return [w for w in str((roles.get("sim_debug") or {}).get("cmd", "")).split() if w not in plain]
+
+
+def add_roles(tools: ToolSet, path: Path, names: list[str], preset: str = "synopsys") -> tuple[list[str], list[str]]:
+    """Add preset roles a tools.json lacks; the roles it has are never changed. No names: every missing one, but `sim_debug` when the project's
+    `sim` has the debug options already (the debug runs use that build: a second one is your choice). → (added, notes)."""
+    missing, all_roles = missing_roles(tools, preset), preset_data(preset)["roles"]
+    for n in names:
+        if n in tools.roles:
+            raise ToolUnavailable(f"role '{n}' is configured already: nothing changed")
+        if n not in missing:
+            raise ToolUnavailable(f"role '{n}' of the {preset} preset is for another simulator than your `run` role" if n in all_roles
+                                  else f"the {preset} preset has no role '{n}' (missing here: {', '.join(sorted(missing)) or 'none'})")
+    sim, extra, notes = tools.roles.get("sim"), debug_options(all_roles), []
+    has_debug = sim is not None and bool(extra) and set(extra) <= set(sim.cmd.split())
+    chosen = list(dict.fromkeys(names)) or [n for n in missing if not (n == "sim_debug" and has_debug)]
+    if "sim_debug" in missing and has_debug:
+        notes.append(f"`sim` has {' '.join(extra)}, so every test runs on the slower debug build: " + (
+            "drop it from `sim` now that `sim_debug` has it" if "sim_debug" in chosen else "to give the debug runs their own build, add `sim_debug` and drop it from `sim`")
+            + " (every test then runs again once)")
+    elif "wave" in chosen and "sim_debug" in missing and "sim_debug" not in chosen:
+        notes.append("`wave` needs a build with debug access: add `sim_debug` too")
+    if chosen:
+        data = load_file(path)
+        data["roles"] = {**(data.get("roles") or {}), **{n: missing[n] for n in chosen}}
+        path.write_text(json.dumps(data, indent=2) + "\n")
+    return chosen, notes
+
+
 def roles_needed(flow) -> list[str]:
     """Tool roles the flow's steps declare (`tool_roles`) and the flow file lists under `tools:`."""
     from q3tui.steps import make_step

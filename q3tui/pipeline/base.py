@@ -194,6 +194,11 @@ class StepDef:
         says why. None: nothing left."""
         return None
 
+    def qa_closed(self, engine: "Engine") -> bool:
+        """True when this step ended only to ask its questions (no work done yet) and they are all closed now: it is out of date, and a run that
+        just closed them (their defaults, unattended) runs it again before going on."""
+        return False
+
     def notice(self, engine: "Engine") -> str | None:
         """Something this step waits for outside the run (dv simulate: RTL fixes handed to the rtl flow, not run yet): a short note shown with
         the step whatever its status. None: nothing."""

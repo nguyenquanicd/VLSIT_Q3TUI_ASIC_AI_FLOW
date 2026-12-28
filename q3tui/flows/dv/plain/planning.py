@@ -133,12 +133,17 @@ class PlainPlan(SpecReview, VlsitStep):
         entries = tc_review.load(engine.project)
         return bool(sel) and all(tc_review.status_of(c, entries) == "approved" for c in sel)
 
+    def _qa_output(self, engine) -> Path:
+        return artifacts.path(engine.project, PLAN)
+
     def more_to_do(self, engine) -> str | None:
-        """Streaming: tests sent back or dropped that the planner was not given yet. The rework file is an input, but the test review of tb
+        """The questions are closed and the plan is still to make. Streaming: tests sent back or dropped that the planner was not given yet. The rework file is an input, but the test review of tb
         writes it while this step's streamed run is still going: the step then ends with the file already among its inputs, up to date
         (rv32iv: three tests the review sent back waited for a rework that no run made, and signoff never ran)."""
         from q3tui.flows.dv.plain import review as tc_review
 
+        if self.qa_closed(engine):
+            return "its questions are closed: the plan is still to make"
         p = engine.project
         old = (engine.state.step_meta.get(self.name) or {}).get("plan") or {}
         if dv := dvspec_data(engine):
@@ -445,7 +450,7 @@ class PlainPlan(SpecReview, VlsitStep):
         plan_hash = sha256_json({**snapshot, "answers": {k: v for k, v in answers.items() if k not in cov_q},
                                  **({"rigor": "strict"} if ctx.cfg.tb.rigor == "strict" else {})})
         qtext = {q["id"]: q["question"] for q in read_json(q_json, default=[]) or []}
-        answers_view = {(f"{k} ({qtext[k]})" if k in qtext else k): v for k, v in answers.items()}  # (the planner sees what each answer answers)
+        answers_view = {(f"{k} ({qtext[k]})" if k in qtext else k): v for k, v in self._qa_answers(engine, q_json, answers).items()}  # (the planner sees what each answer answers)
         old = meta.get("plan") or {}
         from q3tui.flows.dv.plain import review as tc_review
         from q3tui.flows.dv.plain import rigor

@@ -1893,6 +1893,52 @@ def test_the_plan_waits_for_the_q_and_a_then_one_more_sweep_then_plans(tmp_path,
     assert len(eng.by_name["testplan"].question_list(eng)) == 3  # the Q&A's questions stay in the file, answered
 
 
+def _unattended(eng, **kw):
+    return anyio.run(lambda: eng.run(yes=True, **kw))
+
+
+@pytest.mark.parametrize("flow", ["dvspec", "testplan"])
+def test_an_unattended_run_takes_the_defaults_and_goes_on_in_the_same_run(tmp_path, tools_dir, llm, flow):
+    """aes, pwm, rv_timer, wdt: `--yes` took the Q&A's defaults, dvspec stayed done with no DV spec written, and every run stopped at testplan."""
+    eng = dv_engine(tmp_path, tools_dir) if flow == "dvspec" else make_engine(tmp_path, tools_dir)
+    llm.vlsit_qa = [[{"q": "Wrap or saturate?", "default": "wrap"}], [{"q": "Wrap to 0 or to 1?", "default": "to zero"}]]
+    sweep = "tb_dvspec_questions" if flow == "dvspec" else "tb_plan_questions"
+    assert _unattended(eng, stop="testplan") == "complete"
+    assert [c.name for c in llm.calls if c.name.startswith(sweep)] == [sweep, f"{sweep}_2"]      # (the rounds stay bounded)
+    assert (tmp_path / "schemas" / "test_plan.json").is_file() and (flow == "testplan" or (tmp_path / "schemas" / "dv_spec.json").is_file())
+    writer = next(c for c in llm.calls if c.name == ("tb_dvspec_groups" if flow == "dvspec" else "tb_plan"))
+    assert "Wrap or saturate?): wrap" in writer.prompt and "Wrap to 0 or to 1?): to zero" in writer.prompt  # (the accepted defaults reach it)
+    n = len(llm.calls)
+    assert _unattended(eng, stop="testplan") == "complete" and len(llm.calls) == n               # (nothing left: nothing runs again)
+
+
+def test_a_project_already_stopped_after_its_questions_goes_on(tmp_path, tools_dir, llm):
+    eng = dv_engine(tmp_path, tools_dir)
+    llm.vlsit_qa = [[{"q": "Wrap or saturate?", "default": "wrap"}]]
+    run_step(eng, "dvspec")
+    step = eng.by_name["dvspec"]
+    assert eng.evaluate(step).status == "done" and not step.qa_closed(eng)                       # (open: it waits for you, it does not run again)
+    eng.state.step_meta["dvspec"]["qa"].pop("waiting")                                           # (as a version before the flag left it)
+    eng.approve("dvspec", force=True)
+    assert eng.evaluate(step).status == "stale" and "still to write" in eng.evaluate(step).detail
+    assert _unattended(eng, stop="testplan") == "complete" and (tmp_path / "schemas" / "dv_spec.json").is_file()
+
+
+def test_a_changed_spec_that_asks_again_updates_the_dv_spec_too(tmp_path, tools_dir, llm):
+    """The DV spec exists: only the flag says that the last run ended at the questions."""
+    eng = dv_engine(tmp_path, tools_dir)
+    assert _unattended(eng, stop="dvspec") == "complete"
+    f = tmp_path / "schemas" / "structured_spec.json"
+    data = json.loads(f.read_text())
+    data["requirements"][0]["text"] += " It wraps."
+    f.write_text(json.dumps(data))
+    llm.calls.clear()
+    llm.vlsit_qa = [[{"q": "Wraps to what?", "default": "zero"}]]
+    assert _unattended(eng, start="dvspec", stop="dvspec") == "complete"
+    names = [c.name for c in llm.calls]
+    assert names[0] == "tb_dvspec_questions" and "tb_dvspec_update" in names
+
+
 def test_an_empty_sweep_goes_straight_to_the_plan(tmp_path, tools_dir, llm):
     eng = make_engine(tmp_path, tools_dir)
     run_step(eng, "testplan")

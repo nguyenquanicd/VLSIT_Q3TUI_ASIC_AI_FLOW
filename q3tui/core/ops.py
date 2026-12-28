@@ -754,6 +754,25 @@ class Ops:
         path.write_text(json.dumps(data, indent=2) + "\n")
         return self._log(None, f"tools: {role}.{key} = {json.dumps(new.get(key))} ({self.project.rel(path)}; the old one is backed up)")
 
+    def add_tool_roles(self, names: list[str] | None = None) -> str:
+        """Add roles of the tools preset that the project's config/tools.json lacks (no names: every missing one that fits its simulator). The
+        roles it has stay as they are; the file is backed up first."""
+        from q3tui.eda import tools as toolmod
+
+        want = self.project.config_dir / "tools.json"
+        path = toolmod.tools_file(self.project.cfg, self.project.root)
+        if path is None or path != want:
+            raise EngineError(f"the tools file is {path or 'missing'}: roles are added to the project's {self.project.rel(want)} only"
+                              + ("" if path else " (`q3tui tools init` writes one)"))
+        try:
+            tools = toolmod.load_tools(self.project.cfg, self.project.root)
+            self.project.backup([path])
+            added, notes = toolmod.add_roles(tools, path, [str(n) for n in names or []])
+        except toolmod.ToolUnavailable as exc:
+            raise EngineError(str(exc)) from exc
+        head = f"tools: added {', '.join(added)} to {self.project.rel(path)} (your own roles are unchanged)" if added else "tools: no role to add"
+        return self._log(None, "\n".join([head, *(f"note: {n}" for n in notes)]))
+
     def save_flow_steps(self, steps: list[dict]) -> str:
         """Add / remove / reorder / rewire the flow's steps: `steps` = the new list (id, kind, deps, gate, title, label, options,
         view, pass, notes). Saved into the project's flows/ (a built-in flow is forked there); takes effect when Q3TUI restarts."""

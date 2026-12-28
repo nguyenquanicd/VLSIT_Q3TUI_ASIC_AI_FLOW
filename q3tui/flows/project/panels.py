@@ -138,7 +138,8 @@ def _tool_detail(app: "Q3TUIApp", key: str) -> str:
 
 
 class ToolsTab(_Tab):
-    BINDINGS = [Binding("a", "add", "Add"), Binding("e", "edit", "Edit"), Binding("c", "check", "Check"), Binding("m", "modules", "Modules")]
+    BINDINGS = [Binding("a", "add", "Add"), Binding("e", "edit", "Edit"), Binding("c", "check", "Check"), Binding("m", "modules", "Modules"),
+                Binding("p", "preset", "Preset roles")]
 
     KEEP = "(keep)"
 
@@ -233,6 +234,29 @@ class ToolsTab(_Tab):
             app.refresh_all()
 
         self.run_worker(go(), exclusive=True, group="tools-check")
+
+    def action_preset(self) -> None:
+        """p: the preset's roles this project's tools file lacks, all checked: ctrl+s adds the checked ones; your own roles never change."""
+        from q3tui.eda import tools as toolmod
+        from q3tui.tui.screens import PickToolsScreen
+
+        project = self.capp.project
+        try:
+            missing = toolmod.missing_roles(toolmod.load_tools(project.cfg, project.root))
+        except toolmod.ToolUnavailable as exc:
+            self.app.notify(str(exc), severity="error")
+            return
+        if not missing:
+            self.app.notify("config/tools.json has every role of the preset that fits your simulator", severity="information")
+            return
+        names = list(missing)
+
+        def done(chosen: list[int] | None) -> None:
+            if chosen:
+                self._act("tools_missing", roles=" ".join(names[i] for i in chosen))
+
+        self.capp.push_screen(PickToolsScreen(f"{len(names)} preset role(s) missing here — add which?",
+                                              [(f"{n}  —  {missing[n]['cmd']}", str(missing[n].get("description") or "")) for n in names]), done)
 
     def action_modules(self) -> None:
         cur = " ".join(self.capp.project.cfg.tools.modules)
@@ -475,7 +499,7 @@ def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
                         "Enter / e edit a setting (saved to q3tui.yaml) · the same settings as the Settings dialog (,)", widget=SettingsTab),)
     if kind == "project.tools":
         return (TabSpec("tools", "Tools", ("Role", "Tool", "Found", "Modules", "From"), _tool_rows, _tool_detail,
-                        "a add a tool (give its path: the rest is filled in) · Enter / e edit a role · c check which tools are found · m modules loaded before every tool", widget=ToolsTab,
+                        "a add a tool (give its path: the rest is filled in) · Enter / e edit a role · p add missing preset roles · c check which tools are found · m modules loaded before every tool", widget=ToolsTab,
                         empty="no tools file yet — `q3tui tools init` writes config/tools.json, or press a to add a tool"),)
     if kind == "project.libraries":
         return (TabSpec("libraries", "Libraries", ("Technology", "Node", "Corners", "From", "In use"), _lib_rows, _lib_detail,

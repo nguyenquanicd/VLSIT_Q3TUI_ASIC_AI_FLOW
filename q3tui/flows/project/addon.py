@@ -164,6 +164,11 @@ def register(api) -> None:
     def tools_check(ops) -> str:
         return ops._log("tools", common.check_tools(ops.project))
 
+    @api.action("tools_missing", "Add the roles of the built-in tools preset that the project's config/tools.json lacks, e.g. `wave` (the dv triage's waveform dumps). "
+                "The roles it has are never changed.", {"roles": "role names, separated by spaces (empty: every missing one that fits the project's simulator)"}, optional=("roles",))
+    def tools_missing(ops, roles: str = "") -> str:
+        return ops.add_tool_roles(roles.replace(",", " ").split())
+
     @api.action("tools_modules", "Set the modules loaded (`module load`) before every tool: names separated by spaces or commas; empty clears them. Saved to q3tui.yaml.",
                 {"modules": "e.g. synopsys/syn oss-cad-suite"}, optional=("modules",))
     def tools_modules(ops, modules: str = "") -> str:

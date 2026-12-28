@@ -234,7 +234,7 @@ def preset_hint(tools, role_name: str = ROLE) -> str:
         except Exception:  # noqa: BLE001 - a hint only
             continue
         if role and role.get("parse") == parse:
-            return f" — the {name} preset has one: copy `roles.{role_name}` of q3tui/eda/presets/{name}.json into config/tools.json (with your modules)"
+            return f" — the {name} preset has one: `q3tui tools add {role_name}` adds it to config/tools.json (`roles.{role_name}`, with your modules)"
     return ""
 
 
