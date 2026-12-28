@@ -31,8 +31,7 @@ the current diff before resuming. Keep verification evidence bound to the candid
 | [Guidelines](docs/guidelines/workflow.md) | Team process, engineering conventions and review rules. |
 
 - `.opencode/` and `opencode.json` configure project-local OpenCode; `.agents/`
-  contains shared agent resources and skills; `.githooks/` contains versioned
-  Git hooks.
+  contains shared agent resources and skills.
 - `.tcn/` contains TCN registry and schema metadata; `.tcn-router/` contains
   generated routes. `.codegraph/` is a local analysis index.
 - `.runtime/` contains transient reports, logs and handoffs, never the

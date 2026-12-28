@@ -116,10 +116,8 @@ do not trigger GitHub Actions or imply permission to push.
 
 For [OpenCode team setup](docs/guidelines/ensemble.md), use the project role
 files and local provider settings. Review the effective hooks path with
-`git config --get core.hooksPath`. Preserve existing hooks. The
-[versioned transition hook](.githooks/pre-commit) runs `bun run check` on
-the staged tree when installed. It is not required for ordinary local
-commits. Never disable or bypass an installed hook.
+`git config --get core.hooksPath`. Scoped delivery requires no project
+hook. Preserve any hooks installed in the checkout; never bypass them.
 
 ## Linux CI
 

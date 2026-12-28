@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-28. Tracked checkpoint: `a370ecc` (S09 development push).
+Updated 2026-12-28. Tracked checkpoint: `784d1ca` (S09 activation).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -48,9 +48,9 @@ at `30d5f2e` and [user message padding](verification/reviews/S06.md#assistant-us
 at `ecd142e`. QC accepted [Assistant model switching and reasoning](verification/reviews/S06.md#assistant-reasoning-levels)
 offline at `7cef40d`.
 The owner confirmed team agreement on [S09 activation](planning/S09-verification-delivery.md#activation-checklist).
-After the migration commit use affected reports, exact staged comparison
-and independent QC for local delivery. LEAD records the migration commit
-and its evidence in the next tracked update.
+Scoped local delivery is active at `784d1ca`. Use affected reports,
+exact staged comparison and independent QC. Full regression runs at
+integration. See [migration evidence](verification/reviews/S09.md#pipeline).
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

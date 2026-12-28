@@ -37,9 +37,8 @@ itself must pass the existing staged regression.
   commits, with full regression reserved for integration after activation.
 - [x] Owner confirmed team agreement following the successful
   [hosted development check](../verification/reviews/S09.md#pipeline).
-- Migration gate: independently review the governing instructions and run
-  the full staged hook on this migration. Its commit activates scoped local
-  delivery for subsequent commits. Record the commit and verdict in the
-  next tracked review, not in the candidate under review.
+- [x] Independent QC accepted the governing instructions. The full staged
+  hook passed on [migration commit `784d1ca`](../verification/reviews/S09.md#pipeline).
+  Subsequent local commits use the scoped gate.
 
 Push, merge and release remain separate decisions.
