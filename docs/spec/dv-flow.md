@@ -170,7 +170,8 @@ code; the LLM only writes the sections and the groups' strategy (given tb_top's 
   `TC_CASES <tc> run=<n> failed=<k>`, `TC_CASE_FAIL <tc> <case>` and `TC_CASE_RAN <tc> <case>` (`dv_check_activity.json` `cases`, the report's
   "Cases passed"). The id in the file is not enough: a passing test whose planned case never ran (its `TC_CASE` only in a branch no run takes —
   rv32iv TC-001's c5) or whose planned failure mode's check never ran goes back to `tb` from `simulate`, scoped to the test, by code (bounded by
-  `pipeline.escalate_after_repeats`, then a warning). A random
+  `pipeline.escalate_after_repeats`, then a warning). A passing test that logs `UNCHECKED` had no expected value: it goes to `testplan`, scoped to its group, with the
+  same bound; the planner takes the value from the spec, the parameters or an answer, else asks you — never the number measured on the DUT. A random
   part takes its seed from `tc_seed(<default>)` (`+SEED=<n>`) and its count from `tc_rand_n(<default>)` (`+TC_RAND=<n>` for a stress run). The
   testbench writers work one plan group per writer (split past `tb.tests_per_agent`). The tb option `groups` (`pipeline.step_options.tb.groups: [<group>, …]`)
   writes only those groups' tests (a pilot before the whole plan; the others stay unselected, their files kept); an unknown group fails the step.

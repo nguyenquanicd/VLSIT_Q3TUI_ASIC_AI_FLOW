@@ -89,7 +89,7 @@ def run_issues(case: dict, file, text: str, evidence: dict, ok_codes: list[int],
         out.append(Issue(f"{tc}: failure modes never checked: {', '.join(act['fm_unchecked'])}", tc))
     if case.get("random") and not act.get("seeds"):
         out.append(f"{tc}: random run has no TC_SEED")
-    if re.search(rf"^(?:{re.escape(tc)}\s+)?UNCHECKED\b", text, re.M):
+    if activity.unchecked(text, tc):
         out.append(f"{tc}: simulation logged UNCHECKED")
     return out
 

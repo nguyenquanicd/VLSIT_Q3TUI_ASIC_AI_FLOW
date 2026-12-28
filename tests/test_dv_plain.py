@@ -2577,6 +2577,34 @@ def test_a_passing_test_whose_planned_cases_or_failure_mode_checks_never_ran_goe
     assert any(k == "warning" and "TC-001" in m for k, m in seen)
 
 
+def test_a_passing_test_that_logs_unchecked_goes_to_the_planner(tmp_path, tools_dir, llm):
+    """aes TC-027 / TC-043: the spec gave no cycle count, the plan said "UNCHECKED if not pinned", and both passed. tb cannot know the value."""
+    from types import SimpleNamespace
+
+    from q3tui.flows.dv.plain import activity
+    from q3tui.flows.dv.plain.simulate import _hand_unchecked
+
+    log = ("TC-001 UNCHECKED init128: not pinned, measured d=16\nTC-001 UNCHECKED init128: not pinned, measured d=16\nTC-0010 UNCHECKED other\n"
+           "note UNCHECKED elsewhere\nTC_CHECKS TC-001 n=3\nTC_RESULT TC-001 PASS\n")
+    a = activity.parse(log, "TC-001", None)
+    assert a["unchecked"] == ["init128: not pinned, measured d=16"]                       # (once; its own lines only)
+    assert "unchecked" not in activity.parse("TC_CHECKS TC-001 n=3\n", "TC-001", None)    # (a record made before has no such key: still the same)
+    eng = make_engine(tmp_path, tools_dir)
+    artifacts.write(eng.project, "test_plan.json", {"test_cases": [{"tc_id": "TC-001", "group": "lat"}, {"tc_id": "TC-002", "group": "lat"}]})
+    seen: list[tuple[str, str]] = []
+    ctx = SimpleNamespace(engine=eng, project=eng.project, emit=lambda kind, **kw: seen.append((kind, kw.get("message", ""))))
+    step, limit = eng.by_name["simulate"], eng.project.cfg.pipeline.escalate_after_repeats
+    acts, status = {"TC-001": a, "TC-002": {**a}}, {"TC-001": "PASS", "TC-002": "FAIL"}
+    for _ in range(limit):
+        assert _hand_unchecked(step, ctx, acts, status)
+    reqs = eng.state.feedback["testplan"]
+    assert len(reqs) == limit and all(r.startswith("[testplan:lat] ") and "TC-001" in r and "d=16" in r and "never the expected value" in r for r in reqs)
+    assert not eng.state.feedback.get("tb") and not _hand_unchecked(step, ctx, acts, status)  # (never to the writer; bounded: then a warning)
+    assert any(k == "warning" and "sign-off stays blocked" in m for k, m in seen)
+    _hand_unchecked(step, ctx, {"TC-001": {}}, status)
+    assert _hand_unchecked(step, ctx, acts, status)                                       # (fixed in between: counted afresh)
+
+
 def test_failures_are_judged_once_after_the_last_batch_not_after_each(tmp_path, tools_dir, llm):
     """While tb has batches to build, a failing test is recorded and the next batch built and run; the triage reads the failures once, after
     the last batch (rv32iv: the same RTL bug judged again every batch, a triage each time, then a "keeps failing" question that stops the run)."""

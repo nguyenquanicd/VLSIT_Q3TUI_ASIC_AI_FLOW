@@ -132,6 +132,11 @@ def _routines(code: list[str], checks: set[int]) -> dict[str, list[int]]:
     return out
 
 
+def unchecked(text: str, tc_id: str) -> list[str]:
+    """What a test says it did not check (`<tc> UNCHECKED <what>` in its log), each once."""
+    return list(dict.fromkeys(m[1].strip() for m in re.finditer(rf"^(?:{re.escape(tc_id)}[ \t]+)?UNCHECKED\b[ \t:]*(.*)$", text, re.M)))
+
+
 @lru_cache(maxsize=8)
 def _env_checkers(files: tuple[tuple[str, int, int], ...]) -> dict[str, list[str]]:
     code: list[str] = []
@@ -212,7 +217,7 @@ def fm_links(text: str, env: dict[str, list[str]] | None = None) -> tuple[dict[i
 def parse(text: str, tc_id: str, tc_file: Path | None, failure_modes: list[str] | None = None) -> dict | None:
     """The activity of one test case from its log. None: the log has no `TC_CHECKS` line for it (a testbench built before the counters, or a run that
     never reached its report). `unreached`: the checks of its own file that never ran; `fm_unchecked`: the planned failure modes whose check never ran;
-    `fm_unlinked` (when there are any): those with no check found behind their tag."""
+    `fm_unlinked` (when there are any): those with no check found behind their tag; `unchecked` (when there is any): what the test says it did not check."""
     m = next((m for m in CHECKS.finditer(text) if m.group(1) == tc_id), None)
     if m is None:
         return None
@@ -223,6 +228,8 @@ def parse(text: str, tc_id: str, tc_file: Path | None, failure_modes: list[str] 
             hits[key] = hits.get(key, 0) + int(h.group(4))
     seeds = [int(s.group(2)) for s in SEED.finditer(text) if s.group(1) == tc_id]
     out = {"checks_run": int(m.group(2)), "hits": hits, "seeds": seeds}
+    if said := unchecked(text, tc_id):
+        out["unchecked"] = said
     cm = next((x for x in CASES.finditer(text) if x.group(1) == tc_id), None)
     if cm is not None:  # (a test with a case table / random cases: how many ran, which failed)
         out["cases"] = {"run": int(cm.group(2)), "failed": int(cm.group(3)),

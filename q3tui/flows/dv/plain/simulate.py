@@ -370,20 +370,40 @@ def bad_before(path: Path, ids: set[str]) -> dict[str, str]:
 def _hand_unchecked(step, ctx, acts: dict[str, dict], status: dict[str, str]) -> bool:
     """A passing test that did not do what its plan says goes back to tb, scoped to it: planned cases that never ran (no run reached their
     `TC_CASE`) and planned failure modes whose check never ran. Code reads both from the log, no LLM; rv32iv: TC-001's case c5 was in a dead
-    branch and the reviewer only called it a `should`. Bounded per test by pipeline.escalate_after_repeats, then a warning."""
+    branch and the reviewer only called it a `should`. One that logs UNCHECKED has no expected value to check against: it goes to the planner,
+    who finds the value or asks you (aes TC-027: the plan itself said "UNCHECKED if not pinned"; a writer could only have copied the DUT's
+    number). Both bounded per test by pipeline.escalate_after_repeats, then a warning."""
     from q3tui.steps.common import scoped
 
     engine, project = ctx.engine, ctx.project
     tb = next((s.name for s in engine.pipeline_steps if s.kind == "dv_tb"), None)
     if tb is None:
         return False
-    rows = {c["tc_id"]: [r.get("id") for r in c.get("rows") or [] if r.get("id")]
-            for c in (artifacts.read(project, "test_plan.json") or {}).get("test_cases") or []}
+    planned = {c["tc_id"]: c for c in (artifacts.read(project, "test_plan.json") or {}).get("test_cases") or []}
+    rows = {tc: [r.get("id") for r in c.get("rows") or [] if r.get("id")] for tc, c in planned.items()}
+    testplan = next((s.name for s in engine.pipeline_steps if s.kind == "dv_testplan"), None)
+    limit = project.cfg.pipeline.escalate_after_repeats
     hist: dict = engine.state.step_meta.setdefault(step.name, {}).setdefault("unchecked_history", {})
     sent = False
     for tc, a in acts.items():
         if status.get(tc) != "PASS":
             continue  # (a failing test goes to the triage)
+        said, key = a.get("unchecked") or [], f"{tc} UNCHECKED"
+        if not said:
+            hist.pop(key, None)
+        elif testplan is None or hist.get(key, 0) >= limit:
+            ctx.emit("warning", message=f"simulate {tc}: passes, but logs UNCHECKED: {'; '.join(said[:4])}" + (
+                f" (sent back {hist[key]} time(s))" if hist.get(key) else "") + " — sign-off stays blocked: its test plan needs the expected value")
+        else:
+            hist[key] = hist.get(key, 0) + 1
+            text = (f"From the simulation: {tc} passes but logs UNCHECKED — {'; '.join(said[:8])}{' …' if len(said) > 8 else ''}. It had no expected "
+                    "value for these. Give each one from the spec, the parameters or an answer. When none of them gives it, ask for it in a question; "
+                    "a number measured on this DUT is never the expected value (the DUT would be checked against itself). Without a value, plan only "
+                    f"what can be checked and say what is not verified. {tc} must check all it plans: no row or description may allow UNCHECKED.")
+            group = (planned.get(tc) or {}).get("group")
+            engine.request_change(testplan, scoped(testplan, group, text) if group else text)
+            ctx.emit("log", message=f"simulate {tc}: passes with {len(said)} value(s) UNCHECKED → testplan")
+            sent = True
         ran = (a.get("cases") or {}).get("ran_ids")
         unrun = [r for r in rows.get(tc, []) if r not in (ran or [])]
         fms = a.get("fm_unchecked") or []
@@ -393,7 +413,7 @@ def _hand_unchecked(step, ctx, acts: dict[str, dict], status: dict[str, str]) ->
         what = ([f"planned case(s) {', '.join(unrun)} never ran: no run reaches their `TC_CASE` (a case id only in a branch no run takes is not "
                  "a run) — give each its own run with its stimulus and checks"] if unrun else []) + \
                ([f"the check of planned failure mode(s) {'; '.join(fms)} never ran: put it where every run of that failure mode reaches it"] if fms else [])
-        if hist.get(tc, 0) >= project.cfg.pipeline.escalate_after_repeats:
+        if hist.get(tc, 0) >= limit:
             ctx.emit("warning", message=f"simulate {tc}: passes, but " + "; ".join(what) + f" (sent back {hist[tc]} time(s): see the tb step)")
             continue
         hist[tc] = hist.get(tc, 0) + 1
