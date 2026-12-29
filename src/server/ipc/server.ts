@@ -32,8 +32,8 @@ interface Client {
   lifetime: AbortController
 }
 
-// Catalog waits do not need the project command queue. STEP selection commits
-// synchronously after rechecking attachment, execution, and prior selection.
+// These requests do not need the project command queue. STEP edits commit
+// synchronously after rechecking attachment, execution and their preconditions.
 const independentRequests = new Set([
   'GET /connections/list',
   'GET /connections/listModels',
@@ -42,6 +42,8 @@ const independentRequests = new Set([
   'GET /execution/getStepModel',
   'GET /execution/getStepModelVariants',
   'POST /execution/setStepModel',
+  'GET /execution/getStepWebAccess',
+  'POST /execution/decideStepWebAccess',
 ])
 
 const statuses: Record<ApiErrorCode, number> = {

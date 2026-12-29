@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `b26c1a1` (pinned search transport).
+Updated 2026-12-29. Tracked checkpoint: `ad3bbc9` (STEP consent storage).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -78,7 +78,8 @@ at `6641521` and [outbound data checks](verification/reviews/S10.md#outbound-dat
 at `9b88ab1`. QC accepted the [embedded SDK search proof](verification/reviews/S10.md#embedded-sdk-search)
 at `73ab5cd` and the [isolated keyless adapter](verification/reviews/S10.md#isolated-keyless-adapter)
 at `61fa85e`. QC accepted the [pinned search transport](verification/reviews/S10.md#pinned-search-transport)
-at `b26c1a1`. Next: verify stored STEP consent decisions and offline memory detection.
+at `b26c1a1` and [STEP consent storage](verification/reviews/S10.md#step-consent-storage)
+at `ad3bbc9`. Next: verify project client consent reads and manager decisions.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

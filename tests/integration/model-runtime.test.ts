@@ -828,6 +828,349 @@ linux(
 )
 
 linux(
+  'STEP web consent IPC validates pending decisions and preserves their scope across reopen',
+  async () => {
+    let sends = 0
+    const send: ModelSend = async () => {
+      sends++
+      return { ...reply, text: '# Private fixture finding\n' }
+    }
+    const stepId = 'design review.lint pass'
+    const t = await start(send, step, '', false, '', false, async ({ c }) => {
+      for (const [kind, declaration] of [
+        ['flow', 'stages: [{chip: {as: "design review"}}]'],
+        ['stage', 'steps: [{chip: {as: "lint pass"}}]'],
+      ] as const) {
+        const key = { ...flow, kind }
+        const { revision } = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision,
+          content: `---
+schema_version: 1
+version: "1.0.0"
+description: STEP consent fixture
+${declaration}
+---
+${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-- /SYSTEM PROMPT -->' : ''}
+`,
+        })
+      }
+    })
+    type Client = Awaited<ReturnType<typeof connectProject>>
+    const ref = (executionId: string) => ({ executionId, stepId }) as const
+    const waiting = async (state: ProjectState, id: string) => {
+      const status = () => state.executions.get(id).state.execution.status
+      await until(() => status() !== 'running')
+      expect(status()).toBe('waiting')
+    }
+    const approve = async (client: Client, state: ProjectState, id: string) => {
+      const [run] = state.executions.get(id).runs
+      if (!run) throw Error('Missing consent fixture run.')
+      await client.review.approve(state.results.get(run.id).result.ref)
+      await until(
+        () => state.executions.get(id).state.execution.status === 'completed',
+      )
+    }
+    const execute = async (client: Client, state: ProjectState) => {
+      const preview = await client.execution.preview({ flow, force: true })
+      const { executionId } = await client.execution.execute({
+        previewId: preview.id,
+      })
+      await waiting(state, executionId)
+      return executionId
+    }
+    const conflict = { code: 'CONFLICT' }
+    const invalid = { code: 'VALIDATION_ERROR' }
+    try {
+      await waiting(t.state, t.id)
+      expect(t.run.stepId).toBe(stepId)
+      expect(await t.c.execution.getStepWebAccess(ref(t.id))).toEqual({
+        ...ref(t.id),
+        status: 'offline',
+        editable: false,
+      })
+      await approve(t.c, t.state, t.id)
+      const key = { ...flow, kind: 'step' } as const
+      const { revision } = await t.c.workflow.getDefinition(key)
+      await t.c.workflow.saveDefinition({
+        key,
+        revision,
+        content: step.replace(
+          'gate: manual',
+          'gate: manual\ninternet_access: true',
+        ),
+      })
+      await t.c.project.endSession({ sessionId: t.c.project.session.id })
+
+      const project = await discoverProject(t.root)
+      async function withServer<T>(
+        phase: string,
+        check: (
+          client: Client,
+          state: ProjectState,
+          observer: Client,
+          proxy: {
+            connect: () => Promise<Client>
+            replyWith: (body: unknown) => void
+            replay: (input: unknown) => Promise<Response>
+          },
+        ) => Promise<T>,
+      ) {
+        const state = ProjectState.open(t.root)
+        const socket = join(t.root, `${phase}.sock`)
+        const server = serveProject(
+          socket,
+          project,
+          state,
+          () => {},
+          15000,
+          send,
+        )
+        const unix = join(t.root, `${phase}-proxy.sock`)
+        let headers: Headers | undefined
+        let forged: unknown
+        const proxy = Bun.serve({
+          unix,
+          fetch(request) {
+            const path = new URL(request.url).pathname
+            if (path === '/execution/getStepWebAccess') {
+              headers = new Headers(request.headers)
+              if (forged !== undefined) return Response.json(forged)
+            }
+            return fetch(request, { unix: socket })
+          },
+        })
+        const clients: Client[] = []
+        const connect = async (path: string) => {
+          const client = await connectProject(path)
+          clients.push(client)
+          return client
+        }
+        try {
+          const client = await connect(unix)
+          const observer = await connect(socket)
+          return await check(client, state, observer, {
+            connect: () => connect(unix),
+            replyWith: (body) => {
+              forged = body
+            },
+            replay: (input) => {
+              if (!headers) throw Error('Missing fixture request headers.')
+              headers.set('content-type', 'application/json')
+              return fetch('http://localhost/execution/decideStepWebAccess', {
+                unix: socket,
+                method: 'POST',
+                headers,
+                body: JSON.stringify(input),
+              })
+            },
+          })
+        } finally {
+          await Promise.allSettled(clients.map((client) => client.close()))
+          await proxy.stop(true)
+          await server.stop(true)
+          state.close()
+        }
+      }
+
+      const declined = await withServer(
+        'decision',
+        async (client, state, observer, proxy) => {
+          const historical = await execute(client, state)
+          await approve(client, state, historical)
+          const id = await execute(client, state)
+          const target = ref(id)
+          const pending = {
+            ...target,
+            status: 'confirmation-required',
+            editable: true,
+          } as const
+          const allow = { ...target, decision: 'allow' } as const
+          const get = client.execution.getStepWebAccess
+          const decide = client.execution.decideStepWebAccess
+          expect(client.info.access).toBe('manager')
+          expect(observer.info.access).toBe('read_only')
+          expect(await get(target)).toEqual(pending)
+          expect(await observer.execution.getStepWebAccess(target)).toEqual({
+            ...pending,
+            editable: false,
+          })
+          expect(await get(ref(historical))).toEqual({
+            ...ref(historical),
+            status: 'confirmation-required',
+            editable: false,
+          })
+          await client.execution.pause(id)
+          const paused = state.executions.get(id)
+          expect(paused.state.execution.status).toBe('paused')
+          const atPause = sends
+          const usage = state.usage.executionCalls(id)
+          const chat = await observer.assistant.getSession()
+
+          await expect(
+            observer.execution.decideStepWebAccess(allow),
+          ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+          await expect(
+            decide({ ...allow, executionId: historical }),
+          ).rejects.toMatchObject(conflict)
+          const unknownStep = {
+            ...target,
+            stepId: 'design review.lint pass ',
+          } as const
+          const notFound = { code: 'NOT_FOUND' }
+          for (const missing of [unknownStep, ref('missing-execution')]) {
+            await expect(get(missing)).rejects.toMatchObject(notFound)
+            await expect(
+              decide({ ...missing, decision: 'allow' }),
+            ).rejects.toMatchObject(notFound)
+          }
+          for (const malformed of [
+            { ...target, executionId: '' },
+            { ...target, stepId: 'unqualified' as typeof stepId },
+            { ...target, extra: true },
+          ]) {
+            await expect(get(malformed)).rejects.toMatchObject(invalid)
+          }
+          for (const malformed of [
+            { ...allow, decision: 'invalid' as 'allow' },
+            { ...allow, extra: true },
+          ]) {
+            await expect(decide(malformed)).rejects.toMatchObject(invalid)
+          }
+          for (const malformed of [
+            { ...pending, findings: [] },
+            { ...pending, status: 'unknown' },
+            { ...pending, status: 'allowed' },
+            { ...pending, stepId: 'wrong.step' },
+          ]) {
+            proxy.replyWith(malformed)
+            await expect(get(target)).rejects.toMatchObject({
+              code: 'UNAVAILABLE',
+            })
+          }
+          proxy.replyWith(undefined)
+          expect(await get(target)).toEqual(pending)
+
+          await client.close()
+          const detached = await proxy.replay(allow)
+          expect(detached.status).toBe(401)
+          expect(await detached.json()).toMatchObject({
+            code: 'PERMISSION_DENIED',
+          })
+          const manager = await proxy.connect()
+          expect(await manager.execution.getStepWebAccess(target)).toEqual(
+            pending,
+          )
+          const change = Promise.withResolvers<void>()
+          const unsubscribe = observer.subscribe((event) => {
+            if (
+              event.type === 'project.changed' &&
+              event.areas.includes('execution')
+            )
+              change.resolve()
+          })
+          try {
+            const saved = await manager.execution.decideStepWebAccess({
+              ...target,
+              decision: 'offline',
+            })
+            expect(saved).toBeUndefined()
+            await change.promise
+          } finally {
+            unsubscribe()
+          }
+          expect(await observer.execution.getStepWebAccess(target)).toEqual({
+            ...target,
+            status: 'offline',
+            editable: false,
+          })
+          await expect(
+            manager.execution.decideStepWebAccess(allow),
+          ).rejects.toMatchObject(conflict)
+          expect(state.executions.get(id)).toEqual(paused)
+          expect(state.usage.executionCalls(id)).toEqual(usage)
+          expect(await observer.assistant.getSession()).toEqual(chat)
+          expect(sends).toBe(atPause)
+          return id
+        },
+      )
+
+      const allowed = await withServer('approval', async (client, state) => {
+        const prior = {
+          ...ref(declined),
+          status: 'offline',
+          editable: false,
+        } as const
+        const get = client.execution.getStepWebAccess
+        const decide = client.execution.decideStepWebAccess
+        expect(await get(ref(declined))).toEqual(prior)
+        const { execution } = await client.execution.getState(declined)
+        expect(execution.status).toBe('paused')
+        await client.execution.resume(declined)
+        await waiting(state, declined)
+        expect(await get(ref(declined))).toEqual(prior)
+        await approve(client, state, declined)
+
+        const id = await execute(client, state)
+        const target = ref(id)
+        expect(await get(target)).toEqual({
+          ...target,
+          status: 'confirmation-required',
+          editable: true,
+        })
+        await expect(
+          decide({ ...ref(declined), decision: 'allow' }),
+        ).rejects.toMatchObject(conflict)
+        const before = state.executions.get(id)
+        const calls = sends
+        const request = { ...target, decision: 'allow' } as const
+        const decisions = await Promise.allSettled([
+          decide(request),
+          decide(request),
+        ])
+        expect(decisions).toContainEqual({
+          status: 'fulfilled',
+          value: undefined,
+        })
+        expect(decisions).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining(conflict),
+        })
+        expect(await get(target)).toEqual({
+          ...target,
+          status: 'allowed',
+          editable: false,
+        })
+        expect(state.executions.get(id)).toEqual(before)
+        expect(sends).toBe(calls)
+        await approve(client, state, id)
+        return id
+      })
+
+      await withServer('reopened', async (client, state) => {
+        const next = await execute(client, state)
+        for (const id of [allowed, next])
+          expect(await client.execution.getStepWebAccess(ref(id))).toEqual({
+            ...ref(id),
+            status: 'allowed',
+            editable: false,
+          })
+        expect(await client.execution.getStepWebAccess(ref(declined))).toEqual({
+          ...ref(declined),
+          status: 'offline',
+          editable: false,
+        })
+        await approve(client, state, next)
+      })
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
+linux(
   'ordinary tasks share final findings but not native read bytes or grants across tasks and Executes',
   async () => {
     const privatePath = 'private-input.txt'

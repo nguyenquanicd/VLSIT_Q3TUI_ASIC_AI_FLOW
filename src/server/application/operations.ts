@@ -79,6 +79,7 @@ import { problemRequest } from './problem-requests'
 import { problems } from './problems'
 import { resultRequest } from './result-requests'
 import { stepModelRequests } from './step-model-requests'
+import { stepWebRequests } from './step-web-requests'
 import { ticketRequest } from './ticket-requests'
 import { usageRequest } from './usage-requests'
 
@@ -253,6 +254,10 @@ function editTarget(
       return definitionTarget({ ...flowKey(input), kind: 'flow' })
     case 'POST /execution/resolveDefinitionUpdate':
       return definitionTarget({ ...flowKey(obj.flow), kind: 'flow' }, revision)
+    case 'POST /execution/decideStepWebAccess':
+      if (typeof obj.executionId === 'string' && obj.executionId.trim())
+        return { kind: 'execution', id: obj.executionId }
+      break
   }
 }
 function writable(v: unknown, revision?: string): WritableDefinitionKey {
@@ -379,6 +384,7 @@ export function createOperations(
   )
   const store = state.executions
   const stepModels = stepModelRequests(state, accounts)
+  const stepWeb = stepWebRequests(state)
   function requireUpdate(
     { flow, documents }: ReturnType<typeof definitions.captureFlow>,
     revision: string,
@@ -954,6 +960,8 @@ export function createOperations(
         return { value: stepModels.get(input, access) }
       case 'GET /execution/getStepModelVariants':
         return { value: await stepModels.variants(input, signal, attached) }
+      case 'GET /execution/getStepWebAccess':
+        return { value: stepWeb.get(input, access) }
       case 'GET /execution/getResolvedFlow':
         return { value: store.get(identifier(input)).flow }
       case 'GET /execution/getStepRun':
@@ -1056,6 +1064,10 @@ export function createOperations(
       )
     if (route === 'POST /execution/setStepModel') {
       await stepModels.set(input, signal, attached)
+      return { value: undefined, changed: ['execution'] }
+    }
+    if (route === 'POST /execution/decideStepWebAccess') {
+      stepWeb.decide(input, signal, attached)
       return { value: undefined, changed: ['execution'] }
     }
     if (route.startsWith('POST /assistant/')) {
@@ -1453,10 +1465,11 @@ export function createOperations(
       ) {
         recoverConnection(response.value.id, response.changed)
       }
+      const path = new URL(args[0].url).pathname
       if (
-        // The STEP selection publication is a UI invalidation, not an
-        // opportunity to dispatch a pending delegated model call.
-        new URL(args[0].url).pathname !== '/execution/setStepModel' &&
+        // These STEP edits only invalidate the UI; they do not dispatch work.
+        path !== '/execution/setStepModel' &&
+        path !== '/execution/decideStepWebAccess' &&
         response.changed?.some(
           (area) =>
             area === 'execution' ||

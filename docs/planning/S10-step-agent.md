@@ -33,8 +33,9 @@ current file contents, grant access or authorize publication.
 | S10-G5 | S10-G4 | DEV_BE | Offline SDK search proof | Test fresh and disabled defaults, keyless requests, failover and cancellation using mocked fetch. No production settings or activation. | Delivered at `73ab5cd` |
 | S10-G6 | S10-G5 | DEV_BE | Isolated keyless adapter | Restrict SDK selection to Tavily and TinyFish. Check each request independently, allow one switch after HTTP 429 and bound untrusted results. Use injected transport only. | Delivered at `61fa85e` |
 | S10-G7 | S10-G6 | DEV_BE | Pinned search transport | Validate each keyless POST before DNS, connect to the approved address with origin TLS identity and reject redirects. Verify offline without activation. | Delivered at `b26c1a1` |
-| S10-G8 | S10-G7 | DEV_BE | STEP consent storage | Detect eligible offline findings. Preserve approval for the logical STEP and keep a decline local to its execution, including Resume. Never override a disabled declaration. | In progress |
-| S10-G | S10-G8 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G8 | S10-G7 | DEV_BE | STEP consent storage | Detect eligible offline findings. Preserve approval for the logical STEP and keep a decline local to its execution, including Resume. Never override a disabled declaration. | Delivered at `ad3bbc9` |
+| S10-G9 | S10-G8 | DEV_BE | Project client consent API | Read consent without exposing findings. Accept a pending decision only from the attached manager for the current execution and notify clients without dispatching work. | In progress |
+| S10-G | S10-G9 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 

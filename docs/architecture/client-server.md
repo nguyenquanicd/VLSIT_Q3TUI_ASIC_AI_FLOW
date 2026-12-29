@@ -64,6 +64,19 @@ client, execution, STEP and previous selection after catalog waits, which do
 not occupy the project command queue. A successful write publishes an execution
 invalidation without resuming, retrying, releasing holds, or changing the capture.
 
+`execution.getStepWebAccess({ executionId, stepId })` reads the
+[consent state](../../spec/step.md#agent-web-access-declaration) for the exact
+qualified STEP in a captured execution, preserving spaces in aliases. It
+returns those same IDs, `status` (`offline`, `confirmation-required`, or
+`allowed`), and `editable`. Observers and history can read without receiving
+findings or gaining write access. Only an attached manager on the current
+running, waiting, blocked, or paused execution can decide a pending confirmation.
+`execution.decideStepWebAccess({ executionId, stepId, decision })` accepts
+`allow` or `offline` and returns no content. Unknown targets, stale or duplicate
+decisions, and unauthorized writes are rejected. A successful decision publishes
+an execution invalidation without dispatching work, changing pause state, or
+activating web tools.
+
 | Channel | Use |
 | --- | --- |
 | HTTP GET | Snapshot, lists, detail views, history and bounded log reads. |

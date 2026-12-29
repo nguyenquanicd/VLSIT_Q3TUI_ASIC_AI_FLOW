@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Project clients can check whether a STEP needs approval to use web tools
+  with prior offline findings. The manager can approve that STEP or keep it
+  offline for the current execution, including Resume. Recording a decision
+  does not enable web tools or start work.
 - In **Step Inspect → Overview**, the manager can change a STEP's connection,
   model and reasoning level for the current execution or restore the workflow
   default. Changes apply to the next eligible request without interrupting a

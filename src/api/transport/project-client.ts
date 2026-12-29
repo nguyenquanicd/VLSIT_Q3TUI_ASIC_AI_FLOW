@@ -2783,6 +2783,29 @@ export async function connectProject(socket: string): Promise<Client> {
         ),
     },
     execution: {
+      getStepWebAccess: (input, options) =>
+        call(
+          'execution/getStepWebAccess',
+          'GET',
+          input,
+          (value) =>
+            record(value) &&
+            Object.keys(value).length === 4 &&
+            nonempty(value.executionId) &&
+            value.executionId === input.executionId &&
+            stepId(value.stepId) &&
+            value.stepId === input.stepId &&
+            oneOf(
+              'offline',
+              'confirmation-required',
+              'allowed',
+            )(value.status) &&
+            boolean(value.editable) &&
+            (!value.editable || value.status === 'confirmation-required'),
+          options,
+        ),
+      decideStepWebAccess: (input) =>
+        call('execution/decideStepWebAccess', 'POST', input, null),
       getStepModel: (input, options) =>
         call(
           'execution/getStepModel',

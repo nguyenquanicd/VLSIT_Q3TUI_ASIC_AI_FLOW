@@ -275,7 +275,26 @@ export interface SetStepModelRequest extends StepModelTarget {
   expected: StepModelSelection | null
 }
 
+export interface StepWebAccessTarget {
+  executionId: ExecutionId
+  stepId: StepInstanceId
+}
+
+export interface StepWebAccessState extends StepWebAccessTarget {
+  status: 'offline' | 'confirmation-required' | 'allowed'
+  editable: boolean
+}
+
+export interface DecideStepWebAccessRequest extends StepWebAccessTarget {
+  decision: 'allow' | 'offline'
+}
+
 export interface ExecutionApi {
+  getStepWebAccess(
+    target: StepWebAccessTarget,
+    options?: RequestOptions,
+  ): Promise<StepWebAccessState>
+  decideStepWebAccess(request: DecideStepWebAccessRequest): Promise<void>
   getStepModel(
     target: StepModelTarget,
     options?: RequestOptions,
