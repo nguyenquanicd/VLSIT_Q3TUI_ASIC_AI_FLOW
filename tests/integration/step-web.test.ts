@@ -758,12 +758,21 @@ test.each([
 
 test('bounds redirects and accepts a default-port public IP literal without DNS', async () => {
   let sent = 0
+  let verified = 0
   await expect(
     fetchStepWebText(`https://[${publicV6}]:443/start`, undefined, {
       resolve: async () => {
         throw new Error('unexpected DNS')
       },
+      async verifyBeforeSend() {
+        await Promise.resolve()
+        verified++
+      },
+      beforeSend() {
+        expect(verified).toBe(sent + 1)
+      },
       transport: async (target) => {
+        expect(verified).toBe(sent + 1)
         expect(target.address).toBe(publicV6)
         expect(target.host).toBe(`[${publicV6}]`)
         sent++
@@ -772,7 +781,67 @@ test('bounds redirects and accepts a default-port public IP literal without DNS'
     }),
   ).rejects.toThrow('redirect limit exceeded')
   expect(sent).toBe(4)
+  expect(verified).toBe(4)
 })
+
+test.each([
+  ['GET', 'cancelled'],
+  ['GET', 'timed out'],
+  ['POST', 'cancelled'],
+  ['POST', 'timed out'],
+] as const)(
+  '%s cannot send when %s during the awaited pre-send check',
+  async (method, outcome) => {
+    const controller = new AbortController()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let dns = 0
+    let finalChecks = 0
+    let sends = 0
+    const dependencies = {
+      timeoutMs: 150,
+      resolve: async () => {
+        dns++
+        return [publicV4]
+      },
+      async verifyBeforeSend() {
+        entered.resolve()
+        await release.promise
+      },
+      beforeSend() {
+        finalChecks++
+      },
+    }
+    const pending =
+      method === 'POST'
+        ? createPinnedStepSearchTransport({
+            ...dependencies,
+            send() {
+              sends++
+              throw Error('Unexpected send.')
+            },
+          })(tavilyPost(), controller.signal)
+        : fetchStepWebText(`https://${publicV4}/start`, controller.signal, {
+            ...dependencies,
+            async transport() {
+              sends++
+              throw Error('Unexpected send.')
+            },
+          })
+    void pending.catch(() => {})
+    try {
+      await entered.promise
+      expect(dns).toBe(method === 'POST' ? 1 : 0)
+      if (outcome === 'cancelled') controller.abort()
+      await expect(pending).rejects.toThrow(outcome)
+    } finally {
+      release.resolve()
+    }
+    await Bun.sleep(0)
+    expect(finalChecks).toBe(0)
+    expect(sends).toBe(0)
+  },
+)
 
 test('refuses empty DNS answers and redacts resolver errors', async () => {
   const transport = async () => {

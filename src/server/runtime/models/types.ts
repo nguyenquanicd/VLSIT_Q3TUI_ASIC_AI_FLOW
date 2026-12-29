@@ -7,7 +7,9 @@ import type {
   ResolvedTask,
 } from '../../../api/workflow'
 import type { ExecutionRecord } from '../../persistence/execution-store'
+import type { NativeWeb } from '../../persistence/model-store'
 import type { ProjectState } from '../../persistence/project-state'
+import type { StepWebTransportDependencies } from './step-web-effects'
 
 export interface ModelInput {
   connectionId: string
@@ -28,9 +30,7 @@ export interface ModelReply {
   text: string
   /** An unexecuted SDK tool call. Q3 owns authorization and execution. */
   nativeRead?: { callId: string; path: string }
-  nativeWeb?:
-    | { callId: string; kind: 'search'; query: string }
-    | { callId: string; kind: 'fetch'; url: string }
+  nativeWeb?: NativeWeb
   tokens: UsageCall['tokens']
   charge?: Money
   rates?: NonNullable<ModelOptions['pricing']>
@@ -58,4 +58,6 @@ export interface ModelContext {
   declaration: ResolvedInvocation
   invocation: TaskInvocation
   signal: AbortSignal
+  /** Trusted internal injection only. There is no default web transport. */
+  stepWeb?: StepWebTransportDependencies
 }

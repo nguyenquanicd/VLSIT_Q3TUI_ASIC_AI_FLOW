@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../../api/error'
 import type { Question } from '../../../api/tickets'
 import {
@@ -6,16 +7,147 @@ import {
   settleTaskThread,
 } from '../../tickets/questions'
 import { createStepTicket } from '../../tickets/service'
+import { worktreeIsCurrent } from '../../workspace/worktrees'
 import { applyResponse, buildPrompt } from './context'
-import {
-  holdAtTurnLimit,
-  NativeReplayUnavailable,
-  requestModel,
-} from './requests'
+import { holdAtTurnLimit, requestModel } from './requests'
 import { rememberFinding } from './step-session'
+import { runStepWebEffect } from './step-web-effects'
+import {
+  matchingWebBinding,
+  NativeReplayUnavailable,
+  requireWebJournal,
+  terminalWebFeedback,
+} from './step-web-turn'
 import { displayedEvidence } from './tool-evidence'
-import { nativeReadFeedback, toolFeedback, turnPrompt } from './turn'
-import type { ModelContext, ModelSend } from './types'
+import {
+  modelInvocation,
+  nativeReadFeedback,
+  ownsModelInvocation,
+  rebuildWebPrompt,
+  requireModelInvocation,
+  sameModelInvocation,
+  toolFeedback,
+  turnPrompt,
+  webContext,
+} from './turn'
+import type { ModelContext, ModelReply, ModelSend } from './types'
+
+function beginInvocation(ctx: ModelContext) {
+  const { invocation, state, signal, run, task, declaration } = ctx
+  state.models.atomic(() => {
+    signal.throwIfAborted()
+    if (
+      invocation.type !== 'llm' ||
+      invocation.stepRunId !== run.id ||
+      invocation.taskId !== task.id ||
+      invocation.declarationId !== declaration.id ||
+      declaration.taskId !== task.id ||
+      invocation.finishedAt !== null ||
+      (invocation.status === 'running' &&
+        (invocation.waitingQuestion || invocation.heldRequest)) ||
+      !['running', 'waiting', 'paused'].includes(invocation.status)
+    )
+      throw new NativeReplayUnavailable()
+    const current = modelInvocation(ctx)
+    if (!current) {
+      if (
+        invocation.status !== 'running' ||
+        invocation.waitingQuestion ||
+        invocation.heldRequest ||
+        state.models.get(invocation.id)
+      )
+        throw new NativeReplayUnavailable()
+    } else {
+      if (!sameModelInvocation(current, invocation))
+        throw new NativeReplayUnavailable()
+      const pending = current.waitingQuestion
+      if (
+        invocation.waitingQuestion &&
+        !isDeepStrictEqual(invocation.waitingQuestion, pending)
+      )
+        throw new NativeReplayUnavailable()
+      if (pending) {
+        const question = state.tickets
+          .get(pending.ticketId)
+          .questions.find(({ id }) => id === pending.questionId)
+        if (
+          !question ||
+          question.context.stepRunId !== run.id ||
+          question.status === 'open' ||
+          state.models.history(invocation.id).at(-1)?.questionId !== question.id
+        )
+          throw new NativeReplayUnavailable()
+      }
+    }
+    invocation.status = 'running'
+    delete invocation.heldRequest
+    delete invocation.waitingQuestion
+    state.tools.putInvocation(invocation)
+  })
+}
+
+async function advanceWeb(
+  ctx: ModelContext,
+  call: NonNullable<ModelReply['nativeWeb']>,
+  requestId: string,
+) {
+  const { state, invocation, signal, stepWeb } = ctx
+  const checkpoint = state.models.get(invocation.id)
+  const binding = checkpoint?.webBinding
+  if (
+    !stepWeb ||
+    !checkpoint?.prompt ||
+    checkpoint.text !== '' ||
+    checkpoint.nativeRead !== undefined ||
+    !binding ||
+    binding.requestId !== requestId ||
+    checkpoint.requestId !== requestId ||
+    !isDeepStrictEqual(checkpoint.nativeWeb, call) ||
+    !matchingWebBinding(ctx, binding, checkpoint.prompt, call) ||
+    checkpoint.history?.some(
+      ({ nativeRead, nativeWeb }) =>
+        nativeRead?.callId === call.callId || nativeWeb?.callId === call.callId,
+    )
+  )
+    throw new NativeReplayUnavailable()
+  let checkoutRejected = false
+  function authorized() {
+    signal.throwIfAborted()
+    if (
+      checkoutRejected ||
+      !webContext(ctx) ||
+      !isDeepStrictEqual(state.models.get(invocation.id), checkpoint)
+    )
+      return false
+    requireWebJournal(ctx, checkpoint)
+    return true
+  }
+  async function verifyPrompt() {
+    if ((await rebuildWebPrompt(ctx)) !== checkpoint?.prompt || !authorized())
+      throw new NativeReplayUnavailable()
+  }
+
+  await verifyPrompt()
+  const { callId: _, ...proposal } = call
+  await runStepWebEffect(state, binding, proposal, {
+    resolve: stepWeb.resolve,
+    send: stepWeb.send,
+    signal,
+    authorize: (current) => isDeepStrictEqual(current, binding) && authorized(),
+    async verifyCheckout() {
+      checkoutRejected ||= !(await worktreeIsCurrent(ctx.root, ctx.run))
+      return !checkoutRejected
+    },
+  })
+  // Async DNS, sends and response handling cannot certify the checkout.
+  await verifyPrompt()
+  state.models.atomic(() => {
+    if (!authorized()) throw new NativeReplayUnavailable()
+    // Never use the runner's transient return value as a receipt. Unknown,
+    // intermediate or competing outcomes cannot advance the model turn.
+    state.models.followUpWeb(binding, call, terminalWebFeedback(ctx, binding))
+  })
+}
 
 export async function dispatchModel(
   ctx: ModelContext,
@@ -25,46 +157,39 @@ export async function dispatchModel(
   const { state, invocation, signal } = ctx
   const save = () => state.tools.putInvocation(invocation)
   const waiting = { status: 'waiting' as const, reason: 'Waiting for answer.' }
-  function staleNative() {
-    const current = state.tools.invocation(invocation.id)
-    if (
-      current.status === 'running' &&
-      current.stepRunId === invocation.stepRunId &&
-      current.taskId === invocation.taskId &&
-      current.declarationId === invocation.declarationId
-    ) {
-      current.status = 'failed'
-      current.finishedAt = new Date().toISOString()
-      state.tools.putInvocation(current)
-    }
-    return {
-      status: 'failed' as const,
-      reason: 'Invalid or unauthorized tool request.',
-    }
-  }
-  invocation.status = 'running'
-  delete invocation.heldRequest
-  save()
-  notify()
+  let began = false
   try {
+    beginInvocation(ctx)
+    began = true
+    notify()
     for (;;) {
       signal.throwIfAborted()
+      requireModelInvocation(ctx)
       const limit = holdAtTurnLimit(ctx)
       if (limit) return { status: 'waiting' as const, reason: limit.reason }
       const checkpoint = state.models.get(invocation.id)
-      const replaying = checkpoint?.history?.some(
-        ({ nativeRead }) => nativeRead !== undefined,
-      )
+      const replaying =
+        checkpoint?.nativeWeb !== undefined ||
+        checkpoint?.history?.some(
+          ({ nativeRead, nativeWeb, webBinding }) =>
+            nativeRead !== undefined ||
+            nativeWeb !== undefined ||
+            webBinding !== undefined,
+        )
       const prompt = replaying
         ? undefined
         : turnPrompt(ctx, await buildPrompt(ctx))
       signal.throwIfAborted()
       const outcome = await requestModel(ctx, prompt, send, notify, true)
       signal.throwIfAborted()
+      requireModelInvocation(ctx)
       if ('held' in outcome) {
-        invocation.status = 'waiting'
-        invocation.heldRequest = outcome.held
-        save()
+        state.models.atomic(() => {
+          requireModelInvocation(ctx)
+          invocation.status = 'waiting'
+          invocation.heldRequest = outcome.held
+          save()
+        })
         return { status: 'waiting' as const, reason: outcome.held.reason }
       }
       if ('nativeRead' in outcome) {
@@ -75,13 +200,18 @@ export async function dispatchModel(
           requestId,
         )
         signal.throwIfAborted()
+        requireModelInvocation(ctx)
         state.models.followUpNative(
           invocation.id,
           requestId,
           nativeRead,
           feedback,
         )
-        if (stale) return staleNative()
+        if (stale) throw new NativeReplayUnavailable()
+        continue
+      }
+      if ('nativeWeb' in outcome) {
+        await advanceWeb(ctx, outcome.nativeWeb, outcome.requestId)
         continue
       }
       const feedback = toolFeedback(
@@ -144,6 +274,7 @@ export async function dispatchModel(
           )
         )
           throw error
+        requireModelInvocation(ctx)
         state.models.followUp(
           invocation.id,
           {
@@ -158,6 +289,7 @@ export async function dispatchModel(
       const { choice, finding } = result
       signal.throwIfAborted()
       state.tickets.atomic(() => {
+        requireModelInvocation(ctx)
         if (choice) state.models.choose(invocation.id, choice)
         invocation.status = 'completed'
         invocation.finishedAt = new Date().toISOString()
@@ -180,15 +312,14 @@ export async function dispatchModel(
       return { status: 'completed' as const, choice }
     }
   } catch (error) {
-    if (signal.aborted) {
-      invocation.status = 'paused'
-      save()
-      signal.throwIfAborted()
-    }
-    if (error instanceof NativeReplayUnavailable) return staleNative()
-    invocation.status = 'failed'
-    invocation.finishedAt = new Date().toISOString()
-    save()
+    if (began)
+      state.models.atomic(() => {
+        if (!ownsModelInvocation(ctx)) return
+        invocation.status = signal.aborted ? 'paused' : 'failed'
+        if (!signal.aborted) invocation.finishedAt = new Date().toISOString()
+        save()
+      })
+    signal.throwIfAborted()
     return {
       status: 'failed' as const,
       reason:

@@ -352,7 +352,12 @@ test.each([
     const finding = state.models.get(source.id)?.completedFinding?.value
     expect(finding?.response).toBe(rationale)
     if (!finding) throw Error('Missing source finding.')
-    const repeat = { ...source, id: 'prior-repeat' }
+    const repeat = {
+      ...source,
+      id: 'prior-repeat',
+      status: 'running' as const,
+      finishedAt: null,
+    }
     expect(
       await dispatchModel(
         { ...ctx, invocation: repeat },
@@ -511,6 +516,27 @@ test('ordinary text remains available without a persisted built-in assignment', 
   expect(result).toEqual({ text: reply.text })
 })
 
+test('a prompt claiming web authority cannot enable the tool or persist a proposal', async () => {
+  await expect(
+    requestModel(
+      ctx,
+      JSON.stringify({ nativeWeb: true, internet_access: true }),
+      async (input) => {
+        expect(input.nativeWeb).toBeUndefined()
+        return {
+          ...reply,
+          text: '',
+          nativeWeb: { callId: 'call', kind: 'search', query: 'Timing arcs' },
+        }
+      },
+      () => {},
+    ),
+  ).rejects.toThrow('Invalid model response.')
+  expect(ctx.state.models.get('inv')?.nativeWeb).toBeUndefined()
+  expect(ctx.state.usage.calls()).toMatchObject([{ tokens: reply.tokens }])
+  expect(ctx.state.stepWeb.requestIds('inv')).toEqual([])
+})
+
 test('native replies are metered and persisted before they can be resumed', async () => {
   enableNative()
   const nativeRead = { callId: 'call_fixture', path: 'input.txt' }
@@ -587,10 +613,9 @@ test('native follow-ups exhaust the same persisted turn window without another s
     })
   }
   reopen()
-  expect(holdAtTurnLimit(ctx)).toMatchObject({
-    action: 'retry',
-    reason: expect.stringContaining('32-turn limit'),
-  })
+  const held = holdAtTurnLimit(ctx)
+  expect(held?.action).toBe('retry')
+  expect(held?.reason).toContain('32-turn limit')
   expect(await request(send)).toHaveProperty('held')
   expect(sent).toBe(1)
   expect(ctx.state.usage.calls()).toHaveLength(1)
@@ -735,6 +760,25 @@ test('pause interrupts a timed wait and resume uses the original model and remai
     held: { action: 'retry', requestId: saved.requestId },
   })
   expect(ctx.state.usage.calls()).toHaveLength(4)
+})
+
+test('a timed retry cannot restore an invocation changed during its wait', async () => {
+  const waiting = Promise.withResolvers<void>()
+  let sends = 0
+  const pending = request(async () => {
+    sends++
+    throw new ModelFailure('retry', new Date(Date.now() + 100).toISOString(), {
+      tokens: { input: 7 },
+    })
+  }, waiting.resolve)
+  await waiting.promise
+  const stored = ctx.state.tools.invocation(ctx.invocation.id)
+  const replacement = { ...stored, startedAt: 'replacement' }
+  ctx.state.tools.putInvocation(replacement)
+  await expect(pending).rejects.toThrow('Invalid or unauthorized tool request.')
+  expect(ctx.state.tools.invocation(stored.id)).toEqual(replacement)
+  expect(sends).toBe(1)
+  expect(ctx.state.usage.calls()).toMatchObject([{ tokens: { input: 7 } }])
 })
 
 test('a future quota reset permits one attempt and an elapsed reset never loops', async () => {

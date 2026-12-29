@@ -671,6 +671,7 @@ linux(
     )
     const t = await start(async (request) => {
       turns.push(request)
+      expect(request.nativeWeb).toBeUndefined()
       if (turns.length === 1) await release.promise
       return reply
     }, webStep)
@@ -1404,15 +1405,19 @@ for (const mode of [
           ])
         } else {
           await t.settled()
-          expect(checkpoint()?.history).toMatchObject([
-            {
-              nativeRead,
-              feedback: { error: 'Invalid or unauthorized tool request.' },
-            },
-          ])
-          expect(prompts).toHaveLength(1)
-          if (mode === 'changed assignment')
+          if (mode === 'changed assignment') {
+            expect(checkpoint()?.history).toBeUndefined()
+            expect(checkpoint()?.nativeRead).toBeUndefined()
             expect(t.history()[0]?.declarationId).toBe('replaced')
+          } else {
+            expect(checkpoint()?.history).toMatchObject([
+              {
+                nativeRead,
+                feedback: { error: 'Invalid or unauthorized tool request.' },
+              },
+            ])
+          }
+          expect(prompts).toHaveLength(1)
         }
       } finally {
         gate.resolve()

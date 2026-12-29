@@ -14,10 +14,21 @@ import { buildPrompt } from './context'
 import { capturedStepModel, modelIdentity } from './step-selection'
 import { invocationFindings, stepSession } from './step-session'
 import {
+  hasWebHistory,
+  NativeReplayUnavailable,
+  nativeWebBinding,
+  nativeWebCall,
+  requireWebJournal,
+} from './step-web-turn'
+import {
   nativeContext,
+  ownsModelInvocation,
+  rebuildWebPrompt,
+  requireModelInvocation,
   turnPrompt,
   validNativeRead,
   verifiedNativeContext,
+  webContext,
 } from './turn'
 import {
   type ModelContext,
@@ -31,11 +42,10 @@ const maxCompletedTurns = 32
 const maxInvalidBranches = 3
 const now = () => new Date().toISOString()
 
-export class NativeReplayUnavailable extends ApiError {
-  constructor() {
-    super('PERMISSION_DENIED', 'Invalid or unauthorized tool request.')
-  }
-}
+type CompletedReply =
+  | { text: string }
+  | { nativeRead: NonNullable<ModelReply['nativeRead']>; requestId: string }
+  | { nativeWeb: NonNullable<ModelReply['nativeWeb']>; requestId: string }
 
 function selection(ctx: ModelContext) {
   const { connectionId, modelId } = modelIdentity(
@@ -81,6 +91,7 @@ export function holdAtTurnLimit(ctx: ModelContext) {
       : `STEP model reached the ${maxCompletedTurns}-turn limit. Retry to continue from the checkpoint.`,
   )
   state.models.atomic(() => {
+    requireModelInvocation(ctx)
     checkpoint.turnLimit = limit
     checkpoint.held = request
     state.models.put(checkpoint)
@@ -202,29 +213,37 @@ export async function requestModel(
   send: ModelSend,
   notify: () => void,
   deferRetry = false,
-): Promise<
-  | { text: string }
-  | { nativeRead: NonNullable<ModelReply['nativeRead']>; requestId: string }
-  | { held: HeldModelRequest }
-> {
+): Promise<CompletedReply | { held: HeldModelRequest }> {
   const { state, invocation, run, signal } = ctx
   const store = state.models
   const ordinary = !ctx.record.repairs?.[run.id]
   const projected = ordinary
     ? undefined
     : findingsDigest(JSON.parse(initialPrompt ?? '{}')?.historical_findings)
-  const checkpoint: ModelCheckpoint = store.get(invocation.id) ?? {
-    invocationId: invocation.id,
-    stepRunId: run.id,
-    requestId: randomUUID(),
-    retries: 0,
-    ...(projected !== undefined && { repairFindingsDigest: projected }),
-    ...selection(ctx),
-  }
+  let saved = store.get(invocation.id)
+  const checkpoint: ModelCheckpoint = saved
+    ? { ...saved }
+    : {
+        invocationId: invocation.id,
+        stepRunId: run.id,
+        requestId: randomUUID(),
+        retries: 0,
+        ...(projected !== undefined && { repairFindingsDigest: projected }),
+        ...selection(ctx),
+      }
   if (checkpoint.stepRunId !== run.id || invocation.stepRunId !== run.id)
     throw new ApiError('CONFLICT', 'Model invocation changed.')
   if (!ordinary && checkpoint.repairFindingsDigest !== projected)
     throw new ApiError('CONFLICT', 'Historical repair findings changed.')
+  function requireAttempt() {
+    requireModelInvocation(ctx)
+    if (!isDeepStrictEqual(store.get(invocation.id), saved))
+      throw new NativeReplayUnavailable()
+  }
+  function saveCheckpoint() {
+    store.put(checkpoint)
+    saved = store.get(invocation.id)
+  }
   function verifyRepairFindings() {
     if (projected === undefined) return
     // A retry is another disclosure. Recheck the bound E1 sources after
@@ -234,9 +253,12 @@ export async function requestModel(
       throw new ApiError('CONFLICT', 'Historical repair findings changed.')
   }
   const nativeCandidate = ordinary && ctx.task.read.length > 0
-  const nativeHistory = checkpoint.history?.some(
+  const webHistory = hasWebHistory(checkpoint)
+  const readHistory = checkpoint.history?.some(
     ({ nativeRead }) => nativeRead !== undefined,
   )
+  const nativeHistory = webHistory || readHistory
+  requireWebJournal(ctx, checkpoint)
   async function replayPrompt() {
     const verified = await verifiedNativeContext(ctx)
     if (!verified) throw new NativeReplayUnavailable()
@@ -246,30 +268,13 @@ export async function requestModel(
     return turnPrompt(fresh, base, true)
   }
   function requireReplayAuthority() {
+    requireAttempt()
     if (
-      !nativeContext(ctx) ||
-      !isDeepStrictEqual(store.get(invocation.id), checkpoint)
+      !(webHistory || checkpoint.nativeWeb !== undefined
+        ? webContext(ctx)
+        : nativeContext(ctx))
     )
       throw new NativeReplayUnavailable()
-  }
-  function resumeNativeRetry(waiting: HeldModelRequest) {
-    const current = state.tools.invocation(invocation.id)
-    if (current.status === 'running' && !current.heldRequest) return
-    if (
-      current.status !== 'waiting' ||
-      current.stepRunId !== invocation.stepRunId ||
-      current.type !== 'llm' ||
-      current.taskId !== invocation.taskId ||
-      current.declarationId !== invocation.declarationId ||
-      current.waitingQuestion ||
-      !isDeepStrictEqual(current.heldRequest, waiting)
-    )
-      throw new NativeReplayUnavailable()
-    // Clear only the exact due dispatch hold. The checkpoint remains pinned
-    // until authorization, replay and budget checks pass.
-    current.status = 'running'
-    delete current.heldRequest
-    state.tools.putInvocation(current)
   }
   function invalidReply() {
     return new ApiError('VALIDATION_ERROR', 'Invalid model response.')
@@ -277,8 +282,29 @@ export async function requestModel(
   function completed(
     text: string | undefined,
     nativeRead: unknown,
+    proposedWeb: unknown,
     nativeEnabled: boolean,
-  ) {
+    webEnabled: boolean,
+    streamedText = false,
+  ): CompletedReply {
+    const duplicate = (callId: string) =>
+      checkpoint.history?.some(
+        ({ nativeRead, nativeWeb }) =>
+          nativeRead?.callId === callId || nativeWeb?.callId === callId,
+      )
+    if (proposedWeb !== undefined) {
+      const nativeWeb = nativeWebCall(proposedWeb)
+      if (
+        !webEnabled ||
+        nativeRead !== undefined ||
+        text !== '' ||
+        streamedText ||
+        !nativeWeb ||
+        duplicate(nativeWeb.callId)
+      )
+        throw invalidReply()
+      return { nativeWeb, requestId: checkpoint.requestId }
+    }
     if (nativeRead === undefined) {
       if (typeof text !== 'string') throw invalidReply()
       return { text }
@@ -287,52 +313,81 @@ export async function requestModel(
       !nativeEnabled ||
       text !== '' ||
       !validNativeRead(nativeRead) ||
-      checkpoint.history?.some(
-        ({ nativeRead: prior }) => prior?.callId === nativeRead.callId,
-      )
+      (webEnabled && streamedText) ||
+      duplicate(nativeRead.callId)
     )
       throw invalidReply()
     return { nativeRead, requestId: checkpoint.requestId }
   }
   signal.throwIfAborted()
+  requireAttempt()
   verifyRepairFindings()
-  if (checkpoint.text !== undefined || checkpoint.nativeRead !== undefined) {
+  if (
+    checkpoint.text !== undefined ||
+    checkpoint.nativeRead !== undefined ||
+    checkpoint.nativeWeb !== undefined ||
+    checkpoint.webBinding !== undefined
+  ) {
+    if (
+      (checkpoint.nativeWeb !== undefined) !==
+      (checkpoint.webBinding !== undefined)
+    )
+      throw new NativeReplayUnavailable()
+    const savedWeb = checkpoint.nativeWeb !== undefined
+    if (savedWeb && !webContext(ctx)) throw new NativeReplayUnavailable()
     const result = completed(
       checkpoint.text,
       checkpoint.nativeRead,
+      checkpoint.nativeWeb,
       nativeCandidate,
+      savedWeb,
     )
-    if (nativeHistory) {
+    if (savedWeb || webHistory) {
+      if (!(await rebuildWebPrompt(ctx))) throw new NativeReplayUnavailable()
+      requireReplayAuthority()
+    } else if (readHistory) {
       await replayPrompt()
       requireReplayAuthority()
     }
     return result
   }
   for (;;) {
+    requireAttempt()
     const waiting = checkpoint.held
     if (waiting && waiting.action !== 'wait') return { held: waiting }
     if (waiting?.retryAt) {
       active(ctx)
-      // Dispatch clears the visible hold when resuming a paused invocation.
-      if (
-        !nativeHistory &&
-        invocation.heldRequest?.retryAt !== waiting.retryAt
-      ) {
-        invocation.status = 'waiting'
-        invocation.heldRequest = waiting
-        state.tools.putInvocation(invocation)
-        notify()
-      }
       if (deferRetry && Date.parse(waiting.retryAt) > Date.now())
         return { held: waiting }
       await waitUntil(waiting.retryAt, signal)
+      store.atomic(() => {
+        requireAttempt()
+        if (invocation.status === 'running' && !invocation.heldRequest) return
+        if (
+          invocation.status !== 'waiting' ||
+          invocation.waitingQuestion ||
+          !isDeepStrictEqual(invocation.heldRequest, waiting)
+        )
+          throw new NativeReplayUnavailable()
+        // Claim only the exact due hold before rebuilding authorized history.
+        invocation.status = 'running'
+        delete invocation.heldRequest
+        state.tools.putInvocation(invocation)
+      })
     }
     active(ctx)
-    if (nativeHistory && waiting?.retryAt) resumeNativeRetry(waiting)
     // A provider retry is another disclosure. Rebuild native history from
     // current grants and checkout evidence before every physical attempt.
-    const prompt = nativeHistory ? await replayPrompt() : initialPrompt
+    const webPrompt =
+      ordinary && ctx.stepWeb ? await rebuildWebPrompt(ctx) : undefined
+    if (webHistory && webPrompt === undefined)
+      throw new NativeReplayUnavailable()
+    const prompt =
+      webPrompt ?? (readHistory ? await replayPrompt() : initialPrompt)
+    requireAttempt()
     if (nativeHistory) requireReplayAuthority()
+    if (webPrompt && !webContext(ctx)) throw new NativeReplayUnavailable()
+    requireWebJournal(ctx, checkpoint)
     if (prompt === undefined) throw new NativeReplayUnavailable()
     if (waiting?.retryAt) verifyRepairFindings()
     // Read the separate override after waits and replay checks. Never consult
@@ -358,21 +413,22 @@ export async function requestModel(
         'select_model',
         `Select a model for ${run.stepId}.`,
       )
-      store.put(checkpoint)
+      saveCheckpoint()
       return { held: checkpoint.held }
     }
     if (!beforeCall(state, run.executionId, run.id)) {
       checkpoint.held = held(checkpoint, 'wait', 'Execution budget reached.')
-      store.put(checkpoint)
+      saveCheckpoint()
       return { held: checkpoint.held }
     }
     signal.throwIfAborted()
     const call = attempt(ctx, checkpoint)
     store.atomic(() => {
+      requireAttempt()
       // A crash during dispatch leaves one attributed attempt with unknown usage.
       state.usage.put(call)
       delete checkpoint.held
-      store.put(checkpoint)
+      saveCheckpoint()
       invocation.status = 'running'
       delete invocation.heldRequest
       state.tools.putInvocation(invocation)
@@ -380,6 +436,8 @@ export async function requestModel(
     let reply: ModelReply | undefined
     let failure: ModelFailure | undefined
     const nativeEnabled = nativeCandidate && !!nativeContext(ctx)
+    const webEnabled = webPrompt !== undefined
+    let streamedText = false
     try {
       reply = await send({
         connectionId,
@@ -388,8 +446,12 @@ export async function requestModel(
         prompt,
         ...(ordinary && { promptKind: 'ordinary-step' as const }),
         ...(nativeEnabled && { nativeRead: true }),
+        ...(webEnabled && { nativeWeb: true }),
         signal,
-        onText: () => notify(),
+        onText: (text) => {
+          streamedText ||= text.length > 0
+          notify()
+        },
       })
     } catch (error) {
       if (!(error instanceof ModelFailure)) {
@@ -404,7 +466,14 @@ export async function requestModel(
     let rejected: unknown
     if (reply) {
       try {
-        result = completed(reply.text, reply.nativeRead, nativeEnabled)
+        result = completed(
+          reply.text,
+          reply.nativeRead,
+          reply.nativeWeb,
+          nativeEnabled,
+          webEnabled,
+          streamedText,
+        )
       } catch (error) {
         rejected = error
       }
@@ -418,27 +487,29 @@ export async function requestModel(
       })
       if (rejected) return
       if (
-        nativeHistory &&
-        !signal.aborted &&
-        (!nativeContext(ctx) ||
-          !isDeepStrictEqual(store.get(invocation.id), checkpoint))
+        !ownsModelInvocation(ctx) ||
+        !isDeepStrictEqual(store.get(invocation.id), saved) ||
+        (nativeHistory &&
+          !signal.aborted &&
+          !(webHistory ? webContext(ctx) : nativeContext(ctx)))
       ) {
         rejected = new NativeReplayUnavailable()
-        return
-      }
-      if (
-        result &&
-        'nativeRead' in result &&
-        !isDeepStrictEqual(store.get(invocation.id), checkpoint)
-      ) {
-        rejected = invalidReply()
         return
       }
       if (reply && result) {
         checkpoint.prompt = prompt
         checkpoint.text = reply.text
         if ('nativeRead' in result) checkpoint.nativeRead = result.nativeRead
-        if (ordinary && !('nativeRead' in result))
+        if ('nativeWeb' in result) {
+          checkpoint.nativeWeb = result.nativeWeb
+          checkpoint.webBinding = nativeWebBinding(
+            ctx,
+            checkpoint.requestId,
+            prompt,
+            result.nativeWeb,
+          )
+        }
+        if (ordinary && !('nativeRead' in result) && !('nativeWeb' in result))
           checkpoint.responseBinding = responseBinding(checkpoint)
         state.usage.quota(connectionId, { status: 'available' })
       } else if (failure) {
@@ -460,7 +531,7 @@ export async function requestModel(
             schedule(ctx, checkpoint, checkpoint.held)
         }
       }
-      store.put(checkpoint)
+      saveCheckpoint()
     })
     notify()
     signal.throwIfAborted()

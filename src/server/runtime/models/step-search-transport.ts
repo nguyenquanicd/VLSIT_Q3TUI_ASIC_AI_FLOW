@@ -23,6 +23,7 @@ type Dependencies = {
   send?: SendRequest
   timeoutMs?: number
   beforeResolve?: (signal: AbortSignal) => void
+  verifyBeforeSend?: (signal: AbortSignal) => Promise<void>
   beforeSend?: (signal: AbortSignal) => void
 }
 
@@ -82,6 +83,7 @@ export function createPinnedStepSearchTransport({
   send = request,
   timeoutMs = maxTimeMs,
   beforeResolve,
+  verifyBeforeSend,
   beforeSend,
 }: Dependencies = {}) {
   return async (
@@ -121,6 +123,8 @@ export function createPinnedStepSearchTransport({
       checkActive()
       const target = await publicTarget(new URL(outbound.url), resolve)
       // A resolver may finish after the request has already been cancelled.
+      checkActive()
+      if (verifyBeforeSend) await verifyBeforeSend(signal)
       checkActive()
       const pinned = pinnedHttpsOptions(target, signal)
       let req: ClientRequest | undefined

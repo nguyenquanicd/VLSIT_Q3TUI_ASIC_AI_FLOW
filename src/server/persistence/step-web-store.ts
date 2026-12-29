@@ -178,6 +178,34 @@ export class StepWebStore {
     )
   }
 
+  requestIds(invocationId: string): string[] {
+    return this.db
+      .query<{ requestId: string }, [string]>(
+        'SELECT request_id AS requestId FROM step_web_intents WHERE invocation_id = ?',
+      )
+      .all(invocationId)
+      .map(({ requestId }) => requestId)
+  }
+
+  /** Read only. A missing, ambiguous or nonterminal receipt is not history. */
+  terminalFeedback(binding: StepWebBinding): StepWebFeedback | undefined {
+    const key = bindingKey(binding)
+    const row = this.intent(key, binding)
+    const last = this.latest(key)
+    if (row.result !== null) {
+      const feedback = { kind: 'result', text: row.result } as const
+      if (row.errorCode !== null || last?.outcome !== 'succeeded') conflict()
+      checkFeedback(feedback)
+      return feedback
+    }
+    if (row.errorCode !== null) {
+      const feedback = { kind: 'error', code: row.errorCode } as const
+      if (last?.outcome === null || last?.outcome === 'succeeded') conflict()
+      checkFeedback(feedback)
+      return feedback
+    }
+  }
+
   bind(binding: StepWebBinding): StepWebState {
     const key = bindingKey(binding)
     return this.db

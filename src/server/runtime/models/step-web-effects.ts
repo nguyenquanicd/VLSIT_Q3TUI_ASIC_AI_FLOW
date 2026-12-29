@@ -23,11 +23,28 @@ type Identity = Pick<
   StepWebBinding,
   'invocationId' | 'requestId' | 'stepRunId' | 'callId' | 'scopeDigest'
 >
-type Dependencies = {
-  signal: AbortSignal
-  authorize: (binding: Readonly<StepWebBinding>) => boolean
+export type StepWebTransportDependencies = {
   resolve: (hostname: string) => Promise<readonly string[]>
   send: SendRequest
+}
+
+type Dependencies = StepWebTransportDependencies & {
+  signal: AbortSignal
+  authorize: (binding: Readonly<StepWebBinding>) => boolean
+  verifyCheckout?: () => Promise<boolean>
+}
+
+export function stepWebBinding(
+  identity: Identity,
+  operation: ReturnType<typeof resolveStepWebProposal>,
+): StepWebBinding {
+  return {
+    ...identity,
+    kind: operation.kind,
+    argumentDigest: createHash('sha256')
+      .update(JSON.stringify(operation))
+      .digest('hex'),
+  }
 }
 
 const failure = (code: StepWebErrorCode) => ({ kind: 'error', code }) as const
@@ -60,7 +77,7 @@ export async function runStepWebEffect(
   state: ProjectState,
   { invocationId, requestId, stepRunId, callId, scopeDigest }: Identity,
   proposal: unknown,
-  { signal, authorize, resolve, send }: Dependencies,
+  { signal, authorize, resolve, send, verifyCheckout }: Dependencies,
 ): Promise<StepWebFeedback> {
   if (signal.aborted) return failure('cancelled')
   if (
@@ -76,17 +93,12 @@ export async function runStepWebEffect(
   } catch {
     return failure('blocked')
   }
-  const binding = Object.freeze({
-    invocationId,
-    requestId,
-    stepRunId,
-    callId,
-    scopeDigest,
-    kind: operation.kind,
-    argumentDigest: createHash('sha256')
-      .update(JSON.stringify(operation))
-      .digest('hex'),
-  })
+  const binding = Object.freeze(
+    stepWebBinding(
+      { invocationId, requestId, stepRunId, callId, scopeDigest },
+      operation,
+    ),
+  )
   const store = state.stepWeb
   let denied = false
   let running = true
@@ -115,6 +127,15 @@ export async function runStepWebEffect(
     // This may conservatively leave a reservation for a send that never began.
     token = store.reserve(binding, attempt, attempts + 1)
     attempts++
+  }
+
+  async function verifyBeforeSend(active: AbortSignal) {
+    active.throwIfAborted()
+    signal.throwIfAborted()
+    if (verifyCheckout && (await verifyCheckout()) !== true) {
+      denied = true
+      throw new Error('STEP web effect denied')
+    }
   }
 
   function intermediate(
@@ -159,6 +180,7 @@ export async function runStepWebEffect(
                 reserve({ provider }, current)
                 checkSearchActive()
               },
+              verifyBeforeSend: verifyCheckout && verifyBeforeSend,
               beforeSend(current) {
                 checkSearchActive()
                 checkAuthority(current)
@@ -183,6 +205,7 @@ export async function runStepWebEffect(
           resolve,
           transport: createStepWebTransport(send),
           beforeResolve: (hop, active) => reserve({ hop }, active),
+          verifyBeforeSend: verifyCheckout && verifyBeforeSend,
           beforeSend: checkAuthority,
           onRedirect: (active) => intermediate('redirect', active),
         },

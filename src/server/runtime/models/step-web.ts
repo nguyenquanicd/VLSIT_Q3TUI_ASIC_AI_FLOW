@@ -49,6 +49,7 @@ type Dependencies = {
   transport?: WebTransport
   timeoutMs?: number
   beforeResolve?: (hop: FetchHop, signal: AbortSignal) => void
+  verifyBeforeSend?: (signal: AbortSignal) => Promise<void>
   beforeSend?: (signal: AbortSignal) => void
   onRedirect?: (signal: AbortSignal) => void
 }
@@ -292,6 +293,9 @@ export async function fetchStepWebText(
         url,
         dependencies.resolve ?? resolveHost,
       )
+      checkActive()
+      if (dependencies.verifyBeforeSend)
+        await dependencies.verifyBeforeSend(signal)
       checkActive()
       dependencies.beforeSend?.(signal)
       checkActive()

@@ -791,6 +791,7 @@ test('findings survive reopen, are bounded and bind source and scope without rev
   task.outputFormat = 'text'
 
   ctx.invocation = { ...invocation, id: 'legacy-unbound' }
+  ctx.state.tools.putInvocation(ctx.invocation)
   ctx.state.models.put({
     invocationId: ctx.invocation.id,
     stepRunId: run.id,
@@ -2035,7 +2036,18 @@ test('only finalizing a bound, schema-valid reply creates a finding after reopen
   expect(ctx.state.models.get(invocation.id)?.completedFinding).toBeUndefined()
   expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
 
-  ctx.invocation = { ...invocation, id: 'recoverable', status: 'running' }
+  ctx.invocation = {
+    id: 'recoverable',
+    type: 'llm',
+    stepRunId: invocation.stepRunId,
+    taskId: invocation.taskId,
+    declarationId: invocation.declarationId,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    toolCallIds: [],
+  }
+  ctx.state.tools.putInvocation(ctx.invocation)
   const prompt = turnPrompt(ctx, await buildPrompt(ctx))
   await requestModel(
     ctx,
@@ -2044,8 +2056,10 @@ test('only finalizing a bound, schema-valid reply creates a finding after reopen
     () => {},
   )
   expect(ctx.state.models.get('recoverable')?.completedFinding).toBeUndefined()
+  const attempts = ctx.state.usage.calls().length
   ctx.state.close()
   ctx.state = ProjectState.open(root)
+  ctx.invocation = ctx.state.tools.invocation('recoverable')
   expect(
     await dispatchModel(
       ctx,
@@ -2055,6 +2069,7 @@ test('only finalizing a bound, schema-valid reply creates a finding after reopen
       () => {},
     ),
   ).toEqual({ status: 'completed', choice: 'fix' })
+  expect(ctx.state.usage.calls()).toHaveLength(attempts)
   const checkpoint = ctx.state.models.get('recoverable')
   expect(checkpoint?.completedFinding?.value.response).toBe('{"errors":3}')
   expect(checkpoint?.next).toBe('fix')

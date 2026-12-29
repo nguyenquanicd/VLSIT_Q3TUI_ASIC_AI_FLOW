@@ -225,10 +225,11 @@ subscription behavior still need live verification.
 The [STEP web declaration](../../spec/step.md#agent-web-access-declaration)
 does not activate tools. Do not use the SDK's built-in fetch for STEP access:
 its permission check does not establish which address the socket connects to.
-The isolated server transport is not registered with a model or used by the
-Assistant. Before connecting it to an agent, enforce the captured permission,
-the required consent for offline memory and the outbound checks below. A public
-destination is not authorization to send project data.
+The isolated server transport is not used by the Assistant. Only an explicitly
+injected internal ordinary STEP dispatch can connect proposals to the effect
+runner. It enforces the captured declaration, consent for offline memory and
+the outbound checks below. A public destination is not authorization to send
+project data.
 
 The internal consent gate re-reads the captured execution definition. Only an
 explicit `true` can proceed to consent checks. Project SQLite schema 21 stores
@@ -404,7 +405,7 @@ paths; it is not an OS sandbox.
 Project SQLite schema 22 adds a private effect journal separate from model
 usage, model checkpoints and command tool records. For an invocation and model
 request pair, the first binding fixes the exact STEP run, call ID, operation
-kind, argument digest and scope digest. The future trusted runtime supplies
+kind, argument digest and scope digest. The trusted runtime supplies
 digests for the exact arguments and current assignment, revision and lineage.
 The journal checks equality; it does not validate those grants or authorize
 sending or replay. It stores no query, URL, redirect target, credentials or
@@ -432,26 +433,59 @@ use real isolated SQLite databases without a project server or live network.
 ### Private STEP web effect runner
 
 The internal runner connects the private SDK child and pinned HTTPS transports
-to the journal. It is not registered or dispatched by the model runtime. The
-future assignment gate must supply exact invocation, request, STEP run and call
-IDs, the current scope digest, a cancellation signal and a synchronous predicate
-that rechecks current authority for that binding. The runner validates and
+to the journal. The assignment gate supplies exact invocation, request, STEP run
+and call IDs, the current scope digest, a cancellation signal and a synchronous
+predicate that rechecks current authority for that binding. The runner validates and
 hashes the exact proposed query or URL before any asynchronous work. It requires
 explicit DNS and socket dependencies and does not attach project context.
 
-For each provider or hop it checks authority before resolution, commits a
-reservation outside any ambient transaction and checks authority again after
-resolution immediately before sending. A reservation may remain even if DNS
+For each provider or hop it checks authority before resolution and commits a
+reservation outside any ambient transaction. After resolving or validating a
+literal public address, ordinary STEP dispatch verifies the managed checkout's
+registration and HEAD before each send, including redirects and provider fallback.
+The transport then rechecks cancellation, deadline and synchronous authority
+immediately before sending. A reservation may remain even if DNS
 or cancellation prevented a send. Only the live reservation owner can continue
 after an actual 429 or redirect, once that intermediate outcome is recorded.
 A competing invocation of the runner or a reentry after interruption cannot
 continue a pending or intermediate receipt. Reentry may return terminal feedback
 only under the same exact binding and fresh authority. Results are bounded
 inert text or projected search fields; failures use fixed codes, not network
-diagnostics. The runner is not connected to the SDK proposal path, checkpoints,
-or production dispatch.
+diagnostics.
 
 The [runner suite](../../tests/integration/step-web-effects.test.ts) uses
 temporary SQLite, the real SDK child and injected DNS and socket responses.
 It checks commitment, revocation, cancellation, competition and reopen without
 project server dispatch, public DNS, credentials or live provider calls.
+
+### Ordinary STEP web continuations
+
+The ordinary built-in invocation enables native web proposals only when its
+internal context explicitly carries trusted DNS and send dependencies, the
+managed checkout and assignment are current, and the consent gate returns
+allowed. This is independent of artifact reads. Missing dependencies, pending
+confirmation and an offline decision leave the flag off. The production
+server does not inject those dependencies. Ticket, repair and Assistant
+requests remain unchanged.
+
+The server meters the model reply and saves one validated proposal before
+starting any effect. Bind it to the exact outbound prompt, ordered lineage,
+assignment, managed checkout and revision, invocation ID and start time,
+request and call.
+Recheck persisted authority, consent, cancellation and the matching
+checkpoint at the effect boundary before DNS, send and feedback. After the
+effect returns, verify the checkout and prompt again. Advance the checkpoint
+once with bounded inert feedback from the matching terminal receipt, never
+with the runner's transient return value. Proposals do not select a branch
+or become findings.
+
+On each physical model send, including retry and Resume, rebuild ordered
+history from matching terminal web receipts and separately revalidated
+artifact reads. History projection does not resolve names or send requests.
+Unknown and intermediate effects cannot supply feedback, and invalid or
+inapplicable web history prevents continuation. Continuations use the same
+turn window, per-attempt model selection and execution budget as other turns.
+The [offline dispatch suite](../../tests/integration/step-web-turn.test.ts)
+uses isolated SQLite, managed fixture checkouts, scripted model replies and
+injected DNS and send operations. It does not establish production activation,
+packaged behavior or live access.

@@ -362,6 +362,7 @@ models:
     - tests/integration/step-native.test.ts
     - tests/integration/step-web-effects.test.ts
     - tests/integration/step-web-store.test.ts
+    - tests/integration/step-web-turn.test.ts
     - tests/integration/step-web.test.ts
 opencode-search:
   paths:

@@ -1,17 +1,24 @@
 import type { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { isAssistantModelRef, isReasoningVariant } from '../../api/assistant'
 import type { FlowKey } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { HeldModelRequest } from '../../api/settings'
 import type { StepInstanceId } from '../../api/workflow'
+import type { StepWebBinding } from './step-web-store'
 
 type NativeRead = { callId: string; path: string }
+export type NativeWeb =
+  | { callId: string; kind: 'search'; query: string }
+  | { callId: string; kind: 'fetch'; url: string }
 
 type Exchange = {
   prompt: string
   text: string
   nativeRead?: NativeRead
+  nativeWeb?: NativeWeb
+  webBinding?: StepWebBinding
   feedback?: unknown
   questionId?: string
   receipt?: ScopeReceipt
@@ -120,6 +127,8 @@ export interface ModelCheckpoint {
   prompt?: string
   text?: string
   nativeRead?: NativeRead
+  nativeWeb?: NativeWeb
+  webBinding?: StepWebBinding
   next?: string
   responseBinding?: string
   completedFinding?: { value: Finding; binding: string; webEligible?: true }
@@ -130,7 +139,14 @@ export interface ModelCheckpoint {
 export function responseBinding(checkpoint: ModelCheckpoint) {
   const { prompt, text, nativeRead, invocationId, stepRunId, requestId } =
     checkpoint
-  if (!prompt || typeof text !== 'string' || nativeRead !== undefined) return
+  if (
+    !prompt ||
+    typeof text !== 'string' ||
+    nativeRead !== undefined ||
+    checkpoint.nativeWeb !== undefined ||
+    checkpoint.webBinding !== undefined
+  )
+    return
   const receipt = scopeReceipt(prompt)
   if (!receipt) return
   return digest([
@@ -427,7 +443,19 @@ export class ModelStore {
   ): void {
     this.advance(invocationId, feedback, undefined, undefined, {
       requestId,
-      call,
+      read: call,
+    })
+  }
+
+  followUpWeb(
+    binding: StepWebBinding,
+    web: NativeWeb,
+    feedback: { result: string } | { error: string },
+  ): void {
+    this.advance(binding.invocationId, feedback, undefined, undefined, {
+      requestId: binding.requestId,
+      web,
+      binding,
     })
   }
 
@@ -436,19 +464,24 @@ export class ModelStore {
     feedback?: unknown,
     questionId?: string,
     kind?: 'invalid_branch',
-    native?: { requestId: string; call: NativeRead },
+    native?:
+      | { requestId: string; read: NativeRead }
+      | { requestId: string; web: NativeWeb; binding: StepWebBinding },
   ): void {
     this.atomic(() => {
       const current = this.get(invocationId)
       if (
         current?.text === undefined ||
         current.prompt === undefined ||
-        (native
-          ? current.requestId !== native.requestId ||
-            current.text !== '' ||
-            current.nativeRead?.callId !== native.call.callId ||
-            current.nativeRead?.path !== native.call.path
-          : current.nativeRead !== undefined)
+        (native &&
+          (current.requestId !== native.requestId || current.text !== '')) ||
+        (native && 'read' in native
+          ? !isDeepStrictEqual(current.nativeRead, native.read)
+          : current.nativeRead !== undefined) ||
+        (native && 'web' in native
+          ? !isDeepStrictEqual(current.nativeWeb, native.web) ||
+            !isDeepStrictEqual(current.webBinding, native.binding)
+          : current.nativeWeb !== undefined || current.webBinding !== undefined)
       )
         throw new ApiError(
           'BLOCKED',
@@ -463,6 +496,8 @@ export class ModelStore {
         prompt,
         text,
         nativeRead,
+        nativeWeb,
+        webBinding,
         turnWindow,
         repairFindingsDigest,
         history = [],
@@ -493,6 +528,8 @@ export class ModelStore {
                 prompt: '',
                 text,
                 nativeRead,
+                nativeWeb,
+                webBinding,
                 feedback,
                 questionId,
                 receipt: scopeReceipt(prompt),
@@ -509,6 +546,8 @@ export class ModelStore {
         !checkpoint ||
         checkpoint.text === undefined ||
         checkpoint.nativeRead !== undefined ||
+        checkpoint.nativeWeb !== undefined ||
+        checkpoint.webBinding !== undefined ||
         !next.trim() ||
         (checkpoint.next !== undefined && checkpoint.next !== next)
       )
