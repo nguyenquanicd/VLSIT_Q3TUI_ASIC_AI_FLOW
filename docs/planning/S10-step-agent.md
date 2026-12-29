@@ -36,8 +36,9 @@ current file contents, grant access or authorize publication.
 | S10-G8 | S10-G7 | DEV_BE | STEP consent storage | Detect eligible offline findings. Preserve approval for the logical STEP and keep a decline local to its execution, including Resume. Never override a disabled declaration. | Delivered at `ad3bbc9` |
 | S10-G9 | S10-G8 | DEV_BE | Project client consent API | Read consent without exposing findings. Accept a pending decision only from the attached manager for the current execution and notify clients without dispatching work. | Delivered at `6a443fb` |
 | S10-G10 | S10-G9 | DEV_UI | Step Inspect consent | Explain disclosure and decision scope. Allow explicit manager choices only for the displayed pending STEP. Protect read-only and stale views. | Delivered at `5a0c4bc` |
-| S10-G11 | S10-G7 | DEV_BE | Private SDK search worker | Run one query in a private child. Validate each request in the server, authorize attempts separately and stop on cancellation or timeout. Verify with injected transport only. | In progress |
-| S10-G | S10-G10, S10-G11 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G11 | S10-G7 | DEV_BE | Private SDK search worker | Run one query in a private child. Validate each request in the server, authorize attempts separately and stop on cancellation or timeout. Verify with injected transport only. | Delivered at `01559e6` |
+| S10-G12 | S10-G11 | DEV_BE | Web effect journal | Reserve each send once. Bind receipts to the request and scope. Prevent duplicate sends after reopen when an outcome is unknown or final. | In progress |
+| S10-G | S10-G10, S10-G12 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 

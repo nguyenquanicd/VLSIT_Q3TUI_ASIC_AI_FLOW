@@ -9,6 +9,7 @@ import { ExecutionStore } from './execution-store'
 import { IntegrationStore } from './integration-store'
 import { ModelStore } from './model-store'
 import { ResultStore } from './result-store'
+import { StepWebStore } from './step-web-store'
 import { TicketStore } from './ticket-store'
 import { ToolStore } from './tool-store'
 import { UsageStore } from './usage-store'
@@ -245,6 +246,36 @@ const migrations = [
   ) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS step_web_approval ON step_web_decisions(step_session_id)
     WHERE decision = 'allow';`,
+  `CREATE TABLE IF NOT EXISTS step_web_intents (
+    invocation_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    step_run_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('search', 'fetch')),
+    argument_digest TEXT NOT NULL CHECK (length(argument_digest) = 64 AND argument_digest NOT GLOB '*[^0-9a-f]*'),
+    scope_digest TEXT NOT NULL CHECK (length(scope_digest) = 64 AND scope_digest NOT GLOB '*[^0-9a-f]*'),
+    result TEXT CHECK (length(CAST(result AS BLOB)) BETWEEN 1 AND 262144),
+    error_code TEXT CHECK (error_code IN ('blocked', 'cancelled', 'timeout', 'unavailable',
+      'invalid_response', 'rate_limited', 'redirect_limit')),
+    CHECK (result IS NULL OR error_code IS NULL),
+    PRIMARY KEY (invocation_id, request_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS step_web_attempts (
+    invocation_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND 4),
+    route TEXT NOT NULL CHECK (route IN ('tavily', 'tinyfish', 'fetch')),
+    token TEXT NOT NULL UNIQUE,
+    outcome TEXT CHECK (outcome IN ('succeeded', 'failed')
+      OR (outcome = 'rate_limited' AND route IN ('tavily', 'tinyfish'))
+      OR (outcome = 'redirect' AND route = 'fetch')),
+    PRIMARY KEY (invocation_id, request_id, ordinal),
+    FOREIGN KEY (invocation_id, request_id) REFERENCES step_web_intents(invocation_id, request_id)
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS one_step_web_provider_attempt
+    ON step_web_attempts(invocation_id, request_id, route) WHERE route != 'fetch';
+  CREATE UNIQUE INDEX IF NOT EXISTS one_pending_step_web_attempt
+    ON step_web_attempts(invocation_id, request_id) WHERE outcome IS NULL;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {
@@ -288,6 +319,7 @@ export class ProjectState {
   readonly integration: IntegrationStore
   readonly models: ModelStore
   readonly results: ResultStore
+  readonly stepWeb: StepWebStore
   readonly tickets: TicketStore
   readonly tools: ToolStore
   readonly usage: UsageStore
@@ -303,6 +335,7 @@ export class ProjectState {
     this.integration = new IntegrationStore(db)
     this.models = new ModelStore(db)
     this.results = new ResultStore(db)
+    this.stepWeb = new StepWebStore(db)
     this.tickets = new TicketStore(db)
     this.tools = new ToolStore(db)
     this.usage = new UsageStore(db)

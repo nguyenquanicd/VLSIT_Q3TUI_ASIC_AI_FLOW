@@ -387,3 +387,33 @@ installed SDK in a real child with injected server transport. It does not
 exercise production grants, durable accounting, a compiled executable or
 live network. The process separation limits supplied data and SDK access
 paths; it is not an OS sandbox.
+
+### STEP web effect journal
+
+Project SQLite schema 22 adds a private effect journal separate from model
+usage, model checkpoints and command tool records. For an invocation and model
+request pair, the first binding fixes the exact STEP run, call ID, operation
+kind, argument digest and scope digest. The future trusted runtime supplies
+digests for the exact arguments and current assignment, revision and lineage.
+The journal checks equality; it does not validate those grants or authorize
+sending or replay. It stores no query, URL, redirect target, credentials or
+diagnostic error text as attempt metadata.
+
+The runtime must commit each physical send reservation in SQLite before dispatch. Only
+the writer that acquires a reservation gets its settlement token. A second
+search send requires a recorded HTTP 429 and the other provider; fetch allows
+only the initial send and up to three subsequent hops, each requiring a
+recorded redirect. Reopening a pending reservation leaves its outcome unknown
+and blocks further sends for that binding. A settled redirect is not sufficient
+to reconstruct its destination. The caller must independently validate and
+authorize each send and decide whether continuation is possible.
+
+Successful and failed settlements record terminal feedback atomically with the
+attempt. The caller may also close without sending, or stop after a known
+intermediate outcome. Terminal feedback can be read only with the same binding:
+a bounded, inert result string (at most 256 KiB of UTF-8) or a fixed error
+code. Only safe projected results belong here, not headers or raw errors.
+Terminal receipts cannot be overwritten or used for more attempts. This store
+does not dispatch work, reissue sends, change model accounting or activate
+web tools. The [journal tests](../../tests/integration/step-web-store.test.ts)
+use real isolated SQLite databases without a project server or live network.
