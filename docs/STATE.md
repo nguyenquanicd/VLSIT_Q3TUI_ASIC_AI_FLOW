@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `2574d07` (native STEP reads).
+Updated 2026-12-29. Tracked checkpoint: `f74cd0d` (completed STEP findings).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -65,7 +65,8 @@ at `184a391`. QC accepted [S10-A through C](verification/reviews/S10.md)
 at `3e8d9d2` and [ordinary invocation changes](verification/reviews/S10.md#ordinary-invocation-review)
 at `6ad38cb`. QC accepted [turn limits and explicit continuation](verification/reviews/S10.md#invocation-turn-limits)
 at `6325eb7` and [native reads](verification/reviews/S10.md#native-artifact-read)
-at `2574d07`. Next: verify same-STEP findings across tasks and executions.
+at `2574d07`. QC accepted [completed task findings](verification/reviews/S10.md#completed-task-findings)
+at `f74cd0d`. Next: verify their use in ticket replies and authorized repairs.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

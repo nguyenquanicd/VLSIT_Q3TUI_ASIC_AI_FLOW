@@ -6,6 +6,7 @@ import type { ExecutionRecord } from '../../persistence/execution-store'
 import {
   completedFinding,
   type FindingOrigin,
+  findingsDigest,
   maxFindingBytes,
 } from '../../persistence/model-store'
 import type { ProjectState } from '../../persistence/project-state'
@@ -156,15 +157,40 @@ export function rememberFinding(
   if (origin) state.models.rememberFinding(origin, text, response)
 }
 
-export function historicalFindings(ctx: ModelContext, sessionId: string) {
+export function invocationFindings(ctx: ModelContext, sessionId: string) {
   const { state, record, run, invocation } = ctx
-  if (!ordinaryTask(record, run, invocation)) return
-  const items = []
-  for (const checkpoint of state.models.findingCandidates(
+  const repair = record.repairs?.[run.id]
+  if (!repair && !ordinaryTask(record, run, invocation)) return
+  const checkpoint = repair ? state.models.get(invocation.id) : undefined
+  // An older repair may have a checkpoint even if no reply was ever saved.
+  if (checkpoint && checkpoint.repairFindingsDigest === undefined) return
+  const findings = historicalFindings(
+    state,
+    record,
+    run.stepId,
     sessionId,
     invocation.startedAt,
-  )) {
-    if (checkpoint.invocationId === invocation.id) continue
+    invocation.id,
+  )
+  if (
+    checkpoint &&
+    checkpoint.repairFindingsDigest !== findingsDigest(findings)
+  )
+    throw new ApiError('CONFLICT', 'Historical repair findings changed.')
+  return findings
+}
+
+export function historicalFindings(
+  state: ProjectState,
+  record: ExecutionRecord,
+  actor: ResolvedStep['id'],
+  sessionId: string,
+  before: string,
+  excludeInvocation?: string,
+) {
+  const items = []
+  for (const checkpoint of state.models.findingCandidates(sessionId, before)) {
+    if (checkpoint.invocationId === excludeInvocation) continue
     const executionId = checkpoint.completedFinding?.value?.flow_execution_id
     if (typeof executionId !== 'string') continue
     try {
@@ -173,13 +199,13 @@ export function historicalFindings(ctx: ModelContext, sessionId: string) {
       const task = state.tools.invocation(checkpoint.invocationId)
       if (
         !prior ||
-        prior.stepId !== run.stepId ||
+        prior.stepId !== actor ||
         !sameFlow(source.flow.key, record.flow.key) ||
         !ordinaryTask(source, prior, task)
       )
         continue
       const origin = findingOrigin(sessionId, prior, task)
-      if (!origin || origin.completed_at > invocation.startedAt) continue
+      if (!origin || origin.completed_at > before) continue
       const finding = completedFinding(checkpoint, origin)
       if (!finding || !safeFindingResponse(finding.response)) continue
       items.push(finding)

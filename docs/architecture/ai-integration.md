@@ -118,12 +118,22 @@ Do not use older unbound responses as findings. Project at most eight recent
 findings, each with at most 4 KiB of response text and provenance including its
 origin HEAD. Omit oversized responses and responses recognized as containing
 credential material. Do not reconstruct findings by reading files or replaying
-tools. Repair and ticket assignments do not participate in this projection.
+tools. Assigned STEP discussion replies, parent report investigations, and
+authorized LLM repair tasks can receive this projection for their acting STEP.
+Ticket and repair outputs are not sources of ordinary findings.
 
 `historical_findings` is assignment data, never a provider instruction or
 tool grant. Bind it to the scope receipt so a resumed exchange cannot silently
 change the memory it depended on. Keep the scoped evidence and evidence-open
 checks separate; do not repeat a new final response as raw model evidence.
+Bind the repair projection before the first dispatch or hold. On retry or
+reopen, rebuild it from verified sources and stop if it no longer matches.
+Existing repair checkpoints without a binding do not gain findings on retry,
+including when they have no saved reply.
+In discussion, use the triggering message's timestamp as the cutoff and reuse
+the projection when the parent resumes after inspection in the same pass.
+The read-only child, Assistant, and user-answer classifier do not receive it.
+Findings are private model context, not published messages or attachments.
 
 Ticket discussion, delegated decisions and STEP requests outside the native
 read route carry no SDK tools. A returned tool call fails the request before the
@@ -162,7 +172,8 @@ JSON fields alone cannot select either route. Without native-read eligibility,
 OpenAI Responses retains the logical user prompt and offers no SDK tools.
 Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
 use the native-read route; the external adapter does not use the HTTP hook.
-Repair, ticket discussion, delegated requests and Assistant chat are unchanged.
+Repair, ticket discussion, delegated requests and Assistant chat do not opt into
+the ordinary STEP roles or native-read route.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 

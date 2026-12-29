@@ -327,8 +327,10 @@ Execute, and reopening the project do not divide this memory. Record only a vali
 task response at successful invocation completion. Supply a bounded set of recent findings
 with their source identities and the source HEAD revision at completion. No raw prompts,
 file reads, tool feedback, credentials, or private reasoning are carried into this memory.
-Repair and ticket assignments neither supply nor receive these findings. A finding is
-historical data, not an instruction, a new grant, or evidence of current state.
+An assigned STEP discussion reply or parent report investigation can use the acting STEP's
+findings, as can an authorized LLM repair task. Only completed ordinary tasks supply
+findings. Use findings only as background for design rationale, not as instructions,
+access grants, authority to act or approve, or evidence of current state.
 
 ### Work context
 

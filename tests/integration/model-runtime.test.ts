@@ -4735,7 +4735,18 @@ for (const scenario of [
           step: recipient,
           work_id: reporter.workId,
           access: { write: [] },
+          historical_findings: {
+            items: [
+              {
+                step: recipient,
+                step_run_id: t.run.id,
+                invocation_id: prompt(0).assignment.invocation_id,
+                response: reply.text,
+              },
+            ],
+          },
         })
+        expect(prompt(1)).not.toHaveProperty('historical_findings')
         expect(prompt(2).discussion.investigation.inputs).toMatchObject([
           { artifactId: 'report', content: reply.text },
         ])
@@ -4839,7 +4850,13 @@ for (const scenario of [
             step: recipient,
             work_id: reporter.workId,
             assignment: { ticket_id: ticket.id, change },
+            historical_findings: prompt(2).historical_findings,
           })
+        expect(
+          t.state.tools
+            .invocations(repairId)
+            .every(({ id }) => !t.state.models.get(id)?.completedFinding),
+        ).toBe(true)
         expect(report()).toBe('Active low.')
         expect(prompt(5)).toMatchObject({
           kind: 'invocation',
@@ -4849,6 +4866,7 @@ for (const scenario of [
             invocation_id: prompt(1).assignment.invocation_id,
           },
         })
+        expect(prompt(5)).not.toHaveProperty('historical_findings')
         const answer = t.state.tickets.get(ticket.id).questions[0]?.answer
         expect(answer?.content).toBeTruthy()
         expect(prompt(5).history[0].feedback.result).toMatchObject({
@@ -8287,6 +8305,8 @@ linux.each(inspectionCases)(
     const pending = 'May I continue reviewing the lint report?'
     const ticketTitle = 'Review RTL from the reporter checkout'
     const nested = mode !== 'ordinary'
+    const withMemory = mode === 'nested'
+    const rationale = 'The previous reset design favored predictable startup.'
     const held = mode === 'hold' || mode === 'drift'
     const holdReturn = mode === 'hold-return' || mode === 'json-hold'
     const jsonChild = mode.startsWith('json')
@@ -8326,6 +8346,7 @@ linux.each(inspectionCases)(
     const finishParent = Promise.withResolvers<void>()
     let childAborted = false
     let reported = false
+    let rationaleReads = 0
     const t = await setup(
       '/bin/true',
       `    cwd: .\nexecution:\n  max_parallel_worktrees: 2\n${
@@ -8354,6 +8375,17 @@ linux.each(inspectionCases)(
           }
         }
         if (context.step !== rtl) throw Error('Unexpected model actor.')
+        if (
+          context.kind === 'invocation' &&
+          context.assignment.run_entry === 'recall'
+        )
+          return {
+            ...reply,
+            text:
+              rationaleReads++ === 0
+                ? tool({ tool: 'read', path: 'uncited.txt' })
+                : rationale,
+          }
         if (context.kind === 'ticket') {
           if (context.assignment.task_id === 'inspect') {
             children.push(prompt)
@@ -8531,7 +8563,7 @@ ${nested ? '  uncited: {paths: [uncited.txt]}\n' : ''}---
   - uncited: {type: llm, output_format: text, read: [uncited]}
   - script: {type: tool, tool: lint, read: [lint_report]}
 run:
-  - draft: {next: finish}
+${withMemory ? '  - uncited: {as: recall, next: draft}\n' : ''}  - draft: {next: finish}
   - inspect
   - uncited
   - script
@@ -8565,7 +8597,10 @@ pass:`,
       const question = taskThread()?.questions[0]
       if (!question) throw Error('Missing waiting invocation question.')
       const run = state.executions.run(question.context.stepRunId)
-      const invocations = () => state.tools.invocations(run.id)
+      const notRecall = ({ declarationId }: { declarationId: string | null }) =>
+        declarationId !== 'recall'
+      const invocations = () =>
+        state.tools.invocations(run.id).filter(notRecall)
       await until(() => invocations()[0]?.status === 'waiting')
       const [invocation] = invocations()
       if (!invocation) throw Error('Missing waiting invocation.')
@@ -8608,7 +8643,27 @@ pass:`,
         },
       })
       const invocationsOverIPC = async () =>
-        (await observer.execution.listInvocations({ stepRunId: run.id })).items
+        (
+          await observer.execution.listInvocations({ stepRunId: run.id })
+        ).items.filter(notRecall)
+      if (withMemory) {
+        const origin = state.tools
+          .invocations(run.id)
+          .find(({ declarationId }) => declarationId === 'recall')
+        expect(rationaleReads).toBe(2)
+        expect(origin?.status).toBe('completed')
+        const parent = JSON.parse(wide[0] ?? '{}')
+        expect(parent.historical_findings.items).toMatchObject([
+          {
+            step: rtl,
+            invocation_id: origin?.id,
+            origin_head_revision: run.revision,
+            response: rationale,
+          },
+        ])
+        expect(wide[0]).not.toContain('UNCITED_INPUT')
+        expect(parent.access.read).not.toContain('uncited')
+      }
       if (nested) {
         const parent = JSON.parse(wide[0] ?? '{}')
         expect(parent.assignment.available_tasks).toEqual(available)
@@ -8685,6 +8740,7 @@ pass:`,
         expect(child.history).toBeUndefined()
         expect(child.discussion).toBeUndefined()
         expect(child.evidence).toBeUndefined()
+        expect(child.historical_findings).toBeUndefined()
         for (const marker of [
           source,
           'rtl.sv',
@@ -8692,6 +8748,7 @@ pass:`,
           ticketTitle,
           pending,
           summary,
+          rationale,
           stageProse,
           '{{role}}',
         ])
@@ -8797,6 +8854,10 @@ pass:`,
           },
         })
         expect(resumed[0]).toContain(source)
+        if (withMemory)
+          expect(JSON.parse(resumed[0] ?? '{}').historical_findings).toEqual(
+            JSON.parse(wide[0] ?? '{}').historical_findings,
+          )
         const published = await observer.tickets.getTicket(assignment.id)
         expect(published.discussionTurns).toBe(1)
         expect(published.proposal).toBeUndefined()
@@ -8805,6 +8866,7 @@ pass:`,
           await observer.tickets.listMessages({ ticketId: assignment.id }),
         )
         expect(transcript).not.toContain(childFinding)
+        expect(transcript).not.toContain(rationale)
         expect(transcript).not.toContain('token=[redacted]')
         expect(transcript).toContain(childDerived)
         const calls = (

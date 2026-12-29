@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { FlowKey } from '../../src/api/common'
@@ -11,15 +11,24 @@ import type {
 } from '../../src/api/tickets'
 import { Hold } from '../../src/server/assistant/model'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import {
+  type ModelCheckpoint,
+  responseBinding,
+} from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { usage } from '../../src/server/runtime/usage'
 import { discussion } from '../../src/server/tickets/discussion'
-import { DiscussionBudgetHold } from '../../src/server/tickets/discussion-model'
+import {
+  DiscussionBudgetHold,
+  discussionModel,
+} from '../../src/server/tickets/discussion-model'
 import {
   askDuringTask,
   askQuestion,
   submitAnswer,
 } from '../../src/server/tickets/questions'
 import { tickets } from '../../src/server/tickets/service'
+import { settings } from '../../src/server/workspace/settings'
 
 let root: string
 let state: ProjectState
@@ -198,6 +207,167 @@ test('recipients and quoted text do not trigger models, plain User mentions neve
     replyTo: trigger.id,
     mentions: [{ participant: user }],
   })
+})
+
+test('an assigned STEP reply receives only its private findings after reopen', async () => {
+  thread()
+  const record = state.executions.get('exec')
+  record.flow.stages = [
+    {
+      id: 'chip',
+      definition: { ...flow, kind: 'stage' },
+      displayName: 'Chip',
+      parameters: {},
+      steps: ['dv', 'rtl'].map((id) => ({
+        id: `chip.${id}`,
+        definition: { ...flow, id, kind: 'step' },
+        path: '',
+        displayName: id,
+        parameters: {},
+        inputs: [],
+        outputs: [],
+        modifies: [],
+        checks: [],
+        gate: 'manual',
+        model: 'fixture/model',
+        tasks: [
+          {
+            id: 'review',
+            type: 'llm',
+            outputFormat: 'text',
+            read: ['old-input'],
+            write: [],
+            arguments: {},
+            assets: [],
+            skills: [],
+          },
+        ],
+        taskFlow: {
+          runner: 'builtin',
+          invocations: [
+            { id: 'review', taskId: 'review', arguments: {}, next: null },
+          ],
+        },
+      })),
+    },
+  ]
+  state.executions.save(record)
+  const source = state.executions.run('dv')
+  const response = 'Prior choice: keep reset sequencing deterministic.'
+  const origin = {
+    step_session_id: state.models.stepSession(flow, source.stepId),
+    step: source.stepId,
+    flow_execution_id: source.executionId,
+    step_run_id: source.id,
+    invocation_id: 'ordinary',
+    task_id: 'review',
+    run_entry: 'review',
+    worktree_id: source.workId,
+    origin_head_revision: source.revision,
+    completed_at: time,
+  }
+  state.tools.putInvocation({
+    id: origin.invocation_id,
+    toolCallIds: [],
+    stepRunId: source.id,
+    taskId: origin.task_id,
+    declarationId: origin.run_entry,
+    type: 'llm',
+    status: 'completed',
+    startedAt: time,
+    finishedAt: time,
+  })
+  const checkpoint: ModelCheckpoint = {
+    invocationId: origin.invocation_id,
+    requestId: 'source-request',
+    stepRunId: source.id,
+    connectionId: 'fixture',
+    modelId: 'model',
+    retries: 0,
+    prompt: JSON.stringify({
+      ...origin,
+      kind: 'invocation',
+      work_id: source.workId,
+      workspace: { worktree_id: source.workId, head_revision: source.revision },
+      assignment: origin,
+      access: { read: ['old-input'] },
+      evidence: [{ content: 'OLD_RAW_FILE_CANARY' }],
+    }),
+    text: response,
+  }
+  checkpoint.responseBinding = responseBinding(checkpoint)
+  state.models.put(checkpoint)
+  state.models.rememberFinding(origin, response, response)
+  expect(state.models.get(origin.invocation_id)?.completedFinding).toBeDefined()
+  state.close()
+  state = ProjectState.open(root)
+
+  writeFileSync(join(root, 'config.yaml'), 'llm: {model: fixture/model}\n')
+  const config = settings(root, root, state)
+  const prompts: string[] = []
+  const respond = discussionModel(
+    state,
+    config,
+    usage(state, config),
+    async ({ prompt }) => {
+      prompts.push(prompt)
+      const decision = JSON.parse(prompt).discussion.application
+      return {
+        text: JSON.stringify({
+          content: 'Reset timing needs current evidence.',
+          ...(decision && { application: { kind: 'information' } }),
+        }),
+        tokens: {},
+      }
+    },
+    () => {},
+  )
+  await tickets(root, state).sendMessage({
+    ticketId: 'a',
+    content: 'Not assigned',
+    recipients: [step('dv')],
+  })
+  await drain(respond)
+  expect(prompts).toEqual([])
+  await send([step('dv'), step('rtl'), assistant])
+  await drain(respond)
+  expect(prompts.map((prompt) => JSON.parse(prompt).discussion.actor)).toEqual([
+    'chip.dv',
+    'chip.rtl',
+    'Assistant',
+  ])
+  const [assigned, ...others] = prompts.map((prompt) => JSON.parse(prompt))
+  expect(assigned.historical_findings.items).toEqual([{ ...origin, response }])
+  expect(assigned.discussion).not.toHaveProperty('historical_findings')
+  for (const other of others)
+    expect(other).not.toHaveProperty('historical_findings')
+  expect(prompts[0]).not.toContain('OLD_RAW_FILE_CANARY')
+  expect(prompts[0]).not.toContain('old-input')
+  const q = askQuestion(state, 'a', {
+    asker: step('dv'),
+    recipient: user,
+    content: 'Which clock?',
+    blocking: false,
+  })
+  submitAnswer(state, {
+    content: 'Use clk',
+    questions: [
+      {
+        questionId: q.id,
+        workId: q.context.workId,
+        revision: q.context.revision,
+      },
+    ],
+  })
+  await drain(respond)
+  expect(prompts).toHaveLength(4)
+  const classification = JSON.parse(prompts[3] ?? '{}')
+  expect(classification.discussion.application).toBeDefined()
+  expect(classification).not.toHaveProperty('historical_findings')
+  const saved = state.tickets.get('a')
+  expect(JSON.stringify(saved)).not.toContain(response)
+  expect(saved.ticket.proposal).toBeUndefined()
+  expect(saved.ticket.repairRounds).toBe(0)
 })
 test('a step can consult the Assistant once through both a mention and a question', async () => {
   thread()

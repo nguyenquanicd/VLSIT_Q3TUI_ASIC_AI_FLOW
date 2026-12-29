@@ -25,7 +25,7 @@ import type { Thread } from '../../persistence/ticket-store'
 import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
 import { active, grant, readablePaths, readText, writeResponse } from './plugin'
 import {
-  historicalFindings,
+  invocationFindings,
   priorOutputs,
   safeFindingResponse,
   sameFlow,
@@ -1081,7 +1081,7 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
       ...history(ctx, scope, sessionId, promptScope, references),
       ...priorOutputs(state, record, step.id, run.workId, artifactInputs),
     ],
-    historical_findings: historicalFindings(ctx, sessionId),
+    historical_findings: invocationFindings(ctx, sessionId),
   }
   return JSON.stringify(context)
 }

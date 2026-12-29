@@ -896,6 +896,35 @@ test('findings survive reopen, are bounded and bind source and scope without rev
       kept: [],
     },
   }
+  const repairPrompt = await isolated()
+  expect(repairPrompt.historical_findings).toEqual(
+    JSON.parse(narrowed).historical_findings,
+  )
+  expect(repairPrompt.access).toEqual(parsed.access)
+  expect(repairPrompt.evidence).toEqual([])
+  const legacyRepair = JSON.stringify({
+    ...repairPrompt,
+    historical_findings: undefined,
+  })
+  ctx.state.models.put({
+    invocationId: ctx.invocation.id,
+    stepRunId: run.id,
+    requestId: 'legacy-repair',
+    connectionId: 'provider',
+    modelId: 'model',
+    retries: 0,
+    history: [
+      {
+        prompt: '',
+        receipt: scopeReceipt(legacyRepair),
+        text: 'Q3_TOOL {"tool":"list"}',
+        feedback: { result: [] },
+      },
+    ],
+  })
+  expect(JSON.parse(turnPrompt(ctx, await buildPrompt(ctx)))).toMatchObject({
+    history: [{ feedback: { result: [] } }],
+  })
   expect(await isolated()).not.toHaveProperty('historical_findings')
   delete record.repairs
   const separate = join(root, 'separate-project')

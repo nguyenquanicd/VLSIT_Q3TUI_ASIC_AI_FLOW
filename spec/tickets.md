@@ -68,6 +68,12 @@ material and its provenance under the recipient's effective access.
 
 The handling pass uses the receiving step's artifact grants in the ticket's worktree.
 An invoked task uses its own scope; see [read-only investigation tasks](#read-only-investigation-task).
+An assigned STEP reply or parent report investigation, including its resumed turn,
+can use that STEP's [historical findings](engine.md#llm-session-context) available when
+the triggering message was posted. Keep them separate from thread messages,
+attachments, and current evidence. Do not automatically share them with the requester
+or other participants. Read-only investigation tasks, Assistant replies, and
+user-answer classification do not receive them.
 
 The initial assignment can ask for investigation or an answer. If the discussion identifies
 a repair, validate its recipient and write access under the [repair rules](#repair-and-verification)

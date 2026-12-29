@@ -5,11 +5,13 @@ import { ApiError } from '../../../api/error'
 import type { HeldModelRequest } from '../../../api/settings'
 import type { UsageCall } from '../../../api/usage'
 import {
+  findingsDigest,
   type ModelCheckpoint,
   responseBinding,
 } from '../../persistence/model-store'
 import { beforeCall, price } from '../usage'
 import { buildPrompt } from './context'
+import { invocationFindings, stepSession } from './step-session'
 import {
   nativeContext,
   turnPrompt,
@@ -212,16 +214,30 @@ export async function requestModel(
 > {
   const { state, invocation, run, signal } = ctx
   const store = state.models
+  const ordinary = !ctx.record.repairs?.[run.id]
+  const projected = ordinary
+    ? undefined
+    : findingsDigest(JSON.parse(initialPrompt ?? '{}')?.historical_findings)
   const checkpoint: ModelCheckpoint = store.get(invocation.id) ?? {
     invocationId: invocation.id,
     stepRunId: run.id,
     requestId: randomUUID(),
     retries: 0,
+    ...(projected !== undefined && { repairFindingsDigest: projected }),
     ...selection(ctx),
   }
   if (checkpoint.stepRunId !== run.id || invocation.stepRunId !== run.id)
     throw new ApiError('CONFLICT', 'Model invocation changed.')
-  const ordinary = !ctx.record.repairs?.[run.id]
+  if (!ordinary && checkpoint.repairFindingsDigest !== projected)
+    throw new ApiError('CONFLICT', 'Historical repair findings changed.')
+  function verifyRepairFindings() {
+    if (projected === undefined) return
+    // A retry is another disclosure. Recheck the bound E1 sources after
+    // waiting rather than trusting bytes held in the original prompt.
+    const sessionId = stepSession(state, ctx.record, run.stepId)
+    if (findingsDigest(invocationFindings(ctx, sessionId)) !== projected)
+      throw new ApiError('CONFLICT', 'Historical repair findings changed.')
+  }
   const nativeCandidate = ordinary && ctx.task.read.length > 0
   const nativeHistory = checkpoint.history?.some(
     ({ nativeRead }) => nativeRead !== undefined,
@@ -284,6 +300,7 @@ export async function requestModel(
     return { nativeRead, requestId: checkpoint.requestId }
   }
   signal.throwIfAborted()
+  verifyRepairFindings()
   if (checkpoint.text !== undefined || checkpoint.nativeRead !== undefined) {
     const result = completed(
       checkpoint.text,
@@ -336,6 +353,7 @@ export async function requestModel(
     const prompt = nativeHistory ? await replayPrompt() : initialPrompt
     if (nativeHistory) requireReplayAuthority()
     if (prompt === undefined) throw new NativeReplayUnavailable()
+    if (waiting?.retryAt) verifyRepairFindings()
     if (!beforeCall(state, run.executionId, run.id)) {
       checkpoint.held = held(checkpoint, 'wait', 'Execution budget reached.')
       store.put(checkpoint)

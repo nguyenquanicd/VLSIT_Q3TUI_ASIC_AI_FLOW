@@ -7,12 +7,16 @@ import type { ExecutionRecord } from '../../src/server/persistence/execution-sto
 import {
   completedFinding,
   type FindingOrigin,
+  scopeReceipt,
 } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { buildPrompt } from '../../src/server/runtime/models/context'
+import { dispatchModel } from '../../src/server/runtime/models/dispatch'
 import {
   holdAtTurnLimit,
   requestModel,
 } from '../../src/server/runtime/models/requests'
+import { turnPrompt } from '../../src/server/runtime/models/turn'
 import {
   type ModelContext,
   ModelFailure,
@@ -163,10 +167,10 @@ afterEach(() => {
   ctx.state.close()
   rmSync(ctx.root, { recursive: true, force: true })
 })
-function reopen() {
+function reopen(invocationId = 'inv') {
   ctx.state.close()
   ctx.state = ProjectState.open(ctx.root)
-  ctx.invocation = ctx.state.tools.invocation('inv')
+  ctx.invocation = ctx.state.tools.invocation(invocationId)
   controller = new AbortController()
   ctx.signal = controller.signal
 }
@@ -294,6 +298,140 @@ test('a repair association keeps the original prompt untagged even if JSON looks
   expect(inputs[0]?.prompt).toBe(prompt)
   expect(ctx.state.models.get('inv')?.responseBinding).toBeUndefined()
 })
+
+test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
+  'first repair hold preserves its historical scope across reopen (%s)',
+  async (mode) => {
+    const { state, record, step } = ctx
+    const stage = {
+      id: 'stage',
+      definition: { ...record.flow.key, kind: 'stage' as const },
+      displayName: 'Stage',
+      parameters: {},
+      steps: [step],
+    }
+    record.flow.stages = [stage]
+    record.documents = [stage.definition, step.definition].map((key) => ({
+      key,
+      displayName: key.id,
+      readOnly: false,
+      path: 'fixture.md',
+      revision: 'base',
+      content:
+        key.kind === 'stage'
+          ? '<!-- SYSTEM PROMPT -->\nReview reset behavior.\n<!-- /SYSTEM PROMPT -->'
+          : '<!-- write -->\nCheck reset.\n<!-- /write -->',
+    }))
+    state.executions.save(record)
+    const rationale = 'Keep reset sequencing deterministic.'
+    const source = { ...ctx.invocation, id: 'prior' }
+    expect(
+      await dispatchModel(
+        { ...ctx, invocation: source },
+        async () => ({ ...reply, text: rationale }),
+        () => {},
+      ),
+    ).toMatchObject({ status: 'completed' })
+    const finding = state.models.get(source.id)?.completedFinding?.value
+    expect(finding?.response).toBe(rationale)
+    if (!finding) throw Error('Missing source finding.')
+
+    const original = { stepRunId: ctx.run.id, revision: ctx.run.revision }
+    ctx.run = { ...ctx.run, id: 'repair-run' }
+    record.runs.push(ctx.run)
+    const activeStep = record.state.steps[step.id]
+    if (!activeStep) throw Error('Missing fixture step.')
+    activeStep.currentRunId = ctx.run.id
+    record.repairs = {
+      [ctx.run.id]: { ticketId: 'repair', original, stopped: [], kept: [] },
+    }
+    state.executions.save(record)
+    ctx.invocation = {
+      ...ctx.invocation,
+      id: 'repair-inv',
+      stepRunId: ctx.run.id,
+      startedAt: finding.completed_at,
+    }
+    state.tools.putInvocation(ctx.invocation)
+
+    const sendRepair = async (send: ModelSend) =>
+      requestModel(ctx, turnPrompt(ctx, await buildPrompt(ctx)), send, () => {})
+    const before = JSON.parse(await buildPrompt(ctx)).historical_findings
+    expect(before.items).toEqual([finding])
+    const prompts: string[] = []
+    if (mode === 'legacy') {
+      state.models.put({
+        invocationId: ctx.invocation.id,
+        stepRunId: ctx.run.id,
+        requestId: 'legacy',
+        connectionId: 'team',
+        modelId: 'org/model',
+        retries: 0,
+        held: {
+          action: 'reconnect',
+          requestId: 'legacy',
+          connectionId: 'team',
+          model: 'team/org/model',
+          reason: 'Reconnect.',
+        },
+      })
+    } else {
+      if (mode === 'selection') record.settings = []
+      expect(
+        await sendRepair(async ({ prompt }) => {
+          prompts.push(prompt)
+          expect(
+            state.models.get(ctx.invocation.id)?.repairFindingsDigest,
+          ).toBe(scopeReceipt(prompt)?.findings)
+          throw new ModelFailure('auth')
+        }),
+      ).toMatchObject({
+        held: { action: mode === 'selection' ? 'select_model' : 'reconnect' },
+      })
+      expect(prompts).toHaveLength(mode === 'selection' ? 0 : 1)
+    }
+    const held = state.models.get(ctx.invocation.id)
+    expect(held?.prompt).toBeUndefined()
+    expect(held?.history).toBeUndefined()
+    if (mode === 'legacy') expect(held?.repairFindingsDigest).toBeUndefined()
+    else expect(held?.repairFindingsDigest).toEqual(expect.any(String))
+
+    reopen(ctx.invocation.id)
+    ctx.record = ctx.state.executions.get(ctx.run.executionId)
+    if (!held) throw Error('Missing first checkpoint.')
+    ctx.state.models.retry(held.requestId)
+    if (mode === 'drift') {
+      const prior = ctx.state.models.get(source.id)
+      if (!prior) throw Error('Missing source checkpoint.')
+      ctx.state.models.put({ ...prior, completedFinding: undefined })
+      await expect(sendRepair(success)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      await expect(
+        requestModel(ctx, prompts[0], success, () => {}),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(
+        ctx.state.usage
+          .calls()
+          .filter((call) => call.requestId === held.requestId),
+      ).toHaveLength(1)
+      return
+    }
+    const send: ModelSend = async ({ prompt }) => {
+      prompts.push(prompt)
+      return reply
+    }
+    expect(await sendRepair(send)).toEqual({ text: 'done' })
+    ctx.state.models.followUp(ctx.invocation.id, { error: 'fixture follow-up' })
+    expect(ctx.state.models.get(ctx.invocation.id)?.repairFindingsDigest).toBe(
+      held.repairFindingsDigest,
+    )
+    expect(await sendRepair(send)).toEqual({ text: 'done' })
+    expect(
+      prompts.map((prompt) => JSON.parse(prompt).historical_findings),
+    ).toEqual(prompts.map(() => (mode === 'legacy' ? undefined : before)))
+  },
+)
 
 function enableNative() {
   ctx.task.read = ['fixture-input']

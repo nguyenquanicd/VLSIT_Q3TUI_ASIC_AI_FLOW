@@ -63,7 +63,8 @@ When a later run resolves a different connection or model, keep the same
 [step session](engine.md#llm-session-context). Q3 Studio retains its session identity,
 history, checkpoints, decisions, and tool evidence. Build the new model's context using
 the current [task access scope](step.md#task-access) for evidence, plus eligible
-[completed findings](engine.md#llm-session-context) for ordinary built-in LLM tasks.
+[completed findings](engine.md#llm-session-context) for ordinary built-in LLM tasks,
+assigned STEP ticket replies and parent investigations, and authorized LLM repairs.
 Provider-specific conversation state belongs to the connection that produced it.
 
 ## Connection errors and retry

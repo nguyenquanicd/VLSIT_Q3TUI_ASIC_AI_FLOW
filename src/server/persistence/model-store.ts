@@ -43,6 +43,10 @@ function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+export function findingsDigest(value: unknown) {
+  return value === undefined ? undefined : digest(value)
+}
+
 // Capture direct scope and ordered dependencies before followUp scrubs the
 // outbound prompt. The receipt carries neither content nor provider identity.
 export function scopeReceipt(prompt: string): ScopeReceipt | undefined {
@@ -74,7 +78,7 @@ export function scopeReceipt(prompt: string): ScopeReceipt | undefined {
       ]),
       lineage: digest(input.history ?? []),
       ...(input.historical_findings !== undefined && {
-        findings: digest(input.historical_findings),
+        findings: findingsDigest(input.historical_findings),
       }),
     }
   } catch {
@@ -107,6 +111,7 @@ export interface ModelCheckpoint {
   held?: HeldModelRequest
   turnWindow?: { completed: number; invalidBranches: number }
   turnLimit?: 'completed_turns' | 'invalid_branches'
+  repairFindingsDigest?: string
   history?: Exchange[]
   prompt?: string
   text?: string
@@ -358,6 +363,7 @@ export class ModelStore {
         text,
         nativeRead,
         turnWindow,
+        repairFindingsDigest,
         history = [],
       } = current
       this.put({
@@ -367,6 +373,7 @@ export class ModelStore {
         modelId,
         requestId: randomUUID(),
         retries: 0,
+        ...(repairFindingsDigest !== undefined && { repairFindingsDigest }),
         // Legacy checkpoints start counting without interpreting old replies.
         turnWindow: {
           completed: (turnWindow?.completed ?? 0) + 1,

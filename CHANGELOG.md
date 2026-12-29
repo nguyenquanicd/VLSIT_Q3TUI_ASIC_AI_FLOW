@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A STEP can use its earlier task findings when answering an assigned
+  ticket or carrying out an authorized repair. Those findings do not grant
+  file access or establish the current state of a worktree.
 - Ordinary built-in LLM tasks can recall up to eight recent final responses
   from the same STEP across tasks and executions. Each response must fit
   within 4 KiB. Tasks still need their own permission to open files. Use
