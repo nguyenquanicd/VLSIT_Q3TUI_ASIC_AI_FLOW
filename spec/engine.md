@@ -325,7 +325,11 @@ Separately, ordinary built-in LLM tasks share completed findings within the same
 flow key, and qualified STEP instance. Task grants, instructions, worktree, revision, a new
 Execute, and reopening the project do not divide this memory. Record only a validated final
 task response at successful invocation completion. Supply a bounded set of recent findings
-with their source identities and the source HEAD revision at completion. No raw prompts,
+with their source identities and the source HEAD revision at completion. For new work, scan
+at most 32 recent candidates and supply at most eight validated findings of up to 4 KiB
+each, newest first. When a task returned exactly the same response more than once, use
+only the newest eligible source and fill remaining slots with older distinct findings from
+that window. Do not combine different tasks or different responses. No raw prompts,
 file reads, tool feedback, credentials, or private reasoning are carried into this memory.
 An assigned STEP discussion reply or parent report investigation can use the acting STEP's
 findings, as can an authorized LLM repair task. Only completed ordinary tasks supply

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `97cbe35` (ticket and repair continuity).
+Updated 2026-12-29. Tracked checkpoint: `2829f3b` (native read recovery).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -67,7 +67,8 @@ at `6ad38cb`. QC accepted [turn limits and explicit continuation](verification/r
 at `6325eb7` and [native reads](verification/reviews/S10.md#native-artifact-read)
 at `2574d07`. QC accepted [completed task findings](verification/reviews/S10.md#completed-task-findings)
 at `f74cd0d` and [ticket and repair continuity](verification/reviews/S10.md#ticket-and-repair-continuity)
-at `97cbe35`. Next: verify native read continuation after Pause and reopen.
+at `97cbe35` and [native read recovery](verification/reviews/S10.md#native-read-recovery)
+at `2829f3b`. Next: verify STEP finding compaction and checkpoint compatibility.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

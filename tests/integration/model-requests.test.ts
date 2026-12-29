@@ -7,6 +7,7 @@ import type { ExecutionRecord } from '../../src/server/persistence/execution-sto
 import {
   completedFinding,
   type FindingOrigin,
+  findingsDigest,
   scopeReceipt,
 } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -299,7 +300,14 @@ test('a repair association keeps the original prompt untagged even if JSON looks
   expect(ctx.state.models.get('inv')?.responseBinding).toBeUndefined()
 })
 
-test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
+test.each([
+  'legacy',
+  'reconnect',
+  'selection',
+  'drift',
+  'pre-compaction',
+  'pre-compaction-drift',
+] as const)(
   'first repair hold preserves its historical scope across reopen (%s)',
   async (mode) => {
     const { state, record, step } = ctx
@@ -335,6 +343,16 @@ test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
     const finding = state.models.get(source.id)?.completedFinding?.value
     expect(finding?.response).toBe(rationale)
     if (!finding) throw Error('Missing source finding.')
+    const repeat = { ...source, id: 'prior-repeat' }
+    expect(
+      await dispatchModel(
+        { ...ctx, invocation: repeat },
+        async () => ({ ...reply, text: rationale }),
+        () => {},
+      ),
+    ).toMatchObject({ status: 'completed' })
+    const newest = state.models.get(repeat.id)?.completedFinding?.value
+    if (!newest) throw Error('Missing repeated finding.')
 
     const original = { stepRunId: ctx.run.id, revision: ctx.run.revision }
     ctx.run = { ...ctx.run, id: 'repair-run' }
@@ -350,16 +368,20 @@ test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
       ...ctx.invocation,
       id: 'repair-inv',
       stepRunId: ctx.run.id,
-      startedAt: finding.completed_at,
+      startedAt: newest.completed_at,
     }
     state.tools.putInvocation(ctx.invocation)
 
     const sendRepair = async (send: ModelSend) =>
       requestModel(ctx, turnPrompt(ctx, await buildPrompt(ctx)), send, () => {})
     const before = JSON.parse(await buildPrompt(ctx)).historical_findings
-    expect(before.items).toEqual([finding])
+    expect(before.items).toEqual([newest])
     const prompts: string[] = []
-    if (mode === 'legacy') {
+    const preCompaction =
+      mode === 'pre-compaction' || mode === 'pre-compaction-drift'
+        ? { ...before, items: [newest, finding] }
+        : undefined
+    if (mode === 'legacy' || preCompaction) {
       state.models.put({
         invocationId: ctx.invocation.id,
         stepRunId: ctx.run.id,
@@ -367,6 +389,7 @@ test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
         connectionId: 'team',
         modelId: 'org/model',
         retries: 0,
+        repairFindingsDigest: findingsDigest(preCompaction),
         held: {
           action: 'reconnect',
           requestId: 'legacy',
@@ -400,21 +423,25 @@ test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
     ctx.record = ctx.state.executions.get(ctx.run.executionId)
     if (!held) throw Error('Missing first checkpoint.')
     ctx.state.models.retry(held.requestId)
-    if (mode === 'drift') {
-      const prior = ctx.state.models.get(source.id)
+    if (mode === 'drift' || mode === 'pre-compaction-drift') {
+      const prior = ctx.state.models.get(
+        mode === 'drift' ? repeat.id : source.id,
+      )
       if (!prior) throw Error('Missing source checkpoint.')
       ctx.state.models.put({ ...prior, completedFinding: undefined })
       await expect(sendRepair(success)).rejects.toMatchObject({
         code: 'CONFLICT',
       })
+      const oldPrompt =
+        prompts[0] ?? JSON.stringify({ historical_findings: preCompaction })
       await expect(
-        requestModel(ctx, prompts[0], success, () => {}),
+        requestModel(ctx, oldPrompt, success, () => {}),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
       expect(
         ctx.state.usage
           .calls()
           .filter((call) => call.requestId === held.requestId),
-      ).toHaveLength(1)
+      ).toHaveLength(mode === 'drift' ? 1 : 0)
       return
     }
     const send: ModelSend = async ({ prompt }) => {
@@ -429,7 +456,11 @@ test.each(['legacy', 'reconnect', 'selection', 'drift'] as const)(
     expect(await sendRepair(send)).toEqual({ text: 'done' })
     expect(
       prompts.map((prompt) => JSON.parse(prompt).historical_findings),
-    ).toEqual(prompts.map(() => (mode === 'legacy' ? undefined : before)))
+    ).toEqual(
+      prompts.map(() =>
+        mode === 'legacy' ? undefined : (preCompaction ?? before),
+      ),
+    )
   },
 )
 

@@ -6,8 +6,9 @@
   ticket or carrying out an authorized repair. Those findings do not grant
   file access or establish the current state of a worktree.
 - Ordinary built-in LLM tasks can recall up to eight recent final responses
-  from the same STEP across tasks and executions. Each response must fit
-  within 4 KiB. Tasks still need their own permission to open files. Use
+  from the same STEP across tasks and executions. New requests keep only
+  the newest copy of an identical response from the same task. Each response
+  must fit within 4 KiB. Tasks still need their own permission to open files. Use
   separate STEP instances when tasks must not share knowledge.
 - Ordinary STEP tasks with read grants can use a native artifact read on
   tool-capable models through the standard OpenAI Responses endpoint.

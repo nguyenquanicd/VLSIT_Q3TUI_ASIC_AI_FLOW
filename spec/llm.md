@@ -149,8 +149,12 @@ counts toward the limits below. Text tools remain available; repair and
 investigation requests do not opt into native artifact reads.
 
 Bind replay scope to the completed findings included in the original request.
+On retry or reopen, keep an already bound findings projection, including repeated
+responses from before compaction, only if it can be rebuilt from validated sources.
+Do not substitute other findings when that binding cannot be reproduced.
 Older checkpoints can retain their existing scoped history but do not establish
-completed findings without a bound final response and completion record.
+completed findings without a bound final response and completion record. Existing
+repair checkpoints without a findings binding do not gain findings on retry.
 
 ## STEP invocation turn limits
 

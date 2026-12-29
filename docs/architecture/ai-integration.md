@@ -114,20 +114,26 @@ responses. They do not establish provider access or inference.
 Reuse the project-local STEP session identity for ordinary built-in LLM tasks.
 At successful invocation completion, persist a bound final finding in the same
 checkpoint transaction as the completed invocation and any branch choice.
-Do not use older unbound responses as findings. Project at most eight recent
-findings, each with at most 4 KiB of response text and provenance including its
-origin HEAD. Omit oversized responses and responses recognized as containing
-credential material. Do not reconstruct findings by reading files or replaying
-tools. Assigned STEP discussion replies, parent report investigations, and
-authorized LLM repair tasks can receive this projection for their acting STEP.
+Do not use older unbound responses as findings. Scan at most 32 recent candidates.
+Validate provenance and screen responses before projecting up to eight findings
+with at most 4 KiB of response text each. For an exact repeat within a task ID,
+keep its newest validated provenance, including origin HEAD. Fill available slots
+with older distinct findings from the same window. Do not merge different tasks
+or responses, summarize, or change stored history. Do not reconstruct findings by
+reading files or replaying tools. Assigned STEP discussion replies, parent report
+investigations, and authorized LLM repair tasks can receive this projection for
+their acting STEP.
 Ticket and repair outputs are not sources of ordinary findings.
 
 `historical_findings` is assignment data, never a provider instruction or
 tool grant. Bind it to the scope receipt so a resumed exchange cannot silently
 change the memory it depended on. Keep the scoped evidence and evidence-open
 checks separate; do not repeat a new final response as raw model evidence.
-Bind the repair projection before the first dispatch or hold. On retry or
-reopen, rebuild it from verified sources and stop if it no longer matches.
+Bind the repair projection before the first dispatch or hold. On retry or reopen,
+rebuild bound ordinary and repair projections from verified sources. Use the
+uncompacted projection only when it reproduces an existing binding exactly.
+Stop if neither projection matches; keep ordinary lineage and authorization
+checks unchanged.
 Existing repair checkpoints without a binding do not gain findings on retry,
 including when they have no saved reply.
 In discussion, use the triggering message's timestamp as the cutoff and reuse

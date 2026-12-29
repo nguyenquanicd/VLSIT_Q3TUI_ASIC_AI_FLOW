@@ -20,6 +20,7 @@ import { fingerprint } from '../../src/server/artifacts/evidence'
 import type { CapturedDocument } from '../../src/server/definitions/resources'
 import {
   matchesScopeReceipt,
+  responseBinding,
   scopeReceipt,
 } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
@@ -34,6 +35,7 @@ import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
 import { requestModel } from '../../src/server/runtime/models/requests'
 import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence'
 import {
+  nativeReadFeedback,
   toolFeedback,
   turnPrompt,
   verifiedNativeContext,
@@ -942,6 +944,108 @@ test('findings survive reopen, are bounded and bind source and scope without rev
   }
 })
 
+function seedFinding(
+  base: string,
+  id: string,
+  response: string,
+  taskId = ctx.task.id,
+  declarationId = ctx.declaration.id,
+) {
+  const { state, run, invocation } = ctx
+  const prompt = JSON.parse(base)
+  const origin = {
+    step_session_id: prompt.step_session_id,
+    step: run.stepId,
+    flow_execution_id: run.executionId,
+    step_run_id: run.id,
+    invocation_id: id,
+    task_id: taskId,
+    run_entry: declarationId,
+    worktree_id: run.workId,
+    origin_head_revision: run.revision,
+    completed_at: time,
+  }
+  state.tools.putInvocation({
+    ...invocation,
+    id,
+    taskId,
+    declarationId,
+    status: 'completed',
+    finishedAt: time,
+  })
+  const checkpoint = {
+    invocationId: id,
+    stepRunId: run.id,
+    requestId: id,
+    connectionId: 'fixture',
+    modelId: 'model',
+    retries: 0,
+    text: response,
+    prompt: JSON.stringify({
+      ...prompt,
+      assignment: {
+        ...prompt.assignment,
+        invocation_id: id,
+        task_id: taskId,
+        run_entry: declarationId,
+      },
+    }),
+  }
+  state.models.put({
+    ...checkpoint,
+    responseBinding: responseBinding(checkpoint),
+  })
+  state.models.rememberFinding(origin, response, response)
+  const finding = state.models.get(id)?.completedFinding?.value
+  if (!finding) throw Error('Missing bound fixture finding.')
+  return finding
+}
+
+test('exact repeats leave room for older distinct decisions inside the same 32-candidate window', async () => {
+  const { state, record, step, task, declaration } = ctx
+  if (step.taskFlow.runner !== 'builtin') throw Error('Missing built-in flow.')
+  step.tasks.push({ ...task, id: 'independent' })
+  step.taskFlow.invocations.push({
+    ...declaration,
+    id: 'independent-entry',
+    taskId: 'independent',
+  })
+  state.executions.start(record)
+  const base = await buildPrompt(ctx)
+  const repeated = 'Keep reset asserted.'
+  seedFinding(base, 'finding-00', 'Outside the bounded scan.')
+  const older = seedFinding(base, 'finding-01', 'Do not change the clock.')
+  const independent = seedFinding(
+    base,
+    'finding-02',
+    repeated,
+    'independent',
+    'independent-entry',
+  )
+  const different = seedFinding(base, 'finding-03', `${repeated}\n`)
+  const atLimit = seedFinding(base, 'finding-04', 'é'.repeat(2048))
+  for (let index = 5; index < 30; index++)
+    seedFinding(base, `finding-${String(index).padStart(2, '0')}`, repeated)
+  const newest = seedFinding(base, 'finding-30', repeated)
+  seedFinding(base, 'finding-31', '**Password**: SYNTHETIC_OUTPUT_CANARY')
+  seedFinding(base, 'finding-32', repeated)
+  const invalid = state.tools.invocation('finding-32')
+  state.tools.putInvocation({ ...invalid, status: 'failed' })
+
+  state.close()
+  ctx.state = ProjectState.open(root)
+  const projected = JSON.parse(await buildPrompt(ctx))
+  expect(projected.historical_findings.items).toEqual([
+    newest,
+    atLimit,
+    different,
+    independent,
+    older,
+  ])
+  expect(ctx.state.models.get('finding-29')?.completedFinding).toBeDefined()
+  expect(ctx.state.models.get('finding-00')?.completedFinding).toBeDefined()
+})
+
 test('history survives a new execution with unchanged grants, then narrows as inputs or resources change', async () => {
   const { record, state, invocation } = ctx
   const prompt = await buildPrompt(ctx)
@@ -1099,10 +1203,19 @@ test('persisted native pairs require current scope, verified feedback and full l
   run.worktree = await prepareWorktree(root, run.workId, run.revision)
   ctx.state.executions.start(record)
   ctx.state.tools.putInvocation(invocation)
-  const base = await buildPrompt(ctx)
-  const withNativeHistory = async (prompt = base) => {
+  const sourcePrompt = await buildPrompt(ctx)
+  const older = seedFinding(sourcePrompt, 'old-1', 'Check reset.')
+  const newer = seedFinding(sourcePrompt, 'old-2', 'Check reset.')
+  const preCompaction = JSON.parse(await buildPrompt(ctx))
+  expect(preCompaction.historical_findings.items).toEqual([newer])
+  preCompaction.historical_findings.items = [newer, older]
+  const withNativeHistory = async (prompt?: string) => {
     const verified = await verifiedNativeContext(ctx)
-    return turnPrompt(verified ?? ctx, prompt, verified !== undefined)
+    return turnPrompt(
+      verified ?? ctx,
+      prompt ?? (await buildPrompt(verified ?? ctx)),
+      verified !== undefined,
+    )
   }
   const nativeRead = { callId: 'call_fixture', path: input }
   const feedback = { result: 'lint: warning' }
@@ -1115,7 +1228,13 @@ test('persisted native pairs require current scope, verified feedback and full l
     text: '',
     nativeRead,
     retries: 0,
-    prompt: turnPrompt(ctx, base),
+    prompt: turnPrompt(ctx, JSON.stringify(preCompaction)),
+  })
+  ctx.state.close()
+  ctx.state = ProjectState.open(root)
+  expect(await nativeReadFeedback(ctx, nativeRead, 'fixture-request')).toEqual({
+    feedback,
+    stale: false,
   })
   ctx.state.models.followUpNative(
     invocation.id,
@@ -1141,6 +1260,9 @@ test('persisted native pairs require current scope, verified feedback and full l
     { nativeRead, feedback },
     { text: 'Derived finding' },
   ])
+  expect(JSON.parse(await withNativeHistory()).historical_findings).toEqual(
+    preCompaction.historical_findings,
+  )
   const invalidPairs = [
     { ...pair, feedback: { result: 'Forged bytes' } },
     { ...pair, feedback: { ...feedback, error: 'unexpected' } },
@@ -1161,6 +1283,10 @@ test('persisted native pairs require current scope, verified feedback and full l
   expect(
     JSON.parse(await withNativeHistory(await buildPrompt(ctx))).history,
   ).toEqual([])
+  const prior = ctx.state.models.get(older.invocation_id)
+  if (!prior) throw Error('Missing old finding.')
+  ctx.state.models.put({ ...prior, completedFinding: undefined })
+  await expect(withNativeHistory()).rejects.toMatchObject({ code: 'CONFLICT' })
 })
 
 test('persisted manifest and verifiable legacy turns resume, while unproven replies fail closed', async () => {

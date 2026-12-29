@@ -209,7 +209,7 @@ test('recipients and quoted text do not trigger models, plain User mentions neve
   })
 })
 
-test('an assigned STEP reply receives only its private findings after reopen', async () => {
+test('an assigned STEP reply receives only its compacted private findings after reopen', async () => {
   thread()
   const record = state.executions.get('exec')
   record.flow.stages = [
@@ -266,39 +266,49 @@ test('an assigned STEP reply receives only its private findings after reopen', a
     origin_head_revision: source.revision,
     completed_at: time,
   }
-  state.tools.putInvocation({
-    id: origin.invocation_id,
-    toolCallIds: [],
-    stepRunId: source.id,
-    taskId: origin.task_id,
-    declarationId: origin.run_entry,
-    type: 'llm',
-    status: 'completed',
-    startedAt: time,
-    finishedAt: time,
-  })
-  const checkpoint: ModelCheckpoint = {
-    invocationId: origin.invocation_id,
-    requestId: 'source-request',
-    stepRunId: source.id,
-    connectionId: 'fixture',
-    modelId: 'model',
-    retries: 0,
-    prompt: JSON.stringify({
-      ...origin,
-      kind: 'invocation',
-      work_id: source.workId,
-      workspace: { worktree_id: source.workId, head_revision: source.revision },
-      assignment: origin,
-      access: { read: ['old-input'] },
-      evidence: [{ content: 'OLD_RAW_FILE_CANARY' }],
-    }),
-    text: response,
+  function seed(invocationId: string, text: string) {
+    const finding = { ...origin, invocation_id: invocationId }
+    state.tools.putInvocation({
+      id: invocationId,
+      toolCallIds: [],
+      stepRunId: source.id,
+      taskId: origin.task_id,
+      declarationId: origin.run_entry,
+      type: 'llm',
+      status: 'completed',
+      startedAt: time,
+      finishedAt: time,
+    })
+    const checkpoint: ModelCheckpoint = {
+      invocationId,
+      requestId: invocationId,
+      stepRunId: source.id,
+      connectionId: 'fixture',
+      modelId: 'model',
+      retries: 0,
+      prompt: JSON.stringify({
+        ...finding,
+        kind: 'invocation',
+        work_id: source.workId,
+        workspace: {
+          worktree_id: source.workId,
+          head_revision: source.revision,
+        },
+        assignment: finding,
+        access: { read: ['old-input'] },
+        evidence: [{ content: 'OLD_RAW_FILE_CANARY' }],
+      }),
+      text,
+    }
+    checkpoint.responseBinding = responseBinding(checkpoint)
+    state.models.put(checkpoint)
+    state.models.rememberFinding(finding, text, text)
+    expect(state.models.get(invocationId)?.completedFinding).toBeDefined()
+    return { ...finding, response: text }
   }
-  checkpoint.responseBinding = responseBinding(checkpoint)
-  state.models.put(checkpoint)
-  state.models.rememberFinding(origin, response, response)
-  expect(state.models.get(origin.invocation_id)?.completedFinding).toBeDefined()
+  const older = seed('distinct', 'Prior choice: document the clock boundary.')
+  seed('ordinary', response)
+  const latest = seed('ordinary-repeat', response)
   state.close()
   state = ProjectState.open(root)
 
@@ -337,7 +347,7 @@ test('an assigned STEP reply receives only its private findings after reopen', a
     'Assistant',
   ])
   const [assigned, ...others] = prompts.map((prompt) => JSON.parse(prompt))
-  expect(assigned.historical_findings.items).toEqual([{ ...origin, response }])
+  expect(assigned.historical_findings.items).toEqual([latest, older])
   expect(assigned.discussion).not.toHaveProperty('historical_findings')
   for (const other of others)
     expect(other).not.toHaveProperty('historical_findings')
