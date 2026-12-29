@@ -23,8 +23,9 @@ current file contents, grant access or authorize publication.
 | S10-E | S10-E3 | DEV_BE | Continuity | Carry decisions through compaction, worktree changes and restart. Distinguish historical evidence from current state. Reject expired grants. | Verified for completed findings through `0a7ae05` |
 | S10-F1 | S10-E | DEV_BE | Reasoning transport | Validate an optional variant against the selected model before inference. Preserve Default and native read checks. | Delivered at `75a1e03` |
 | S10-F2 | S10-F1 | DEV_BE | Selection storage and dispatch | Isolate selections by execution and STEP. Keep in-flight accounting pinned and resolve the next eligible send after waits or reopen. | Delivered at `ebedbd4` |
-| S10-F3 | S10-F2 | DEV_BE | Project client selection | Check manager authority, execution, target, prior selection and catalog. Reject stale writes and notify clients after saving. | In progress |
-| S10-F | S10-F3 | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Planned |
+| S10-F3 | S10-F2 | DEV_BE | Project client selection | Check manager authority, execution, target, prior selection and catalog. Reject stale writes and notify clients after saving. | Delivered at `2883683` |
+| S10-F4 | S10-F3 | DEV_UI | Step Inspect controls | Show the effective selection, narrow by connection, select a model and reasoning level, and restore the workflow model. Protect read-only and stale views. | In progress |
+| S10-F | S10-F4 | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | In progress |
 | S10-G | S10-A, S10-E | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review

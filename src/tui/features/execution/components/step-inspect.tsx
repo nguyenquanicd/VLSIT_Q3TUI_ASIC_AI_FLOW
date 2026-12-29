@@ -753,6 +753,15 @@ export function StepInspect({
                           onOpenTicket={openTicket}
                           checks={checks}
                           outputs={groups}
+                          executionId={
+                            displayed?.executionId ?? data.state?.execution.id
+                          }
+                          historical={
+                            previousRun ||
+                            (!!displayed &&
+                              displayed.executionId !==
+                                data.state?.execution.id)
+                          }
                           onOpenOutput={(key) => {
                             openingOutput.current = true
                             review.clear()

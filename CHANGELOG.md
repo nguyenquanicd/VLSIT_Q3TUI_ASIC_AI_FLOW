@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- Project clients can read a STEP's model selection. The manager can change
-  its connection, model and reasoning level for the current execution or
-  restore the workflow default. Changes apply to the next eligible request
-  without interrupting a running request or resuming a paused execution.
+- In **Step Inspect → Overview**, the manager can change a STEP's connection,
+  model and reasoning level for the current execution or restore the workflow
+  default. Changes apply to the next eligible request without interrupting a
+  running request or resuming a paused execution. Observers can view the
+  selection without changing it.
 - A STEP can use its earlier task findings when answering an assigned
   ticket or carrying out an authorized repair. Those findings do not grant
   file access or establish the current state of a worktree.

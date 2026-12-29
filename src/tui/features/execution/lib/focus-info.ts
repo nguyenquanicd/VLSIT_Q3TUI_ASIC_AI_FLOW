@@ -22,6 +22,12 @@ export const executionFocus = {
     path: ['Step Inspect', label],
     hints: tab ? [inspectKeys.tabs, commonKeymap.focus] : [commonKeymap.focus],
   }),
+  stepModel: (label: string, available: boolean): FocusInfo => ({
+    path: ['Step Inspect', 'Overview', label],
+    hints: available
+      ? [commonKeymap.navigate, commonKeymap.select, commonKeymap.close]
+      : [commonKeymap.close],
+  }),
   contents: {
     path: ['Step Inspect', 'Outputs', 'Contents'],
     hints: [keys.navigate, keys.expand, inspectKeys.read],

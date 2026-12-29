@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from 'bun:test'
+import { expect, mock, spyOn, test } from 'bun:test'
 import {
   readFileSync,
   readlinkSync,
@@ -17,9 +17,12 @@ import type {
   ExecuteRequest,
   ExecutionPreview,
   ExecutionSelection,
+  ExecutionState,
   SelectiveStepPlan,
+  StepModelState,
 } from '../../src/api/execution'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
+import type { ConnectionInfo } from '../../src/api/settings'
 import type { ClientEvent, ProjectSnapshot } from '../../src/api/sync'
 import type { LogChunk, LogRead, ToolCall } from '../../src/api/tools'
 import type { StepBranch } from '../../src/api/workflow'
@@ -5207,6 +5210,594 @@ function withClientEvents(client: ProjectClient) {
     for (const subscriber of subscribers) subscriber(event)
   }
 }
+
+const modelStep: StepModelState['stepId'] = 'rtl.spec draft'
+const otherModelStep: StepModelState['stepId'] = 'rtl.generate'
+
+async function stepModelFixture() {
+  const project = await openUartAuthoringProject()
+  const { client } = project
+  const snapshot = await client.getSnapshot()
+  if (!snapshot.selectedFlow) throw Error('Expected a selected fixture flow')
+  const resolved = await client.workflow.resolveFlow(
+    snapshot.selectedFlow.flow.key,
+  )
+  const flow = {
+    ...resolved,
+    stages: resolved.stages.map((stage) => ({
+      ...stage,
+      steps: stage.steps.map((step) =>
+        step.id === 'rtl.spec' || step.id === otherModelStep
+          ? {
+              ...step,
+              id: step.id === 'rtl.spec' ? modelStep : step.id,
+              tasks: [
+                {
+                  id: 'design',
+                  type: 'llm' as const,
+                  outputFormat: 'text' as const,
+                  read: [],
+                  write: [],
+                  arguments: {},
+                  assets: [],
+                  skills: [],
+                },
+              ],
+            }
+          : step,
+      ),
+    })),
+  }
+  const execution: ExecutionState = {
+    execution: {
+      id: 'fixture-execution',
+      flow: flow.key,
+      mode: 'default',
+      scope: { type: 'all' },
+      status: 'paused',
+      startedAt: '2026-01-01T00:00:00Z',
+      finishedAt: null,
+      progress: {
+        total: 2,
+        blocked: 0,
+        completed: 0,
+        failed: 0,
+        paused: 1,
+        pending: 1,
+        running: 0,
+        skipped: 0,
+        waiting: 0,
+      },
+    },
+    steps: {},
+    delegation: [],
+  }
+  const data = {
+    execution,
+    access: 'manager' as ProjectSnapshot['access'],
+    connection: 'connected' as ProjectClient['connectionState'],
+    selection: {
+      model: 'demo/original',
+      variant: 'high',
+    } as StepModelState['selection'],
+    editable: true,
+    catalogUnavailable: false,
+    selectedFlow: snapshot.selectedFlow as ProjectSnapshot['selectedFlow'],
+    historical: false,
+  }
+  const emit = withClientEvents(client)
+  let revision = snapshot.revision
+  const update = () =>
+    emit({
+      type: 'project.changed',
+      areas: ['execution'],
+      revision: ++revision,
+    })
+  const connections: ConnectionInfo[] = ['demo', 'lab'].map((id) => ({
+    id,
+    provider: 'openai',
+    method: 'api_key',
+    status: 'connected',
+  }))
+  const list = mock<typeof client.connections.list>(async () => {
+    if (data.catalogUnavailable) throw Error('Catalog unavailable')
+    return connections
+  })
+  const listModels = mock<typeof client.connections.listModels>(async (id) =>
+    id === 'lab' ? ['lab/vendor/alternate'] : ['demo/original', 'demo/plain'],
+  )
+  const getStepModel = mock<typeof client.execution.getStepModel>(
+    async (target) => ({
+      ...target,
+      capturedModel:
+        target.stepId === modelStep ? 'demo/workflow' : 'demo/other',
+      selection: target.stepId === modelStep ? data.selection : null,
+      editable: data.editable && data.access === 'manager',
+    }),
+  )
+  const getStepModelVariants = mock<
+    typeof client.execution.getStepModelVariants
+  >(async ({ model }) =>
+    model === 'lab/vendor/alternate'
+      ? ['deep']
+      : model === 'demo/original'
+        ? ['high']
+        : [],
+  )
+  const setStepModel = mock<typeof client.execution.setStepModel>(
+    async (request) => {
+      data.selection = request.selection
+      update()
+    },
+  )
+  const unexpected = mock(async () => {
+    throw Error(
+      'Selecting a STEP model must not control execution or Assistant',
+    )
+  })
+  const fixture: ProjectClient = {
+    ...client,
+    get info() {
+      return { ...client.info, access: data.access }
+    },
+    get connectionState() {
+      return data.connection
+    },
+    getSnapshot: async () => ({
+      ...snapshot,
+      access: data.access,
+      hasExecutionHistory: true,
+      selectedFlow: data.selectedFlow,
+      execution: data.historical ? null : structuredClone(data.execution),
+    }),
+    connections: {
+      ...client.connections,
+      list,
+      listModels,
+      retryRequest: unexpected,
+    },
+    assistant: {
+      ...client.assistant,
+      cachedModels: async () => [],
+      setModel: unexpected,
+      setReasoning: unexpected,
+      newSession: unexpected,
+    },
+    execution: {
+      ...client.execution,
+      listExecutions: async () => ({ items: [data.execution.execution] }),
+      getState: async () => structuredClone(data.execution),
+      getResolvedFlow: async () => flow,
+      listStepRuns: async () => ({ items: [] }),
+      listActivities: async () => ({ items: [] }),
+      getStepModel,
+      getStepModelVariants,
+      setStepModel,
+      execute: unexpected,
+      resume: unexpected,
+    },
+  }
+  return {
+    client: fixture,
+    data,
+    emit,
+    update,
+    list,
+    listModels,
+    getStepModel,
+    getStepModelVariants,
+    setStepModel,
+    unexpected,
+    [Symbol.asyncDispose]: () => project[Symbol.asyncDispose](),
+  }
+}
+
+linux('STEP model picker edits one STEP', async () => {
+  await using fixture = await stepModelFixture()
+  const s = await renderExecution(fixture.client, 38, 65)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Override for this execution only')
+    await s.waitFor('Connection: demo')
+    await s.waitFor('Model: original')
+    await s.waitFor('Reasoning: high')
+    await s.waitForEnabled('step-model-connections')
+    await s.key('RETURN') // Flow Tree → Step Inspect.
+    await s.key('TAB')
+    expect(s.focusedControl()?.id).toBe('step-model-connections')
+    await s.key('RETURN')
+    await s.waitFor('Search connections')
+    await s.key('ARROW_DOWN')
+    await s.key('RETURN')
+    await s.waitFor('STEP models: lab')
+    await s.waitFor('vendor/alternate')
+    expect(s.screen()).not.toContain('demo/plain')
+    expect(s.screen().trimEnd().split('\n').at(-1)).toContain(
+      'Overview › Model',
+    )
+    expect(fixture.listModels.mock.calls.map(([id]) => id)).toEqual(['lab'])
+    expect(fixture.setStepModel).not.toHaveBeenCalled()
+    await s.key('ESCAPE')
+    await s.waitFor('STEP models: lab', false)
+    expect(s.focusedControl()?.id).toBe('step-model-connections')
+    expect(s.screen().trimEnd().split('\n').at(-1)).not.toContain(
+      'Overview › Model',
+    )
+
+    await s.clickControl('step-model-connections')
+    await s.click('lab - OpenAI')
+    await s.click('vendor/alternate')
+    await s.waitFor('Connection: lab')
+    await s.waitFor('Model: vendor/alternate')
+    await s.waitFor('Reasoning: Default')
+    expect(s.focusedControl()?.id).toBe('step-model-connections')
+    const target = {
+      executionId: 'fixture-execution',
+      stepId: modelStep,
+    } as const
+    const selected = { model: 'lab/vendor/alternate', variant: null }
+    expect(fixture.setStepModel.mock.calls).toEqual([
+      [
+        {
+          ...target,
+          selection: selected,
+          expected: { model: 'demo/original', variant: 'high' },
+        },
+      ],
+    ])
+    await s.waitForEnabled('step-model-reasoning')
+    await s.clickControl('step-model-reasoning')
+    await s.waitFor('Search reasoning levels')
+    await s.waitFor('deep')
+    expect(s.screen()).not.toMatch(/^\s*│?\s*(?:\S )?high\s*│?\s*$/m)
+    await s.key('ARROW_DOWN')
+    await s.key('RETURN')
+    await s.waitFor('Reasoning: deep')
+    const withReason = { ...selected, variant: 'deep' }
+    expect(fixture.setStepModel.mock.calls[1]).toEqual([
+      { ...target, selection: withReason, expected: selected },
+    ])
+    expect(
+      fixture.getStepModelVariants.mock.calls.map(([request]) => request),
+    ).toContainEqual({ ...target, model: 'lab/vendor/alternate' })
+    await s.clickControl('step-model-reasoning')
+    await s.click('Default')
+    await s.waitFor('Reasoning: Default')
+    expect(fixture.setStepModel.mock.calls[2]).toEqual([
+      { ...target, selection: selected, expected: withReason },
+    ])
+
+    fixture.data.catalogUnavailable = true
+    await s.clickControl('step-model-all')
+    await s.waitFor('Unable to load connections.')
+    await s.key('ESCAPE')
+    await s.clickControl('step-model-reset')
+    await s.waitFor('Captured workflow model')
+    await s.waitFor('Model: workflow')
+    await s.waitFor('Checking reasoning levels…', false)
+    expect(s.control('step-model-reasoning')?.focusable).toBe(false)
+    expect(s.control('step-model-reset')).toBeUndefined()
+    expect(s.focusedControl()?.id).toBe('step-model-all')
+    expect(fixture.setStepModel.mock.calls.slice(3)).toEqual([
+      [{ ...target, selection: null, expected: selected }],
+    ])
+    expect(fixture.unexpected).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+linux('STEP model keeps focus during refresh', async () => {
+  await using fixture = await stepModelFixture()
+  const s = await renderExecution(fixture.client, 38, 100)
+  const first = Promise.withResolvers<StepModelState>()
+  const second = Promise.withResolvers<StepModelState>()
+  const unchanged = await fixture.client.execution.getStepModel({
+    executionId: 'fixture-execution',
+    stepId: modelStep,
+  })
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitForEnabled('step-model-reasoning')
+    await s.key('RETURN')
+    await s.key('TAB')
+    await s.key('TAB')
+    const model = s.focusedControl()
+    expect(model?.id).toBe('step-model-all')
+
+    fixture.getStepModel.mockImplementationOnce(() => first.promise)
+    await act(async () => fixture.update())
+    await s.waitFor('Refreshing STEP model…')
+    expect(s.focusedControl()).toBe(model)
+    await s.key('RETURN')
+    expect(s.focusedControl()).toBe(model)
+    expect(s.screen()).not.toContain('Search models')
+    expect(fixture.list).not.toHaveBeenCalled()
+    expect(fixture.setStepModel).not.toHaveBeenCalled()
+
+    await act(async () => first.resolve(unchanged))
+    await s.waitFor('Refreshing STEP model…', false)
+    expect(s.focusedControl()).toBe(model)
+    await s.key('RETURN')
+    await s.waitFor('Search models')
+    await s.key('ESCAPE')
+    expect(s.focusedControl()).toBe(model)
+
+    fixture.getStepModel.mockImplementationOnce(() => second.promise)
+    await act(async () => fixture.update())
+    await s.waitFor('Refreshing STEP model…')
+    await s.key('TAB')
+    expect(s.focusedControl()?.id).toBe('step-model-reasoning')
+    await s.key('TAB')
+    const reset = s.focusedControl()
+    expect(reset?.id).toBe('step-model-reset')
+    await s.key('RETURN')
+    expect(fixture.setStepModel).not.toHaveBeenCalled()
+    await act(async () => second.resolve(unchanged))
+    await s.waitFor('Refreshing STEP model…', false)
+    expect(s.focusedControl()).toBe(reset)
+    await s.key('RETURN')
+    await s.waitFor('Captured workflow model')
+    expect(fixture.setStepModel).toHaveBeenCalledTimes(1)
+  } finally {
+    first.resolve(unchanged)
+    second.resolve(unchanged)
+    await s.close()
+  }
+})
+
+for (const width of [65, 115]) {
+  linux(`STEP model search hints at ${width} columns`, async () => {
+    await using fixture = await stepModelFixture()
+    const s = await renderExecution(fixture.client, 38, width)
+    const status = () => s.screen().trimEnd().split('\n').at(-1) ?? ''
+    try {
+      await s.clickLeftmost('Specification')
+      for (const [id, label, search, empty] of [
+        [
+          'connections',
+          'Connection',
+          'Search connections',
+          'No matching connections.',
+        ],
+        ['all', 'Model', 'Search models', 'No matching models.'],
+        [
+          'reasoning',
+          'Reasoning',
+          'Search reasoning levels',
+          'No matching reasoning levels.',
+        ],
+      ] as const) {
+        await s.clickControl(`step-model-${id}`)
+        await s.waitFor(search)
+        await s.waitFor(() => status().includes('Item'))
+        if (width > 65) expect(status()).toContain('Select')
+        for (const key of 'zzz') await s.key(key)
+        await s.waitFor(empty)
+        expect(status()).toContain(label)
+        expect(status()).toContain('Close')
+        expect(status()).not.toMatch(/\b(Item|Select)\b/)
+        await s.key('RETURN')
+        expect(s.screen()).toContain(empty)
+        expect(fixture.setStepModel).not.toHaveBeenCalled()
+        for (const _ of 'zzz') await s.key('BACKSPACE')
+        await s.waitFor(() => status().includes('Item'))
+        if (width > 65) expect(status()).toContain('Select')
+        await s.key('ESCAPE')
+        await s.waitFor(search, false)
+        expect(status()).not.toContain('Overview ›')
+        expect(s.focusedControl()?.id).toBe(`step-model-${id}`)
+      }
+    } finally {
+      await s.close()
+    }
+  })
+}
+
+linux('STEP model read-only views', async () => {
+  await using fixture = await stepModelFixture()
+  fixture.data.access = 'read_only'
+  const s = await renderExecution(fixture.client, 36, 110)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Reasoning: high')
+    await s.waitFor('Read only')
+    expect(s.control('step-model-all')).toBeUndefined()
+    expect(s.control('step-model-reset')).toBeUndefined()
+
+    await act(async () => {
+      fixture.data.access = 'manager'
+      fixture.data.editable = false
+      fixture.data.historical = true
+      fixture.data.selection = { model: 'demo/historical', variant: null }
+      fixture.data.execution.execution.status = 'completed'
+      fixture.update()
+    })
+    await s.waitFor('Select a step to inspect.')
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Model: historical')
+    await s.waitFor('Read only')
+    await s.click('Model: historical')
+    await s.key('RETURN')
+    expect(s.screen()).not.toContain('Search models')
+    expect(s.control('step-model-reasoning')).toBeUndefined()
+    await s.clickLeftmost('Lint')
+    await s.waitFor('Verification / Lint')
+    expect(s.screen()).not.toContain('STEP model')
+    expect(fixture.getStepModelVariants).not.toHaveBeenCalled()
+    expect(fixture.list).not.toHaveBeenCalled()
+    expect(fixture.setStepModel).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+linux('STEP model ignores stale replies and writes', async () => {
+  await using fixture = await stepModelFixture()
+  const firstRead = Promise.withResolvers<StepModelState>()
+  let delayed = true
+  fixture.getStepModel.mockImplementation(async (target) => {
+    if (delayed && target.stepId === modelStep) return firstRead.promise
+    return {
+      ...target,
+      capturedModel: 'demo/workflow',
+      selection: fixture.data.selection,
+      editable: true,
+    }
+  })
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Loading step model selection')
+    expect(s.control('step-model-all')).toBeUndefined()
+    const read = fixture.getStepModel.mock.calls[0]
+    expect(read?.[0]).toEqual({
+      executionId: 'fixture-execution',
+      stepId: modelStep,
+    })
+    await s.clickLeftmost('RTL Generation')
+    await s.waitFor('Reasoning: high')
+    expect(read?.[1]?.signal?.aborted).toBe(true)
+    await act(async () => {
+      firstRead.resolve({
+        executionId: 'fixture-execution',
+        stepId: modelStep,
+        capturedModel: 'obsolete/first',
+        selection: null,
+        editable: true,
+      })
+    })
+    expect(s.screen()).not.toContain('obsolete')
+
+    fixture.setStepModel.mockImplementationOnce(async () => {
+      fixture.data.selection = { model: 'demo/conflicting', variant: null }
+      throw new ApiError('CONFLICT', 'Changed elsewhere')
+    })
+    await s.clickControl('step-model-reset')
+    await s.waitFor('Step model selection changed.')
+    await s.waitFor('Model: conflicting')
+    expect(fixture.setStepModel.mock.calls).toEqual([
+      [
+        {
+          executionId: 'fixture-execution',
+          stepId: otherModelStep,
+          selection: null,
+          expected: { model: 'demo/original', variant: 'high' },
+        },
+      ],
+    ])
+    expect(fixture.unexpected).not.toHaveBeenCalled()
+
+    const variants = Promise.withResolvers<string[]>()
+    fixture.getStepModelVariants.mockImplementationOnce(() => variants.promise)
+    await act(async () => {
+      delayed = false
+      fixture.data.execution.execution.id = 'replacement-execution'
+      fixture.update()
+    })
+    await s.waitFor('Select a step to inspect.')
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Model: conflicting')
+    await s.waitFor('Checking reasoning levels')
+    const variantRead = fixture.getStepModelVariants.mock.calls.at(-1)
+    expect(variantRead?.[0]).toEqual({
+      executionId: 'replacement-execution',
+      stepId: modelStep,
+      model: 'demo/conflicting',
+    })
+    await act(async () => {
+      fixture.data.connection = 'reconnecting'
+      fixture.emit({ type: 'connection.changed', state: 'reconnecting' })
+      variants.resolve(['late-level'])
+    })
+    await s.waitFor(/Step model selection unavailable while\s+disconnected\./)
+    expect(variantRead?.[1]?.signal?.aborted).toBe(true)
+    expect(s.control('step-model-all')?.focusable).toBe(false)
+    expect(s.control('step-model-reset')?.focusable).toBe(false)
+    expect(s.screen()).not.toContain('late-level')
+    expect(fixture.setStepModel).toHaveBeenCalledTimes(1)
+    fixture.getStepModel.mockRejectedValueOnce(Error('Read failed'))
+    await act(async () => {
+      fixture.data.connection = 'connected'
+      fixture.emit({ type: 'connection.changed', state: 'connected' })
+    })
+    await s.waitFor('Unable to load step model selection.')
+    expect(s.control('step-model-all')?.focusable).toBe(false)
+    await s.click('Reload STEP model')
+    await s.waitForEnabled('step-model-all')
+    expect(s.screen()).toContain('Model: conflicting')
+  } finally {
+    await s.close()
+  }
+})
+
+linux('STEP model picker expires on scope changes', async () => {
+  await using fixture = await stepModelFixture()
+  const catalog = Promise.withResolvers<string[]>()
+  const write = Promise.withResolvers<void>()
+  fixture.listModels.mockImplementation(() => catalog.promise)
+  fixture.setStepModel.mockImplementationOnce(() => write.promise)
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.clickControl('step-model-all')
+    await s.waitFor('Refreshing lab…')
+    expect(s.screen().trimEnd().split('\n').at(-1)).not.toMatch(
+      /\b(Item|Select)\b/,
+    )
+    const selectedFlow = fixture.data.selectedFlow
+    await act(async () => {
+      fixture.data.selectedFlow = null
+      fixture.emit({
+        type: 'project.changed',
+        areas: ['workflow'],
+        revision: 1,
+      })
+    })
+    await s.waitFor('No flow selected.')
+    await s.waitFor('Search models', false)
+    expect(
+      fixture.listModels.mock.calls.map(
+        ([, options]) => options?.signal?.aborted,
+      ),
+    ).toEqual([true, true])
+    await act(async () => {
+      catalog.resolve(['lab/late'])
+      fixture.data.selectedFlow = selectedFlow
+      fixture.emit({
+        type: 'project.changed',
+        areas: ['workflow'],
+        revision: 2,
+      })
+    })
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Model: original')
+    expect(s.screen()).not.toContain('lab/late')
+    expect(fixture.setStepModel).not.toHaveBeenCalled()
+
+    await s.clickControl('step-model-reset')
+    await s.waitFor('Saving STEP model')
+    await s.clickLeftmost('RTL Generation')
+    await s.waitFor('Model: other')
+    await act(async () => write.reject(Error('Obsolete write failed')))
+    expect(s.screen()).not.toContain('Obsolete write failed')
+    expect(s.screen()).toContain('Model: other')
+    expect(fixture.setStepModel.mock.calls).toEqual([
+      [
+        {
+          executionId: 'fixture-execution',
+          stepId: modelStep,
+          selection: null,
+          expected: { model: 'demo/original', variant: 'high' },
+        },
+      ],
+    ])
+  } finally {
+    catalog.resolve([])
+    write.resolve()
+    await s.close()
+  }
+})
 
 linux(
   'Approve All requires a fresh decision when the review scope changes',

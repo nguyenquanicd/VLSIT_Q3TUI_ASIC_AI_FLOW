@@ -411,6 +411,15 @@ opens that result and its evidence for the user to review and explicitly approve
 | Outputs | Keep a single Outputs tab. List files from the displayed result's artifact revisions by relative path. Group files by active artifact in declaration order. Label groups with the view title or artifact ID and omit the label for a single group. Select the first file by default, show its path on the trigger and show an empty state when no files are available. Present the data using the declared `document`, `files`, `sections`, or `table` view. Render Markdown documents and section bodies with formatting, preserving section IDs. In `files`, number text lines from 1, allow horizontal scrolling without wrapping, and highlight recognized source languages. In `table`, preserve declared column order, keep the header visible while scrolling vertically and scroll it horizontally with the rows. Default to `files` when no view is declared. |
 | Log | Show this step's run history and the task invocations for the selected run. Open tool logs on request under the [tool log rules](application.md#tool-logs). |
 
+In Overview for a STEP with LLM tasks, show its effective Connection, Model
+and Reasoning for the displayed execution. Distinguish the captured workflow
+model from an execution-only override. Choose a connection to narrow the model
+list without saving; choosing a different model resets reasoning to Default.
+Offer Default and only the reasoning levels reported for the exact model.
+**Use workflow model** clears the override even if its catalog entry is unavailable.
+Observers and historical views cannot edit. Changing these values does not
+start, resume or retry work and does not change the Assistant.
+
 Use the built-in [output views](step.md#output-views) for both built-in and extension
 runners. The initial TUI delivers these views. Custom renderers are deferred.
 

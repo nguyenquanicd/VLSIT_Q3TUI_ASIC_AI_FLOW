@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `ebedbd4` (STEP model selection at dispatch).
+Updated 2026-12-29. Tracked checkpoint: `2883683` (STEP selection client API).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -71,8 +71,8 @@ at `97cbe35` and [native read recovery](verification/reviews/S10.md#native-read-
 at `2829f3b`. QC accepted [finding compaction](verification/reviews/S10.md#finding-compaction)
 at `0a7ae05` and [STEP reasoning transport](verification/reviews/S10.md#step-reasoning-transport)
 at `75a1e03` and [selection storage and dispatch](verification/reviews/S10.md#selection-storage-and-dispatch)
-at `ebedbd4`. Next: verify project client access and model catalog checks.
-Step Inspect selection is not yet available.
+at `ebedbd4`. QC accepted [project client selection](verification/reviews/S10.md#project-client-selection)
+at `2883683`. Next: verify the model controls in Step Inspect Overview.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

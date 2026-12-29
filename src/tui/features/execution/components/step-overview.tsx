@@ -12,6 +12,7 @@ import type { OutputGroup } from '../hooks/use-step-inspect'
 import { stepStatus } from '../lib/step-status'
 import type { TreeStep } from '../utils/flow-tree'
 import { BranchDecision } from './branch-decision'
+import { StepModelSelector } from './step-model-selector'
 
 function checkLabel(check: PassCheck) {
   switch (check.kind) {
@@ -32,6 +33,8 @@ export function StepOverview({
   tasks,
   checks,
   outputs,
+  executionId,
+  historical,
   onOpenTicket,
   onOpenOutput,
 }: {
@@ -41,6 +44,8 @@ export function StepOverview({
   tasks: TaskInvocation[]
   checks: CheckResult[]
   outputs: OutputGroup[]
+  executionId?: string
+  historical: boolean
   onOpenTicket: (id: string) => void
   onOpenOutput: (key: string) => void
 }) {
@@ -72,6 +77,7 @@ export function StepOverview({
     }
   }
   const { step, run } = item
+  const hasLlm = step.tasks.some((task) => task.type === 'llm')
   const parents = flow.dependencies
     .filter((edge) => edge.to === step.id)
     .map((edge) => edge.from)
@@ -96,7 +102,7 @@ export function StepOverview({
   ]
   const configuration = [
     `Gate · ${item.gate}`,
-    step.model && `Model · ${step.model}`,
+    !hasLlm && step.model && `Configured model · ${step.model}`,
     ...Object.entries(step.parameters).map(
       ([name, value]) => `${name} · ${JSON.stringify(value)}`,
     ),
@@ -144,7 +150,11 @@ export function StepOverview({
               {r.retryAt && <text>Scheduled retry: {r.retryAt}</text>}
               {r.action === 'wait' && <text>Waiting for quota</text>}
               {r.action === 'select_model' && (
-                <text>Select another model in Settings.</text>
+                <text>
+                  {hasLlm
+                    ? 'Change the STEP model for a future dispatch.'
+                    : 'Select another model in Settings.'}
+                </text>
               )}
               {client.info.access === 'manager' &&
                 (r.action === 'retry' || r.action === 'reconnect') && (
@@ -161,6 +171,14 @@ export function StepOverview({
           ),
       )}
       {notice && <text>{notice}</text>}
+      {hasLlm && (
+        <StepModelSelector
+          executionId={executionId}
+          stepId={step.id}
+          flow={flow.key}
+          readOnly={historical}
+        />
+      )}
       {sections.map(({ title, lines }) => (
         <box key={title} flexShrink={0}>
           <text>

@@ -130,6 +130,17 @@ menus, dialogs or status bar hints. Create files only when needed.
 See the [global shortcuts](../../spec/tui.md#global-keyboard-shortcuts) and
 [review checklist](../guidelines/testing.md#keyboard-and-focus-review).
 
+## STEP model picker
+
+Step Inspect owns the execution-only picker. Reuse the Assistant's catalog
+discovery without coupling to its session or shortcuts. The rendered command
+choices and focus hints use the same filtered options.
+Use the [STEP model client operations](client-server.md#client-boundary) for
+the captured and saved values, editability and exact-model reasoning levels.
+Bind reads and pending choices to the displayed execution and qualified STEP.
+Refresh on invalidations and submit the displayed prior selection with each
+write. Clearing an override does not require a catalog read.
+
 ## Settings
 
 Keep the Settings SidePanel visible and resizable. Its Settings tab uses the shared
