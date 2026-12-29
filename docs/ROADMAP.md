@@ -15,6 +15,7 @@ they do not constitute whole-product or release acceptance.
 | S07 | Make the Assistant an agent that can investigate, author and act for the user. | Complete a live migration journey without asking the user to paste files, with risky actions governed by permissions and STEP isolation preserved. | Delivered at `3eba15a` in `origin/dev/v2.0.0`; packaged Linux trial covered the first STEP and its assets, not full-stage parity. Not released. | [Plan](planning/S07-assistant-agent.md) · [Review](verification/reviews/S07.md) |
 | S08 | Select stages and steps in Execute. | Dependency-aware preview and partial execution without dispatching excluded work. | Delivered at `18b547d` in `origin/dev/v2.0.0`; scoped Linux source and isolated terminal evidence. Not released. | [Plan](planning/S08-selective-execution.md) · [Review](verification/reviews/S08.md) |
 | S09 | Scope local tests and automate Linux integration and delivery. | Verify selection, full integration coverage, tested artifacts and version-tag drafts with reviewed notes. | Scoped push passed at `a370ecc`; hosted integration and artifacts pending. | [Plan](planning/S09-verification-delivery.md) · [Review](verification/reviews/S09.md) |
+| S10 | Give each STEP instance a continuous agent with assignment-specific permissions. | Verify native tools, continuity, bounded execution, model changes and controlled web access. | Definition and isolated SDK work in progress. | [Plan](planning/S10-step-agent.md) |
 
 [Post-acceptance follow-ups](planning/S06-integration-acceptance.md#outstanding-items):
 S06-FB-001 delivered Flow Manager refresh and draft recovery locally at
@@ -32,7 +33,7 @@ verified locally at `dba21fb`. [FB-008 companion text files](verification/review
 delivered locally at `4d5f50c` and [FB-009 Task Details](verification/reviews/S06.md#task-details)
 at `fa23284`. [FB-010 editor wrapping](verification/reviews/S06.md#editor-wrapping)
 delivered locally at `0422cef` and [FB-012 Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability)
-at `b67fda1`. Next: verify [FB-013 connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing).
+at `b67fda1`. QC accepted [FB-013 connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing) locally at `184a391`.
 
 Current evidence is Linux-only. The [WSL 2 rerun](verification/backend.md#wsl-2-handoff)
 is supplementary and does not gate Linux acceptance or live checks.

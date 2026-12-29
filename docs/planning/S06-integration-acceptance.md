@@ -152,7 +152,7 @@ unverified slice. A delivered slice is not a blanket dependency sign-off.
 | S06-FB-009 | S06-FB-008 | DEV_UI | [Task Details](../verification/reviews/S06.md#task-details) | Remove repeated information from Flow Manager Task Details without losing distinct values. | Delivered locally at `fa23284` |
 | S06-FB-010 | S06-FB-009 | DEV_BE, DEV_UI | [Editor wrapping](../verification/reviews/S06.md#editor-wrapping) | Default off, toggle in the editor, remember per user and preserve file contents. | Delivered locally at `0422cef` |
 | S06-FB-012 | S06-FB-010 | DEV_UI | [Flow Manager diagrams](../verification/reviews/S06.md#flow-manager-diagram-readability) | Space out nodes and stages, remove route lists, show connector information in Details, dash feedback and color only the selection. | Delivered locally at `b67fda1` |
-| S06-FB-013 | S06-FB-012 | DEV_UI | [Connector spacing](../verification/reviews/S06.md#flow-manager-connector-spacing) | Widen parallel branches and separate feedback and return lines from forward paths. Preserve connector selection and scrolling. | In progress |
+| S06-FB-013 | S06-FB-012 | DEV_UI | [Connector spacing](../verification/reviews/S06.md#flow-manager-connector-spacing) | Widen parallel branches and separate feedback and return lines from forward paths. Preserve connector selection and scrolling. | Delivered at `184a391` |
 
 ## Exit criteria
 

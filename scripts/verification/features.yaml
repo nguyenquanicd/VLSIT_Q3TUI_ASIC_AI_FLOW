@@ -347,12 +347,15 @@ models:
       src/server/runtime/models/**,
       src/server/persistence/model-store.ts,
       src/server/runtime/opencode/inference.ts,
+      src/server/runtime/opencode/step-native.ts,
+      tests/integration/step-native-fixture.ts,
     ]
   suites:
     - tests/integration/model-context.test.ts
     - tests/integration/model-requests.test.ts
     - tests/integration/model-runtime.test.ts
     - tests/integration/opencode-model.test.ts
+    - tests/integration/step-native.test.ts
 tickets:
   paths:
     [

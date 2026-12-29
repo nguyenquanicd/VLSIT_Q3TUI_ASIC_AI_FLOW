@@ -1,7 +1,11 @@
 import { test as bunTest, expect } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { branchSuccessors } from '../../src/api/definition-branches'
-import { dependentsOf } from '../../src/api/definition-preview'
+import {
+  dependentsOf,
+  previewFlow,
+  previewStep,
+} from '../../src/api/definition-preview'
 import { openTestProject } from '../fixtures/project'
 import { definition, seedAuthoringFlow } from '../fixtures/workflow'
 
@@ -455,6 +459,96 @@ test('Preview only overlays referenced definitions and never writes them', async
     (await workflow.previewFlow({ flow, drafts: invalid })).resolved,
   ).toBeNull()
 })
+test('STEP web access previews accept only booleans and reject overrides', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const original = await workflow.getDefinition(step)
+  const preview = (body: string) =>
+    workflow.previewStep({
+      step,
+      drafts: [{ key: step, content: definition(body) }],
+    })
+
+  expect(
+    (await preview('internet_access: true')).resolved?.internetAccess,
+  ).toBe(true)
+  expect(
+    (await preview('runner: extension\ninternet_access: false')).resolved
+      ?.internetAccess,
+  ).toBe(false)
+  expect((await preview('')).resolved?.internetAccess).toBe(false)
+
+  for (const value of ['"true"', '1', 'null', 'yes', '[true]', '{yes: true}']) {
+    const draft = {
+      key: step,
+      content: definition(`internet_access: ${value}`),
+    }
+    const diagnostic = {
+      code: 'INVALID_DEFINITION',
+      message: expect.stringContaining('internet_access'),
+      origin: { key: step },
+      location: { path: original.path, line: 5, column: 1 },
+    }
+    for (const result of [
+      await workflow.previewStep({ step, drafts: [draft] }),
+      await workflow.previewFlow({ flow, drafts: [draft] }),
+    ]) {
+      expect(result.resolved).toBeNull()
+      expect(result.diagnostics).toMatchObject([diagnostic])
+    }
+  }
+
+  for (const [key, body] of [
+    [step, 'tasks: [{lint: {type: tool, tool: lint, internet_access: true}}]'],
+    [stage, 'steps: [{generate: {internet_access: true}}]'],
+    [flow, 'stages: [{rtl: {overrides: {generate: {internet_access: true}}}}]'],
+  ] as const) {
+    const result = await workflow.validateDefinition({
+      key,
+      content: definition(body),
+    })
+    expect(result.valid).toBe(false)
+    expect(result.diagnostics[0]?.code).toBe('INVALID_DEFINITION')
+  }
+})
+
+test('Removing the STEP declaration in a draft does not inherit a seeded grant', async () => {
+  await using project = await openTestProject()
+  const { workflow } = project.client
+  await seedAuthoringFlow(workflow)
+  const doc = await workflow.getDefinition(step)
+  const saved = await workflow.saveDefinition({
+    key: step,
+    revision: doc.revision,
+    content: doc.content.replace('inputs:', 'internet_access: true\ninputs:'),
+  })
+  const base = await workflow.resolveFlow(flow)
+  const active = base.stages[0]?.steps.find(
+    (item) => item.definition.id === step.id,
+  )
+  expect(active?.internetAccess).toBe(true)
+  expect(previewStep(doc, active).resolved?.internetAccess).toBe(false)
+
+  const docs = await Promise.all([
+    workflow.getDefinition(flow),
+    ...base.stages.flatMap(({ definition, steps }) => [
+      workflow.getDefinition(definition),
+      ...steps.map(({ definition }) => workflow.getDefinition(definition)),
+    ]),
+  ])
+  const [flowDoc] = docs
+  if (!flowDoc) throw Error('Missing flow definition.')
+  const result = previewFlow(flowDoc, base, docs, [doc])
+  expect(result.diagnostics).toEqual([])
+  expect(
+    result.resolved?.stages[0]?.steps.find(
+      (item) => item.definition.id === step.id,
+    )?.internetAccess,
+  ).toBe(false)
+  expect((await workflow.getDefinition(step)).revision).toBe(saved.revision)
+})
+
 test('Step preview follows declared task transitions and rejects malformed edits', async () => {
   await using project = await openTestProject()
   const { workflow } = project.client

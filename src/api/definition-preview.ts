@@ -250,6 +250,7 @@ function step(
   base?: StepDeclaration,
   context?: { stepId: StepInstanceId; values: Map<string, ParameterValue> },
 ): StepDeclaration {
+  const internetAccess = fields.internet_access === true
   const tasks = entries(fields.tasks ?? [], 'tasks').map(
     ({ name: id, fields: f }): ResolvedTask => {
       const prev = base?.tasks.find((t) => t.id === id)
@@ -292,7 +293,7 @@ function step(
     `Step ${context?.stepId ?? doc.key.id}`,
   )
   if (fields.runner === 'extension')
-    return { tasks, taskFlow: { runner: 'extension' } }
+    return { tasks, taskFlow: { runner: 'extension' }, internetAccess }
   const declared = entries(
     fields.run === undefined ? tasks.map((t) => t.id) : fields.run,
     'run',
@@ -351,7 +352,7 @@ function step(
       }
     },
   )
-  return { tasks, taskFlow: { runner: 'builtin', invocations } }
+  return { tasks, taskFlow: { runner: 'builtin', invocations }, internetAccess }
 }
 
 function activeTasks({ tasks, taskFlow }: StepDeclaration) {

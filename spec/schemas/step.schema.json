@@ -23,6 +23,11 @@
     "description": {
       "$ref": "#/$defs/nonEmptyString"
     },
+    "internet_access": {
+      "type": "boolean",
+      "default": false,
+      "description": "Declares agent web search and fetch for this step, including ticket and repair work. Does not grant runtime consent."
+    },
     "params": {
       "type": "object",
       "propertyNames": {

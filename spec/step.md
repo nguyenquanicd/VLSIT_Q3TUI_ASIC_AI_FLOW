@@ -28,6 +28,21 @@ effective values of the step's parameters.
 `model` is an optional model reference for this step's LLM tasks. Its format
 and precedence are defined in [LLM Selection](llm.md).
 
+## Agent web access declaration
+
+`internet_access` is an optional top-level `STEP.md` field. It accepts only a
+YAML boolean (`true` or `false`). Omission, including in older definitions,
+resolves to `false`. Invalid values are definition errors. Tasks, invocations,
+stages and flows cannot override this field.
+
+The declaration applies to agent web search and fetch in the step's scope,
+including ticket and repair work. It does not govern model-provider connections
+or the network access of [trusted commands](#task-access). Q3 Studio captures
+the resolved value with the step. This is a declaration only; it does not
+activate web tools. When runtime support is enabled, enabling web access for an
+agent with memory from prior offline work requires one-time user approval.
+Do not ask for this approval for each query or for a fresh agent.
+
 ## Artifact parameters
 
 The exact string `"{{param}}"` can stand for a complete artifact ID or one

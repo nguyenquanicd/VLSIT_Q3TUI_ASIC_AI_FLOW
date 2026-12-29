@@ -1,0 +1,26 @@
+# S10 · STEP agents
+
+Keep one logical agent per project, flow key and qualified STEP instance.
+Tasks in that instance share knowledge. Use separate instances to isolate
+knowledge. A prior observation can explain a decision but cannot establish
+current file contents, grant access or authorize publication.
+
+| Task | Depends on | Owner | Scope | Acceptance criteria | Status |
+| --- | --- | --- | --- | --- | --- |
+| S10-A | - | DEV_BE | Web declaration | Validate and capture the STEP boolean. Preserve legacy resume when omitted. No network activation. | In progress |
+| S10-B | - | DEV_BE | SDK feasibility | Identify reusable Assistant mechanisms and boundaries requiring independent checks. | Audit complete |
+| S10-C | - | DEV_BE | Isolated SDK read | A scripted gateway observes separate roles, a single native read tool and a bounded follow-up. No ambient tools or production routing. | In progress |
+| S10-D | S10-C | DEV_BE | Invocation runtime | Supply manifests, not file dumps. Recheck each call against current grants and worktree. Bound requests, corrections and costs. Verify cancellation, output schema, branching and restart without repeating effects. | Planned |
+| S10-E | S10-D | DEV_BE | Continuity | Carry decisions through tasks, tickets, repair, compaction, worktree changes and restart. Distinguish historical evidence from current state. Reject expired grants. | Planned |
+| S10-F | S10-E | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Planned |
+| S10-G | S10-A, S10-E | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+
+## First review
+
+Review A and C together with the [audit findings](../verification/reviews/S10.md). The SDK can host a separate
+agent and native tools. Assistant permissions are not STEP permissions.
+Keep tool authorization in Q3. Do not assume an SDK HTTP hook covers external
+provider processes, or that URL checks alone constrain the connected address.
+Use isolated offline fixtures, not real logins or public network requests.
+The production runtime and its current history rules stay in effect until
+their replacements pass independent review.

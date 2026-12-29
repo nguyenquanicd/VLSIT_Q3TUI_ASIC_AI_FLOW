@@ -13,6 +13,7 @@ exit criteria; reviews record the scope and limits of independent acceptance.
 - [S07 · Assistant agent](S07-assistant-agent.md)
 - [S08 · Selective execution](S08-selective-execution.md)
 - [S09 · Scoped verification and delivery](S09-verification-delivery.md)
+- [S10 · STEP agents](S10-step-agent.md)
 
 ## Sprint plan format
 

@@ -76,7 +76,11 @@ function capture(config: SettingsView) {
 }
 function definitionStructure(flow: ResolvedFlow) {
   const steps = flow.stages.flatMap((s) =>
-    s.steps.map(({ displayName, description, ...step }) => step),
+    s.steps.map(({ displayName, description, internetAccess, ...step }) => ({
+      ...step,
+      // Keep the old hash for captures that predate this default-deny field.
+      ...(internetAccess === true && { internetAccess }),
+    })),
   )
   return [steps, flow.dependencies, flow.artifacts]
 }

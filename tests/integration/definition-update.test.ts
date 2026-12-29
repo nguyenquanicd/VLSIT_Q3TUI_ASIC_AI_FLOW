@@ -232,6 +232,97 @@ pass:
 )
 
 test.skipIf(process.platform !== 'linux')(
+  'legacy paused captures resume with STEP web access off and become stale only when enabled',
+  async () => {
+    const t = await setup('/bin/sleep 60')
+    try {
+      const { execution, workflow } = t.c
+      const store = t.state.executions
+      const stepId = 'chip.chip'
+      const key = { ...flow, kind: 'step' } as const
+      const original = await workflow.getDefinition(key)
+      await t.trust()
+      const id = await t.start()
+      await until(() => t.state.tools.calls().length === 1)
+      await execution.pause(id)
+
+      const legacy = store.get(id)
+      const captured = legacy.flow.stages[0]?.steps[0]
+      if (!captured) throw Error('Missing captured step.')
+      expect(captured.internetAccess).toBe(false)
+      delete captured.internetAccess
+      store.save(legacy)
+      const { displayName, description, ...previousStep } = captured
+      // The tool fixture has one STEP and no Markdown body.
+      const previousHash = Bun.CryptoHasher.hash(
+        'sha256',
+        JSON.stringify([
+          [previousStep],
+          legacy.flow.dependencies,
+          legacy.flow.artifacts,
+          [''],
+        ]),
+        'hex',
+      )
+      expect(legacy.definitionsHash).toBe(previousHash)
+      const previousSignature = signature(
+        legacy.flow,
+        legacy.documents ?? [],
+        [],
+        stepId,
+      )
+      expect(previousSignature).not.toBeNull()
+      const currentSignature = async () =>
+        signature(
+          await workflow.resolveFlow(flow),
+          legacy.documents ?? [],
+          [],
+          stepId,
+        )
+      expect(await currentSignature()).toBe(previousSignature)
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+
+      const off = await workflow.saveDefinition({
+        key,
+        revision: original.revision,
+        content: original.content.replace(
+          'tasks:',
+          'internet_access: false\ntasks:',
+        ),
+      })
+      expect(await currentSignature()).toBe(previousSignature)
+      expect(await execution.getDefinitionUpdate(flow)).toBeNull()
+      await execution.resume(id)
+      await until(() => t.state.tools.calls().length === 2)
+      expect(store.get(id).state.execution.status).toBe('running')
+      expect(store.get(id).definitionsHash).toBe(previousHash)
+      await execution.pause(id)
+
+      await workflow.saveDefinition({
+        key,
+        revision: off.revision,
+        content: off.content.replace(
+          'internet_access: false',
+          'internet_access: true',
+        ),
+      })
+      expect(await currentSignature()).not.toBe(previousSignature)
+      expect(
+        (await execution.getDefinitionUpdate(flow))?.affectedSteps,
+      ).toEqual([stepId])
+      expect(store.get(id).state.execution.status).toBe('stale')
+      await expect(execution.resume(id)).rejects.toMatchObject({
+        code: 'CONFLICT',
+      })
+      const next = await t.start()
+      expect(store.get(next).definitionsHash).not.toBe(previousHash)
+    } finally {
+      await t.close()
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
   'edits to a same-named flow copy do not invalidate the paused original',
   async () => {
     const project = await setup('/bin/sleep 60')

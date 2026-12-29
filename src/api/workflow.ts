@@ -115,7 +115,10 @@ export interface StageDeclaration {
     next?: AuthoredNext
   }[]
 }
-export type StepDeclaration = Pick<ResolvedStep, 'tasks' | 'taskFlow'>
+export type StepDeclaration = Pick<
+  ResolvedStep,
+  'tasks' | 'taskFlow' | 'internetAccess'
+>
 export interface DefinitionPreview<T> {
   diagnostics: Diagnostic[]
   resolved: T | null
@@ -185,6 +188,8 @@ export interface ResolvedStep {
   modifies: ArtifactId[]
   gate: Gate
   model: string | null
+  /** STEP web access declaration, not runtime consent. Absent in older captures. */
+  internetAccess?: boolean
   tasks: ResolvedTask[]
   taskFlow: TaskFlow
   checks: PassCheck[]

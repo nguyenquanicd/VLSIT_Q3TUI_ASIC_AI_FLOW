@@ -26,7 +26,7 @@ export function signature(
 ) {
   const resolved = flow.stages.flatMap((s) => s.steps).find((s) => s.id === id)
   if (!resolved) return null
-  const { description, displayName, ...step } = resolved
+  const { description, displayName, internetAccess, ...step } = resolved
   const stage = flow.stages.find((s) => s.steps.includes(resolved))
   const doc = documents.find(
     (d) => d.key.kind === 'step' && same(d.key, step.definition),
@@ -55,7 +55,7 @@ export function signature(
     .filter((a) => used.has(a.id))
     .map(({ consumers, modifiers, ...a }) => a)
   return JSON.stringify([
-    { ...step, tasks },
+    { ...step, tasks, ...(internetAccess === true && { internetAccess }) },
     (doc?.resourceHashes?.[id] ?? doc?.resourceHash) || null,
     prompts.length
       ? [

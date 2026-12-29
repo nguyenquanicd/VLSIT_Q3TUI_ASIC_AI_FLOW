@@ -52,6 +52,22 @@ test('Schema properties, variants and external parameter references drive comple
   )
 })
 
+test('Only STEP frontmatter completes the web access declaration as a boolean', () => {
+  expect(completions('step', '---\ninternet_')?.options).toContain(
+    'internet_access:',
+  )
+  const field = '---\ninternet_access: '
+  expect(completions('step', field)?.options).toEqual(['true', 'false'])
+  expect(completions('flow', field)).toBeUndefined()
+  expect(completions('stage', field)).toBeUndefined()
+  expect(
+    completions(
+      'step',
+      '---\ntasks:\n  - lint:\n      type: tool\n      internet_access: ',
+    ),
+  ).toBeUndefined()
+})
+
 test('Branch completion identifies direct and ordered choice targets, not conditions', () => {
   const stage = '---\nsteps:\n  - spec:\n      '
   expect(completions('stage', `${stage}ne`)?.options).toContain('next:')

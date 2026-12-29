@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added the optional `internet_access` boolean to `STEP.md`. It defaults
+  to `false`. The workflow captures this setting but does not yet enable web tools.
+
 - Widened the gaps between parallel branches in Flow Manager diagrams
   and separated return and feedback lines from forward paths where possible.
   Moved route information into Details.

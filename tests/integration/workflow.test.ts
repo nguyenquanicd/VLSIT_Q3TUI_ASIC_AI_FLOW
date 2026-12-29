@@ -56,12 +56,56 @@ test('templates create a real cross-scope flow and selection survives reopening'
     id: 'verify.lint',
     definition: step,
     path: join(home, 'steps', 'lint', 'STEP.md'),
+    internetAccess: false,
   })
   expect((await api.listFlows()).map((item) => item.key)).toEqual([flow])
   expect((await api.previewStage({ stage })).resolved?.steps[0]?.step).toBe(
     'lint',
   )
   expect((await api.previewStep({ step })).resolved?.tasks[0]?.type).toBe('llm')
+})
+
+test('flow capture retains the resolved STEP web access declaration across edits', async () => {
+  await create()
+  const original = await api.getDefinition(step)
+  const store = workflow(root, home)
+  const before = store.captureFlow(key)
+  const content = original.content.replace(
+    'description:',
+    'internet_access: true\ndescription:',
+  )
+  const saved = await api.saveDefinition({
+    key: step,
+    revision: original.revision,
+    content,
+  })
+  const enabled = store.captureFlow(key)
+  expect(enabled.flow.stages[0]?.steps[0]?.internetAccess).toBe(true)
+  expect(enabled.documents).toContainEqual(saved)
+
+  const invalid = content.replace(
+    'internet_access: true',
+    'internet_access: "true"',
+  )
+  await expect(
+    api.saveDefinition({
+      key: step,
+      revision: saved.revision,
+      content: invalid,
+    }),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect(readFileSync(saved.path, 'utf8')).toBe(content)
+
+  await api.saveDefinition({
+    key: step,
+    revision: saved.revision,
+    content: original.content,
+  })
+  expect(store.captureFlow(key).flow.stages[0]?.steps[0]?.internetAccess).toBe(
+    false,
+  )
+  expect(before.flow.stages[0]?.steps[0]?.internetAccess).toBe(false)
+  expect(enabled.flow.stages[0]?.steps[0]?.internetAccess).toBe(true)
 })
 
 test('creates a definition beside supporting files and keeps them', async () => {
