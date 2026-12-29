@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { fork } from 'node:child_process'
 import {
   existsSync,
@@ -306,6 +306,36 @@ test('the parent deadline closes a real worker even when accounting never return
   expect(attemptSignal?.aborted).toBe(true)
   await worker.cleaned()
 }, 18_000)
+
+test('the transport can enforce the query deadline before the timer callback runs', async () => {
+  const worker = launcher()
+  let sends = 0
+  await expect(
+    runStepSearch(
+      { query },
+      {
+        signal: new AbortController().signal,
+        authorizeAttempt: () => true,
+        async transport(_, signal, checkActive) {
+          const clock = spyOn(performance, 'now').mockReturnValue(
+            performance.now() + 10_001,
+          )
+          try {
+            expect(signal.aborted).toBe(false)
+            checkActive()
+            sends++
+            return new Response(null, { status: 429 })
+          } finally {
+            clock.mockRestore()
+          }
+        },
+      },
+      worker.spawn,
+    ),
+  ).rejects.toThrow('STEP search: timed out')
+  expect(sends).toBe(0)
+  await worker.cleaned()
+}, 15_000)
 
 test.each([
   ['wrong query', 0, 0, 'protocol rejected'],

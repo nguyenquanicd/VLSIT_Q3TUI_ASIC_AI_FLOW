@@ -22,6 +22,8 @@ type Dependencies = {
   resolve?: (hostname: string) => Promise<readonly string[]>
   send?: SendRequest
   timeoutMs?: number
+  beforeResolve?: (signal: AbortSignal) => void
+  beforeSend?: (signal: AbortSignal) => void
 }
 
 async function searchResponse(
@@ -79,6 +81,8 @@ export function createPinnedStepSearchTransport({
   resolve = resolveHost,
   send = request,
   timeoutMs = maxTimeMs,
+  beforeResolve,
+  beforeSend,
 }: Dependencies = {}) {
   return async (
     input: SearchOutbound,
@@ -113,6 +117,8 @@ export function createPinnedStepSearchTransport({
     const timer = setTimeout(expire, Math.max(0, deadline - performance.now()))
     const run = async () => {
       checkActive()
+      beforeResolve?.(signal)
+      checkActive()
       const target = await publicTarget(new URL(outbound.url), resolve)
       // A resolver may finish after the request has already been cancelled.
       checkActive()
@@ -126,6 +132,8 @@ export function createPinnedStepSearchTransport({
       }
       using _close = addAbortListener(signal, close)
       try {
+        beforeSend?.(signal)
+        checkActive()
         const reply = await new Promise<IncomingMessage>((resolve, reject) => {
           req = send(
             {

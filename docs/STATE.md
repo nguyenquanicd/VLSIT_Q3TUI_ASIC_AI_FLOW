@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `01559e6` (private SDK search worker).
+Updated 2026-12-29. Tracked checkpoint: `114ee5a` (STEP web effect journal).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -82,7 +82,8 @@ at `b26c1a1` and [STEP consent storage](verification/reviews/S10.md#step-consent
 at `ad3bbc9`. QC accepted the [project client consent API](verification/reviews/S10.md#project-client-consent-api)
 at `6a443fb` and [Step Inspect consent](verification/reviews/S10.md#step-inspect-consent)
 at `5a0c4bc`. QC accepted the [private SDK search worker](verification/reviews/S10.md#private-sdk-search-worker)
-at `01559e6`. Next: verify durable STEP web attempts and receipts on reopen.
+at `01559e6` and the [web effect journal](verification/reviews/S10.md#web-effect-journal)
+at `114ee5a`. Next: verify search and fetch against the journal with injected network operations.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

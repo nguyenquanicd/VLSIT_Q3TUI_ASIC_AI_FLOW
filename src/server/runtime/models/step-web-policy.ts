@@ -1,6 +1,6 @@
 import { types } from 'node:util'
 import { sanitize } from '../../assistant/context'
-import { fetchStepWebText } from './step-web'
+import { fetchStepWebText, validateStepWebUrl } from './step-web'
 
 const maxQueryBytes = 4096
 const maxDecodingPasses = 4
@@ -11,7 +11,7 @@ const credentialPatterns = [
   /[?&](?:x-(?:amz|goog)-(?:credential|signature|security-token)|refresh_token|id_token)=[^&#\s]+/i,
 ]
 
-function argument(proposal: unknown, field: 'query' | 'url'): string {
+function fields(proposal: unknown, count: number): object {
   if (
     typeof proposal === 'object' &&
     proposal !== null &&
@@ -20,18 +20,22 @@ function argument(proposal: unknown, field: 'query' | 'url'): string {
     const prototype = Object.getPrototypeOf(proposal)
     if (
       (prototype === Object.prototype || prototype === null) &&
-      Reflect.ownKeys(proposal).length === 1
-    ) {
-      const value = Object.getOwnPropertyDescriptor(proposal, field)
-      if (
-        value?.enumerable &&
-        Object.hasOwn(value, 'value') &&
-        typeof value.value === 'string' &&
-        value.value.trim()
-      )
-        return value.value
-    }
+      Reflect.ownKeys(proposal).length === count
+    )
+      return proposal
   }
+  throw new Error('STEP web: arguments rejected')
+}
+
+function argument(proposal: object, field: 'query' | 'url' | 'kind'): string {
+  const value = Object.getOwnPropertyDescriptor(proposal, field)
+  if (
+    value?.enumerable &&
+    Object.hasOwn(value, 'value') &&
+    typeof value.value === 'string' &&
+    value.value.trim()
+  )
+    return value.value
   throw new Error('STEP web: arguments rejected')
 }
 
@@ -64,7 +68,7 @@ function clearOutboundText(text: string): boolean {
 
 /** Returns only the validated search query. Does not call a provider. */
 export function resolveStepWebSearch(proposal: unknown): string {
-  const query = argument(proposal, 'query')
+  const query = argument(fields(proposal, 1), 'query')
   if (
     Buffer.byteLength(query) > maxQueryBytes ||
     /[\p{Cc}\p{Cs}]/u.test(query) ||
@@ -74,6 +78,25 @@ export function resolveStepWebSearch(proposal: unknown): string {
   return query
 }
 
+/** Snapshot the exact permitted scalar before hashing or crossing an await. */
+export function resolveStepWebProposal(
+  proposal: unknown,
+): { kind: 'search'; query: string } | { kind: 'fetch'; url: string } {
+  const record = fields(proposal, 2)
+  const kind = argument(record, 'kind')
+  if (kind === 'search')
+    return {
+      kind,
+      query: resolveStepWebSearch({ query: argument(record, 'query') }),
+    }
+  if (kind === 'fetch') {
+    const url = argument(record, 'url')
+    validateStepWebUrl(url, clearOutboundText)
+    return { kind, url }
+  }
+  throw new Error('STEP web: arguments rejected')
+}
+
 /** Isolated webfetch policy; callers still need separate runtime authorization. */
 export async function fetchPublicStepWebText(
   proposal: unknown,
@@ -81,7 +104,7 @@ export async function fetchPublicStepWebText(
   dependencies?: Parameters<typeof fetchStepWebText>[2],
 ) {
   return fetchStepWebText(
-    argument(proposal, 'url'),
+    argument(fields(proposal, 1), 'url'),
     signal,
     dependencies,
     clearOutboundText,

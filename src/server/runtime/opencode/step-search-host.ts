@@ -4,7 +4,6 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { createPinnedStepSearchTransport } from '../models/step-search-transport'
 import { resolveStepWebSearch } from '../models/step-web-policy'
 import { searchDeadlineMs, searchTransportReply } from './step-search'
 import {
@@ -20,6 +19,7 @@ import {
   rebuildSearchOutbound,
   SearchFailure,
   type SearchFailureReason,
+  type SearchOutbound,
   type SearchProvider,
   searchProvider,
 } from './step-search-wire'
@@ -31,7 +31,11 @@ type Dependencies = {
     signal: AbortSignal,
   ) => boolean | Promise<boolean>
   // Production callers must explicitly inject the trusted G7 pinned transport.
-  transport: ReturnType<typeof createPinnedStepSearchTransport>
+  transport: (
+    outbound: SearchOutbound,
+    signal: AbortSignal,
+    checkActive: () => void,
+  ) => Promise<Response>
 }
 
 const compiled = Bun.main.includes('$bunfs') || Bun.main.includes('~BUN')
@@ -152,7 +156,12 @@ export async function runStepSearch(
       if (allowed !== true) return finish('attempt denied')
       sent.add(provider)
       try {
-        const response = await transport(outbound, signal)
+        const response = await transport(outbound, signal, () => {
+          // Timers may not have run yet when DNS returns or a synchronous
+          // authorization or journal operation consumed the remaining budget.
+          active()
+          signal.throwIfAborted()
+        })
         // Also dispose a response returned after the attempt was already closed.
         active()
         const reply = await searchTransportReply(outbound, response, signal)

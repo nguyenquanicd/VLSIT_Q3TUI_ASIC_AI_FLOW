@@ -6,7 +6,7 @@ import { checkServerIdentity } from 'node:tls'
 import { isPublicStepWebAddress } from './step-web-address'
 
 const maxUrlLength = 8192
-const maxRedirects = 3
+const fetchHops = [0, 1, 2, 3] as const
 const maxBytes = 256 * 1024
 const maxTimeMs = 10_000
 const redirects = new Set([301, 302, 303, 307, 308])
@@ -22,8 +22,8 @@ type Failure =
   | 'cancelled'
   | 'request failed'
 
-class StepWebError extends Error {
-  constructor(reason: Failure) {
+export class StepWebError extends Error {
+  constructor(readonly reason: Failure) {
     super(`STEP web: ${reason}`)
   }
 }
@@ -48,7 +48,11 @@ type Dependencies = {
   resolve?: (hostname: string) => Promise<readonly string[]>
   transport?: WebTransport
   timeoutMs?: number
+  beforeResolve?: (hop: FetchHop, signal: AbortSignal) => void
+  beforeSend?: (signal: AbortSignal) => void
+  onRedirect?: (signal: AbortSignal) => void
 }
+type FetchHop = (typeof fetchHops)[number]
 export type SendRequest = (
   options: RequestOptions,
   receive: (message: IncomingMessage) => void,
@@ -85,6 +89,11 @@ function webUrl(input: string, base?: URL, allowText?: UrlTextCheck): URL {
     throw new StepWebError('destination rejected')
   }
   return url
+}
+
+/** Validate without DNS or rewriting the input snapshot. */
+export function validateStepWebUrl(input: string, allowText: UrlTextCheck) {
+  webUrl(input, undefined, allowText)
 }
 
 export async function publicTarget(
@@ -261,6 +270,7 @@ export async function fetchStepWebText(
   )
   const deadline = performance.now() + duration
   const checkActive = () => {
+    if (callerSignal?.aborted) cancel()
     if (performance.now() >= deadline) expire()
     signal.throwIfAborted()
   }
@@ -274,12 +284,16 @@ export async function fetchStepWebText(
   const timeout = setTimeout(expire, duration)
   const run = async () => {
     let url = webUrl(input, undefined, allowUrlText)
-    for (let hop = 0; ; hop++) {
+    for (const hop of fetchHops) {
+      checkActive()
+      dependencies.beforeResolve?.(hop, signal)
       checkActive()
       const target = await publicTarget(
         url,
         dependencies.resolve ?? resolveHost,
       )
+      checkActive()
+      dependencies.beforeSend?.(signal)
       checkActive()
       const response = await (dependencies.transport ?? transport)(
         target,
@@ -297,16 +311,17 @@ export async function fetchStepWebText(
         checkActive()
         if (!redirects.has(response.status))
           return await readText(response, checkActive)
-        if (hop >= maxRedirects)
-          throw new StepWebError('redirect limit exceeded')
+        if (hop === fetchHops.length - 1) break
         const location = response.header('location')
         if (!location) throw new StepWebError('response rejected')
         url = webUrl(location, url, allowUrlText)
+        dependencies.onRedirect?.(signal)
       } finally {
         signal.removeEventListener('abort', close)
         close()
       }
     }
+    throw new StepWebError('redirect limit exceeded')
   }
   try {
     return await Promise.race([failure, run()])

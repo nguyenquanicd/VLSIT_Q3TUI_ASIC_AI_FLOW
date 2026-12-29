@@ -417,3 +417,30 @@ Terminal receipts cannot be overwritten or used for more attempts. This store
 does not dispatch work, reissue sends, change model accounting or activate
 web tools. The [journal tests](../../tests/integration/step-web-store.test.ts)
 use real isolated SQLite databases without a project server or live network.
+
+### Private STEP web effect runner
+
+The internal runner connects the private SDK child and pinned HTTPS transports
+to the journal. It is not registered or dispatched by the model runtime. The
+future assignment gate must supply exact invocation, request, STEP run and call
+IDs, the current scope digest, a cancellation signal and a synchronous predicate
+that rechecks current authority for that binding. The runner validates and
+hashes the exact proposed query or URL before any asynchronous work. It requires
+explicit DNS and socket dependencies and does not attach project context.
+
+For each provider or hop it checks authority before resolution, commits a
+reservation outside any ambient transaction and checks authority again after
+resolution immediately before sending. A reservation may remain even if DNS
+or cancellation prevented a send. Only the live reservation owner can continue
+after an actual 429 or redirect, once that intermediate outcome is recorded.
+A competing invocation of the runner or a reentry after interruption cannot
+continue a pending or intermediate receipt. Reentry may return terminal feedback
+only under the same exact binding and fresh authority. Results are bounded
+inert text or projected search fields; failures use fixed codes, not network
+diagnostics. No checkpoint, consent, inference, or tool registration behavior
+changes.
+
+The [runner suite](../../tests/integration/step-web-effects.test.ts) uses
+temporary SQLite, the real SDK child and injected DNS and socket responses.
+It checks commitment, revocation, cancellation, competition and reopen without
+project server dispatch, public DNS, credentials or live provider calls.

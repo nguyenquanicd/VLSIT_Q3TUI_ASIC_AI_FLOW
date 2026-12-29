@@ -169,6 +169,24 @@ test('competing SQLite writers cannot reserve the same physical send', () => {
   ).toEqual([{ ordinal: 1 }])
 })
 
+test('a stale first search attempt cannot take the alternate after the winner records 429', () => {
+  const { stepWeb: owner } = open()
+  const contender = new StepWebStore(inspect())
+  expect(owner.bind(search).status).toBe('ready')
+  expect(contender.bind(search).status).toBe('ready')
+  const first = owner.reserve(search, tavily, 1)
+  owner.settle(search, first, 'rate_limited')
+  expect(() => contender.reserve(search, tinyfish, 1)).toThrow(conflict)
+  expect(() => contender.finish(search, 0, 'unavailable')).toThrow(conflict)
+  const second = owner.reserve(search, tinyfish, 2)
+  owner.settle(search, second, result)
+  expect(contender.bind(search)).toEqual({
+    status: 'terminal',
+    attempts: 2,
+    feedback: result,
+  })
+})
+
 test('an unknown pending attempt stays blocked on reopen without revealing its token', () => {
   const first = open()
   first.stepWeb.bind(search)

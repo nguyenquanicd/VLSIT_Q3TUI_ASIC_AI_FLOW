@@ -131,6 +131,11 @@ function checkFeedback(feedback: StepWebFeedback) {
 export class StepWebStore {
   constructor(private readonly db: Database) {}
 
+  /** An effect must never depend on a reservation inside a savepoint. */
+  assertOutsideTransaction(): void {
+    if (this.db.inTransaction) conflict()
+  }
+
   private intent(key: Key, binding: StepWebBinding): IntentRow {
     const row = this.db
       .query<IntentRow, Key>(
@@ -215,7 +220,11 @@ export class StepWebStore {
   }
 
   /** Only the reservation winner receives its settlement token. */
-  reserve(binding: StepWebBinding, attempt: StepWebAttempt): string {
+  reserve(
+    binding: StepWebBinding,
+    attempt: StepWebAttempt,
+    expectedOrdinal?: number,
+  ): string {
     const key = bindingKey(binding)
     let route: Route
     if (binding.kind === 'search') {
@@ -240,7 +249,12 @@ export class StepWebStore {
         const row = this.intent(key, binding)
         const last = this.latest(key)
         const count = last?.ordinal ?? 0
-        if (row.result !== null || row.errorCode !== null) conflict()
+        if (
+          row.result !== null ||
+          row.errorCode !== null ||
+          (expectedOrdinal !== undefined && expectedOrdinal !== count + 1)
+        )
+          conflict()
         if (route === 'fetch') {
           if (
             !('hop' in attempt) ||
