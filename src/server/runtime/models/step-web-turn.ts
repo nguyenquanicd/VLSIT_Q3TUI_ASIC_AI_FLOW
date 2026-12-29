@@ -49,8 +49,11 @@ export function nativeWebBinding(
   requestId: string,
   prompt: string,
   { callId, ...operation }: NonNullable<ReturnType<typeof nativeWebCall>>,
+  repairScope?: string,
 ) {
   const { run, invocation } = ctx
+  if (!!ctx.record.repairs?.[run.id] !== (repairScope !== undefined))
+    throw new NativeReplayUnavailable()
   return stepWebBinding(
     {
       invocationId: invocation.id,
@@ -60,12 +63,15 @@ export function nativeWebBinding(
       scopeDigest: createHash('sha256')
         .update(
           JSON.stringify([
-            'step-web-turn-v2',
+            repairScope === undefined
+              ? 'step-web-turn-v2'
+              : 'repair-web-turn-v1',
             invocation.startedAt,
             run.worktree,
             run.workId,
             run.revision,
             prompt,
+            ...(repairScope === undefined ? [] : [repairScope]),
           ]),
         )
         .digest('hex'),
@@ -114,12 +120,13 @@ export function matchingWebBinding(
   binding: StepWebBinding | undefined,
   prompt: string,
   call: NonNullable<ReturnType<typeof nativeWebCall>>,
+  repairScope?: string,
 ) {
   return (
     binding &&
     isDeepStrictEqual(
       binding,
-      nativeWebBinding(ctx, binding.requestId, prompt, call),
+      nativeWebBinding(ctx, binding.requestId, prompt, call, repairScope),
     )
   )
 }

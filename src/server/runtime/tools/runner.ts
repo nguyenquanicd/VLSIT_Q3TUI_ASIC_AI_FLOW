@@ -2,7 +2,7 @@ import { dirname, join } from 'node:path'
 import { ApiError } from '../../../api/error'
 import type { StepRun, TaskInvocation } from '../../../api/execution'
 import type { ToolCallDetails } from '../../../api/tools'
-import type { ResolvedInvocation, ResolvedStep } from '../../../api/workflow'
+import type { ResolvedInvocation } from '../../../api/workflow'
 import { capture } from '../../artifacts/evidence'
 import {
   captureToolInputs,
@@ -25,8 +25,13 @@ import {
   prepareAddon,
   runExtension,
 } from '../extensions/runner'
-import { repairCoordinator } from '../models/context'
 import { dispatchModel } from '../models/dispatch'
+import {
+  proposalRepairScope,
+  repairCoordinator,
+  repairDeclaration,
+  repairPlan,
+} from '../models/repair-plan'
 import type { ModelSend } from '../models/types'
 import { toolArgv, workingDirectory } from './command'
 import { bindings, environments } from './environment'
@@ -74,55 +79,6 @@ export function reportToolTicket(
       'Tool report is not from an active invocation.',
     )
   return createStepTicket(state, current, invocationId, report)
-}
-
-function repairPlan(
-  step: ResolvedStep,
-  invocations: ResolvedInvocation[],
-  artifactId: string,
-  read: string[],
-) {
-  const allowed = invocations.filter((entry) => {
-    const task = step.tasks.find((t) => t.id === entry.taskId)
-    return (
-      entry.id !== 'finish' &&
-      entry.id !== repairCoordinator &&
-      task?.read.every((id) => read.includes(id)) &&
-      task.write.every((w) => w.artifactId === artifactId)
-    )
-  })
-  const coordinator: ResolvedInvocation = {
-    id: repairCoordinator,
-    taskId: repairCoordinator,
-    arguments: {},
-    next: ['finish', ...allowed.map((entry) => entry.id)],
-  }
-  const taskIds = new Set(allowed.map((entry) => entry.taskId))
-  const scoped: ResolvedStep = {
-    ...step,
-    outputs: step.outputs.filter((id) => id === artifactId),
-    modifies: step.modifies.filter((id) => id === artifactId),
-    tasks: [
-      {
-        id: repairCoordinator,
-        type: 'llm',
-        read,
-        write: [{ artifactId, from: 'direct' }],
-        arguments: {},
-        outputFormat: 'text',
-        assets: [],
-        skills: [],
-      },
-      ...step.tasks.filter((task) => taskIds.has(task.id)),
-    ],
-  }
-  return {
-    step: scoped,
-    declarations: [
-      coordinator,
-      ...allowed.map((entry) => ({ ...entry, next: repairCoordinator })),
-    ],
-  }
 }
 
 export function tools(
@@ -247,35 +203,10 @@ export function tools(
     const repair = record.repairs?.[run.id]
     const proposal = repair?.proposal
     if (repair && proposal) {
-      const { artifactId } = proposal
-      const artifact = record.flow.artifacts.find(({ id }) => id === artifactId)
-      const writable =
-        artifact &&
-        ((artifact.source.kind === 'output' &&
-          artifact.source.stepId === step.id &&
-          step.outputs.includes(artifactId)) ||
-          (step.modifies.includes(artifactId) &&
-            artifact.modifiers.includes(step.id) &&
-            (artifact.source.kind === 'output' || artifact.source.writable)))
       const { ticket } = state.tickets.get(repair.ticketId)
-      const reporter = record.runs.find(
-        (r) => r.id === ticket.context.stepRunId,
-      )
-      if (
-        proposal.recipient !== step.id ||
-        (proposal.runId !== undefined && proposal.runId !== run.id) ||
-        !reporter ||
-        reporter.worktree !== run.worktree ||
-        ticket.context.workId !== run.workId ||
-        reporter.workId !== run.workId ||
-        !writable ||
-        step.tasks.some((task) => task.id === repairCoordinator)
-      )
-        return blocked('Invalid repair assignment.')
-      const inputs = step.inputs
-        .filter((input) => record.flow.artifacts.some((a) => a.id === input.id))
-        .map((input) => input.id)
-      const read = [...new Set([...inputs, artifactId])]
+      const scope = proposalRepairScope(record, run, step, ticket, proposal)
+      if (!scope) return blocked('Invalid repair assignment.')
+      const { artifactId, read } = scope
       if (extension) {
         step = {
           ...step,
@@ -368,16 +299,9 @@ export function tools(
         visited.add(declaration.id)
         const coordinating = proposal && declaration.id === repairCoordinator
         // Rebuild the same choices from the replayed prefix on every resume.
-        const current: ResolvedInvocation =
-          coordinating && Array.isArray(declaration.next)
-            ? {
-                ...declaration,
-                next: [
-                  'finish',
-                  ...declaration.next.slice(1).filter((id) => !visited.has(id)),
-                ],
-              }
-            : declaration
+        const current = coordinating
+          ? repairDeclaration(declaration, visited)
+          : declaration
         const task = step.tasks.find((t) => t.id === current.taskId)
         if (!task) return blocked('Task definition is unavailable.')
         const replaced = task.write.find(writesSupplied)

@@ -24,6 +24,7 @@ import type { ExecutionRecord } from '../../persistence/execution-store'
 import type { Thread } from '../../persistence/ticket-store'
 import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
 import { active, grant, readablePaths, readText, writeResponse } from './plugin'
+import { repairCoordinator } from './repair-plan'
 import {
   invocationFindings,
   priorOutputs,
@@ -33,8 +34,6 @@ import {
 } from './step-session'
 import { currentToolEvidence } from './tool-evidence'
 import type { ModelContext } from './types'
-
-export const repairCoordinator = '$repair'
 
 function invalid(reason: string): never {
   throw new ApiError('VALIDATION_ERROR', reason)

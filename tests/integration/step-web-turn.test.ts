@@ -6,9 +6,12 @@ import type { ClientRequest, IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { capture } from '../../src/server/artifacts/evidence'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import type { Thread } from '../../src/server/persistence/ticket-store'
 import { dispatchModel } from '../../src/server/runtime/models/dispatch'
+import { repairPlan } from '../../src/server/runtime/models/repair-plan'
 import { requestModel } from '../../src/server/runtime/models/requests'
 import {
   decideStepWebAccess,
@@ -21,6 +24,7 @@ import {
   type ModelInput,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
+import { stepWire } from '../../src/server/runtime/opencode/step-wire'
 import { prepareWorktree } from '../../src/server/workspace/worktrees'
 import { expectedOutbound, providerReply } from '../fixtures/step-search-worker'
 
@@ -310,6 +314,782 @@ async function fixture({ read = false, enabled = true } = {}) {
     },
   }
 }
+
+async function repairFixture(
+  shape:
+    | 'normal'
+    | 'step feedback'
+    | 'log feedback'
+    | 'handback'
+    | 'coordinator'
+    | 'scoped',
+  consent:
+    | 'allow'
+    | 'allow after finding'
+    | 'disabled'
+    | 'offline'
+    | 'pending'
+    | 'declined' = 'allow',
+  { approved = true, merged = false, separate = false } = {},
+) {
+  const f = await fixture({ read: true, enabled: consent !== 'disabled' })
+  const { ctx } = f
+  const { state, run, task } = ctx
+  let { record } = ctx
+  const artifact = record.flow.artifacts[0]
+  const stage = record.flow.stages[0]
+  if (!artifact || !stage) throw Error('Missing fixture flow')
+  const step = ctx.step
+  step.outputs = [artifact.id]
+  artifact.source = { kind: 'output', stepId: step.id, mode: 'seed' }
+  const priorFinding = ['pending', 'declined', 'allow after finding'].includes(
+    consent,
+  )
+  if (priorFinding) {
+    const prior = { ...run, id: 'offline-run' }
+    const current = record.state.steps[step.id]
+    if (!current) throw Error('Missing fixture STEP state')
+    record.runs.push(prior)
+    current.currentRunId = prior.id
+    step.internetAccess = false
+    state.executions.save(record)
+    const result = await dispatchModel(
+      {
+        ...ctx,
+        run: prior,
+        invocation: {
+          ...ctx.invocation,
+          id: 'offline-finding',
+          stepRunId: prior.id,
+        },
+      },
+      async () => final,
+      () => {},
+    )
+    expect(result.status).toBe('completed')
+    const finding = state.tools.invocation('offline-finding')
+    ctx.invocation.startedAt = new Date(
+      Date.parse(finding.finishedAt ?? '') + 1,
+    ).toISOString()
+    current.currentRunId = run.id
+    prior.status = 'completed'
+    step.internetAccess = true
+  }
+
+  const origin = {
+    ...run,
+    id: 'source-run',
+    status: 'waiting' as const,
+  }
+  const proposed = shape === 'coordinator' || shape === 'scoped'
+  const handback = shape === 'handback'
+  if (proposed || handback) {
+    origin.stepId = 'stage.reporter'
+    stage.steps.push({
+      ...step,
+      id: origin.stepId,
+      outputs: [],
+      internetAccess: false,
+    })
+    record.flow.dependencies.push({
+      from: step.id,
+      to: origin.stepId,
+      reason: 'artifact',
+      artifactId: artifact.id,
+    })
+    record.state.steps[origin.stepId] = {
+      status: 'blocked',
+      currentRunId: origin.id,
+      freshness: 'fresh',
+      reused: false,
+    }
+  }
+  if (merged) {
+    origin.workId = 'published-work'
+    origin.worktree = await prepareWorktree(
+      ctx.root,
+      origin.workId,
+      origin.revision,
+    )
+  }
+  if (separate) {
+    const prior = structuredClone(record)
+    prior.runs = [origin]
+    const reporting = prior.state.steps[origin.stepId]
+    if (!reporting) throw Error('Missing fixture reporter')
+    prior.state.steps = {
+      [origin.stepId]: { ...reporting, status: 'waiting' },
+    }
+    prior.state.execution.status = 'paused'
+    state.executions.save(prior)
+
+    run.executionId = 'repair-exec'
+    record = { ...record, state: structuredClone(record.state), version: 0 }
+    record.state.execution.id = run.executionId
+    const blocked = record.state.steps[origin.stepId]
+    if (!blocked) throw Error('Missing fixture reporter')
+    blocked.currentRunId = null
+    record.runs = [run]
+    expect(state.executions.start(record).outcome).toBe('started')
+    ctx.record = record
+  } else record.runs.push(origin)
+  const data = capture(ctx.root, origin.worktree, artifact)
+  const ref = { stepRunId: origin.id, revision: 'source-result' }
+  const context = {
+    stepRunId: origin.id,
+    workId: origin.workId,
+    revision: origin.revision,
+  }
+  const thread: Thread = {
+    messages: [],
+    questions: [],
+    resolutions: [],
+    ticket: {
+      id: 'repair-ticket',
+      title: 'Review timing',
+      status: 'in-progress',
+      requester: { type: 'user' },
+      recipient: { type: 'step', stepId: step.id },
+      blocking: true,
+      needsUserReply: false,
+      createdAt: run.startedAt,
+      updatedAt: run.startedAt,
+      flow: record.flow.key,
+      executionId: origin.executionId,
+      context,
+      description: 'Update the assigned output.',
+      evidence: [],
+      openQuestions: [],
+      queuedAt: run.startedAt,
+      discussionTurns: 0,
+      repairRounds: 0,
+      escalation: null,
+    },
+  }
+  const { ticket } = thread
+  const repair = { ticketId: ticket.id, original: ref, stopped: [], kept: [] }
+  if (!proposed) {
+    state.results.put({
+      flow: record.flow.key,
+      workId: origin.workId,
+      executionId: origin.executionId,
+      items: [],
+      checks: [],
+      evidence: handback ? [] : [data],
+      inputs: {},
+      approvable: true,
+      result: {
+        ref,
+        stepId: origin.stepId,
+        gate: 'manual',
+        outputs: handback
+          ? []
+          : [
+              {
+                flow: record.flow.key,
+                artifactId: artifact.id,
+                revision: data.revision,
+              },
+            ],
+        approval: null,
+        canApprove: true,
+        repairStarted: false,
+        blockingTickets: [],
+        review: { total: 0, remaining: 0, byArtifact: [] },
+      },
+    })
+    if (merged) state.results.approve(ref, origin.revision)
+    state.results.startRepair(ref)
+    if (shape === 'log feedback') {
+      state.tools.putInvocation({
+        ...ctx.invocation,
+        id: 'logged-invocation',
+        stepRunId: origin.id,
+        status: 'completed',
+        finishedAt: run.startedAt,
+      })
+    }
+    if (handback) {
+      ticket.requester = { type: 'step', stepId: origin.stepId }
+      ticket.evidence = [
+        { kind: 'result', id: origin.id, revision: ref.revision },
+      ]
+      thread.resolutions.push({
+        ticketId: ticket.id,
+        summary: ticket.description,
+        answerIds: [],
+        evidence: ticket.evidence,
+        repair: {
+          artifactId: artifact.id,
+          assignedTo: step.id,
+          context,
+          handback: true,
+        },
+        verification: null,
+      })
+    } else {
+      ticket.feedback = {
+        intent: 'request_changes',
+        target:
+          shape === 'step feedback'
+            ? { kind: 'step' }
+            : shape === 'log feedback'
+              ? { kind: 'log', invocationId: 'logged-invocation' }
+              : {
+                  kind: 'output',
+                  artifactId: artifact.id,
+                  artifactRevision: data.revision,
+                  path: nativeRead.path,
+                },
+        ...(approved && {
+          decision: {
+            ticketId: ticket.id,
+            context,
+            outcome: 'repair',
+            reason: 'Fix.',
+          },
+        }),
+        repairRunId: run.id,
+      }
+    }
+    record.repairs = { [run.id]: repair }
+  } else {
+    const reporter = { type: 'step' as const, stepId: origin.stepId }
+    const questionId = 'report-question'
+    ticket.requester = reporter
+    ticket.proposal = {
+      artifactId: artifact.id,
+      recipient: step.id,
+      reason: 'A synthetic issue.',
+      change: 'Update the assigned output.',
+      mode: 'manual',
+      revision: data.revision,
+      runId: run.id,
+    }
+    ticket.evidence = [
+      {
+        kind: 'step_ticket',
+        id: 'report-invocation',
+        revision: origin.revision,
+      },
+      { kind: 'artifact', id: artifact.id, revision: data.revision },
+    ]
+    ticket.openQuestions = [questionId]
+    thread.questions.push({
+      id: questionId,
+      ticketId: ticket.id,
+      messageId: 'report-message',
+      context,
+      asker: reporter,
+      recipient: ticket.recipient,
+      content: ticket.description,
+      blocking: true,
+      evidence: ticket.evidence,
+      status: 'open',
+    })
+    thread.resolutions.push({
+      ticketId: ticket.id,
+      summary: ticket.proposal.change,
+      answerIds: [],
+      evidence: ticket.evidence,
+      repair: {
+        artifactId: artifact.id,
+        assignedTo: step.id,
+        context,
+        handback: true,
+      },
+      verification: null,
+    })
+    state.tools.putInvocation({
+      ...ctx.invocation,
+      id: 'report-invocation',
+      stepRunId: origin.id,
+      status: 'waiting',
+      waitingQuestion: { questionId, ticketId: ticket.id },
+    })
+    record.inputs = { [origin.id]: { [artifact.id]: data.revision } }
+    record.repairs = {
+      [run.id]: {
+        ...repair,
+        proposal: ticket.proposal,
+        liveReporter: true,
+        original: { stepRunId: origin.id, revision: origin.revision },
+      },
+    }
+    const plan = repairPlan(step, [ctx.declaration], artifact.id, [artifact.id])
+    const coordinator = plan.declarations[0]
+    const scoped = plan.declarations[1]
+    const coordinatorTask = plan.step.tasks[0]
+    if (!coordinator || !scoped || coordinatorTask?.type !== 'llm')
+      throw Error('Missing fixture plan')
+    ctx.step = plan.step
+    if (shape === 'coordinator') {
+      ctx.task = coordinatorTask
+      ctx.declaration = coordinator
+      ctx.invocation.taskId = coordinator.taskId
+      ctx.invocation.declarationId = coordinator.id
+    } else {
+      ctx.task = task
+      ctx.declaration = scoped
+      const prior = {
+        ...ctx.invocation,
+        id: 'coordinator',
+        declarationId: coordinator.id,
+        taskId: coordinator.taskId,
+        status: 'completed' as const,
+        finishedAt: run.startedAt,
+      }
+      state.tools.putInvocation(prior)
+      state.models.put({
+        invocationId: prior.id,
+        stepRunId: run.id,
+        requestId: 'prior-choice',
+        connectionId: 'fixture',
+        modelId: 'first',
+        retries: 0,
+        next: scoped.id,
+      })
+    }
+  }
+  state.tickets.put(thread)
+  state.executions.save(record)
+  if (consent === 'offline') f.decision('offline')
+  if (priorFinding) {
+    expect(stepWebAccess(state, record, step.id)).toBe('confirmation-required')
+    if (consent === 'declined')
+      decideStepWebAccess(state, record, step.id, 'offline')
+    if (consent === 'allow after finding')
+      decideStepWebAccess(state, record, step.id, 'allow')
+  }
+  const changeTicket = (change: (next: Thread) => void) => {
+    const store = ctx.state.tickets
+    const next = store.get(ticket.id)
+    change(next)
+    store.put(next)
+  }
+  const changeAssignment = (change: (next: ExecutionRecord) => void) => {
+    const store = ctx.state.executions
+    const next = store.get(run.executionId)
+    change(next)
+    store.save(next)
+  }
+  const changeReporter = (
+    change: (
+      row: NonNullable<
+        ExecutionRecord['state']['steps'][ModelContext['run']['stepId']]
+      >,
+      source: ModelContext['run'],
+      execution: ExecutionRecord,
+    ) => void,
+  ) => {
+    const store = ctx.state.executions
+    const next = store.get(origin.executionId)
+    const row = next.state.steps[origin.stepId]
+    const source = next.runs.find(({ id }) => id === origin.id)
+    if (!row || !source) throw Error('Missing fixture source')
+    change(row, source, next)
+    store.save(next)
+  }
+  const reassignReporter = () =>
+    changeReporter((row, source, execution) => {
+      const id = 'replacement-reporter'
+      execution.runs.push({ ...source, id })
+      row.currentRunId = id
+    })
+  return {
+    ...f,
+    changeTicket,
+    changeAssignment,
+    changeReporter,
+    reassignReporter,
+  }
+}
+
+function addRepairQuestion(thread: Thread, blocking: boolean) {
+  const { ticket } = thread
+  const id = 'additional-question'
+  thread.questions.push({
+    id,
+    ticketId: ticket.id,
+    messageId: 'additional-message',
+    context: ticket.context,
+    asker: ticket.recipient,
+    recipient: { type: 'user' },
+    content: 'Clarify the design.',
+    blocking,
+    evidence: [],
+    status: 'open',
+  })
+  ticket.openQuestions.push(id)
+}
+
+test.each([false, true])(
+  'artifact handback uses the assigned worktree and current reporter (separate execution: %s)',
+  async (separate) => {
+    const f = await repairFixture('handback', 'allow', { separate })
+    // An open nonblocking question does not suspend an authorized repair.
+    f.changeTicket((thread) => addRepairQuestion(thread, false))
+    let turns = 0
+    const result = await f.run(async (input) => {
+      expect(input.promptKind).toBe('repair-step')
+      expect(input.nativeWeb).toBe(true)
+      expect(input.nativeRead).toBeUndefined()
+      const prompt = JSON.parse(input.prompt)
+      expect(prompt.kind).toBe('invocation')
+      expect(prompt.workspace.worktree_id).toBe(f.ctx.run.workId)
+      if (++turns === 1) return proposal
+      expect(prompt.history).toEqual([
+        { nativeWeb, feedback: { result: externalText } },
+      ])
+      return final
+    })
+    expect(result.status).toBe('completed')
+    expect(turns).toBe(2)
+    expect(f.sends).toEqual(['/reference'])
+  },
+)
+
+test.each([
+  ['handback reporter reassigned', 'handback'],
+  ['proposal reporter resumed', 'coordinator'],
+  ['proposal source running', 'coordinator'],
+  ['handback blocker added', 'handback'],
+  ['proposal blocker added', 'coordinator'],
+  ['feedback blocker added', 'normal'],
+  ['dangling question', 'normal'],
+] as const)(
+  'repair rejects changed reporting authority after DNS: %s',
+  async (change, shape) => {
+    const f = await repairFixture(shape, 'allow', {
+      separate: shape === 'handback',
+    })
+    f.hooks.resolve = () => {
+      switch (change) {
+        case 'handback reporter reassigned':
+          f.reassignReporter()
+          break
+        case 'proposal reporter resumed':
+          f.changeReporter((row) => {
+            row.status = 'running'
+          })
+          break
+        case 'proposal source running':
+          f.changeReporter((_, source) => {
+            source.status = 'running'
+          })
+          break
+        case 'dangling question':
+          f.changeTicket(({ ticket }) => {
+            ticket.openQuestions.push('missing-question')
+          })
+          break
+        default:
+          f.changeTicket((thread) => addRepairQuestion(thread, true))
+      }
+    }
+    let turns = 0
+    const result = await f.run(async (input) => {
+      expect(input.nativeWeb).toBe(true)
+      turns++
+      return proposal
+    })
+    expect(result.status).toBe('failed')
+    expect(turns).toBe(1)
+    expect(f.dns).toEqual(['public.example.com'])
+    expect(f.sends).toEqual([])
+    expect(f.checkpoint()?.history).toBeUndefined()
+  },
+)
+
+test.each([
+  ['handback reporter reassigned', 'handback'],
+  ['proposal source resumed', 'scoped'],
+  ['handback blocker added', 'handback'],
+  ['proposal blocker added', 'coordinator'],
+  ['feedback blocker added', 'step feedback'],
+] as const)(
+  'repair denies replay after persisted authority changes before reopen: %s',
+  async (change, shape) => {
+    const f = await repairFixture(shape, 'allow', {
+      separate: shape === 'handback',
+    })
+    let turns = 0
+    const held = await f.run(async (input) => {
+      expect(input.nativeWeb).toBe(true)
+      if (++turns === 1) return proposal
+      throw new ModelFailure('auth')
+    })
+    expect(held.status).toBe('waiting')
+    expect(f.checkpoint()?.history).toMatchObject([{ nativeWeb }])
+    if (change === 'handback reporter reassigned') f.reassignReporter()
+    else if (change === 'proposal source resumed')
+      f.changeReporter((row, source) => {
+        row.status = source.status = 'running'
+      })
+    else f.changeTicket((thread) => addRepairQuestion(thread, true))
+    f.reopen()
+    f.ctx.state.models.retry(f.checkpoint()?.requestId ?? '')
+    const result = await f.run(async () => {
+      turns++
+      return final
+    })
+    expect(result.status).toBe('failed')
+    expect(turns).toBe(2)
+    expect(f.dns).toEqual(['public.example.com'])
+    expect(f.sends).toEqual(['/reference'])
+    expect(f.ctx.state.usage.calls()).toHaveLength(2)
+  },
+)
+
+test.each(['normal', 'coordinator', 'scoped'] as const)(
+  'injected repair uses only web proposals and replays inert results: %s',
+  async (shape) => {
+    const f = await repairFixture(shape)
+    const sent: ModelInput[] = []
+    const result = await f.run(async (input) => {
+      sent.push(input)
+      expect(input.promptKind).toBe('repair-step')
+      expect(input.nativeWeb).toBe(true)
+      expect(input.nativeRead).toBeUndefined()
+      const data = JSON.parse(input.prompt)
+      expect(data.kind).toBe(shape === 'normal' ? 'invocation' : 'ticket')
+      expect(data.assignment.ticket_id).toBe(
+        shape === 'normal' ? undefined : 'repair-ticket',
+      )
+      expect(data.access.read).toEqual(['source'])
+      const wire = stepWire(input.prompt, 'gpt-5', input)
+      expect(wire?.tools).toEqual(['q3_web_search', 'q3_web_fetch'])
+      if (sent.length === 1) return proposal
+      expect(data.history).toEqual([
+        { nativeWeb, feedback: { result: externalText } },
+      ])
+      expect(wire?.pairs).toMatchObject([
+        { callId: nativeWeb.callId, output: externalText },
+      ])
+      expect(wire?.system).not.toContain(externalText)
+      expect(wire?.user).not.toContain(externalText)
+      return final
+    })
+    expect(result).toMatchObject({ status: 'completed' })
+    expect(f.sends).toEqual(['/reference'])
+    expect(f.ctx.state.usage.calls()).toMatchObject([
+      { tokens: final.tokens },
+      { tokens: final.tokens },
+    ])
+    expect(f.checkpoint()?.turnWindow?.completed).toBe(1)
+    expect(f.checkpoint()?.completedFinding).toBeUndefined()
+  },
+)
+
+test.each(['step feedback', 'log feedback'] as const)(
+  'approved %s can research in a fresh checkout of the merged result',
+  async (shape) => {
+    const f = await repairFixture(shape, 'allow', { merged: true })
+    let turns = 0
+    const result = await f.run(async (input) => {
+      expect(input.promptKind).toBe('repair-step')
+      expect(input.nativeWeb).toBe(true)
+      expect(input.nativeRead).toBeUndefined()
+      const data = JSON.parse(input.prompt)
+      expect(data.kind).toBe('invocation')
+      expect(data.assignment.ticket_id).toBeUndefined()
+      expect(data.workspace.worktree_id).toBe(f.ctx.run.workId)
+      expect(data.access.write).toEqual([])
+      return ++turns === 1 ? proposal : final
+    })
+    expect(result.status).toBe('completed')
+    expect(f.sends).toEqual(['/reference'])
+    expect(turns).toBe(2)
+  },
+)
+
+test('STEP feedback without a repair decision stays offline even with a run link', async () => {
+  const f = await repairFixture('step feedback', 'allow', { approved: false })
+  const result = await f.run(async (input) => {
+    expect(input.promptKind).toBeUndefined()
+    expect(input.nativeWeb).toBeUndefined()
+    return proposal
+  })
+  expect(result).toMatchObject({
+    status: 'failed',
+    reason: 'Invalid model response.',
+  })
+  expect(f.dns).toEqual([])
+})
+
+test.each([
+  'disabled',
+  'offline',
+  'pending',
+  'declined',
+  'no injection',
+] as const)(
+  'repair retains text tools without web eligibility: %s',
+  async (consent) => {
+    const f = await repairFixture(
+      'normal',
+      consent === 'no injection' ? 'allow' : consent,
+    )
+    if (consent === 'no injection') delete f.ctx.stepWeb
+    let turns = 0
+    const result = await f.run(async (input) => {
+      expect(input.promptKind).toBeUndefined()
+      expect(input.nativeWeb).toBeUndefined()
+      expect(input.nativeRead).toBeUndefined()
+      if (++turns === 1)
+        return { ...final, text: 'Q3_TOOL {"tool":"read","path":"input.txt"}' }
+      expect(JSON.parse(input.prompt).history[0].feedback).toEqual({
+        result: 'Scoped file.',
+      })
+      return final
+    })
+    expect(result.status).toBe('completed')
+    expect(turns).toBe(2)
+    expect(f.dns).toEqual([])
+  },
+)
+
+test.each([
+  'wrong task',
+  'wrong ticket',
+  'wrong recipient',
+  'native read',
+] as const)(
+  'repair rejects ineligible or unsolicited proposals: %s',
+  async (mode) => {
+    const f = await repairFixture('scoped')
+    if (mode === 'wrong task') {
+      f.ctx.declaration = { ...f.ctx.declaration, next: null }
+    } else if (mode === 'wrong ticket') {
+      const { state, record, run } = f.ctx
+      const assignment = record.repairs?.[run.id]
+      if (!assignment) throw Error('Missing fixture assignment')
+      const unrelated = state.tickets.get(assignment.ticketId)
+      unrelated.ticket.id = 'unrelated-ticket'
+      unrelated.ticket.openQuestions = []
+      unrelated.questions = []
+      unrelated.resolutions = []
+      state.tickets.put(unrelated)
+      assignment.ticketId = unrelated.ticket.id
+      state.executions.save(record)
+    } else if (mode === 'wrong recipient') {
+      f.changeTicket(({ ticket }) => {
+        ticket.recipient = { type: 'step', stepId: 'stage.reporter' }
+      })
+    }
+    const result = await f.run(async (input) => {
+      expect(input.nativeWeb).toBe(mode === 'native read' ? true : undefined)
+      expect(input.nativeRead).toBeUndefined()
+      return mode === 'native read'
+        ? { ...proposal, nativeWeb: undefined, nativeRead }
+        : proposal
+    })
+    expect(result).toMatchObject({
+      status: 'failed',
+      reason: 'Invalid model response.',
+    })
+    expect(f.dns).toEqual([])
+    expect(f.checkpoint()?.nativeWeb).toBeUndefined()
+    expect(f.ctx.state.usage.calls()).toMatchObject([{ tokens: final.tokens }])
+  },
+)
+
+test.each([
+  'ticket revoked',
+  'assignment changed',
+  'projection changed',
+  'revoked after send',
+] as const)(
+  'repair stops before send or feedback when authority or scope changes: %s',
+  async (mode) => {
+    const f = await repairFixture('coordinator')
+    const revoke = () =>
+      f.changeTicket(({ ticket }) => {
+        ticket.status = 'resolved'
+      })
+    switch (mode) {
+      case 'ticket revoked':
+        f.hooks.resolve = revoke
+        break
+      case 'assignment changed':
+        f.hooks.resolve = () =>
+          f.changeAssignment((record) => {
+            const assignment = record.repairs?.[f.ctx.run.id]
+            if (assignment?.proposal) assignment.proposal.artifactId = 'foreign'
+          })
+        break
+      case 'projection changed':
+        f.hooks.resolve = () =>
+          writeFileSync(join(f.ctx.run.worktree, nativeRead.path), 'Changed.')
+        break
+      case 'revoked after send':
+        f.hooks.send = revoke
+        break
+    }
+    let turns = 0
+    const result = await f.run(async () => {
+      turns++
+      return proposal
+    })
+    expect(result.status).toBe('failed')
+    expect(turns).toBe(1)
+    expect(f.dns).toEqual(['public.example.com'])
+    expect(f.sends).toEqual(mode === 'revoked after send' ? ['/reference'] : [])
+    expect(f.checkpoint()?.history).toBeUndefined()
+  },
+)
+
+test.each([
+  'unchanged',
+  'ticket revoked',
+  'assignment changed',
+  'converted',
+] as const)(
+  'repair Resume reuses a terminal receipt only in the original assignment: %s',
+  async (mode) => {
+    const f = await repairFixture('normal', 'allow after finding')
+    let turns = 0
+    const stopped = await f
+      .run(async (input) => {
+        expect(JSON.parse(input.prompt).historical_findings.items).toHaveLength(
+          1,
+        )
+        if (++turns === 1) return proposal
+        f.cancel()
+        throw new ModelFailure('interrupted')
+      })
+      .catch((error: unknown) => error)
+    expect(stopped).toEqual(new Error('Fixture pause'))
+    expect(f.checkpoint()?.history).toMatchObject([{ nativeWeb }])
+    if (mode === 'ticket revoked')
+      f.changeTicket(({ ticket }) => {
+        ticket.status = 'resolved'
+      })
+    if (mode === 'converted')
+      f.changeAssignment((record) => {
+        delete record.repairs?.[f.ctx.run.id]
+      })
+    if (mode === 'assignment changed')
+      f.changeAssignment((record) => {
+        record.repairs?.[f.ctx.run.id]?.kept.push('different-run')
+      })
+    f.reopen()
+    const result = await f.run(async (input) => {
+      turns++
+      expect(input.promptKind).toBe('repair-step')
+      expect(JSON.parse(input.prompt).historical_findings.items).toHaveLength(1)
+      expect(JSON.parse(input.prompt).history).toEqual([
+        { nativeWeb, feedback: { result: externalText } },
+      ])
+      return final
+    })
+    expect(result.status).toBe(mode === 'unchanged' ? 'completed' : 'failed')
+    expect(turns).toBe(mode === 'unchanged' ? 3 : 2)
+    expect(f.dns).toEqual(['public.example.com'])
+    expect(f.sends).toEqual(['/reference'])
+    expect(f.ctx.state.usage.calls()).toHaveLength(turns + 1)
+  },
+)
 
 test('web-only invocation checkpoints before DNS and meters the changed selection on its exact follow-up', async () => {
   const f = await fixture()

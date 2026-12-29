@@ -101,7 +101,7 @@ function expectRtlPrompt(
     },
   })
   expect(context.assignment.inputs).toEqual([
-    { artifact_id: 'rtl', files: [{ path: 'design.v', content: rtlText }] },
+    { artifact_id: 'rtl', files: [{ path: 'design.v' }] },
   ])
   expect(context.access.tools).toContain('read_evidence')
   expect(context.evidence).toEqual([

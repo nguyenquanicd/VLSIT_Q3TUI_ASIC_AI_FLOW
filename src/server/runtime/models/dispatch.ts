@@ -94,8 +94,11 @@ async function advanceWeb(
   const { state, invocation, signal, stepWeb } = ctx
   const checkpoint = state.models.get(invocation.id)
   const binding = checkpoint?.webBinding
+  const current = webContext(ctx)
+  const repairScope = current?.repairScope
   if (
     !stepWeb ||
+    !current ||
     !checkpoint?.prompt ||
     checkpoint.text !== '' ||
     checkpoint.nativeRead !== undefined ||
@@ -103,7 +106,7 @@ async function advanceWeb(
     binding.requestId !== requestId ||
     checkpoint.requestId !== requestId ||
     !isDeepStrictEqual(checkpoint.nativeWeb, call) ||
-    !matchingWebBinding(ctx, binding, checkpoint.prompt, call) ||
+    !matchingWebBinding(ctx, binding, checkpoint.prompt, call, repairScope) ||
     checkpoint.history?.some(
       ({ nativeRead, nativeWeb }) =>
         nativeRead?.callId === call.callId || nativeWeb?.callId === call.callId,
@@ -113,12 +116,16 @@ async function advanceWeb(
   let checkoutRejected = false
   function authorized() {
     signal.throwIfAborted()
+    if (checkoutRejected) return false
+    const fresh = webContext(ctx)
     if (
-      checkoutRejected ||
-      !webContext(ctx) ||
+      !fresh ||
+      fresh.repairScope !== repairScope ||
       !isDeepStrictEqual(state.models.get(invocation.id), checkpoint)
-    )
+    ) {
+      checkoutRejected ||= repairScope !== undefined
       return false
+    }
     requireWebJournal(ctx, checkpoint)
     return true
   }
@@ -135,7 +142,14 @@ async function advanceWeb(
     signal,
     authorize: (current) => isDeepStrictEqual(current, binding) && authorized(),
     async verifyCheckout() {
-      checkoutRejected ||= !(await worktreeIsCurrent(ctx.root, ctx.run))
+      if (!checkoutRejected) {
+        if (repairScope === undefined)
+          checkoutRejected = !(await worktreeIsCurrent(ctx.root, ctx.run))
+        else {
+          checkoutRejected = true
+          checkoutRejected = (await rebuildWebPrompt(ctx)) !== checkpoint.prompt
+        }
+      }
       return !checkoutRejected
     },
   })

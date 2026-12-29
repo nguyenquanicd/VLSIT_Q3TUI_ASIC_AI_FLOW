@@ -219,7 +219,7 @@ Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
 use the native STEP route; the external adapter does not use the HTTP hook.
 Repair without the explicit opt-in, ticket discussion, nested inspection, delegated
 requests and Assistant chat do not opt into the ordinary STEP roles or native STEP
-route. The repair proposal wire has no runtime caller.
+route. Only the injected repair continuation path opts into this wire.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 
@@ -474,8 +474,8 @@ internal context explicitly carries trusted DNS and send dependencies, the
 managed checkout and assignment are current, and the consent gate returns
 allowed. This is independent of artifact reads. Missing dependencies, pending
 confirmation and an offline decision leave the flag off. The production
-server does not inject those dependencies. Ticket, repair and Assistant
-requests remain unchanged.
+server does not inject those dependencies. Ticket discussion, nested inspection
+and Assistant requests remain unchanged.
 
 The server meters the model reply and saves one validated proposal before
 starting any effect. Bind it to the exact outbound prompt, ordered lineage,
@@ -498,3 +498,25 @@ The [offline dispatch suite](../../tests/integration/step-web-turn.test.ts)
 uses isolated SQLite, managed fixture checkouts, scripted model replies and
 injected DNS and send operations. It does not establish production activation,
 packaged behavior or live access.
+
+### Repair STEP web continuations
+
+The same explicit injection can enable web proposals inside an authorized
+built-in repair. Invocation-shaped repairs retain their repair projection;
+proposal repairs use the assigned ticket and the runner's scoped coordinator
+or selected task. Neither shape enables native reads or adds grants.
+
+Rebuild the current repair assignment from persisted execution, run, ticket
+and task data. Check the recipient, artifact authority, originating work and
+decisions as well as the managed checkout and STEP consent. Approved STEP or
+log feedback reruns the responsible STEP with its existing grants; output
+feedback and handbacks require their specific artifact authority. A handback
+also requires the original STEP to still own the non-running source run and
+the reporting STEP to remain blocked in the repair execution. Open blocking
+questions prevent web access except for the proposal's own reporting issue.
+Bind the exact repair scope and rendered prompt to a separate journal digest;
+an ordinary invocation cannot reuse a repair receipt or vice versa. Verify
+the repair projection again after DNS, before each send, and before supplying
+or replaying feedback. Recovery reuses only matching terminal receipts and
+never re-sends a completed effect. The offline dispatch suite exercises these paths with
+injected operations only; production access remains disabled.

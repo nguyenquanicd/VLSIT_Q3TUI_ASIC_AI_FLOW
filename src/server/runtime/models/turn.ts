@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../../api/error'
 import type { TaskInvocation } from '../../../api/execution'
@@ -10,15 +11,24 @@ import {
 import { sanitize } from '../../assistant/context'
 import { handbackEvidence } from '../../persistence/execution-store'
 import {
+  findingsDigest,
   matchesScopeReceipt,
   scopeReceipt,
 } from '../../persistence/model-store'
+import { repairQuestion, repairTicket } from '../../persistence/ticket-store'
 import type { TaskQuestionInput } from '../../tickets/questions'
-import type { StepReport } from '../../tickets/service'
+import { reportInputs, type StepReport } from '../../tickets/service'
 import { worktreeIsCurrent } from '../../workspace/worktrees'
 import { buildPrompt, legacyScopePrompt } from './context'
 import { createTaskPlugin, grant } from './plugin'
-import { capturedStepWebAccess } from './step-session'
+import {
+  matchesRepairPlan,
+  precedesReporter,
+  proposalRepairScope,
+  repairPlan,
+  repairWritable,
+} from './repair-plan'
+import { capturedStepWebAccess, sameFlow } from './step-session'
 import {
   hasWebHistory,
   matchingWebBinding,
@@ -171,14 +181,413 @@ export async function verifiedNativeContext(ctx: ModelContext) {
   if (worktreeVerified) return nativeContext(ctx)
 }
 
-export function webContext(ctx: ModelContext) {
+type WebContext = ModelContext & { repairScope?: string }
+
+function repairWebContext(ctx: ModelContext): WebContext | undefined {
+  const { state } = ctx
+  const record = projectSelectiveInputs(
+    state.executions.get(ctx.run.executionId),
+    ctx.run.stepId,
+  )
+  const current = record.state.steps[ctx.run.stepId]
+  const run = record.runs.find(({ id }) => id === ctx.run.id)
+  const original = record.flow.stages
+    .flatMap(({ steps }) => steps)
+    .find(({ id }) => id === ctx.run.stepId)
+  const invocation = modelInvocation(ctx)
+  const repair = record.repairs?.[ctx.run.id]
+  if (
+    !repair ||
+    !isDeepStrictEqual(repair, ctx.record.repairs?.[ctx.run.id]) ||
+    record.state.execution.id !== ctx.run.executionId ||
+    record.state.execution.status !== 'running' ||
+    current?.status !== 'running' ||
+    current.currentRunId !== ctx.run.id ||
+    !run ||
+    run.status !== 'running' ||
+    run.finishedAt !== null ||
+    run.startedAt !== ctx.run.startedAt ||
+    run.stepId !== ctx.run.stepId ||
+    run.executionId !== ctx.run.executionId ||
+    run.workId !== ctx.run.workId ||
+    run.worktree !== ctx.run.worktree ||
+    run.revision !== ctx.run.revision ||
+    original?.taskFlow.runner !== 'builtin' ||
+    !invocation ||
+    !ownsModelInvocation(ctx) ||
+    invocation.status !== 'running' ||
+    invocation.finishedAt !== null ||
+    invocation.stepRunId !== run.id ||
+    invocation.waitingQuestion ||
+    invocation.heldRequest ||
+    record.ticketPasses?.some((pass) => pass.stepId === run.stepId)
+  )
+    return
+
+  const thread = state.tickets.get(repair.ticketId)
+  const { ticket } = thread
+  const { proposal } = repair
+  const issue = proposal ? repairQuestion(thread) : undefined
+  if (
+    ticket.id !== repair.ticketId ||
+    !sameFlow(ticket.flow, record.flow.key) ||
+    ticket.recipient.type !== 'step' ||
+    ticket.recipient.stepId !== run.stepId ||
+    ticket.status !== 'in-progress' ||
+    ticket.escalation ||
+    !isDeepStrictEqual(ticket.proposal, proposal) ||
+    thread.questions.some(
+      (q) => q !== issue && q.blocking && q.status === 'open',
+    ) ||
+    ticket.openQuestions.some(
+      (id) =>
+        !thread.questions.some((q) => q.id === id && q.ticketId === ticket.id),
+    )
+  )
+    return
+
+  // On a reopened handback the latest report may supersede the initial one.
+  const origin = proposal ? repairTicket(thread) : ticket
+  const source = state.executions.run(repair.original.stepRunId)
+  const reported = state.executions.run(origin.context.stepRunId)
+  const sourceRecord =
+    source.executionId === run.executionId
+      ? record
+      : state.executions.get(source.executionId)
+  if (
+    source.id === run.id ||
+    reported.executionId !== ticket.executionId ||
+    reported.workId !== origin.context.workId ||
+    reported.revision !== origin.context.revision ||
+    (ticket.requester.type === 'step' &&
+      (ticket.requester.stepId !== reported.stepId ||
+        !precedesReporter(record, run.stepId, reported.stepId)))
+  )
+    return
+  let reporterLink: unknown
+  if (ticket.requester.type === 'step') {
+    // A reviewed handback may reuse a worktree from a prior execution.
+    // Its original STEP must still own the source, and this execution must
+    // still hold the reporting STEP for upstream repair.
+    const owner = sourceRecord.state.steps[source.stepId]
+    const reporter = record.state.steps[source.stepId]
+    if (
+      !sameFlow(sourceRecord.flow.key, ticket.flow) ||
+      owner?.currentRunId !== source.id ||
+      owner.status === 'running' ||
+      source.status === 'running' ||
+      reporter?.status !== 'blocked'
+    )
+      return
+    reporterLink = [source.status, owner.status, reporter.currentRunId]
+  }
+  const result = repair.liveReporter ? undefined : state.results.get(source.id)
+  if (
+    result &&
+    (!isDeepStrictEqual(result.result.ref, repair.original) ||
+      result.workId !== source.workId ||
+      result.executionId !== source.executionId ||
+      result.result.stepId !== source.stepId ||
+      !sameFlow(result.flow, ticket.flow) ||
+      (!result.result.repairStarted && !repair.feedbackPrefix))
+  )
+    return
+
+  let step = original
+  const resolution = thread.resolutions.at(-1)
+  let authorization: unknown
+  let artifactId: string | undefined
+  let declaration = original.taskFlow.invocations.find(
+    ({ id }) => id === invocation.declarationId,
+  )
+  if (proposal) {
+    const scope = proposalRepairScope(record, run, step, origin, proposal)
+    const report = origin.evidence[0]
+    if (
+      !scope ||
+      proposal.runId !== run.id ||
+      ticket.executionId !== run.executionId ||
+      ticket.requester.type !== 'step' ||
+      ticket.feedback !== undefined ||
+      source.id !== reported.id ||
+      source.worktree !== run.worktree ||
+      source.revision !== run.revision ||
+      (repair.liveReporter && repair.original.revision !== source.revision) ||
+      issue?.status !== 'open' ||
+      issue.ticketId !== ticket.id ||
+      !isDeepStrictEqual(issue.asker, ticket.requester) ||
+      issue.recipient.type !== 'step' ||
+      !isDeepStrictEqual(issue.context, origin.context) ||
+      report?.kind !== 'step_ticket' ||
+      !issue.evidence.some((ref) => isDeepStrictEqual(ref, report)) ||
+      !origin.evidence.some(
+        (ref) =>
+          ref.kind === 'artifact' &&
+          ref.id === proposal.artifactId &&
+          ref.revision === proposal.revision,
+      ) ||
+      record.inputs?.[source.id]?.[proposal.artifactId] !== proposal.revision ||
+      resolution?.ticketId !== ticket.id ||
+      resolution.verification !== null ||
+      !resolution.repair?.handback ||
+      resolution.repair.assignedTo !== step.id ||
+      resolution.repair.artifactId !== proposal.artifactId ||
+      !isDeepStrictEqual(resolution.repair.context, origin.context)
+    )
+      return
+    const reporter = state.tools.invocation(report.id)
+    const reporterStep = record.flow.stages
+      .flatMap(({ steps }) => steps)
+      .find(({ id }) => id === source.stepId)
+    if (
+      reporter.stepRunId !== source.id ||
+      !reporterStep ||
+      !reportInputs(reporterStep, reporter)?.includes(proposal.artifactId) ||
+      report.revision !== source.revision ||
+      (repair.liveReporter &&
+        (reporter.status !== 'waiting' ||
+          reporter.waitingQuestion?.ticketId !== ticket.id ||
+          reporter.waitingQuestion.questionId !== issue.id))
+    )
+      return
+    const plan = repairPlan(
+      step,
+      original.taskFlow.invocations,
+      scope.artifactId,
+      scope.read,
+    )
+    if (
+      !matchesRepairPlan(
+        plan,
+        state.tools.invocations(run.id),
+        invocation.id,
+        ctx.declaration,
+        (id) => state.models.choice(id),
+      )
+    )
+      return
+    step = plan.step
+    declaration = ctx.declaration
+    artifactId = proposal.artifactId
+    authorization = [proposal, resolution, issue.id, reporter.id]
+  } else if (ticket.feedback) {
+    const { decision, target, repairRunId } = ticket.feedback
+    const published = !!result?.commit
+    const previous =
+      resolution?.verification?.context ?? resolution?.repair?.context
+    if (
+      ticket.requester.type !== 'user' ||
+      !result ||
+      !target ||
+      repairRunId !== run.id ||
+      decision?.outcome !== 'repair' ||
+      decision.ticketId !== ticket.id ||
+      !decision.reason.trim() ||
+      !isDeepStrictEqual(decision.context, ticket.context) ||
+      (repair.feedbackPrefix &&
+        !isDeepStrictEqual(repair.feedbackPrefix.decision, decision)) ||
+      !sameFlow(sourceRecord.flow.key, ticket.flow) ||
+      sourceRecord.target.branch !== record.target.branch ||
+      (source.id !== reported.id &&
+        (source.stepId !== reported.stepId ||
+          sourceRecord.repairs?.[source.id]?.ticketId !== ticket.id ||
+          resolution?.ticketId !== ticket.id ||
+          previous?.stepRunId !== source.id ||
+          previous.workId !== source.workId ||
+          previous.revision !== repair.original.revision)) ||
+      (published
+        ? run.workId === source.workId ||
+          run.worktree === source.worktree ||
+          run.revision !== record.target.commit
+        : run.worktree !== source.worktree ||
+          run.workId !== source.workId ||
+          run.revision !==
+            (repair.feedbackPrefix
+              ? record.workChains?.[run.workId]?.head
+              : source.revision))
+    )
+      return
+    const reviewed = state.results.get(reported.id)
+    if (
+      reviewed.executionId !== reported.executionId ||
+      reviewed.workId !== reported.workId ||
+      reviewed.result.stepId !== reported.stepId ||
+      !sameFlow(reviewed.flow, ticket.flow) ||
+      ticket.evidence.some(
+        (ref) =>
+          ref.kind === 'result' &&
+          ref.id === reported.id &&
+          ref.revision !== reviewed.result.ref.revision,
+      )
+    )
+      return
+    if (target.kind === 'output') {
+      if (
+        !repairWritable(record, step, target.artifactId) ||
+        !reviewed.result.outputs.some(
+          (output, index) =>
+            output.artifactId === target.artifactId &&
+            output.revision === target.artifactRevision &&
+            Object.hasOwn(reviewed.evidence[index]?.hashes ?? {}, target.path),
+        )
+      )
+        return
+      artifactId = target.artifactId
+    } else {
+      // STEP and log feedback authorize rerunning the responsible STEP with
+      // its existing grants, not editing a newly inferred artifact.
+      if (
+        step.id !== reported.stepId ||
+        [...step.outputs, ...step.modifies].some(
+          (id) => !repairWritable(record, step, id),
+        )
+      )
+        return
+      if (target.kind === 'log') {
+        const logged = state.tools.invocation(target.invocationId)
+        if (logged.stepRunId !== reported.id) return
+        if (target.toolCallId !== undefined) {
+          const call = state.tools.call(target.toolCallId)
+          if (
+            !logged.toolCallIds.includes(call.id) ||
+            call.taskInvocationId !== logged.id ||
+            call.executionId !== reported.executionId ||
+            call.stepId !== reported.stepId ||
+            call.worktree !== reported.worktree
+          )
+            return
+        }
+      } else if (target.kind !== 'step') return
+    }
+    authorization = ticket.feedback
+  } else {
+    const assignment = resolution?.repair
+    if (
+      !result ||
+      ticket.requester.type !== 'step' ||
+      resolution?.ticketId !== ticket.id ||
+      !assignment?.handback ||
+      assignment.assignedTo !== step.id ||
+      !repairWritable(record, step, assignment.artifactId) ||
+      !isDeepStrictEqual(assignment.context, ticket.context) ||
+      (resolution.verification !== null &&
+        (resolution.verification.outcome !== 'pending' ||
+          !isDeepStrictEqual(
+            resolution.verification.context,
+            ticket.context,
+          ))) ||
+      source.id !== reported.id ||
+      source.workId !== run.workId ||
+      source.worktree !== run.worktree ||
+      source.revision !== run.revision
+    )
+      return
+    artifactId = assignment.artifactId
+    authorization = resolution
+  }
+
+  const task = step.tasks.find(({ id }) => id === invocation.taskId)
+  if (
+    task?.type !== 'llm' ||
+    declaration?.taskId !== task.id ||
+    !isDeepStrictEqual(declaration, ctx.declaration) ||
+    !isDeepStrictEqual(task, ctx.task) ||
+    !isDeepStrictEqual(step, ctx.step)
+  )
+    return
+  const decisions = []
+  for (const application of repair.applications ?? []) {
+    const question = thread.questions.find(
+      (q) => q.id === application.questionId,
+    )
+    if (
+      !question ||
+      question.ticketId !== ticket.id ||
+      question.asker.type !== 'step' ||
+      question.asker.stepId !== run.stepId ||
+      question.status !== 'answered' ||
+      question.context.stepRunId !== source.id ||
+      question.context.workId !== source.workId ||
+      ![repair.original.revision, source.revision].includes(
+        question.context.revision,
+      ) ||
+      question.answer?.id !== application.answerId ||
+      !question.answer.targets.some(
+        (target) =>
+          target.questionId === question.id &&
+          target.workId === question.context.workId &&
+          target.revision === question.context.revision &&
+          target.application === 'pending',
+      ) ||
+      !thread.applications?.some((item) => isDeepStrictEqual(item, application))
+    )
+      return
+    decisions.push(question)
+  }
+  const repairScope = createHash('sha256')
+    .update(
+      JSON.stringify([
+        run.stepId,
+        run.executionId,
+        run.startedAt,
+        step,
+        task,
+        declaration,
+        artifactId === undefined
+          ? record.flow.artifacts.filter(
+              ({ id }) =>
+                step.outputs.includes(id) || step.modifies.includes(id),
+            )
+          : record.flow.artifacts.find(({ id }) => id === artifactId),
+        repair,
+        ticket.executionId,
+        ticket.requester,
+        ticket.recipient,
+        ticket.context,
+        origin.context,
+        origin.evidence,
+        [
+          source.id,
+          source.executionId,
+          source.stepId,
+          source.workId,
+          source.worktree,
+          source.revision,
+        ],
+        authorization,
+        decisions,
+        ...(reporterLink === undefined ? [] : [reporterLink]),
+      ]),
+    )
+    .digest('hex')
+  return {
+    ...ctx,
+    record,
+    run,
+    step,
+    invocation,
+    task,
+    declaration,
+    repairScope,
+  }
+}
+
+export function webContext(ctx: ModelContext): WebContext | undefined {
   if (
     typeof ctx.stepWeb?.resolve !== 'function' ||
     typeof ctx.stepWeb.send !== 'function' ||
     ctx.step.internetAccess !== true
   )
     return
-  const current = nativeContext(ctx, false)
+  let current: WebContext | undefined
+  try {
+    current = ctx.record.repairs?.[ctx.run.id]
+      ? repairWebContext(ctx)
+      : nativeContext(ctx, false)
+  } catch (error) {
+    ctx.signal.throwIfAborted()
+    if (!(error instanceof ApiError)) throw error
+  }
   if (
     current &&
     isDeepStrictEqual(ctx.record.flow, current.record.flow) &&
@@ -202,8 +611,17 @@ export async function rebuildWebPrompt(ctx: ModelContext) {
   const verified = await verifiedWebContext(ctx)
   if (!verified) return
   const base = await buildPrompt(verified)
-  const fresh = webContext(verified)
-  if (fresh) return turnPrompt(fresh, base, true)
+  const fresh = webContext(ctx)
+  if (!fresh || fresh.repairScope !== verified.repairScope) return
+  const checkpoint = ctx.state.models.get(ctx.invocation.id)
+  if (
+    fresh.repairScope &&
+    checkpoint &&
+    checkpoint.repairFindingsDigest !==
+      findingsDigest(JSON.parse(base).historical_findings)
+  )
+    throw new NativeReplayUnavailable()
+  return turnPrompt(fresh, base, true)
 }
 
 function readNative(ctx: ModelContext, call: NativeRead) {
@@ -350,7 +768,7 @@ export function turnPrompt(
     nativeWeb?: NonNullable<ModelReply['nativeWeb']>
     feedback?: unknown
   }[] = []
-  const web = worktreeVerified && !!webContext(ctx)
+  const web = worktreeVerified ? webContext(ctx) : undefined
   const strict =
     hasWebHistory(checkpoint) || checkpoint?.nativeWeb !== undefined
   function samePrompt(prompt: string, receipt = scopeReceipt(prompt)) {
@@ -412,7 +830,13 @@ export function turnPrompt(
         questionId !== undefined ||
         nativeIds.get(call.callId) !== 1 ||
         !matchesScopeReceipt(exchange.receipt, active(), history) ||
-        !matchingWebBinding(ctx, binding, render(index > 0), call)
+        !matchingWebBinding(
+          ctx,
+          binding,
+          render(index > 0),
+          call,
+          web.repairScope,
+        )
       )
         throw new NativeReplayUnavailable()
       const terminal = terminalWebFeedback(ctx, binding)
@@ -584,7 +1008,7 @@ export function turnPrompt(
   // A saved response bypasses dispatch and may be applied directly. Do not
   // apply it when its scope or dependencies cannot be reproduced.
   if (
-    !repair &&
+    (!repair || strict) &&
     checkpoint?.nativeRead === undefined &&
     checkpoint?.nativeWeb === undefined &&
     checkpoint?.text !== undefined &&

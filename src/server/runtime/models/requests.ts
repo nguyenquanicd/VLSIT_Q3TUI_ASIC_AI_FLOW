@@ -217,10 +217,12 @@ export async function requestModel(
   const { state, invocation, run, signal } = ctx
   const store = state.models
   const ordinary = !ctx.record.repairs?.[run.id]
+  let saved = store.get(invocation.id)
   const projected = ordinary
     ? undefined
-    : findingsDigest(JSON.parse(initialPrompt ?? '{}')?.historical_findings)
-  let saved = store.get(invocation.id)
+    : initialPrompt === undefined
+      ? saved?.repairFindingsDigest
+      : findingsDigest(JSON.parse(initialPrompt).historical_findings)
   const checkpoint: ModelCheckpoint = saved
     ? { ...saved }
     : {
@@ -378,15 +380,28 @@ export async function requestModel(
     active(ctx)
     // A provider retry is another disclosure. Rebuild native history from
     // current grants and checkout evidence before every physical attempt.
+    const repairScope =
+      !ordinary && ctx.stepWeb ? webContext(ctx)?.repairScope : undefined
     const webPrompt =
-      ordinary && ctx.stepWeb ? await rebuildWebPrompt(ctx) : undefined
+      ctx.stepWeb && (ordinary || repairScope !== undefined)
+        ? await rebuildWebPrompt(ctx)
+        : undefined
     if (webHistory && webPrompt === undefined)
       throw new NativeReplayUnavailable()
     const prompt =
       webPrompt ?? (readHistory ? await replayPrompt() : initialPrompt)
     requireAttempt()
     if (nativeHistory) requireReplayAuthority()
-    if (webPrompt && !webContext(ctx)) throw new NativeReplayUnavailable()
+    if (webPrompt) {
+      const current = webContext(ctx)
+      if (!current || current.repairScope !== repairScope)
+        throw new NativeReplayUnavailable()
+      if (
+        repairScope !== undefined &&
+        findingsDigest(JSON.parse(webPrompt).historical_findings) !== projected
+      )
+        throw new NativeReplayUnavailable()
+    }
     requireWebJournal(ctx, checkpoint)
     if (prompt === undefined) throw new NativeReplayUnavailable()
     if (waiting?.retryAt) verifyRepairFindings()
@@ -445,6 +460,7 @@ export async function requestModel(
         ...(variant !== undefined && { variant }),
         prompt,
         ...(ordinary && { promptKind: 'ordinary-step' as const }),
+        ...(!ordinary && webEnabled && { promptKind: 'repair-step' as const }),
         ...(nativeEnabled && { nativeRead: true }),
         ...(webEnabled && { nativeWeb: true }),
         signal,
@@ -486,12 +502,17 @@ export async function requestModel(
         cost: price(usage),
       })
       if (rejected) return
+      const checkWeb = webHistory || (webEnabled && repairScope !== undefined)
+      const currentWeb =
+        checkWeb && !signal.aborted ? webContext(ctx) : undefined
       if (
         !ownsModelInvocation(ctx) ||
         !isDeepStrictEqual(store.get(invocation.id), saved) ||
-        (nativeHistory &&
+        ((nativeHistory || checkWeb) &&
           !signal.aborted &&
-          !(webHistory ? webContext(ctx) : nativeContext(ctx)))
+          (checkWeb
+            ? !currentWeb || currentWeb.repairScope !== repairScope
+            : !nativeContext(ctx)))
       ) {
         rejected = new NativeReplayUnavailable()
         return
@@ -507,6 +528,7 @@ export async function requestModel(
             checkpoint.requestId,
             prompt,
             result.nativeWeb,
+            repairScope,
           )
         }
         if (ordinary && !('nativeRead' in result) && !('nativeWeb' in result))
