@@ -3206,31 +3206,27 @@ linux(
   45000,
 )
 
+const branchStep = step
+  .replace(
+    '  - draft:',
+    '  - inspect:\n      type: llm\n      output_format: text\n  - draft:',
+  )
+  .replace('pass:', 'run:\n  - inspect:\n      next: [draft]\n  - draft\npass:')
+
 linux(
   'invalid branch is corrected in place before dispatching only the selected task',
   async () => {
     const prompts: string[] = []
-    const t = await start(
-      async ({ prompt }) => {
-        prompts.push(prompt)
-        const text = [
-          '{"response":"analysis","next":"bad"}',
-          '{"response":"analysis","next":"draft"}',
-          '# Report',
-        ][prompts.length - 1]
-        if (!text) throw Error('Unexpected request')
-        return { ...reply, text }
-      },
-      step
-        .replace(
-          '  - draft:',
-          '  - inspect:\n      type: llm\n      output_format: text\n  - draft:',
-        )
-        .replace(
-          'pass:',
-          'run:\n  - inspect:\n      next: [draft]\n  - draft\npass:',
-        ),
-    )
+    const t = await start(async ({ prompt }) => {
+      prompts.push(prompt)
+      const text = [
+        '{"response":"analysis","next":"bad"}',
+        '{"response":"analysis","next":"draft"}',
+        '# Report',
+      ][prompts.length - 1]
+      if (!text) throw Error('Unexpected request')
+      return { ...reply, text }
+    }, branchStep)
     try {
       await t.settled()
       expect(prompts).toHaveLength(3)
@@ -3238,6 +3234,253 @@ linux(
       expect(t.history().map((i) => i.taskId)).toEqual(['inspect', 'draft'])
       expect(t.state.models.choice(t.history()[0]?.id ?? '')).toBe('draft')
       expect(t.state.results.get(t.run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'STEP turn limit preserves a blocking answer, usage and completed writes for explicit continuation',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(
+      async ({ prompt }) => {
+        prompts.push(prompt)
+        switch (prompts.length) {
+          case 1:
+            return {
+              ...reply,
+              text: 'Q3_TOOL {"tool":"write","path":"report.md","content":"First write"}',
+            }
+          case 32:
+            return {
+              ...reply,
+              text: 'Q3_TOOL {"tool":"ask","recipient":"User","content":"Continue?"}',
+            }
+          case 34:
+            return reply
+          default:
+            if (prompts.length <= 33)
+              return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
+            throw Error('Unexpected model dispatch.')
+        }
+      },
+      step.replace('report: {from: response}', 'report'),
+      'execution:\n  llm_budget: {amount: 16, currency: USD}\n',
+    )
+    try {
+      const { c, observer, id, run } = t
+      const invocations = async () =>
+        (await observer.execution.listInvocations({ stepRunId: run.id })).items
+      const usage = async () =>
+        (await observer.usage.listCalls({ scope: 'project', executionId: id }))
+          .items
+      await t.settled()
+      const budget = await c.usage.getBudget({
+        owner: 'execution',
+        executionId: id,
+      })
+      if (budget?.owner !== 'execution' || !budget.held)
+        throw Error('Missing budget hold.')
+      expect(prompts).toHaveLength(16)
+      await c.usage.increaseBudget({
+        executionId: id,
+        ticketId: budget.ticketId,
+        revision: budget.revision,
+        newLimit: 50,
+      })
+      await until(() => !!t.history()[0]?.waitingQuestion)
+      await t.settled()
+      const [asking] = await invocations()
+      if (!asking?.waitingQuestion) throw Error('Missing blocking question.')
+      expect(asking.heldRequest).toBeUndefined()
+      expect(prompts).toHaveLength(32)
+      const { questionId } = asking.waitingQuestion
+      await c.tickets.submitAnswer({
+        questions: [{ questionId, workId: run.workId, revision: run.revision }],
+        content: 'Use the recorded write.',
+      })
+      await until(() => !!t.history()[0]?.heldRequest)
+      expect(await t.settled()).toMatchObject({ status: 'waiting' })
+      const [invocation] = await invocations()
+      const hold = invocation?.heldRequest
+      if (!hold || !invocation) throw Error('Missing turn limit hold.')
+      expect(invocation.id).toBe(asking.id)
+      expect(invocation.waitingQuestion).toBeUndefined()
+      expect(hold).toMatchObject({
+        action: 'retry',
+        model: 'team/vendor/model',
+        reason: expect.stringContaining('32-turn limit'),
+      })
+      expect(hold.retryAt).toBeUndefined()
+      const before = await usage()
+      expect(before).toHaveLength(32)
+      await expect(
+        observer.connections.retryRequest(hold.requestId),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+      await c.execution.pause(id)
+      await expect(c.connections.retryRequest(hold.requestId)).rejects.toThrow()
+      await c.execution.resume(id)
+      await t.settled()
+      expect(await invocations()).toEqual([invocation])
+      expect(await usage()).toEqual(before)
+      expect(prompts).toHaveLength(32)
+
+      const path = join(run.worktree, 'report.md')
+      expect(readFileSync(path, 'utf8')).toBe('First write')
+      writeFileSync(path, 'Changed by test after the write')
+      await c.connections.retryRequest(hold.requestId)
+      await until(() => t.history()[0]?.status === 'completed')
+      await t.settled()
+      expect(prompts).toHaveLength(34)
+      const continuation = JSON.parse(prompts[32] ?? '{}')
+      expect(continuation).toMatchObject({
+        step_session_id: JSON.parse(prompts[0] ?? '{}').step_session_id,
+        assignment: { step_run_id: run.id, invocation_id: invocation.id },
+      })
+      expect(continuation.history).toHaveLength(32)
+      expect(continuation.history[0]?.feedback).toEqual({ result: 'Written.' })
+      expect(continuation.history[31]?.feedback?.result).toMatchObject({
+        questionId,
+        answer: 'Use the recorded write.',
+      })
+      expect(readFileSync(path, 'utf8')).toBe('Changed by test after the write')
+      expect(await invocations()).toMatchObject([
+        { id: invocation.id, status: 'completed' },
+      ])
+      const calls = await usage()
+      expect(calls).toHaveLength(34)
+      expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(34)
+      expect(
+        calls.every(
+          (call) =>
+            call.owner === 'step' && call.taskInvocationId === invocation.id,
+        ),
+      ).toBe(true)
+      expect(calls.some((call) => call.requestId === hold.requestId)).toBe(
+        false,
+      )
+      expect(t.state.results.get(run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a valid branch on the 32nd turn completes and starts only the selected task',
+  async () => {
+    const tasks: string[] = []
+    const t = await start(async ({ prompt }) => {
+      tasks.push(JSON.parse(prompt).assignment.task_id)
+      if (tasks.length < 32)
+        return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
+      if (tasks.length === 32)
+        return { ...reply, text: '{"response":"analysis","next":"draft"}' }
+      return reply
+    }, branchStep)
+    try {
+      await t.settled()
+      expect(tasks).toEqual([...Array(32).fill('inspect'), 'draft'])
+      expect(t.history()).toMatchObject([
+        { taskId: 'inspect', status: 'completed' },
+        { taskId: 'draft', status: 'completed' },
+      ])
+      expect(t.history().every((work) => !work.heldRequest)).toBe(true)
+      expect(t.state.results.get(t.run.id).result.canApprove).toBe(true)
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
+  'a STEP branch limit counts consecutive replies across provider Retry and rejects stale authorization',
+  async () => {
+    const prompts: string[] = []
+    const t = await start(async ({ prompt }) => {
+      prompts.push(prompt)
+      switch (prompts.length) {
+        case 3:
+          return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
+        case 6:
+        case 8:
+          throw new ModelFailure('quota')
+        case 9:
+          return { ...reply, text: '{"response":"analysis","next":"draft"}' }
+        case 10:
+          return reply
+        default:
+          return { ...reply, text: '{"response":"analysis","next":"bad"}' }
+      }
+    }, branchStep)
+    try {
+      const { c, id } = t
+      const request = () => {
+        const hold = t.history()[0]?.heldRequest
+        if (!hold) throw Error('Missing held request.')
+        return hold
+      }
+      await t.settled()
+      expect(prompts).toHaveLength(6)
+      const provider = request()
+      expect(provider).toMatchObject({
+        action: 'retry',
+        reason: 'Subscription quota exhausted.',
+      })
+      await c.connections.retryRequest(provider.requestId)
+      await t.settled()
+      expect(prompts).toHaveLength(7)
+      expect(prompts[6]).toBe(prompts[5])
+      const limit = request()
+      expect(limit).toMatchObject({
+        action: 'retry',
+        reason: expect.stringContaining('3 invalid branch choices in a row'),
+      })
+      expect(limit.requestId).not.toBe(provider.requestId)
+      // The API-key catalog worker is offline; this is a connection recovery
+      // notification, not a live provider authentication or inference check.
+      expect(
+        await c.connections.authenticate({
+          connectionId: 'team',
+          method: 'api_key',
+          apiKey: randomUUID(),
+        }),
+      ).toMatchObject({ status: 'connected' })
+      expect(await c.connections.reconnect('team')).toMatchObject({
+        status: 'connected',
+      })
+      expect(request()).toEqual(limit)
+      expect(prompts).toHaveLength(7)
+      await c.execution.pause(id)
+      await c.execution.resume(id)
+      await t.settled()
+      expect(request()).toEqual(limit)
+      expect(prompts).toHaveLength(7)
+      await c.connections.retryRequest(limit.requestId)
+      await t.settled()
+      expect(prompts).toHaveLength(8)
+      const nextProvider = request()
+      expect(nextProvider.reason).toBe(provider.reason)
+      expect(nextProvider.requestId).not.toBe(limit.requestId)
+      await expect(
+        c.connections.retryRequest(limit.requestId),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      expect(request()).toEqual(nextProvider)
+      expect(prompts).toHaveLength(8)
+      await c.connections.retryRequest(nextProvider.requestId)
+      await t.settled()
+      expect(prompts).toHaveLength(10)
+      expect(prompts[8]).toBe(prompts[7])
+      expect(JSON.parse(prompts[8] ?? '{}').history).toHaveLength(6)
+      expect(t.history()).toMatchObject([
+        { taskId: 'inspect', status: 'completed' },
+        { taskId: 'draft', status: 'completed' },
+      ])
     } finally {
       await t.close()
     }

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `3e8d9d2` (STEP declaration and SDK proof).
+Updated 2026-12-29. Tracked checkpoint: `6ad38cb` (STEP inputs and instructions).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -62,8 +62,9 @@ at `fa23284` and [editor wrapping](verification/reviews/S06.md#editor-wrapping)
 at `0422cef`. QC accepted [Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability)
 at `b67fda1` and [connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing)
 at `184a391`. QC accepted [S10-A through C](verification/reviews/S10.md)
-at `3e8d9d2`. Next: verify on-demand artifact reads and system message
-separation for ordinary invocations. Web tools remain disabled.
+at `3e8d9d2` and [ordinary invocation changes](verification/reviews/S10.md#ordinary-invocation-review)
+at `6ad38cb`. Next: verify the STEP turn limits and explicit continuation.
+Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- STEP model tasks now wait for your decision after 32 turns that need
+  follow-up or three consecutive invalid branch choices. Choose Retry to
+  continue the same task from its checkpoint, or stop the execution.
 - Ordinary STEP model tasks now receive a list of readable files and can
   request their contents as needed. For OpenAI-compatible Chat Completions
   gateways, stage instructions are sent separately as a system message.

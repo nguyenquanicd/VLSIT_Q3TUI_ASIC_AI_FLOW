@@ -7,7 +7,7 @@ import {
 } from '../../tickets/questions'
 import { createStepTicket } from '../../tickets/service'
 import { applyResponse, buildPrompt } from './context'
-import { requestModel } from './requests'
+import { holdAtTurnLimit, requestModel } from './requests'
 import { displayedEvidence } from './tool-evidence'
 import { toolFeedback, turnPrompt } from './turn'
 import type { ModelContext, ModelSend } from './types'
@@ -26,6 +26,9 @@ export async function dispatchModel(
   notify()
   try {
     for (;;) {
+      signal.throwIfAborted()
+      const limit = holdAtTurnLimit(ctx)
+      if (limit) return { status: 'waiting' as const, reason: limit.reason }
       const prompt = await buildPrompt(ctx)
       signal.throwIfAborted()
       const outcome = await requestModel(
@@ -102,10 +105,15 @@ export async function dispatchModel(
           )
         )
           throw error
-        state.models.followUp(invocation.id, {
-          error:
-            'Invalid branch. Choose one of the declared next invocation IDs.',
-        })
+        state.models.followUp(
+          invocation.id,
+          {
+            error:
+              'Invalid branch. Choose one of the declared next invocation IDs.',
+          },
+          undefined,
+          'invalid_branch',
+        )
         continue
       }
       state.tickets.atomic(() => {

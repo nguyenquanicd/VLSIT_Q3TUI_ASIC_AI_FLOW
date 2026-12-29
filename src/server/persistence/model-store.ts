@@ -81,6 +81,8 @@ export interface ModelCheckpoint {
   modelId: string
   retries: number
   held?: HeldModelRequest
+  turnWindow?: { completed: number; invalidBranches: number }
+  turnLimit?: 'completed_turns' | 'invalid_branches'
   history?: Exchange[]
   prompt?: string
   text?: string
@@ -156,6 +158,13 @@ export class ModelStore {
         checkpoint.connectionId = ''
         checkpoint.modelId = ''
       }
+      if (action === 'retry' && checkpoint.turnLimit) {
+        delete checkpoint.turnLimit
+        delete checkpoint.turnWindow
+        // The hold was not a provider attempt. Its authorization must not
+        // also apply to a later provider hold on the continuation.
+        checkpoint.requestId = randomUUID()
+      }
       delete checkpoint.held
       this.put(checkpoint)
       return checkpoint.invocationId
@@ -174,6 +183,7 @@ export class ModelStore {
     invocationId: string,
     feedback?: unknown,
     questionId?: string,
+    kind?: 'invalid_branch',
   ): void {
     this.atomic(() => {
       const current = this.get(invocationId)
@@ -188,6 +198,7 @@ export class ModelStore {
         modelId,
         prompt,
         text,
+        turnWindow,
         history = [],
       } = current
       this.put({
@@ -197,6 +208,14 @@ export class ModelStore {
         modelId,
         requestId: randomUUID(),
         retries: 0,
+        // Legacy checkpoints start counting without interpreting old replies.
+        turnWindow: {
+          completed: (turnWindow?.completed ?? 0) + 1,
+          invalidBranches:
+            kind === 'invalid_branch'
+              ? (turnWindow?.invalidBranches ?? 0) + 1
+              : 0,
+        },
         history: [
           ...history,
           feedback === undefined

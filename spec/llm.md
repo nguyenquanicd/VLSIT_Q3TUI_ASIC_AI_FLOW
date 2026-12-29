@@ -131,6 +131,25 @@ An execution that was explicitly paused or reopened after an application crash w
 an explicit [Resume](engine.md#pause-and-resume). The [execution budget](#execution-budget)
 still applies to continuation requests.
 
+## STEP invocation turn limits
+
+Within a STEP model task invocation, hold before the next call after 32
+completed model turns that need follow-up, or after three consecutive invalid
+branch choices. A valid final response completes the invocation without a hold,
+including on the last permitted turn. These limits are separate from provider
+retries and from [task flow loops](step.md#loop-limits).
+
+Show the reason in Step Inspect and offer **Retry** on the held request, or
+let the user stop the execution. Only Retry of this hold opens a fresh window
+for the same invocation. Preserve the checkpoint, authorized history and recorded
+tool results; do not repeat completed effects. Blocking questions still wait
+for their answers, and an answer does not open a fresh window.
+
+Pause and Resume, reopening, reconnecting, raising the budget and retrying a
+provider error do not reset the window. Normal dispatch checks still apply
+after Retry. Older checkpoints without window counts retain their history and
+start counting from their next completed follow-up.
+
 ## Usage and cost
 
 Record each model call with its time, connection, model, and reported usage. Associate

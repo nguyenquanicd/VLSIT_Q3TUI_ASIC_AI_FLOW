@@ -5,7 +5,10 @@ import { join } from 'node:path'
 import type { ResolvedStep } from '../../src/api/workflow'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
-import { requestModel } from '../../src/server/runtime/models/requests'
+import {
+  holdAtTurnLimit,
+  requestModel,
+} from '../../src/server/runtime/models/requests'
 import {
   type ModelContext,
   ModelFailure,
@@ -432,6 +435,52 @@ test('follow-ups archive completed pairs and start independent retries on the sa
     { prompt: 'Choose again', text: 'done' },
   ])
   expect(ctx.state.models.history('other')).toEqual([])
+})
+
+test('legacy replies are retained without giving their text authority over a reopened window', async () => {
+  const feedback = {
+    error: 'Invalid branch. Choose one of the declared next invocation IDs.',
+  }
+  const legacyHistory = Array.from({ length: 32 }, () => ({
+    prompt: '',
+    text: 'legacy reply',
+    feedback,
+  }))
+  ctx.state.models.put({
+    invocationId: 'inv',
+    stepRunId: 'run',
+    connectionId: 'team',
+    modelId: 'org/model',
+    requestId: 'legacy',
+    retries: 0,
+    history: legacyHistory,
+  })
+  reopen()
+  expect(holdAtTurnLimit(ctx)).toBeUndefined()
+  for (let n = 1; n <= 3; n++) {
+    expect(await request()).toEqual({ text: 'done' })
+    ctx.state.models.followUp('inv', feedback, undefined, 'invalid_branch')
+    reopen()
+    expect(ctx.state.models.get('inv')?.turnWindow).toEqual({
+      completed: n,
+      invalidBranches: n,
+    })
+  }
+  const held = holdAtTurnLimit(ctx)
+  if (!held) throw Error('Missing persisted branch limit.')
+  reopen()
+  expect(ctx.invocation.heldRequest).toEqual(held)
+  expect(holdAtTurnLimit(ctx)).toEqual(held)
+  expect(ctx.state.usage.calls()).toHaveLength(3)
+  const history = ctx.state.models.history('inv')
+  expect(history.slice(0, 32)).toEqual(legacyHistory)
+  expect(ctx.state.models.retry(held.requestId)).toBe('inv')
+  reopen()
+  expect(holdAtTurnLimit(ctx)).toBeUndefined()
+  expect(ctx.state.models.history('inv')).toEqual(history)
+  expect(() => ctx.state.models.retry(held.requestId)).toThrow()
+  expect(await request()).toEqual({ text: 'done' })
+  expect(ctx.state.usage.calls()).toHaveLength(4)
 })
 
 test('interrupted dispatch keeps partial usage and prevents dispatch while paused', async () => {

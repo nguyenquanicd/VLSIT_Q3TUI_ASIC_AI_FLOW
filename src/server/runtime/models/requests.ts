@@ -13,6 +13,8 @@ import {
 } from './types'
 
 const maxRetries = 3
+const maxCompletedTurns = 32
+const maxInvalidBranches = 3
 const now = () => new Date().toISOString()
 function selection(ctx: ModelContext) {
   const value =
@@ -40,6 +42,38 @@ function held(
     action,
     reason,
   }
+}
+
+export function holdAtTurnLimit(ctx: ModelContext) {
+  const { state, invocation, run } = ctx
+  const checkpoint = state.models.get(invocation.id)
+  const window = checkpoint?.turnWindow
+  if (!window || checkpoint.text !== undefined) return
+  const limit =
+    window.invalidBranches >= maxInvalidBranches
+      ? 'invalid_branches'
+      : window.completed >= maxCompletedTurns
+        ? 'completed_turns'
+        : undefined
+  if (!limit) return
+  if (checkpoint.stepRunId !== run.id || invocation.stepRunId !== run.id)
+    throw new ApiError('CONFLICT', 'Model invocation changed.')
+  const request = held(
+    checkpoint,
+    'retry',
+    limit === 'invalid_branches'
+      ? `STEP model returned ${maxInvalidBranches} invalid branch choices in a row. Retry to continue from the checkpoint.`
+      : `STEP model reached the ${maxCompletedTurns}-turn limit. Retry to continue from the checkpoint.`,
+  )
+  state.models.atomic(() => {
+    checkpoint.turnLimit = limit
+    checkpoint.held = request
+    state.models.put(checkpoint)
+    invocation.status = 'waiting'
+    invocation.heldRequest = request
+    state.tools.putInvocation(invocation)
+  })
+  return request
 }
 
 export function modelHold(
