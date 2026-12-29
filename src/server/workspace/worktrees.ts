@@ -215,6 +215,34 @@ function validateWorktree(root: string, workId: string, commit: string) {
     )
 }
 
+// Read-only check for a returned model tool call. Unlike preparation, this
+// never creates a checkout or modifies its registration, index or HEAD.
+export async function worktreeIsCurrent(
+  root: string,
+  { workId, worktree, revision }: StepRun,
+): Promise<boolean> {
+  try {
+    validateWorktree(root, workId, revision)
+    const project = await realpath(root)
+    const expected = join(project, '.q3studio', 'state', 'worktrees', workId)
+    if (
+      worktree !== expected ||
+      relative(expected, await realpath(expected)) ||
+      pending.has(expected)
+    )
+      return false
+    await directory(expected)
+    const admin = await verifyRegistration(
+      expected,
+      await commonDirectory(project),
+      revision.toLowerCase(),
+    )
+    return (await entry(join(admin, 'index')))?.isFile() === true
+  } catch {
+    return false
+  }
+}
+
 export async function prepareWorktree(
   root: string,
   workId: string,

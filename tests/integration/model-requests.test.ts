@@ -196,6 +196,7 @@ test('ordinary dispatch tags the transport input but persists the complete logic
 })
 
 test('a repair association keeps the original prompt untagged even if JSON looks ordinary', async () => {
+  ctx.task.read = ['fixture-input']
   ctx.record.repairs = {
     [ctx.run.id]: {
       ticketId: 'repair',
@@ -222,7 +223,130 @@ test('a repair association keeps the original prompt untagged even if JSON looks
   ).toEqual({ text: 'done' })
   expect(inputs).toHaveLength(1)
   expect(inputs[0]?.promptKind).toBeUndefined()
+  expect(inputs[0]?.nativeRead).toBeUndefined()
   expect(inputs[0]?.prompt).toBe(prompt)
+})
+
+function enableNative() {
+  ctx.task.read = ['fixture-input']
+  ctx.step.inputs = [
+    { id: 'fixture-input', required: true, invalidateOnChange: true },
+  ]
+  ctx.record.flow.stages = [
+    {
+      id: 'stage',
+      definition: { kind: 'stage', ...ctx.record.flow.key },
+      displayName: 'Stage',
+      parameters: {},
+      steps: [ctx.step],
+    },
+  ]
+  ctx.record.flow.artifacts = [
+    {
+      id: 'fixture-input',
+      paths: ['input.txt'],
+      excludes: [],
+      source: { kind: 'supplied', writable: false },
+      consumers: [ctx.step.id],
+      modifiers: [],
+    },
+  ]
+  const stored = ctx.state.executions.get(ctx.run.executionId)
+  ctx.state.executions.save({ ...stored, flow: ctx.record.flow })
+}
+
+test('ordinary text remains available without a persisted built-in assignment', async () => {
+  ctx.task.read = ['fixture-input']
+  const result = await request(async (input) => {
+    expect(input.promptKind).toBe('ordinary-step')
+    expect(input.nativeRead).toBeUndefined()
+    return reply
+  })
+  expect(result).toEqual({ text: reply.text })
+})
+
+test('native replies are metered and persisted before they can be resumed', async () => {
+  enableNative()
+  const nativeRead = { callId: 'call_fixture', path: 'input.txt' }
+  let sent = 0
+  const send: ModelSend = async (input) => {
+    sent++
+    expect(input.promptKind).toBe('ordinary-step')
+    expect(input.nativeRead).toBe(true)
+    return { ...reply, text: '', nativeRead }
+  }
+  const first = await request(send)
+  expect(first).toEqual({ nativeRead, requestId: expect.any(String) })
+  expect(ctx.state.models.get('inv')).toMatchObject({
+    prompt: 'fixture',
+    text: '',
+    nativeRead,
+  })
+  reopen()
+  expect(await request(send)).toEqual(first)
+  expect(sent).toBe(1)
+  if (!('nativeRead' in first)) throw Error('Missing native fixture reply.')
+  ctx.state.models.followUpNative('inv', first.requestId, nativeRead, {
+    result: 'input',
+  })
+  const next = ctx.state.models.get('inv')
+  if (!next) throw Error('Missing native continuation checkpoint.')
+  ctx.state.models.put({ ...next, prompt: 'fixture', text: '', nativeRead })
+  await expect(request(send)).rejects.toThrow('Invalid model response.')
+  expect(sent).toBe(1)
+  expect(ctx.state.models.history('inv')).toHaveLength(1)
+  expect(ctx.state.usage.calls()).toHaveLength(1)
+})
+
+for (const [name, nativeRead, text, enabled] of [
+  ['unsolicited', { callId: 'call_x', path: 'input.txt' }, '', false],
+  ['mixed', { callId: 'call_x', path: 'input.txt' }, 'write this', true],
+  ['empty ID', { callId: '', path: 'input.txt' }, '', true],
+  ['empty path', { callId: 'call_x', path: ' ' }, '', true],
+  ['extra field', { callId: 'call_x', path: 'input.txt', extra: 1 }, '', true],
+] as const) {
+  test(`rejects ${name} native responses before writing an actionable checkpoint`, async () => {
+    if (enabled) enableNative()
+    await expect(
+      request(async () => ({ ...reply, text, nativeRead })),
+    ).rejects.toThrow('Invalid model response.')
+    expect(ctx.state.models.get('inv')?.nativeRead).toBeUndefined()
+    expect(ctx.state.models.get('inv')?.text).toBeUndefined()
+  })
+}
+
+test('native follow-ups exhaust the same persisted turn window without another send', async () => {
+  enableNative()
+  let sent = 0
+  const send: ModelSend = async () => ({
+    ...reply,
+    text: '',
+    nativeRead: { callId: `call_${++sent}`, path: 'input.txt' },
+  })
+  for (let i = 0; i < 32; i++) {
+    expect(holdAtTurnLimit(ctx)).toBeUndefined()
+    if (i === 0) await request(send)
+    const current = ctx.state.models.get('inv')
+    if (!current) throw Error('Missing native fixture reply.')
+    const nativeRead = { callId: `call_${i + 1}`, path: 'input.txt' }
+    ctx.state.models.put({
+      ...current,
+      prompt: 'fixture',
+      text: '',
+      nativeRead,
+    })
+    ctx.state.models.followUpNative('inv', current.requestId, nativeRead, {
+      result: 'input',
+    })
+  }
+  reopen()
+  expect(holdAtTurnLimit(ctx)).toMatchObject({
+    action: 'retry',
+    reason: expect.stringContaining('32-turn limit'),
+  })
+  expect(await request(send)).toHaveProperty('held')
+  expect(sent).toBe(1)
+  expect(ctx.state.usage.calls()).toHaveLength(1)
 })
 
 test('three retries share a request and record each dispatch, then require explicit authorization', async () => {

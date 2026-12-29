@@ -6,12 +6,29 @@ import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
 import type { Credential } from './agent-credentials'
 import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
+import {
+  invocationJson,
+  readDescription,
+  readParameters,
+  readPath,
+  readTool,
+  responsesEnvelope,
+  type StepWire,
+  splitInvocation,
+  stepContext,
+  stepRequest,
+  stepWire,
+  validCallId,
+} from './step-wire'
 import { subscriptionModels } from './subscriptions'
 
 type Attempt = {
   input: ModelInput
   user: string
   system?: string
+  step?: StepWire
+  envelope?: ReturnType<typeof responsesEnvelope>
+  maxTokens?: number
   sent: boolean
   failure?: ModelFailure
   subscription: boolean
@@ -31,31 +48,8 @@ function splitPrompt(
     config.provider !== 'openai-compatible'
   )
     return { user: input.prompt }
-  let context: unknown
-  try {
-    context = JSON.parse(input.prompt)
-  } catch {
-    throw new ModelFailure('invalid')
-  }
-  if (
-    !context ||
-    typeof context !== 'object' ||
-    !('kind' in context) ||
-    context.kind !== 'invocation' ||
-    !('assignment' in context)
-  )
-    throw new ModelFailure('invalid')
-  const assignment = context.assignment
-  if (
-    !assignment ||
-    typeof assignment !== 'object' ||
-    !('system_prompt' in assignment) ||
-    !Object.hasOwn(assignment, 'system_prompt') ||
-    typeof assignment.system_prompt !== 'string'
-  )
-    throw new ModelFailure('invalid')
-  const { system_prompt: system, ...task } = assignment
-  return { system, user: JSON.stringify({ ...context, assignment: task }) }
+  const { system, user } = splitInvocation(invocationJson(input.prompt))
+  return { system, user: JSON.stringify(user) }
 }
 
 // Reject unexpected content, tool or continuation fields instead of trying to
@@ -156,6 +150,7 @@ export async function rejection(response: Response, subscription: boolean) {
 export function observeUsage(
   response: Response,
   attempt: Pick<Attempt, 'charge' | 'reported'>,
+  observeFrame?: (frame: unknown) => void,
 ) {
   if (!response.body) return response
   const decoder = new TextDecoder()
@@ -169,9 +164,14 @@ export function observeUsage(
         )
         pending = (lines.pop() ?? '').slice(-1048576)
         for (const line of lines) {
-          if (!line.startsWith('data:') || !line.includes('"usage"')) continue
+          if (
+            !line.startsWith('data:') ||
+            (!observeFrame && !line.includes('"usage"'))
+          )
+            continue
           try {
             const frame = JSON.parse(line.slice(5))
+            observeFrame?.(frame)
             const usage =
               frame.response?.usage ?? frame.message?.usage ?? frame.usage
             if (!usage) continue
@@ -307,6 +307,20 @@ export function inference(transport: Transport, gateway?: string) {
       })
       await ctx.tool.transform((editor) => {
         for (const tool of editor.list()) editor.remove(tool.id)
+        if (!gateway)
+          editor.add({
+            name: readTool,
+            description: readDescription,
+            input: readParameters,
+            options: { codemode: false },
+            async execute(_input, context) {
+              // The SDK needs a registered function definition. This stub has
+              // no implementation; only Q3 can act on the typed call event.
+              if (!attempts.get(context.sessionID)?.step)
+                throw new ModelFailure('invalid')
+              return { content: 'Q3 handles this call in a separate request.' }
+            },
+          })
       })
       await ctx.session.hook('title', (event) => {
         event.result = 'Q3'
@@ -317,6 +331,10 @@ export function inference(transport: Transport, gateway?: string) {
       await ctx.session.hook('context', async (event) => {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
+        if (attempt.step) {
+          attempt.maxTokens = stepContext(event, attempt.step)
+          return
+        }
         event.system =
           attempt.system === undefined
             ? []
@@ -354,7 +372,10 @@ export function inference(transport: Transport, gateway?: string) {
         if (
           attempt.sent ||
           attempt.input.signal.aborted ||
-          !allowedRequest(body, attempt)
+          !(attempt.step
+            ? event.model.id === attempt.input.modelId &&
+              stepRequest(event, body, attempt.step, attempt.maxTokens)
+            : allowedRequest(body, attempt))
         )
           return
         attempt.sent = true
@@ -371,7 +392,7 @@ export function inference(transport: Transport, gateway?: string) {
           if (!response.ok)
             attempt.failure = await rejection(response, attempt.subscription)
           event.response = response.ok
-            ? observeUsage(response, attempt)
+            ? observeUsage(response, attempt, attempt.envelope?.observe)
             : response
         } catch {
           attempt.failure = new ModelFailure('interrupted')
@@ -430,6 +451,14 @@ export function inference(transport: Transport, gateway?: string) {
       selected = await find()
     }
     if (!selected) throw new ModelFailure('invalid')
+    const step =
+      input.promptKind === 'ordinary-step' &&
+      input.nativeRead === true &&
+      config.provider === 'openai' &&
+      config.base_url === undefined &&
+      selected.capabilities.tools === true
+        ? stepWire(prompt, selected.modelID)
+        : undefined
     const price = selected.cost.find((c) => !c.tier)
     const rates =
       config.models?.[modelId]?.pricing ??
@@ -448,7 +477,12 @@ export function inference(transport: Transport, gateway?: string) {
         title: 'Q3',
         model: { providerID, id: selectedId },
         location: { directory: process.cwd() },
-        permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+        permissions: [
+          { action: '*', resource: '*', effect: 'deny' },
+          ...(step
+            ? [{ action: readTool, resource: '*', effect: 'allow' as const }]
+            : []),
+        ],
       },
       { signal },
     )
@@ -456,6 +490,8 @@ export function inference(transport: Transport, gateway?: string) {
     const attempt: Attempt = {
       input,
       ...wirePrompt,
+      step,
+      envelope: step ? responsesEnvelope() : undefined,
       config,
       credential,
       sent: false,
@@ -472,14 +508,21 @@ export function inference(transport: Transport, gateway?: string) {
         'session.execution.interrupted',
         'session.execution.succeeded',
         'session.step.ended',
+        'session.step.failed',
         'session.retry.scheduled',
         'session.tool.input.started',
+        'session.tool.input.ended',
+        'session.tool.called',
       ],
     })
     let text = ''
     let tokens: ModelReply['tokens'] = {}
     let finished = false
     let started = false
+    let callId: string | undefined
+    let rawInput: string | undefined
+    let nativeRead: ModelReply['nativeRead']
+    let invalidCall = false
     try {
       for await (const event of events) {
         if (event.type === 'server.connected') {
@@ -491,26 +534,82 @@ export function inference(transport: Transport, gateway?: string) {
         if (event.data.sessionID !== sessionID) continue
         if (event.type === 'session.text.delta') {
           text += event.data.delta
-          onText(event.data.delta)
+          if (!step) onText(event.data.delta)
         } else if (event.type === 'session.tool.input.started') {
-          // No tool is offered. End before the SDK can follow up on a call.
-          break
-        } else if (event.type === 'session.step.ended') {
+          if (!step) break
+          const { id, name } = event.data
+          if (
+            callId !== undefined ||
+            name !== readTool ||
+            !validCallId(id) ||
+            step.ids.has(id)
+          )
+            invalidCall = true
+          callId = id
+        } else if (event.type === 'session.tool.input.ended') {
+          if (!step || rawInput !== undefined || event.data.id !== callId)
+            invalidCall = true
+          rawInput = event.data.text
+        } else if (event.type === 'session.tool.called') {
+          const { id, input, executed } = event.data
+          const path = readPath(input, rawInput)
+          if (!step || id !== callId || executed || !path || nativeRead)
+            invalidCall = true
+          else nativeRead = { callId: id, path }
+        } else if (
+          event.type === 'session.step.ended' ||
+          event.type === 'session.step.failed'
+        ) {
+          if (event.type === 'session.step.failed' && !step) continue
           const t = event.data.tokens
-          tokens = {
-            ...(attempt.reported.input ||
-            (config.provider === 'claude-agent' && t.input > 0)
-              ? {
-                  input: t.input,
-                  cacheRead: t.cache.read,
-                  cacheWrite: t.cache.write,
-                  inputIncludesCache: false,
-                }
-              : {}),
-            ...(attempt.reported.output ||
-            (config.provider === 'claude-agent' && t.output > 0)
-              ? { output: t.output, reasoning: t.reasoning }
-              : {}),
+          if (t)
+            tokens = {
+              ...(attempt.reported.input ||
+              (config.provider === 'claude-agent' && t.input > 0)
+                ? {
+                    input: t.input,
+                    cacheRead: t.cache.read,
+                    cacheWrite: t.cache.write,
+                    inputIncludesCache: false,
+                  }
+                : {}),
+              ...(attempt.reported.output ||
+              (config.provider === 'claude-agent' && t.output > 0)
+                ? { output: t.output, reasoning: t.reasoning }
+                : {}),
+            }
+          if (event.type === 'session.step.failed') {
+            if (callId !== undefined && !attempt.failure)
+              attempt.failure = new ModelFailure('invalid')
+            break
+          }
+          if (
+            step &&
+            (callId !== undefined || event.data.finish === 'tool-calls')
+          ) {
+            if (
+              !invalidCall &&
+              attempt.sent &&
+              nativeRead &&
+              attempt.envelope?.accepts(nativeRead) &&
+              event.data.finish === 'tool-calls'
+            ) {
+              signal.throwIfAborted()
+              return {
+                text: '',
+                nativeRead,
+                tokens,
+                rates,
+                subscription,
+                charge: attempt.charge,
+              }
+            }
+            attempt.failure = new ModelFailure('invalid')
+            break
+          }
+          if (step && !attempt.envelope?.accepts(undefined)) {
+            attempt.failure = new ModelFailure('invalid')
+            break
           }
           finished = event.data.finish === 'stop'
         } else if (
@@ -518,6 +617,10 @@ export function inference(transport: Transport, gateway?: string) {
           finished &&
           attempt.sent
         ) {
+          if (step && text) {
+            signal.throwIfAborted()
+            onText(text)
+          }
           return { text, tokens, rates, subscription, charge: attempt.charge }
         } else {
           if (event.type === 'session.execution.interrupted')

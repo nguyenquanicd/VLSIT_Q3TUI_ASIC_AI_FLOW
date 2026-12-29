@@ -75,9 +75,12 @@ from permitted evidence. The SDK worker receives the prepared prompt, with a
 separate session per attempt and no ambient project tools. The server rechecks
 the actual outgoing primary request before allowing transport.
 
-The current adapter uses a structured text request for Q3 list, read, search
-and direct write operations. The scoped plugin checks each operation in the
-assigned checkout. Native SDK tool calls are disabled. The final response must
+On eligible OpenAI Responses requests, the SDK can return a native artifact
+read call. The worker has no checkout authority. Q3 verifies the active
+assignment and managed checkout before reading and accounts for the next
+request separately. Other operations and unsupported adapters use structured
+text requests. The scoped plugin checks file operations in the assigned
+checkout. The final response must
 pass the task format, branch and applicable JSON schema checks before publication.
 An authorized return beyond the loop limit applies once for that run and ordinal.
 

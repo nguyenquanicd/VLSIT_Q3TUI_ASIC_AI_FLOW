@@ -62,7 +62,7 @@ const reply = {
   charge: { amount: 1, currency: 'USD' },
 }
 linux(
-  'selective model input excludes unsourced and unapproved optional bytes from managed reads',
+  'selective STEP native reads deny omitted bytes and project only scoped results',
   async () => {
     const requests: string[] = []
     const otherPaths = Array.from(
@@ -70,20 +70,24 @@ linux(
       (_, i) => `fixtures/input-${String(i).padStart(2, '0')}.txt`,
     )
     const canary = 'NEVER_REQUESTED_MANIFEST_CANARY'
-    const send: ModelSend = async ({ prompt }) => {
+    const send: ModelSend = async ({ prompt, nativeRead, promptKind }) => {
+      expect(nativeRead).toBe(true)
+      expect(promptKind).toBe('ordinary-step')
       requests.push(prompt)
-      const tool = [
-        { tool: 'list' },
-        { tool: 'read', path: 'optional.txt' },
-        { tool: 'read', path: 'valid.txt' },
-      ][requests.length - 1]
-      return tool
-        ? { text: `Q3_TOOL ${JSON.stringify(tool)}`, tokens: {} }
+      if (requests.length === 1)
+        return { ...reply, text: 'Q3_TOOL {"tool":"list"}' }
+      const path = ['optional.txt', 'valid.txt'][requests.length - 2]
+      return path
+        ? {
+            ...reply,
+            text: '',
+            nativeRead: { callId: `call_${requests.length}`, path },
+          }
         : reply
     }
     const t = await setup(
       '/bin/true',
-      '    cwd: .\n',
+      '    cwd: .\nexecution:\n  llm_budget: {amount: 3, currency: USD}\n',
       `---
 schema_version: 1
 version: "1.0.0"
@@ -156,6 +160,26 @@ tasks:
           t.state.executions.get(executionId).state.execution.status !==
           'running',
       )
+      const budget = await t.c.usage.getBudget({
+        owner: 'execution',
+        executionId,
+      })
+      if (budget?.owner !== 'execution' || !budget.held)
+        throw Error('Missing native continuation budget hold.')
+      expect(requests).toHaveLength(3)
+      expect(t.state.usage.calls()).toHaveLength(3)
+      await t.c.usage.increaseBudget({
+        executionId,
+        ticketId: budget.ticketId,
+        revision: budget.revision,
+        newLimit: 5,
+      })
+      await until(() => requests.length === 4)
+      await until(
+        () =>
+          t.state.executions.get(executionId).state.execution.status !==
+          'running',
+      )
       expect(t.state.executions.get(executionId).state.execution.status).toBe(
         'waiting',
       )
@@ -173,13 +197,20 @@ tasks:
         },
         { artifact_id: 'unsourced', files: [] },
       ])
-      expect(
-        last.history.map(({ feedback }: { feedback: unknown }) => feedback),
-      ).toMatchObject([
-        { result: paths },
-        { error: 'Invalid or unauthorized tool request.' },
-        { result: 'valid test marker' },
+      expect(last.history).toEqual([
+        { text: 'Q3_TOOL {"tool":"list"}', feedback: { result: paths } },
+        {
+          nativeRead: { callId: 'call_2', path: 'optional.txt' },
+          feedback: { error: 'Invalid or unauthorized tool request.' },
+        },
+        {
+          nativeRead: { callId: 'call_3', path: 'valid.txt' },
+          feedback: { result: 'valid test marker' },
+        },
       ])
+      const usage = t.state.usage.calls()
+      expect(usage).toHaveLength(4)
+      expect(new Set(usage.map(({ requestId }) => requestId)).size).toBe(4)
     } finally {
       await t.close()
     }
@@ -245,6 +276,250 @@ async function start(
     throw error
   }
 }
+
+for (const mode of [
+  'paused',
+  'changed input',
+  'changed HEAD',
+  'changed assignment',
+] as const) {
+  linux(
+    `native STEP read rechecks authority after transport: ${mode}`,
+    async () => {
+      const prompts: string[] = []
+      const gate = Promise.withResolvers<void>()
+      const canceled = Promise.withResolvers<void>()
+      const nativeRead = { callId: 'call_delayed', path: 'report.md' }
+      const t = await start(
+        async ({ prompt, nativeRead: enabled, signal }) => {
+          expect(enabled).toBe(true)
+          prompts.push(prompt)
+          if (prompts.length > 1) return reply
+          signal.addEventListener('abort', () => canceled.resolve(), {
+            once: true,
+          })
+          await gate.promise
+          return { ...reply, text: '', nativeRead }
+        },
+        step.replace('      write:', '      read: [report]\n      write:'),
+        '',
+        false,
+        '',
+        true,
+      )
+      try {
+        await until(() => prompts.length === 1)
+        const invocation = t.history()[0]
+        if (!invocation) throw Error('Missing native fixture invocation.')
+        const checkpoint = () => t.state.models.get(invocation.id)
+        const pause = mode === 'paused' ? t.c.execution.pause(t.id) : undefined
+        if (pause) await canceled.promise
+        if (mode === 'changed input')
+          writeFileSync(join(t.run.worktree, nativeRead.path), 'changed input')
+        if (mode === 'changed HEAD')
+          t.git(
+            '-C',
+            t.run.worktree,
+            'commit',
+            '--allow-empty',
+            '-qm',
+            'changed',
+          )
+        if (mode === 'changed assignment')
+          t.state.tools.putInvocation({
+            ...invocation,
+            declarationId: 'replaced',
+          })
+        gate.resolve()
+        await pause
+        if (mode === 'paused') {
+          await until(() => checkpoint()?.nativeRead !== undefined)
+          expect(t.history()[0]?.status).toBe('paused')
+          expect(checkpoint()?.history).toBeUndefined()
+          expect(prompts).toHaveLength(1)
+          await t.c.execution.resume(t.id)
+          await until(() => prompts.length === 2)
+          await t.settled()
+          expect(JSON.parse(prompts[1] ?? '{}').history).toEqual([
+            { nativeRead, feedback: { result: 'Earlier reviewed version' } },
+          ])
+        } else {
+          await t.settled()
+          expect(checkpoint()?.history).toMatchObject([
+            {
+              nativeRead,
+              feedback: { error: 'Invalid or unauthorized tool request.' },
+            },
+          ])
+          expect(prompts).toHaveLength(1)
+          if (mode === 'changed assignment')
+            expect(t.history()[0]?.declarationId).toBe('replaced')
+        }
+      } finally {
+        gate.resolve()
+        await t.close()
+      }
+    },
+    30000,
+  )
+}
+
+linux(
+  'a completed native read cannot resume model dispatch after revocation',
+  async () => {
+    const nativeRead = { callId: 'call_recorded', path: 'report.md' }
+    const prompts: string[] = []
+    const t = await start(
+      async ({ prompt, nativeRead: enabled }) => {
+        prompts.push(prompt)
+        if (prompts.length !== 1) return reply
+        expect(enabled).toBe(true)
+        return { ...reply, text: '', nativeRead }
+      },
+      step.replace('      write:', '      read: [report]\n      write:'),
+      'execution:\n  llm_budget: {amount: 1, currency: USD}\n',
+      false,
+      '',
+      true,
+    )
+    try {
+      await t.settled()
+      const budget = await t.c.usage.getBudget({
+        owner: 'execution',
+        executionId: t.id,
+      })
+      const invocation = t.history()[0]
+      if (budget?.owner !== 'execution' || !budget.held || !invocation)
+        throw Error('Missing completed native read and budget hold.')
+      expect(t.state.models.history(invocation.id)).toMatchObject([
+        { nativeRead, feedback: { result: 'Earlier reviewed version' } },
+      ])
+      const record = t.current()
+      const task = record.flow.stages
+        .flatMap(({ steps }) => steps)
+        .find(({ id }) => id === t.run.stepId)
+        ?.tasks.find(({ id }) => id === invocation.taskId)
+      if (task?.type !== 'llm') throw Error('Missing native fixture task.')
+      task.read = []
+      t.state.executions.save(record)
+      await t.c.usage.increaseBudget({
+        executionId: t.id,
+        ticketId: budget.ticketId,
+        revision: budget.revision,
+        newLimit: 3,
+      })
+      expect(await t.settled()).toMatchObject({ status: 'failed' })
+      expect(prompts).toHaveLength(1)
+      expect(t.state.usage.calls()).toHaveLength(1)
+      expect(readFileSync(join(t.run.worktree, nativeRead.path), 'utf8')).toBe(
+        'Earlier reviewed version',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
+for (const mode of [
+  'revoked grant',
+  'changed HEAD',
+  'changed content',
+  'unchanged',
+  'duplicate ID',
+] as const) {
+  linux(
+    `immediate provider retry rebuilds native history: ${mode}`,
+    async () => {
+      const prompts: string[] = []
+      const gate = Promise.withResolvers<void>()
+      const nativeRead = { callId: 'call_before_retry', path: 'report.md' }
+      const t = await start(
+        async ({ prompt }) => {
+          prompts.push(prompt)
+          if (prompts.length === 1) return { ...reply, text: '', nativeRead }
+          if (prompts.length === 2) {
+            await gate.promise
+            throw new ModelFailure('retry', '2000-01-01T00:00:00Z', {
+              tokens: { input: 11 },
+            })
+          }
+          if (mode === 'duplicate ID') return { ...reply, text: '', nativeRead }
+          return reply
+        },
+        step.replace('      write:', '      read: [report]\n      write:'),
+        '',
+        false,
+        '',
+        true,
+      )
+      try {
+        await until(() => prompts.length === 2)
+        const [invocation] = t.history()
+        if (!invocation) throw Error('Missing native fixture invocation.')
+        const prior = {
+          nativeRead,
+          feedback: { result: 'Earlier reviewed version' },
+        }
+        expect(JSON.parse(prompts[1] ?? '{}').history).toEqual([prior])
+        if (mode === 'revoked grant') {
+          const record = t.current()
+          const task = record.flow.stages
+            .flatMap(({ steps }) => steps)
+            .find(({ id }) => id === t.run.stepId)
+            ?.tasks.find(({ id }) => id === invocation.taskId)
+          if (task?.type !== 'llm') throw Error('Missing native fixture task.')
+          task.read = []
+          t.state.executions.save(record)
+        }
+        if (mode === 'changed HEAD')
+          t.git(
+            '-C',
+            t.run.worktree,
+            'commit',
+            '--allow-empty',
+            '-qm',
+            'changed',
+          )
+        if (mode === 'changed content')
+          writeFileSync(join(t.run.worktree, nativeRead.path), 'changed input')
+        gate.resolve()
+        const settled = await t.settled()
+        const calls = t.state.usage.calls()
+        const failedAttempt = calls.find(({ tokens }) => tokens.input === 11)
+        if (!failedAttempt) throw Error('Missing metered provider failure.')
+        if (mode === 'revoked grant' || mode === 'changed HEAD') {
+          expect(settled).toMatchObject({ status: 'failed' })
+          expect(prompts).toHaveLength(2)
+          expect(calls).toHaveLength(2)
+        } else {
+          expect(prompts).toHaveLength(3)
+          expect(calls).toHaveLength(3)
+          expect(
+            calls.filter((c) => c.requestId === failedAttempt.requestId),
+          ).toHaveLength(2)
+          expect(JSON.parse(prompts[2] ?? '{}').history).toEqual(
+            mode === 'changed content' ? [] : [prior],
+          )
+          if (mode === 'changed content')
+            expect(prompts[2]).not.toContain('Earlier reviewed version')
+        }
+        expect(t.state.models.get(invocation.id)?.turnWindow?.completed).toBe(1)
+        expect(t.state.models.history(invocation.id)).toHaveLength(1)
+        expect(t.history()[0]?.status).toBe(
+          mode === 'unchanged' || mode === 'changed content'
+            ? 'completed'
+            : 'failed',
+        )
+      } finally {
+        gate.resolve()
+        await t.close()
+      }
+    },
+    30000,
+  )
+}
+
 linux(
   'STEP analysis opens scoped lint evidence from each overwritten report',
   async () => {

@@ -111,9 +111,9 @@ responses. They do not establish provider access or inference.
 
 ## Single-request inference through OpenCode
 
-STEP, ticket discussion and delegated decision requests carry no tools. A
-returned tool call fails the request before the SDK can execute it or follow up.
-The offline transport checks this.
+Ticket discussion, delegated decisions and STEP requests outside the native
+read route carry no SDK tools. A returned tool call fails the request before the
+SDK can execute it or follow up. The offline transport checks this.
 
 For ordinary STEP invocations on the OpenAI-compatible Chat Completions
 adapter, the server marks the request internally. The SDK sends the stage's
@@ -124,12 +124,33 @@ skills, file data, evidence and authorized ticket feedback stay in the user
 message. Checkpoints and injected model senders still see the complete logical
 prompt.
 
-JSON fields alone cannot select this behavior. Repair, ticket discussion and
-delegated requests keep their existing prompt behavior; Assistant chat is
-unchanged. Other adapters, including OpenAI Responses, ChatGPT, Anthropic and
-the external Claude Agent adapter, retain the logical prompt as before. The
-external adapter does not use the HTTP hook. The separate roles are verified
-against an offline scripted gateway, not against a live provider.
+On first-party OpenAI Responses, an ordinary STEP request with the internal
+native-read opt-in, a tool-capable model and nonempty read grants exposes only
+`q3_read_artifact`. The SDK encodes the sole trusted stage instruction as a
+`developer` message, including when it is empty. The SDK worker returns the
+typed call ID and path without reading the artifact or returning pre-tool model
+text. Q3 authorizes and performs the read. Only a separate authorized and
+metered Q3 request can continue. It converts validated call/feedback pairs
+from the logical history to Responses function call and output items, with
+no duplicate copies in the user JSON. It does not replay provider response
+IDs, encrypted reasoning, or other provider continuation state.
+
+The transport checks the complete Responses payload before dispatch, disables
+parallel calls and blocks automatic continuation. Unknown, multiple or
+malformed calls fail without a second dispatch. A completed response cannot
+contain both a message and a call; provisional streamed text is discarded
+for a native read. The SDK's typed call capture must agree with the provider's
+completed response. Task data and tool results
+never supply instructions or grants. The SDK can propose an artifact path;
+the proposal itself does not authorize the read.
+
+JSON fields alone cannot select either route. Without native-read eligibility,
+OpenAI Responses retains the logical user prompt and offers no SDK tools.
+Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
+use the native-read route; the external adapter does not use the HTTP hook.
+Repair, ticket discussion, delegated requests and Assistant chat are unchanged.
+The roles and wire checks are exercised with the installed SDK and scripted
+offline transports, not with live providers.
 
 Assistant chat instead runs on the [agent host](backend/assistant.md): a worker
 per connection with a persistent SDK session per conversation, the SDK's working

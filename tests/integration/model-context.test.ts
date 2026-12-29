@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
@@ -27,9 +28,14 @@ import {
 } from '../../src/server/runtime/models/context'
 import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
 import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence'
-import { toolFeedback, turnPrompt } from '../../src/server/runtime/models/turn'
+import {
+  toolFeedback,
+  turnPrompt,
+  verifiedNativeContext,
+} from '../../src/server/runtime/models/turn'
 import type { ModelContext } from '../../src/server/runtime/models/types'
 import { checkedLog, openLog } from '../../src/server/runtime/tools/log'
+import { prepareWorktree } from '../../src/server/workspace/worktrees'
 import { enterUserHome, restoreUserHome } from '../fixtures/home'
 
 let ctx: ModelContext
@@ -824,6 +830,93 @@ test('outbound replay drops stale reads, searches and all derived turns', async 
   expect(JSON.parse(narrowed).history).toEqual([])
   expect(narrowed).not.toContain('lint: warning')
   expect(narrowed).not.toContain('Derived finding')
+})
+
+test('persisted native pairs require current scope, verified feedback and full lineage', async () => {
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  mkdirSync(join(root, 'reports'))
+  writeFileSync(join(root, input), 'lint: warning')
+  git('add', '--', input)
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    '-c',
+    'core.hooksPath=/dev/null',
+    'commit',
+    '-qm',
+    'input',
+  )
+  const { record, run, invocation } = ctx
+  run.revision = git('rev-parse', 'HEAD')
+  run.worktree = await prepareWorktree(root, run.workId, run.revision)
+  ctx.state.executions.start(record)
+  ctx.state.tools.putInvocation(invocation)
+  const base = await buildPrompt(ctx)
+  const withNativeHistory = async (prompt = base) => {
+    const verified = await verifiedNativeContext(ctx)
+    return turnPrompt(verified ?? ctx, prompt, verified !== undefined)
+  }
+  const nativeRead = { callId: 'call_fixture', path: input }
+  const feedback = { result: 'lint: warning' }
+  ctx.state.models.put({
+    invocationId: invocation.id,
+    stepRunId: run.id,
+    requestId: 'fixture-request',
+    connectionId: 'offline',
+    modelId: 'fixture',
+    text: '',
+    nativeRead,
+    retries: 0,
+    prompt: turnPrompt(ctx, base),
+  })
+  ctx.state.models.followUpNative(
+    invocation.id,
+    'fixture-request',
+    nativeRead,
+    feedback,
+  )
+  const dependent = await withNativeHistory()
+  const current = ctx.state.models.get(invocation.id)
+  if (!current) throw Error('Missing native checkpoint.')
+  ctx.state.models.put({
+    ...current,
+    prompt: dependent,
+    text: 'Derived finding',
+  })
+  ctx.state.models.followUp(invocation.id)
+  ctx.state.close()
+  ctx.state = ProjectState.open(root)
+  const saved = ctx.state.models.get(invocation.id)
+  const pair = saved?.history?.[0]
+  if (!saved?.history || !pair?.receipt) throw Error('Missing persisted pair.')
+  expect(JSON.parse(await withNativeHistory()).history).toEqual([
+    { nativeRead, feedback },
+    { text: 'Derived finding' },
+  ])
+  const invalidPairs = [
+    { ...pair, feedback: { result: 'Forged bytes' } },
+    { ...pair, feedback: { ...feedback, error: 'unexpected' } },
+    { ...pair, receipt: { ...pair.receipt, lineage: '0'.repeat(64) } },
+    { ...pair, text: 'Mixed native and text' },
+  ]
+  for (const invalid of invalidPairs) {
+    ctx.state.models.put({
+      ...saved,
+      history: [invalid, ...saved.history.slice(1)],
+    })
+    expect(JSON.parse(await withNativeHistory()).history).toEqual([])
+  }
+  ctx.state.models.put({ ...saved, history: [...saved.history, pair] })
+  expect(JSON.parse(await withNativeHistory()).history).toEqual([])
+  ctx.state.models.put(saved)
+  writeFileSync(join(run.worktree, input), 'Changed bytes')
+  expect(
+    JSON.parse(await withNativeHistory(await buildPrompt(ctx))).history,
+  ).toEqual([])
 })
 
 test('persisted manifest and verifiable legacy turns resume, while unproven replies fail closed', async () => {

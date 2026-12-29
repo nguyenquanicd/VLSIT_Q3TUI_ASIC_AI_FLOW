@@ -131,6 +131,21 @@ An execution that was explicitly paused or reopened after an application crash w
 an explicit [Resume](engine.md#pause-and-resume). The [execution budget](#execution-budget)
 still applies to continuation requests.
 
+### Native STEP artifact reads
+
+For an ordinary STEP task with declared reads, a compatible model transport
+may return one structured call to read a file instead of a text response.
+Q3 Studio records the call with its model checkpoint and authorizes it against
+the current assignment, checkout and task grants before opening the file.
+The SDK does not read the checkout. Invalid, mixed or duplicate calls are
+rejected; denied reads disclose no file contents or internal error details.
+
+A continuation receives a structured call and result only when the original
+scope and preceding exchanges still match and Q3 Studio can revalidate the
+result. Each continuation is a separate budget-checked model request and
+counts toward the limits below. Text tools remain available; repair and
+investigation requests do not opt into native artifact reads.
+
 ## STEP invocation turn limits
 
 Within a STEP model task invocation, hold before the next call after 32

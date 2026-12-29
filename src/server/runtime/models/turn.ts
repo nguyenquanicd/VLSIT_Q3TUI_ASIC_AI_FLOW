@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../../api/error'
 import { fingerprint } from '../../artifacts/evidence'
+import {
+  isOmittedInput,
+  projectedArtifact,
+  projectSelectiveInputs,
+} from '../../artifacts/selective-inputs'
 import { sanitize } from '../../assistant/context'
 import { handbackEvidence } from '../../persistence/execution-store'
 import {
@@ -9,13 +14,164 @@ import {
 } from '../../persistence/model-store'
 import type { TaskQuestionInput } from '../../tickets/questions'
 import type { StepReport } from '../../tickets/service'
-import { legacyScopePrompt } from './context'
+import { worktreeIsCurrent } from '../../workspace/worktrees'
+import { buildPrompt, legacyScopePrompt } from './context'
 import { createTaskPlugin, grant } from './plugin'
 import { displayedEvidence, readToolEvidence } from './tool-evidence'
-import type { ModelContext } from './types'
+import type { ModelContext, ModelReply } from './types'
 
 const prefix = 'Q3_TOOL '
 type Feedback = { error: string } | { result: unknown }
+type NativeRead = NonNullable<ModelReply['nativeRead']>
+const readDenied = { error: 'Invalid or unauthorized tool request.' }
+
+export function validNativeRead(value: unknown): value is NativeRead {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const { callId, path } = value as Partial<NativeRead>
+  return (
+    Object.keys(value).length === 2 &&
+    Object.hasOwn(value, 'callId') &&
+    Object.hasOwn(value, 'path') &&
+    typeof callId === 'string' &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(callId) &&
+    typeof path === 'string' &&
+    path.trim().length > 0 &&
+    Buffer.byteLength(path) <= 1024 &&
+    !Array.from(path).some((char) => {
+      const code = char.charCodeAt(0)
+      return code < 32 || code === 127
+    })
+  )
+}
+
+// Re-read the persisted authority, not the runner's captured dispatch
+// objects. Reapply selective omissions before checking the artifact grants.
+export function nativeContext(ctx: ModelContext): ModelContext | undefined {
+  ctx.signal.throwIfAborted()
+  try {
+    const { state } = ctx
+    const record = projectSelectiveInputs(
+      state.executions.get(ctx.run.executionId),
+      ctx.run.stepId,
+    )
+    const current = record.state.steps[ctx.run.stepId]
+    const run = record.runs.find(({ id }) => id === ctx.run.id)
+    const step = record.flow.stages
+      .flatMap(({ steps }) => steps)
+      .find(({ id }) => id === ctx.run.stepId)
+    const invocation = state.tools.invocation(ctx.invocation.id)
+    const task = step?.tasks.find(({ id }) => id === invocation.taskId)
+    const declaration =
+      step?.taskFlow.runner === 'builtin'
+        ? step.taskFlow.invocations.find(
+            ({ id }) => id === invocation.declarationId,
+          )
+        : undefined
+    if (
+      record.state.execution.id !== ctx.run.executionId ||
+      record.state.execution.status !== 'running' ||
+      current?.status !== 'running' ||
+      current.currentRunId !== ctx.run.id ||
+      !run ||
+      run.status !== 'running' ||
+      run.stepId !== ctx.run.stepId ||
+      run.executionId !== ctx.run.executionId ||
+      run.workId !== ctx.run.workId ||
+      run.worktree !== ctx.run.worktree ||
+      run.revision !== ctx.run.revision ||
+      ctx.record.repairs?.[run.id] ||
+      record.repairs?.[run.id] ||
+      !step ||
+      invocation.id !== ctx.invocation.id ||
+      invocation.type !== 'llm' ||
+      invocation.status !== 'running' ||
+      invocation.stepRunId !== run.id ||
+      invocation.taskId !== ctx.invocation.taskId ||
+      invocation.declarationId !== ctx.invocation.declarationId ||
+      invocation.waitingQuestion ||
+      invocation.heldRequest ||
+      task?.type !== 'llm' ||
+      !task.read.length ||
+      !isDeepStrictEqual(task, ctx.task) ||
+      task.read.some((id) => {
+        const before = projectedArtifact(ctx.record.flow, id)
+        const now = projectedArtifact(record.flow, id)
+        return (
+          !before ||
+          !now ||
+          isOmittedInput(before) !== isOmittedInput(now) ||
+          !isDeepStrictEqual(before, now)
+        )
+      }) ||
+      !declaration ||
+      !isDeepStrictEqual(declaration, ctx.declaration)
+    )
+      return
+    return { ...ctx, record, run, step, invocation, task, declaration }
+  } catch (error) {
+    ctx.signal.throwIfAborted()
+    if (!(error instanceof ApiError)) throw error
+  }
+}
+
+export async function verifiedNativeContext(ctx: ModelContext) {
+  if (!nativeContext(ctx)) return
+  const worktreeVerified = await worktreeIsCurrent(ctx.root, ctx.run)
+  ctx.signal.throwIfAborted()
+  if (worktreeVerified) return nativeContext(ctx)
+}
+
+function readNative(ctx: ModelContext, call: NativeRead) {
+  ctx.signal.throwIfAborted()
+  try {
+    return { result: createTaskPlugin(ctx).read(call.path) }
+  } catch (error) {
+    ctx.signal.throwIfAborted()
+    if (!(error instanceof ApiError)) throw error
+    return readDenied
+  }
+}
+
+export async function nativeReadFeedback(
+  ctx: ModelContext,
+  call: NativeRead,
+  requestId: string,
+) {
+  const checkpoint = ctx.state.models.get(ctx.invocation.id)
+  if (
+    checkpoint?.requestId !== requestId ||
+    checkpoint.stepRunId !== ctx.run.id ||
+    checkpoint.text !== '' ||
+    !checkpoint.prompt ||
+    !validNativeRead(checkpoint.nativeRead) ||
+    !isDeepStrictEqual(checkpoint.nativeRead, call) ||
+    checkpoint.history?.some(
+      ({ nativeRead }) => nativeRead?.callId === call.callId,
+    )
+  )
+    return { feedback: readDenied, stale: true as const }
+  try {
+    const current = await verifiedNativeContext(ctx)
+    if (!current) return { feedback: readDenied, stale: true as const }
+    const base = await buildPrompt(current)
+    const fresh = nativeContext(current)
+    if (!fresh) return { feedback: readDenied, stale: true as const }
+    const prompt = turnPrompt(fresh, base, true)
+    const actual = scopeReceipt(prompt)
+    const expected = scopeReceipt(checkpoint.prompt)
+    if (
+      !actual ||
+      !isDeepStrictEqual(actual, expected) ||
+      !isDeepStrictEqual(ctx.state.models.get(ctx.invocation.id), checkpoint)
+    )
+      return { feedback: readDenied, stale: true as const }
+    return { feedback: readNative(fresh, call), stale: false as const }
+  } catch (error) {
+    ctx.signal.throwIfAborted()
+    if (!(error instanceof ApiError)) throw error
+    return { feedback: readDenied, stale: true as const }
+  }
+}
 
 function replayableFeedback(
   ctx: ModelContext,
@@ -90,13 +246,21 @@ function routingRejection(feedback: unknown) {
 
 // Each SDK request has its own budget check. Only the invocation's scoped
 // operations are available, with no access to ambient OpenCode tools.
-export function turnPrompt(ctx: ModelContext, base: string) {
+export function turnPrompt(
+  ctx: ModelContext,
+  base: string,
+  worktreeVerified = false,
+) {
   const context = JSON.parse(base)
   const displayed = displayedEvidence(context.evidence)
   const repair = ctx.record.repairs?.[ctx.run.id]
   const active = () => JSON.stringify(context)
   const checkpoint = ctx.state.models.get(ctx.invocation.id)
-  const history: { text?: string; feedback?: unknown }[] = []
+  const history: {
+    text?: string
+    nativeRead?: NativeRead
+    feedback?: unknown
+  }[] = []
   function samePrompt(prompt: string, receipt = scopeReceipt(prompt)) {
     const current = active()
     if (matchesScopeReceipt(receipt, current, history)) return true
@@ -110,8 +274,37 @@ export function turnPrompt(ctx: ModelContext, base: string) {
       checkpoint.invocationId !== ctx.invocation.id)
   )
     throw new ApiError('CONFLICT', 'Model checkpoint work changed.')
+  const nativeIds = new Map<string, number>()
+  for (const { nativeRead } of checkpoint?.history ?? []) {
+    if (!validNativeRead(nativeRead)) continue
+    nativeIds.set(
+      nativeRead.callId,
+      (nativeIds.get(nativeRead.callId) ?? 0) + 1,
+    )
+  }
+  let native: ModelContext | undefined
+  let checkedNative = false
   for (const exchange of checkpoint?.history ?? []) {
     const { prompt, text, feedback, questionId } = exchange
+    if (exchange.nativeRead !== undefined) {
+      const { nativeRead, receipt } = exchange
+      if (
+        !worktreeVerified ||
+        text !== '' ||
+        questionId !== undefined ||
+        !validNativeRead(nativeRead) ||
+        nativeIds.get(nativeRead.callId) !== 1 ||
+        !matchesScopeReceipt(receipt, active(), history)
+      )
+        continue
+      if (!checkedNative) {
+        native = nativeContext(ctx)
+        checkedNative = true
+      }
+      if (native && isDeepStrictEqual(feedback, readNative(native, nativeRead)))
+        history.push({ nativeRead, feedback })
+      continue
+    }
     const sameScope = samePrompt(prompt, exchange.receipt)
     if (!questionId) {
       if (sameScope && replayableFeedback(ctx, text, feedback, displayed))
@@ -252,6 +445,7 @@ export function turnPrompt(ctx: ModelContext, base: string) {
   // apply it when its scope or dependencies cannot be reproduced.
   if (
     !repair &&
+    checkpoint?.nativeRead === undefined &&
     checkpoint?.text !== undefined &&
     !samePrompt(checkpoint.prompt ?? '')
   )

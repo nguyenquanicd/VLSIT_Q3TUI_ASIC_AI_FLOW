@@ -1,10 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../../api/error'
 import type { HeldModelRequest } from '../../../api/settings'
 import type { UsageCall } from '../../../api/usage'
 import type { ModelCheckpoint } from '../../persistence/model-store'
 import { beforeCall, price } from '../usage'
+import { buildPrompt } from './context'
+import {
+  nativeContext,
+  turnPrompt,
+  validNativeRead,
+  verifiedNativeContext,
+} from './turn'
 import {
   type ModelContext,
   ModelFailure,
@@ -16,6 +24,13 @@ const maxRetries = 3
 const maxCompletedTurns = 32
 const maxInvalidBranches = 3
 const now = () => new Date().toISOString()
+
+export class NativeReplayUnavailable extends ApiError {
+  constructor() {
+    super('PERMISSION_DENIED', 'Invalid or unauthorized tool request.')
+  }
+}
+
 function selection(ctx: ModelContext) {
   const value =
     ctx.step.model ??
@@ -183,11 +198,15 @@ function attempt(ctx: ModelContext, checkpoint: ModelCheckpoint): UsageCall {
 
 export async function requestModel(
   ctx: ModelContext,
-  prompt: string,
+  initialPrompt: string | undefined,
   send: ModelSend,
   notify: () => void,
   deferRetry = false,
-): Promise<{ text: string } | { held: HeldModelRequest }> {
+): Promise<
+  | { text: string }
+  | { nativeRead: NonNullable<ModelReply['nativeRead']>; requestId: string }
+  | { held: HeldModelRequest }
+> {
   const { state, invocation, run, signal } = ctx
   const store = state.models
   const checkpoint: ModelCheckpoint = store.get(invocation.id) ?? {
@@ -199,9 +218,85 @@ export async function requestModel(
   }
   if (checkpoint.stepRunId !== run.id || invocation.stepRunId !== run.id)
     throw new ApiError('CONFLICT', 'Model invocation changed.')
+  const ordinary = !ctx.record.repairs?.[run.id]
+  const nativeCandidate = ordinary && ctx.task.read.length > 0
+  const nativeHistory = checkpoint.history?.some(
+    ({ nativeRead }) => nativeRead !== undefined,
+  )
+  async function replayPrompt() {
+    const verified = await verifiedNativeContext(ctx)
+    if (!verified) throw new NativeReplayUnavailable()
+    const base = await buildPrompt(verified)
+    const fresh = nativeContext(verified)
+    if (!fresh) throw new NativeReplayUnavailable()
+    return turnPrompt(fresh, base, true)
+  }
+  function requireReplayAuthority() {
+    if (
+      !nativeContext(ctx) ||
+      !isDeepStrictEqual(store.get(invocation.id), checkpoint)
+    )
+      throw new NativeReplayUnavailable()
+  }
+  function resumeNativeRetry(waiting: HeldModelRequest) {
+    const current = state.tools.invocation(invocation.id)
+    if (current.status === 'running' && !current.heldRequest) return
+    if (
+      current.status !== 'waiting' ||
+      current.stepRunId !== invocation.stepRunId ||
+      current.type !== 'llm' ||
+      current.taskId !== invocation.taskId ||
+      current.declarationId !== invocation.declarationId ||
+      current.waitingQuestion ||
+      !isDeepStrictEqual(current.heldRequest, waiting)
+    )
+      throw new NativeReplayUnavailable()
+    // Clear only the exact due dispatch hold. The checkpoint remains pinned
+    // until authorization, replay and budget checks pass.
+    current.status = 'running'
+    delete current.heldRequest
+    state.tools.putInvocation(current)
+  }
+  function invalidReply() {
+    return new ApiError('VALIDATION_ERROR', 'Invalid model response.')
+  }
+  function completed(
+    text: string | undefined,
+    nativeRead: unknown,
+    nativeEnabled: boolean,
+  ) {
+    if (nativeRead === undefined) {
+      if (typeof text !== 'string') throw invalidReply()
+      return { text }
+    }
+    if (
+      !nativeEnabled ||
+      text !== '' ||
+      !validNativeRead(nativeRead) ||
+      checkpoint.history?.some(
+        ({ nativeRead: prior }) => prior?.callId === nativeRead.callId,
+      )
+    )
+      throw invalidReply()
+    return { nativeRead, requestId: checkpoint.requestId }
+  }
   signal.throwIfAborted()
-  if (checkpoint.text !== undefined) return { text: checkpoint.text }
-  if (!checkpoint.connectionId) Object.assign(checkpoint, selection(ctx))
+  if (checkpoint.text !== undefined || checkpoint.nativeRead !== undefined) {
+    const result = completed(
+      checkpoint.text,
+      checkpoint.nativeRead,
+      nativeCandidate,
+    )
+    if (nativeHistory) {
+      await replayPrompt()
+      requireReplayAuthority()
+    }
+    return result
+  }
+  if (!checkpoint.connectionId) {
+    Object.assign(checkpoint, selection(ctx))
+    if (nativeHistory) store.put(checkpoint)
+  }
   const { connectionId, modelId } = checkpoint
   if (!connectionId.trim() || !modelId.trim()) {
     checkpoint.held = held(
@@ -218,7 +313,10 @@ export async function requestModel(
     if (waiting?.retryAt) {
       active(ctx)
       // Dispatch clears the visible hold when resuming a paused invocation.
-      if (invocation.heldRequest?.retryAt !== waiting.retryAt) {
+      if (
+        !nativeHistory &&
+        invocation.heldRequest?.retryAt !== waiting.retryAt
+      ) {
         invocation.status = 'waiting'
         invocation.heldRequest = waiting
         state.tools.putInvocation(invocation)
@@ -229,6 +327,12 @@ export async function requestModel(
       await waitUntil(waiting.retryAt, signal)
     }
     active(ctx)
+    if (nativeHistory && waiting?.retryAt) resumeNativeRetry(waiting)
+    // A provider retry is another disclosure. Rebuild native history from
+    // current grants and checkout evidence before every physical attempt.
+    const prompt = nativeHistory ? await replayPrompt() : initialPrompt
+    if (nativeHistory) requireReplayAuthority()
+    if (prompt === undefined) throw new NativeReplayUnavailable()
     if (!beforeCall(state, run.executionId, run.id)) {
       checkpoint.held = held(checkpoint, 'wait', 'Execution budget reached.')
       store.put(checkpoint)
@@ -247,14 +351,14 @@ export async function requestModel(
     })
     let reply: ModelReply | undefined
     let failure: ModelFailure | undefined
+    const nativeEnabled = nativeCandidate && !!nativeContext(ctx)
     try {
       reply = await send({
         connectionId,
         modelId,
         prompt,
-        ...(ctx.record.repairs?.[run.id]
-          ? {}
-          : { promptKind: 'ordinary-step' }),
+        ...(ordinary && { promptKind: 'ordinary-step' as const }),
+        ...(nativeEnabled && { nativeRead: true }),
         signal,
         onText: () => notify(),
       })
@@ -265,6 +369,17 @@ export async function requestModel(
       }
       failure = error
     }
+    // Meter the returned attempt even when its envelope is malformed. Do not
+    // make a mixed, unsolicited or duplicate call executable on restart.
+    let result: ReturnType<typeof completed> | undefined
+    let rejected: unknown
+    if (reply) {
+      try {
+        result = completed(reply.text, reply.nativeRead, nativeEnabled)
+      } catch (error) {
+        rejected = error
+      }
+    }
     const usage = reply ?? failure?.usage ?? {}
     store.atomic(() => {
       state.usage.put({
@@ -272,9 +387,28 @@ export async function requestModel(
         tokens: usage.tokens ?? {},
         cost: price(usage),
       })
-      if (reply) {
+      if (rejected) return
+      if (
+        nativeHistory &&
+        !signal.aborted &&
+        (!nativeContext(ctx) ||
+          !isDeepStrictEqual(store.get(invocation.id), checkpoint))
+      ) {
+        rejected = new NativeReplayUnavailable()
+        return
+      }
+      if (
+        result &&
+        'nativeRead' in result &&
+        !isDeepStrictEqual(store.get(invocation.id), checkpoint)
+      ) {
+        rejected = invalidReply()
+        return
+      }
+      if (reply && result) {
         checkpoint.prompt = prompt
         checkpoint.text = reply.text
+        if ('nativeRead' in result) checkpoint.nativeRead = result.nativeRead
         state.usage.quota(connectionId, { status: 'available' })
       } else if (failure) {
         if (failure.kind === 'quota' || failure.kind === 'retry') {
@@ -299,6 +433,7 @@ export async function requestModel(
     })
     notify()
     signal.throwIfAborted()
-    if (reply) return { text: reply.text }
+    if (rejected) throw rejected
+    if (result) return result
   }
 }

@@ -15,11 +15,15 @@ export interface ModelInput {
   prompt: string
   /** Set by ordinary STEP dispatch, never derived from prompt content. */
   promptKind?: 'ordinary-step'
+  /** Internal opt-in to a structured artifact read for this request. */
+  nativeRead?: boolean
   signal: AbortSignal
   onText: (text: string) => void
 }
 export interface ModelReply {
   text: string
+  /** An unexecuted SDK tool call. Q3 owns authorization and execution. */
+  nativeRead?: { callId: string; path: string }
   tokens: UsageCall['tokens']
   charge?: Money
   rates?: NonNullable<ModelOptions['pricing']>

@@ -7,9 +7,13 @@ import {
 } from '../../tickets/questions'
 import { createStepTicket } from '../../tickets/service'
 import { applyResponse, buildPrompt } from './context'
-import { holdAtTurnLimit, requestModel } from './requests'
+import {
+  holdAtTurnLimit,
+  NativeReplayUnavailable,
+  requestModel,
+} from './requests'
 import { displayedEvidence } from './tool-evidence'
-import { toolFeedback, turnPrompt } from './turn'
+import { nativeReadFeedback, toolFeedback, turnPrompt } from './turn'
 import type { ModelContext, ModelSend } from './types'
 
 export async function dispatchModel(
@@ -20,6 +24,23 @@ export async function dispatchModel(
   const { state, invocation, signal } = ctx
   const save = () => state.tools.putInvocation(invocation)
   const waiting = { status: 'waiting' as const, reason: 'Waiting for answer.' }
+  function staleNative() {
+    const current = state.tools.invocation(invocation.id)
+    if (
+      current.status === 'running' &&
+      current.stepRunId === invocation.stepRunId &&
+      current.taskId === invocation.taskId &&
+      current.declarationId === invocation.declarationId
+    ) {
+      current.status = 'failed'
+      current.finishedAt = new Date().toISOString()
+      state.tools.putInvocation(current)
+    }
+    return {
+      status: 'failed' as const,
+      reason: 'Invalid or unauthorized tool request.',
+    }
+  }
   invocation.status = 'running'
   delete invocation.heldRequest
   save()
@@ -29,21 +50,38 @@ export async function dispatchModel(
       signal.throwIfAborted()
       const limit = holdAtTurnLimit(ctx)
       if (limit) return { status: 'waiting' as const, reason: limit.reason }
-      const prompt = await buildPrompt(ctx)
-      signal.throwIfAborted()
-      const outcome = await requestModel(
-        ctx,
-        turnPrompt(ctx, prompt),
-        send,
-        notify,
-        true,
+      const checkpoint = state.models.get(invocation.id)
+      const replaying = checkpoint?.history?.some(
+        ({ nativeRead }) => nativeRead !== undefined,
       )
+      const prompt = replaying
+        ? undefined
+        : turnPrompt(ctx, await buildPrompt(ctx))
+      signal.throwIfAborted()
+      const outcome = await requestModel(ctx, prompt, send, notify, true)
       signal.throwIfAborted()
       if ('held' in outcome) {
         invocation.status = 'waiting'
         invocation.heldRequest = outcome.held
         save()
         return { status: 'waiting' as const, reason: outcome.held.reason }
+      }
+      if ('nativeRead' in outcome) {
+        const { nativeRead, requestId } = outcome
+        const { feedback, stale } = await nativeReadFeedback(
+          ctx,
+          nativeRead,
+          requestId,
+        )
+        signal.throwIfAborted()
+        state.models.followUpNative(
+          invocation.id,
+          requestId,
+          nativeRead,
+          feedback,
+        )
+        if (stale) return staleNative()
+        continue
       }
       const feedback = toolFeedback(
         ctx,
@@ -143,6 +181,7 @@ export async function dispatchModel(
       save()
       signal.throwIfAborted()
     }
+    if (error instanceof NativeReplayUnavailable) return staleNative()
     invocation.status = 'failed'
     invocation.finishedAt = new Date().toISOString()
     save()

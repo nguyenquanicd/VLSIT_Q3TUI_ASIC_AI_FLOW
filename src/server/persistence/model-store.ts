@@ -5,9 +5,12 @@ import { ApiError } from '../../api/error'
 import type { HeldModelRequest } from '../../api/settings'
 import type { StepInstanceId } from '../../api/workflow'
 
+type NativeRead = { callId: string; path: string }
+
 type Exchange = {
   prompt: string
   text: string
+  nativeRead?: NativeRead
   feedback?: unknown
   questionId?: string
   receipt?: ScopeReceipt
@@ -86,6 +89,7 @@ export interface ModelCheckpoint {
   history?: Exchange[]
   prompt?: string
   text?: string
+  nativeRead?: NativeRead
   next?: string
 }
 
@@ -185,9 +189,40 @@ export class ModelStore {
     questionId?: string,
     kind?: 'invalid_branch',
   ): void {
+    this.advance(invocationId, feedback, questionId, kind)
+  }
+
+  followUpNative(
+    invocationId: string,
+    requestId: string,
+    call: NativeRead,
+    feedback: { result: string } | { error: string },
+  ): void {
+    this.advance(invocationId, feedback, undefined, undefined, {
+      requestId,
+      call,
+    })
+  }
+
+  private advance(
+    invocationId: string,
+    feedback?: unknown,
+    questionId?: string,
+    kind?: 'invalid_branch',
+    native?: { requestId: string; call: NativeRead },
+  ): void {
     this.atomic(() => {
       const current = this.get(invocationId)
-      if (current?.text === undefined || current.prompt === undefined)
+      if (
+        current?.text === undefined ||
+        current.prompt === undefined ||
+        (native
+          ? current.requestId !== native.requestId ||
+            current.text !== '' ||
+            current.nativeRead?.callId !== native.call.callId ||
+            current.nativeRead?.path !== native.call.path
+          : current.nativeRead !== undefined)
+      )
         throw new ApiError(
           'BLOCKED',
           'A follow-up needs a completed model response.',
@@ -198,6 +233,7 @@ export class ModelStore {
         modelId,
         prompt,
         text,
+        nativeRead,
         turnWindow,
         history = [],
       } = current
@@ -223,6 +259,7 @@ export class ModelStore {
             : {
                 prompt: '',
                 text,
+                nativeRead,
                 feedback,
                 questionId,
                 receipt: scopeReceipt(prompt),
@@ -238,6 +275,7 @@ export class ModelStore {
       if (
         !checkpoint ||
         checkpoint.text === undefined ||
+        checkpoint.nativeRead !== undefined ||
         !next.trim() ||
         (checkpoint.next !== undefined && checkpoint.next !== next)
       )

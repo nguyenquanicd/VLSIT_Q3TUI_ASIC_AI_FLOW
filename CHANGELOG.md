@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Ordinary STEP tasks with read grants can use a native artifact read on
+  tool-capable models through the standard OpenAI Responses endpoint.
+  Q3 Studio checks the task's permissions before reading the file and
+  accounts for each follow-up request separately.
 - STEP model tasks now wait for your decision after 32 turns that need
   follow-up or three consecutive invalid branch choices. Choose Retry to
   continue the same task from its checkpoint, or stop the execution.
