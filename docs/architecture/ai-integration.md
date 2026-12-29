@@ -229,7 +229,15 @@ Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
 use the native STEP route; the external adapter does not use the HTTP hook.
 Repair and ticket discussion without the explicit opt-in, nested inspection,
 delegated requests and Assistant chat do not use native STEP roles or tools.
-The ticket wire has no runtime caller or persistence.
+The internal ticket dispatcher shares selection, retries, budget checks and
+per-attempt accounting with text-only dispatch. It requires explicit STEP
+discussion attribution (`discussion:<id>`) and a trusted synchronous predicate
+that verifies the current assignment and exact prompt before each send and
+before returning the result. It returns text or one validated, unexecuted web
+proposal. Proposals cannot contain final or streamed text, request a native read,
+or reuse an ID from `web_history`. Rejected or cancelled replies retain reported
+usage. Text-only dispatch rejects unsolicited native calls. The ticket dispatcher
+has no production caller or discussion persistence.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 

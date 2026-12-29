@@ -9,13 +9,18 @@ import type {
   SubmitAnswerRequest,
   TicketContext,
 } from '../../src/api/tickets'
-import { Hold } from '../../src/server/assistant/model'
+import {
+  Hold,
+  modelDispatch,
+  ticketStepDispatch,
+} from '../../src/server/assistant/model'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
 import {
   type ModelCheckpoint,
   responseBinding,
 } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import type { ModelSend } from '../../src/server/runtime/models/types'
 import { usage } from '../../src/server/runtime/usage'
 import { discussion } from '../../src/server/tickets/discussion'
 import {
@@ -184,6 +189,250 @@ async function drain(respond: Parameters<typeof discussion>[1]) {
     await group.close()
   }
 }
+
+const discussionCharge = {
+  owner: 'step',
+  executionId: 'exec',
+  flow,
+  stepId: 'chip.dv',
+  stepRunId: 'dv',
+  taskInvocationId: 'discussion:reply',
+} as const
+const discussionPrompt = {
+  instructions: 'Reply with findings.',
+  step_session_id: 'session',
+  discussion: {
+    actor: 'chip.dv',
+    replyTo: 'message',
+    ticket: { id: 'a' },
+  },
+}
+const proposal = {
+  callId: 'proposal',
+  kind: 'search',
+  query: 'Reset timing',
+} as const
+const billed = {
+  tokens: { input: 4, output: 2 },
+  charge: { currency: 'USD', amount: 0.5 },
+}
+
+test('explicit STEP discussion dispatch returns text or an unexecuted proposal and preserves ordered history', async () => {
+  const prompt = JSON.stringify({
+    ...discussionPrompt,
+    web_history: [
+      {
+        nativeWeb: { callId: 'earlier', kind: 'search', query: 'Reset checks' },
+        feedback: { result: 'External evidence.' },
+      },
+      {
+        nativeWeb: {
+          callId: 'next',
+          kind: 'fetch',
+          url: 'https://example.com/',
+        },
+        feedback: { error: 'Unavailable' },
+      },
+    ],
+  })
+  const text = '{"content":"Reset findings."}'
+  let sends = 0
+  const dispatch = ticketStepDispatch(
+    state,
+    usage(state),
+    async (input) => {
+      expect(input).toMatchObject({
+        prompt,
+        promptKind: 'ticket-step',
+        nativeWeb: true,
+        connectionId: 'team',
+        modelId: 'vendor/model',
+      })
+      expect(input).not.toHaveProperty('nativeRead')
+      return ++sends === 1
+        ? { ...billed, text }
+        : { ...billed, text: '', nativeWeb: proposal }
+    },
+    () => {},
+  )
+  const signal = new AbortController().signal
+  const options = { authorize: (candidate: string) => candidate === prompt }
+  expect(
+    await dispatch(
+      discussionCharge,
+      'team/vendor/model',
+      prompt,
+      signal,
+      'text',
+      options,
+    ),
+  ).toEqual({ kind: 'text', text })
+  expect(
+    await dispatch(
+      discussionCharge,
+      'team/vendor/model',
+      prompt,
+      signal,
+      'web',
+      options,
+    ),
+  ).toEqual({ kind: 'proposal', nativeWeb: proposal })
+  const calls = state.usage.calls()
+  expect(calls).toHaveLength(2)
+  for (const requestId of ['text', 'web']) {
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        ...discussionCharge,
+        requestId,
+        sessionId: state.session.id,
+        tokens: billed.tokens,
+        cost: { kind: 'reported', charge: billed.charge },
+      }),
+    )
+  }
+})
+
+test('malformed, mixed, streamed, read and duplicate ticket replies are rejected but billed', async () => {
+  const prompt = JSON.stringify({
+    ...discussionPrompt,
+    web_history: [
+      {
+        nativeWeb: { ...proposal, callId: 'used' },
+        feedback: { result: 'prior' },
+      },
+    ],
+  })
+  const nativeRead = { callId: 'read', path: 'artifact' }
+  const attempts = [
+    { nativeWeb: { ...proposal, query: 123 } },
+    { nativeWeb: [proposal, proposal] },
+    { nativeWeb: proposal, text: ' ' },
+    { nativeWeb: proposal, chunk: 'Provisional text.' },
+    { nativeWeb: proposal, nativeRead },
+    { nativeRead },
+    { nativeWeb: { ...proposal, callId: 'used' } },
+  ]
+  for (const [index, { chunk, ...response }] of attempts.entries()) {
+    const dispatch = ticketStepDispatch(
+      state,
+      usage(state),
+      async ({ onText }) => {
+        if (chunk) onText(chunk)
+        return { ...billed, text: '', ...response } as Awaited<
+          ReturnType<ModelSend>
+        >
+      },
+      () => {},
+    )
+    await expect(
+      dispatch(
+        discussionCharge,
+        'team/model',
+        prompt,
+        new AbortController().signal,
+        `invalid-${index}`,
+        { authorize: () => true },
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  }
+  expect(state.usage.calls()).toHaveLength(attempts.length)
+  for (const call of state.usage.calls()) {
+    expect(call.tokens).toEqual(billed.tokens)
+    expect(call.cost).toEqual({ kind: 'reported', charge: billed.charge })
+  }
+})
+
+test('ticket prompt bytes do not opt in, and explicit dispatch fails closed without exact synchronous authorization', async () => {
+  const prompt = JSON.stringify(discussionPrompt)
+  const signal = new AbortController().signal
+  const dispatch = ticketStepDispatch(
+    state,
+    usage(state),
+    async () => {
+      throw new Error('Unauthorized send.')
+    },
+    () => {},
+  )
+  for (const authorize of [undefined, () => false, () => 1, async () => true]) {
+    await expect(
+      dispatch(discussionCharge, 'team/model', prompt, signal, 'denied', {
+        authorize: authorize as () => boolean,
+      }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  }
+  for (const id of ['ordinary-invocation', 'discussion:', 'discussion: ']) {
+    await expect(
+      dispatch(
+        { ...discussionCharge, taskInvocationId: id as `discussion:${string}` },
+        'team/model',
+        prompt,
+        signal,
+        'wrong-attribution',
+        { authorize: () => true },
+      ),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  }
+  expect(state.usage.calls()).toHaveLength(0)
+
+  const legacy = modelDispatch(
+    state,
+    usage(state),
+    async (input) => {
+      expect(input.prompt).toBe(prompt)
+      expect(input).not.toHaveProperty('promptKind')
+      expect(input).not.toHaveProperty('nativeWeb')
+      expect(input).not.toHaveProperty('nativeRead')
+      return { ...billed, text: '', nativeWeb: proposal }
+    },
+    () => {},
+  )
+  await expect(
+    legacy(discussionCharge, 'team/model', prompt, signal, 'legacy'),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect(state.usage.calls()).toMatchObject([
+    { ...discussionCharge, requestId: 'legacy', tokens: billed.tokens },
+  ])
+})
+
+test('ticket result is withheld after late assignment revocation or in-flight cancellation without losing usage', async () => {
+  for (const cancel of [false, true]) {
+    const reply = Promise.withResolvers<Awaited<ReturnType<ModelSend>>>()
+    const started = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    let assigned = true
+    const dispatch = ticketStepDispatch(
+      state,
+      usage(state),
+      () => {
+        started.resolve()
+        return reply.promise
+      },
+      () => {},
+    )
+    const pending = dispatch(
+      discussionCharge,
+      'team/model',
+      JSON.stringify(discussionPrompt),
+      controller.signal,
+      cancel ? 'cancelled' : 'revoked',
+      { authorize: () => assigned },
+    )
+    await started.promise
+    const reason = new Error('Cancelled during send.')
+    if (cancel) controller.abort(reason)
+    else assigned = false
+    reply.resolve({ ...billed, text: '', nativeWeb: proposal })
+    if (cancel) await expect(pending).rejects.toBe(reason)
+    else
+      await expect(pending).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  }
+  expect(state.usage.calls()).toHaveLength(2)
+  for (const call of state.usage.calls()) {
+    expect(call.tokens).toEqual(billed.tokens)
+    expect(call.cost).toEqual({ kind: 'reported', charge: billed.charge })
+  }
+})
+
 test('recipients and quoted text do not trigger models, plain User mentions never ask questions', async () => {
   thread()
   await tickets(root, state).sendMessage({

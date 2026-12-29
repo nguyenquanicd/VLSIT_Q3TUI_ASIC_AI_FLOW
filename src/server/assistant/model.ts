@@ -1,4 +1,5 @@
 import { isAssistantModelRef } from '../../api/assistant'
+import { ApiError } from '../../api/error'
 import type {
   HeldModelRequest,
   SettingField,
@@ -8,7 +9,12 @@ import type { UsageApi, UsageCall } from '../../api/usage'
 import type { ProjectState } from '../persistence/project-state'
 import { modelHold, waitUntil } from '../runtime/models/requests'
 import { modelIdentity } from '../runtime/models/step-selection'
-import { ModelFailure, type ModelSend } from '../runtime/models/types'
+import { nativeWebCall } from '../runtime/models/step-web-turn'
+import {
+  ModelFailure,
+  type ModelReply,
+  type ModelSend,
+} from '../runtime/models/types'
 import { beforeCall, price } from '../runtime/usage'
 import type { CallUsage } from './agent'
 
@@ -34,6 +40,23 @@ type Attribution =
       | 'stepRunId'
       | 'taskInvocationId'
     >
+
+type DiscussionAttribution = Extract<Attribution, { owner: 'step' }> & {
+  taskInvocationId: `discussion:${string}`
+}
+
+type RetryWait = (request: HeldModelRequest | null) => void
+
+interface TicketDispatchOptions {
+  /** Verify the current assignment and these exact prompt bytes synchronously. */
+  authorize: (prompt: string) => boolean
+  retries?: number
+  onRetryWait?: RetryWait
+}
+
+type TicketDispatchResult =
+  | { kind: 'text'; text: string }
+  | { kind: 'proposal'; nativeWeb: NonNullable<ModelReply['nativeWeb']> }
 
 export function assistantModel(
   state: ProjectState,
@@ -79,19 +102,149 @@ export function modelDispatch(
   send: ModelSend,
   notify: () => void,
 ) {
-  return async (
+  const dispatch = meteredDispatch(state, usage, send, notify)
+  return (
     attribution: Attribution,
     ref: unknown,
     prompt: string,
     signal: AbortSignal,
     requestId: string,
+    onText?: (s: string) => void,
+    retries?: number,
+    onRetryWait?: RetryWait,
+  ): Promise<string> =>
+    dispatch(
+      attribution,
+      ref,
+      prompt,
+      signal,
+      requestId,
+      textReply,
+      onText,
+      retries,
+      onRetryWait,
+    )
+}
+
+function invalidReply() {
+  return new ApiError('VALIDATION_ERROR', 'Invalid model response.')
+}
+
+function textReply({ text, nativeRead, nativeWeb }: ModelReply): string {
+  if (
+    typeof text !== 'string' ||
+    nativeRead !== undefined ||
+    nativeWeb !== undefined
+  )
+    throw invalidReply()
+  return text
+}
+
+function ticketHistoryIds(prompt: string) {
+  const ids = new Set<string>()
+  try {
+    const context: unknown = JSON.parse(prompt)
+    if (!context || typeof context !== 'object' || Array.isArray(context))
+      throw new Error()
+    if (!('web_history' in context)) return ids
+    if (!Array.isArray(context.web_history)) throw new Error()
+    for (const entry of context.web_history) {
+      const call = nativeWebCall(entry?.nativeWeb)
+      if (!call || ids.has(call.callId)) throw new Error()
+      ids.add(call.callId)
+    }
+    return ids
+  } catch {
+    throw new ApiError('VALIDATION_ERROR', 'Invalid discussion web history.')
+  }
+}
+
+/** Explicit, web-only discussion dispatch. Proposals never execute here. */
+export function ticketStepDispatch(
+  state: ProjectState,
+  usage: UsageApi,
+  send: ModelSend,
+  notify: () => void,
+) {
+  const dispatch = meteredDispatch(state, usage, send, notify)
+  return async (
+    attribution: DiscussionAttribution,
+    ref: unknown,
+    prompt: string,
+    signal: AbortSignal,
+    requestId: string,
+    options: TicketDispatchOptions,
+  ): Promise<TicketDispatchResult> => {
+    signal.throwIfAborted()
+    if (
+      attribution.owner !== 'step' ||
+      typeof attribution.taskInvocationId !== 'string' ||
+      !/^discussion:\S+$/.test(attribution.taskInvocationId) ||
+      typeof options?.authorize !== 'function'
+    )
+      throw new ApiError(
+        'PERMISSION_DENIED',
+        'Discussion request is not authorized.',
+      )
+    const { authorize, retries, onRetryWait } = options
+    const ids = ticketHistoryIds(prompt)
+    return dispatch<TicketDispatchResult>(
+      attribution,
+      ref,
+      prompt,
+      signal,
+      requestId,
+      (reply, streamed) => {
+        if (reply.nativeWeb === undefined)
+          return { kind: 'text', text: textReply(reply) }
+        const nativeWeb = nativeWebCall(reply.nativeWeb)
+        if (
+          !nativeWeb ||
+          ids.has(nativeWeb.callId) ||
+          reply.text !== '' ||
+          streamed ||
+          reply.nativeRead !== undefined
+        )
+          throw invalidReply()
+        return { kind: 'proposal', nativeWeb }
+      },
+      undefined,
+      retries,
+      onRetryWait,
+      () => {
+        if (authorize(prompt) !== true)
+          throw new ApiError(
+            'PERMISSION_DENIED',
+            'Discussion request is not authorized.',
+          )
+        signal.throwIfAborted()
+      },
+    )
+  }
+}
+
+function meteredDispatch(
+  state: ProjectState,
+  usage: UsageApi,
+  send: ModelSend,
+  notify: () => void,
+) {
+  return async <T>(
+    attribution: Attribution,
+    ref: unknown,
+    prompt: string,
+    signal: AbortSignal,
+    requestId: string,
+    complete: (reply: ModelReply, streamed: boolean) => T,
     onText: (s: string) => void = () => {},
     retries = 0,
-    onRetryWait?: (request: HeldModelRequest | null) => void,
+    onRetryWait?: RetryWait,
+    requireTicketAuthority?: () => void,
   ) => {
     let resuming = false
     for (;;) {
       signal.throwIfAborted()
+      requireTicketAuthority?.()
       const selection =
         attribution.owner === 'step'
           ? state.models.stepSelection(
@@ -135,6 +288,8 @@ export function modelDispatch(
         onRetryWait?.(null)
         signal.throwIfAborted()
         resuming = false
+        // The retry observer may change the ticket, selection or budget.
+        if (requireTicketAuthority) continue
       }
       const call: UsageCall = {
         ...attribution,
@@ -149,12 +304,17 @@ export function modelDispatch(
       }
       state.usage.put(call)
       let streamed = false
-      let retryAt: string
+      let retryAt: string | undefined
+      let reply: ModelReply | undefined
       try {
-        const reply = await send({
+        reply = await send({
           connectionId,
           modelId,
           ...(selection?.variant && { variant: selection.variant }),
+          ...(requireTicketAuthority && {
+            promptKind: 'ticket-step',
+            nativeWeb: true,
+          }),
           prompt,
           signal,
           onText: (text) => {
@@ -166,8 +326,6 @@ export function modelDispatch(
         })
         state.usage.put({ ...call, tokens: reply.tokens, cost: price(reply) })
         state.usage.quota(connectionId, { status: 'available' })
-        signal.throwIfAborted()
-        return reply.text
       } catch (error) {
         if (!(error instanceof ModelFailure)) throw error
         if (error.usage)
@@ -201,7 +359,15 @@ export function modelDispatch(
       } finally {
         notify()
       }
-      await waitUntil(retryAt, signal)
+      if (retryAt) {
+        await waitUntil(retryAt, signal)
+        continue
+      }
+      signal.throwIfAborted()
+      if (!reply) throw invalidReply()
+      const result = complete(reply, streamed)
+      requireTicketAuthority?.()
+      return result
     }
   }
 }

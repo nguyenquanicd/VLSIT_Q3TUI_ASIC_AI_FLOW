@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ResolvedStep } from '../../src/api/workflow'
+import {
+  BudgetHold,
+  ticketStepDispatch,
+} from '../../src/server/assistant/model'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
 import {
   completedFinding,
@@ -24,6 +28,7 @@ import {
   type ModelInput,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
+import { usage } from '../../src/server/runtime/usage'
 
 let ctx: ModelContext
 let controller: AbortController
@@ -175,6 +180,151 @@ function reopen(invocationId = 'inv') {
   controller = new AbortController()
   ctx.signal = controller.signal
 }
+
+function ticketRequest(
+  send: ModelSend,
+  options: Parameters<ReturnType<typeof ticketStepDispatch>>[5],
+) {
+  const { state, record, run, signal } = ctx
+  return ticketStepDispatch(state, usage(state), send, () => {})(
+    {
+      owner: 'step',
+      executionId: run.executionId,
+      stepId: run.stepId,
+      stepRunId: run.id,
+      flow: record.flow.key,
+      taskInvocationId: 'discussion:reply',
+    },
+    'team/org/model',
+    JSON.stringify({
+      instructions: 'Reply with findings.',
+      step_session_id: 'session',
+      discussion: {
+        actor: run.stepId,
+        replyTo: 'message',
+        ticket: { id: 'ticket' },
+      },
+    }),
+    signal,
+    'discussion-request',
+    options,
+  )
+}
+
+test('a timed ticket retry uses the current selection and reasoning but keeps its request ID', async () => {
+  const { state, run } = ctx
+  const select = (model: string, variant: string) =>
+    state.models.setStepSelection(run.executionId, run.stepId, {
+      model,
+      variant,
+    })
+  select('first/vendor/model', 'high')
+  const inputs: ModelInput[] = []
+  let retryAt = ''
+  const result = await ticketRequest(
+    async (input) => {
+      inputs.push(input)
+      if (inputs.length === 1) {
+        retryAt = new Date(Date.now() + 100).toISOString()
+        throw new ModelFailure('retry', retryAt, { tokens: { input: 9 } })
+      }
+      expect(Date.now()).toBeGreaterThanOrEqual(Date.parse(retryAt))
+      return reply
+    },
+    {
+      authorize: () => true,
+      onRetryWait: (hold) => {
+        if (hold) {
+          expect(hold).toMatchObject({
+            action: 'wait',
+            requestId: 'discussion-request',
+            model: 'first/vendor/model',
+            retryAt,
+          })
+          select('second/new/model', 'low')
+        }
+      },
+    },
+  )
+  expect(result).toEqual({ kind: 'text', text: reply.text })
+  expect(inputs).toMatchObject([
+    { connectionId: 'first', modelId: 'vendor/model', variant: 'high' },
+    { connectionId: 'second', modelId: 'new/model', variant: 'low' },
+  ])
+  expect(state.usage.getQuota('first').status).toBe('rate_limited')
+  const calls = state.usage.calls()
+  expect(new Set(calls.map(({ id }) => id)).size).toBe(2)
+  for (const [connectionId, modelId, tokens] of [
+    ['first', 'vendor/model', { input: 9 }],
+    ['second', 'new/model', reply.tokens],
+  ]) {
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        connectionId,
+        modelId,
+        tokens,
+        requestId: 'discussion-request',
+        taskInvocationId: 'discussion:reply',
+      }),
+    )
+  }
+})
+
+test.each(['revoked', 'cancelled', 'budget'] as const)(
+  'a timed ticket retry does not send again when %s, but retains the paid attempt',
+  async (outcome) => {
+    const { state } = ctx
+    const charge = { currency: 'USD', amount: 1 }
+    if (outcome === 'budget')
+      state.usage.setBudget('exec', { limit: charge, revision: 'initial' })
+    let assigned = true
+    let sends = 0
+    let waits = 0
+    const reason = new Error('Cancelled while waiting.')
+    const pending = ticketRequest(
+      async () => {
+        sends++
+        throw new ModelFailure(
+          'retry',
+          new Date(Date.now() + 100).toISOString(),
+          {
+            tokens: { input: 3 },
+            charge,
+          },
+        )
+      },
+      {
+        authorize: () => assigned,
+        onRetryWait: (hold) => {
+          if (!hold) return
+          waits++
+          if (outcome === 'revoked') assigned = false
+          if (outcome === 'cancelled') controller.abort(reason)
+        },
+      },
+    )
+    if (outcome === 'revoked')
+      await expect(pending).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    else if (outcome === 'cancelled') await expect(pending).rejects.toBe(reason)
+    else {
+      const held = await pending.catch((error: unknown) => error)
+      expect(held).toBeInstanceOf(BudgetHold)
+      expect(held).toMatchObject({
+        request: { action: 'wait', requestId: 'discussion-request' },
+        retries: 1,
+      })
+    }
+    expect(waits).toBe(1)
+    expect(sends).toBe(1)
+    expect(state.usage.calls()).toMatchObject([
+      {
+        requestId: 'discussion-request',
+        tokens: { input: 3 },
+        cost: { kind: 'reported', charge },
+      },
+    ])
+  },
+)
 
 test('ordinary dispatch tags the transport input but persists the complete logical JSON', async () => {
   const origin: FindingOrigin = {

@@ -6,9 +6,12 @@ import type { AssistantApi } from '../../src/api/assistant'
 import type { ClientEvent } from '../../src/api/sync'
 import { connectProject } from '../../src/api/transport/project-client'
 import { assistantRequest } from '../../src/server/application/assistant-requests'
+import { assistantModel } from '../../src/server/assistant/model'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import { connectionKey } from '../../src/server/runtime/opencode/hosts'
+import { usage } from '../../src/server/runtime/usage'
 import { initializeProject } from '../../src/server/workspace/project'
+import { settings } from '../../src/server/workspace/settings'
 import { q3, replyingAgent } from '../fixtures/agent'
 import { restoreUserHome } from '../fixtures/home'
 import { openTestProject } from '../fixtures/project'
@@ -17,6 +20,77 @@ import { until } from './runtime-fixture'
 function unexpected(): never {
   throw Error('Invalid input reached the Assistant.')
 }
+
+test('the Assistant one-shot model keeps its text API and rejects unsolicited native calls', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'q3-assistant-model-'))
+  const state = ProjectState.open(root)
+  try {
+    const config = settings(root, root, state)
+    const chunks: string[] = []
+    let attempts = 0
+    const model = assistantModel(
+      state,
+      config,
+      usage(state),
+      async (input) => {
+        expect(input).toMatchObject({
+          connectionId: 'fixture',
+          modelId: 'model',
+        })
+        expect(input).not.toHaveProperty('nativeRead')
+        expect(input).not.toHaveProperty('nativeWeb')
+        expect(input).not.toHaveProperty('promptKind')
+        const tokens = { input: 2, output: 1 }
+        switch (++attempts) {
+          case 1:
+            input.onText('hello')
+            return { text: 'hello', tokens }
+          case 2:
+            return {
+              text: 'mixed',
+              nativeRead: { callId: 'read', path: 'artifact' },
+              tokens,
+            }
+          default:
+            return {
+              text: '',
+              nativeWeb: { callId: 'web', kind: 'search', query: 'Reset' },
+              tokens,
+            }
+        }
+      },
+      () => {},
+    )
+    const call = (id: string) =>
+      model(
+        'Answer the ticket.',
+        'execution',
+        new AbortController().signal,
+        state.assistant.session().id,
+        (text) => chunks.push(text),
+        id,
+        { model: 'fixture/model', retries: 0 },
+      )
+    expect(await call('text')).toBe('hello')
+    await expect(call('read')).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    await expect(call('web')).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    expect(chunks).toEqual(['hello'])
+    expect(state.usage.calls()).toHaveLength(3)
+    for (const record of state.usage.calls())
+      expect(record).toMatchObject({
+        owner: 'assistant',
+        executionId: 'execution',
+        tokens: { input: 2, output: 1 },
+      })
+  } finally {
+    state.close()
+    await rm(root, { force: true, recursive: true })
+  }
+})
 
 test('Assistant requests reject malformed workbench bindings and forged authority', async () => {
   const api: AssistantApi = {

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `2f316de` (repair web continuations).
+Updated 2026-12-29. Tracked checkpoint: `1bf617a` (SDK web proposals for STEP tickets).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -89,8 +89,9 @@ at `7826c35`. [Ordinary STEP web continuations](verification/reviews/S10.md#ordi
 were verified with injected network operations at `7818b2d`. Independent QC
 accepted [SDK web proposals for repairs](verification/reviews/S10.md#sdk-web-proposals-for-repairs)
 at `6382872` and [repair web continuations](verification/reviews/S10.md#repair-web-continuations)
-at `2f316de`. Next: verify SDK web proposals for STEP ticket replies and
-parent investigations. Production web access remains disabled.
+at `2f316de`. [SDK web proposals for STEP ticket discussions](verification/reviews/S10.md#sdk-web-proposals-for-step-ticket-discussions)
+were verified offline at `1bf617a`. Next: verify authorization and accounting
+for each ticket model attempt. Production web access remains disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,
