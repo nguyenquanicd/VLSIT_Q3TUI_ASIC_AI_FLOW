@@ -282,6 +282,10 @@ test('a repair association keeps the original prompt untagged even if JSON looks
   }
   const prompt = '{"kind":"invocation","assignment":{"system_prompt":"data"}}'
   const inputs: ModelInput[] = []
+  ctx.state.models.setStepSelection(ctx.run.executionId, ctx.run.stepId, {
+    model: 'repair-model/vendor/fix',
+    variant: 'medium',
+  })
   expect(
     await requestModel(
       ctx,
@@ -294,6 +298,11 @@ test('a repair association keeps the original prompt untagged even if JSON looks
     ),
   ).toEqual({ text: 'done' })
   expect(inputs).toHaveLength(1)
+  expect(inputs[0]).toMatchObject({
+    connectionId: 'repair-model',
+    modelId: 'vendor/fix',
+    variant: 'medium',
+  })
   expect(inputs[0]?.promptKind).toBeUndefined()
   expect(inputs[0]?.nativeRead).toBeUndefined()
   expect(inputs[0]?.prompt).toBe(prompt)
@@ -624,6 +633,77 @@ test('three retries share a request and record each dispatch, then require expli
   expect(await request()).toEqual({ text: 'done' })
   expect(ctx.state.usage.calls()).toHaveLength(5)
   expect(ctx.state.usage.calls()[0]?.requestId).toBe(result.held.requestId)
+})
+
+test('STEP selection changes leave a pending attempt and its retry delay pinned', async () => {
+  const { state, run } = ctx
+  const select = (model: string, variant: string | null) =>
+    state.models.setStepSelection(run.executionId, run.stepId, {
+      model,
+      variant,
+    })
+  const pending = Promise.withResolvers<void>()
+  const waiting = Promise.withResolvers<void>()
+  const inputs: ModelInput[] = []
+  let retryAt = ''
+  select('first/vendor/model', 'high')
+  const result = request(
+    async (input) => {
+      inputs.push(input)
+      if (inputs.length === 1) {
+        await pending.promise
+        retryAt = new Date(Date.now() + 100).toISOString()
+        throw new ModelFailure('retry', retryAt, { tokens: { input: 9 } })
+      }
+      expect(Date.now()).toBeGreaterThanOrEqual(Date.parse(retryAt))
+      throw new ModelFailure('auth')
+    },
+    () => waiting.resolve(),
+  )
+  expect(inputs).toHaveLength(1)
+  select('second/unused', 'medium')
+  pending.resolve()
+  await waiting.promise
+  expect(state.models.get('inv')?.held).toMatchObject({
+    action: 'wait',
+    model: 'first/vendor/model',
+    retryAt,
+  })
+  select('third/actual', null)
+  const held = await result
+  expect(held).toMatchObject({
+    held: { action: 'reconnect', model: 'third/actual' },
+  })
+  expect(inputs).toMatchObject([
+    { connectionId: 'first', modelId: 'vendor/model', variant: 'high' },
+    { connectionId: 'third', modelId: 'actual' },
+  ])
+  expect(inputs[1]).not.toHaveProperty('variant')
+  expect(state.usage.getQuota('first').status).toBe('rate_limited')
+  expect(state.usage.calls()).toContainEqual(
+    expect.objectContaining({
+      connectionId: 'first',
+      modelId: 'vendor/model',
+      tokens: { input: 9 },
+    }),
+  )
+
+  state.models.setStepSelection(run.executionId, run.stepId, null)
+  expect(await request()).toEqual(held)
+  expect(state.usage.calls()).toHaveLength(2)
+  if (!('held' in held)) throw Error('Missing reconnect hold.')
+  state.models.retry(held.held.requestId)
+  expect(
+    await request(async (input) => {
+      expect(input).toMatchObject({
+        connectionId: 'team',
+        modelId: 'org/model',
+      })
+      expect(input).not.toHaveProperty('variant')
+      return reply
+    }),
+  ).toEqual({ text: 'done' })
+  expect(state.usage.calls()).toHaveLength(3)
 })
 
 test('pause interrupts a timed wait and resume uses the original model and remaining allowance', async () => {

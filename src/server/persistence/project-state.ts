@@ -230,6 +230,13 @@ const migrations = [
     SELECT id,model_override,lower(hex(randomblob(16))) FROM assistant_sessions
       WHERE model_override IS NOT NULL;
   DROP TABLE assistant_reasoning;`,
+  `CREATE TABLE IF NOT EXISTS step_model_selections (
+    execution_id TEXT NOT NULL REFERENCES executions(id),
+    step_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    variant TEXT,
+    PRIMARY KEY (execution_id, step_id)
+  ) STRICT;`,
 ]
 
 function restoreSession(db: Database): ProjectSession {

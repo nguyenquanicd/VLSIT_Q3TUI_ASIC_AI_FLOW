@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ApiError } from '../../src/api/error'
+import type { StepInstanceId } from '../../src/api/workflow'
 import { ProjectState } from '../../src/server/persistence/project-state'
 
 let root: string
@@ -135,7 +136,7 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
 })
 
 test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
@@ -159,7 +160,7 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   const state = open()
   expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
   expect(state.session.id).toBe(oldSession)
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
   const flow = { source: { kind: 'project' }, id: 'chip' } as const
   const id = state.models.stepSession(flow, 'design.rtl')
   expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
@@ -226,7 +227,7 @@ test('v14 preserves legacy tool calls without reconstructing their evidence', ()
   const db = inspect()
   db.run('DROP TABLE tool_evidence; PRAGMA user_version = 13;')
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
   expect(upgraded.tools.call(call.id)).toEqual(call)
   expect(upgraded.tools.evidence(call.id)).toBeUndefined()
 
@@ -259,7 +260,7 @@ test('selective migration preserves project state and differentiates absent and 
   db.run('DROP TABLE execution_selections; PRAGMA user_version = 16;')
 
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
   expect(upgraded.session).toEqual(session)
   expect(upgraded.executions.deferred(flow)).toBe('saved-definition')
   expect(upgraded.executions.selection(flow)).toBeNull()
@@ -301,7 +302,73 @@ test('legacy conversation reasoning, Default, model and draft survive the catalo
     model,
     variant: null,
   })
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 19 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+})
+
+test('STEP selection migration preserves checkpoints and isolates execution and STEP keys', () => {
+  const first = open()
+  const db = inspect()
+  const checkpoint = {
+    invocationId: 'invocation',
+    stepRunId: 'run',
+    requestId: 'request',
+    connectionId: 'captured',
+    modelId: 'model',
+    retries: 2,
+  }
+  first.models.put(checkpoint)
+  const seed = db.query(
+    'INSERT INTO executions(flow_key, record) VALUES (?, ?)',
+  )
+  for (const id of ['one', 'two'])
+    seed.run(
+      'flow',
+      JSON.stringify({
+        state: { execution: { id, status: 'completed' } },
+        version: 0,
+      }),
+    )
+  db.run('DROP TABLE step_model_selections; PRAGMA user_version = 19;')
+
+  const { models } = open()
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(models.get(checkpoint.invocationId)).toEqual(checkpoint)
+  const stepId = 'design review.lint pass'
+  const paddedId = ' design review.lint pass '
+  expect(models.stepSelection('one', stepId)).toBeNull()
+  const selection = { model: 'next/vendor/model', variant: 'medium' }
+  const neighbor = { model: 'next/vendor/other', variant: null }
+  models.setStepSelection('one', stepId, selection)
+  models.setStepSelection('one', paddedId, neighbor)
+  for (const malformed of [
+    'plain',
+    'a.b.c',
+    '.pass',
+    'stage.',
+    ' \t.pass',
+    'stage. ',
+  ])
+    expect(() =>
+      models.setStepSelection('one', malformed as StepInstanceId, selection),
+    ).toThrow(ApiError)
+  for (const invalid of [
+    { model: 'broken/', variant: null },
+    { model: '/broken', variant: null },
+    { ...selection, variant: 'Default' },
+    { ...selection, extra: true },
+  ])
+    expect(() => models.setStepSelection('one', stepId, invalid)).toThrow(
+      ApiError,
+    )
+  const reopened = open().models
+  expect(reopened.stepSelection('one', stepId)).toEqual(selection)
+  expect(reopened.stepSelection('one', paddedId)).toEqual(neighbor)
+  expect(reopened.stepSelection('one', 'design review.other pass')).toBeNull()
+  expect(reopened.stepSelection('two', stepId)).toBeNull()
+  reopened.setStepSelection('one', stepId, null)
+  expect(models.stepSelection('one', stepId)).toBeNull()
+  expect(models.stepSelection('one', paddedId)).toEqual(neighbor)
+  expect(reopened.get(checkpoint.invocationId)).toEqual(checkpoint)
 })
 
 test('assistant catalog persists identifier pairs by fingerprint and never crosses project state', () => {

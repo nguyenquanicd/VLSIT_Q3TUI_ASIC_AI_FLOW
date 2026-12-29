@@ -309,18 +309,24 @@ test('an assigned STEP reply receives only its compacted private findings after 
   const older = seed('distinct', 'Prior choice: document the clock boundary.')
   seed('ordinary', response)
   const latest = seed('ordinary-repeat', response)
+  state.models.setStepSelection('exec', 'chip.dv', {
+    model: 'other/vendor/reply',
+    variant: 'medium',
+  })
   state.close()
   state = ProjectState.open(root)
 
   writeFileSync(join(root, 'config.yaml'), 'llm: {model: fixture/model}\n')
   const config = settings(root, root, state)
   const prompts: string[] = []
+  const models: string[][] = []
   const respond = discussionModel(
     state,
     config,
     usage(state, config),
-    async ({ prompt }) => {
+    async ({ prompt, connectionId, modelId, variant }) => {
       prompts.push(prompt)
+      models.push([connectionId, modelId, variant ?? 'Default'])
       const decision = JSON.parse(prompt).discussion.application
       return {
         text: JSON.stringify({
@@ -345,6 +351,11 @@ test('an assigned STEP reply receives only its compacted private findings after 
     'chip.dv',
     'chip.rtl',
     'Assistant',
+  ])
+  expect(models).toEqual([
+    ['other', 'vendor/reply', 'medium'],
+    ['fixture', 'model', 'Default'],
+    ['fixture', 'model', 'Default'],
   ])
   const [assigned, ...others] = prompts.map((prompt) => JSON.parse(prompt))
   expect(assigned.historical_findings.items).toEqual([latest, older])

@@ -17,6 +17,7 @@ import {
   buildTicketContext,
   inspectionChoices,
 } from '../runtime/models/context'
+import { capturedStepModel } from '../runtime/models/step-selection'
 import { historicalFindings, stepSession } from '../runtime/models/step-session'
 import type { ModelSend } from '../runtime/models/types'
 
@@ -382,10 +383,7 @@ export function discussionModel(
       if (!step) throw new Error('Unknown step.')
       const stepId = step.id
       const model =
-        step.model ??
-        record.settings?.find(
-          ([, field]) => field.path[0] === 'llm' && field.path[1] === 'model',
-        )?.[1].value ??
+        capturedStepModel(record, step) ??
         (investigation ? undefined : await userModel())
       const pass = (current: typeof record, workId: string) =>
         current.ticketPasses?.some(

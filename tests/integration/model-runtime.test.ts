@@ -219,6 +219,11 @@ Read the evidence, report a count, and select the next task.
             expect(JSON.parse(turns[1]?.prompt ?? '{}').history).toEqual(
               history,
             )
+            if (valid)
+              state.models.setStepSelection(executionId, run.stepId, {
+                model: 'alternate/vendor/selected',
+                variant: 'high',
+              })
             await client.execution.pause(executionId)
             const savedHistory = state.models.history(route.id)
             expect(savedHistory).toMatchObject(history)
@@ -244,6 +249,15 @@ Read the evidence, report a count, and select the next task.
                 },
           )
           expect(turns).toHaveLength(3)
+          expect(turns[2]).toMatchObject(
+            valid
+              ? {
+                  connectionId: 'alternate',
+                  modelId: 'vendor/selected',
+                  variant: 'high',
+                }
+              : { connectionId: 'team', modelId: 'vendor/model' },
+          )
           expect(turns[2]?.nativeRead).toBe(true)
           expect(turns[2]?.prompt).toBe(turns[1]?.prompt)
           expect(state.models.history(invocationId)).toEqual(savedHistory)
@@ -253,6 +267,8 @@ Read the evidence, report a count, and select the next task.
           const [initial, interrupted, resumed] = calls
           expect(initial?.requestId).not.toBe(resumed?.requestId)
           expect(interrupted?.requestId).toBe(resumed?.requestId)
+          expect(interrupted?.connectionId).toBe('team')
+          expect(resumed?.connectionId).toBe(valid ? 'alternate' : 'team')
           expect(calls).toMatchObject(
             [1, 2, 3].map((amount) => ({
               executionId,
@@ -517,6 +533,7 @@ linux(
     const canaries = ['FIRST_PRIVATE_FILE_CANARY', 'SECOND_PRIVATE_FILE_CANARY']
     const marker = 'Keep the independent reset check.'
     const turns: Parameters<ModelSend>[0][] = []
+    const releaseFirst = Promise.withResolvers<void>()
     const definition = `---
 schema_version: 1
 version: "1.0.0"
@@ -545,6 +562,7 @@ Summarize conclusions without opening the input.
     const t = await start(
       async (request) => {
         turns.push(request)
+        if (turns.length === 1) await releaseFirst.promise
         switch ((turns.length - 1) % 4) {
           case 0:
             return {
@@ -588,6 +606,12 @@ Summarize conclusions without opening the input.
       },
     )
     try {
+      await until(() => turns.length === 1)
+      t.state.models.setStepSelection(t.id, t.run.stepId, {
+        model: 'next/vendor/other',
+        variant: 'medium',
+      })
+      releaseFirst.resolve()
       expect((await t.settled())?.status).toBe('waiting')
       const first = t.current().runs[0]
       if (!first) throw Error('Missing first result.')
@@ -604,6 +628,23 @@ Summarize conclusions without opening the input.
       await until(() => second().state.execution.status !== 'running')
       expect(second().state.execution.status).toBe('waiting')
       expect(turns).toHaveLength(8)
+      expect(turns[0]).toMatchObject({
+        connectionId: 'team',
+        modelId: 'vendor/model',
+      })
+      for (const turn of turns.slice(1, 4))
+        expect(turn).toMatchObject({
+          connectionId: 'next',
+          modelId: 'vendor/other',
+          variant: 'medium',
+        })
+      for (const turn of turns.slice(4)) {
+        expect(turn).toMatchObject({
+          connectionId: 'team',
+          modelId: 'vendor/model',
+        })
+        expect(turn).not.toHaveProperty('variant')
+      }
       const contexts = turns.map(({ prompt }) => JSON.parse(prompt))
       for (const [index, canary] of canaries.entries()) {
         const offset = index * 4
@@ -644,6 +685,7 @@ Summarize conclusions without opening the input.
       )
       expect(contexts[5].historical_findings).toEqual(later.historical_findings)
     } finally {
+      releaseFirst.resolve()
       await t.close()
     }
   },
@@ -8573,6 +8615,7 @@ linux.each(inspectionCases)(
     const wide: string[] = []
     const children: string[] = []
     const resumed: string[] = []
+    const ticketModels: string[][] = []
     const sendReport = Promise.withResolvers<void>()
     const finishPass = Promise.withResolvers<void>()
     const finishChild = Promise.withResolvers<void>()
@@ -8590,7 +8633,7 @@ linux.each(inspectionCases)(
       step,
       false,
       '',
-      async ({ prompt, signal }) => {
+      async ({ prompt, signal, connectionId, modelId, variant }) => {
         const context = JSON.parse(prompt)
         if (context.step === 'dv.dv') {
           if (reported) return reply
@@ -8620,6 +8663,7 @@ linux.each(inspectionCases)(
                 : rationale,
           }
         if (context.kind === 'ticket') {
+          ticketModels.push([connectionId, modelId, variant ?? 'Default'])
           if (context.assignment.task_id === 'inspect') {
             children.push(prompt)
             if (mode === 'interrupt') {
@@ -8842,6 +8886,11 @@ pass:`,
         ticketId: question.ticketId,
       })
       expect(narrow).toHaveLength(2)
+      if (withMemory)
+        state.models.setStepSelection(executionId, run.stepId, {
+          model: 'alternate/parent',
+          variant: 'high',
+        })
       sendReport.resolve()
       await until(() => wide.length === 1)
       const assignment = investigation()?.ticket
@@ -8906,6 +8955,11 @@ pass:`,
           { artifactId: 'lint_report', content: `${lint}\n` },
         ])
       }
+      if (withMemory)
+        state.models.setStepSelection(executionId, run.stepId, {
+          model: 'alternate/child',
+          variant: null,
+        })
       finishPass.resolve()
       async function releaseBudget(expectedChildren: number) {
         await until(() => investigation()?.discussion?.[0]?.status === 'budget')
@@ -8991,6 +9045,8 @@ pass:`,
         expect(await invocationsOverIPC()).toMatchObject([
           { id: invocation.id, status: 'waiting' },
         ])
+        if (withMemory)
+          state.models.setStepSelection(executionId, run.stepId, null)
         if (mode === 'interrupt') {
           await c.execution.pause(executionId)
           expect(childAborted).toBe(true)
@@ -9002,6 +9058,12 @@ pass:`,
         mode === 'nested' || mode === 'hold' || holdReturn || mode === 'json'
       if (completedChild || mode === 'recursive') {
         await until(() => resumed.length === 1)
+        if (withMemory)
+          expect(ticketModels).toEqual([
+            ['alternate', 'parent', 'high'],
+            ['alternate', 'child', 'Default'],
+            ['team', 'vendor/model', 'Default'],
+          ])
         const active = await observer.tickets.getTicket(assignment.id)
         expect(active.discussionTurns).toBe(0)
         expect(active.status).toBe('in-progress')

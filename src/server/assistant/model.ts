@@ -7,6 +7,7 @@ import type {
 import type { UsageApi, UsageCall } from '../../api/usage'
 import type { ProjectState } from '../persistence/project-state'
 import { modelHold, waitUntil } from '../runtime/models/requests'
+import { modelIdentity } from '../runtime/models/step-selection'
 import { ModelFailure, type ModelSend } from '../runtime/models/types'
 import { beforeCall, price } from '../runtime/usage'
 import type { CallUsage } from './agent'
@@ -88,29 +89,29 @@ export function modelDispatch(
     retries = 0,
     onRetryWait?: (request: HeldModelRequest | null) => void,
   ) => {
-    const model = typeof ref === 'string' ? ref : ''
-    const slash = model.indexOf('/')
-    const connectionId = slash > 0 ? model.slice(0, slash) : ''
-    const modelId = model.slice(slash + 1)
-    const identity = { requestId, connectionId, model }
-    if (!connectionId || !modelId)
-      throw new Hold({
-        ...identity,
-        action: 'select_model',
-        reason:
-          attribution.owner === 'assistant'
-            ? 'Select an Assistant model.'
-            : 'Select a step model.',
-      })
-    const attempt = {
-      connectionId,
-      modelId,
-      requestId,
-      retries,
-    }
     let resuming = false
     for (;;) {
       signal.throwIfAborted()
+      const selection =
+        attribution.owner === 'step'
+          ? state.models.stepSelection(
+              attribution.executionId,
+              attribution.stepId,
+            )
+          : null
+      const { model, connectionId, modelId } = modelIdentity(
+        selection?.model ?? ref,
+      )
+      const identity = { requestId, connectionId, model }
+      if (!connectionId || !modelId)
+        throw new Hold({
+          ...identity,
+          action: 'select_model',
+          reason:
+            attribution.owner === 'assistant'
+              ? 'Select an Assistant model.'
+              : 'Select a step model.',
+        })
       const held =
         attribution.owner === 'step'
           ? !beforeCall(state, attribution.executionId, attribution.stepRunId)
@@ -127,7 +128,7 @@ export function modelDispatch(
                 ? 'Assistant budget reached.'
                 : 'Execution budget reached.',
           },
-          attempt.retries,
+          retries,
         )
       }
       if (resuming) {
@@ -153,6 +154,7 @@ export function modelDispatch(
         const reply = await send({
           connectionId,
           modelId,
+          ...(selection?.variant && { variant: selection.variant }),
           prompt,
           signal,
           onText: (text) => {
@@ -175,7 +177,9 @@ export function modelDispatch(
             cost: price(error.usage),
           })
         signal.throwIfAborted()
+        const attempt = { connectionId, modelId, requestId, retries }
         const request = modelHold(attempt, error)
+        retries = attempt.retries
         if (error.kind === 'quota')
           state.usage.quota(connectionId, {
             status: 'exhausted',
@@ -189,7 +193,7 @@ export function modelDispatch(
         if (streamed || !request.retryAt || request.action !== 'wait')
           throw new Hold(
             streamed ? { ...request, action: 'retry' } : request,
-            attempt.retries,
+            retries,
           )
         retryAt = request.retryAt
         resuming = !!onRetryWait && Date.parse(retryAt) > Date.now()

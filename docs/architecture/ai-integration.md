@@ -116,8 +116,19 @@ request. Omission keeps the SDK default. An explicit choice must be advertised
 as a reasoning variant for the exact selected model on a supported native
 connection. Custom destinations and non-reasoning overlays are rejected before
 inference. Pass the choice in the SDK model reference, not in the prompt.
-This transport does not set production STEP selection or change Assistant
-preferences, request routing, or accounting.
+
+Store the internal STEP override in project SQLite by execution ID and qualified
+STEP ID, separate from the captured execution record and invocation checkpoints.
+Store only the full connection/model reference and nullable reasoning variant.
+Clearing the override deletes its row. It changes no workflow definition or
+scheduler eligibility. Assistant and its delegated decisions do not read this table.
+
+Read the override for each eligible physical send, including retries after their
+waits and each phase of a STEP ticket investigation. Pin usage and provider errors
+to that attempt's connection and model. Keep the earlier selection for legacy
+checkpoints that never used an override, and preserve the captured default for
+reset after an override. Keep the same STEP session and replay only Q3-validated
+history; a new selection does not carry provider-specific continuation state.
 
 Reuse the project-local STEP session identity for ordinary built-in LLM tasks.
 At successful invocation completion, persist a bound final finding in the same

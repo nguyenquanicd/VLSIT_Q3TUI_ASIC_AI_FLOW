@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
+import { isAssistantModelRef, isReasoningVariant } from '../../api/assistant'
 import type { FlowKey } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { HeldModelRequest } from '../../api/settings'
@@ -107,6 +108,9 @@ export interface ModelCheckpoint {
   requestId: string
   connectionId: string
   modelId: string
+  variant?: string
+  /** The captured default, saved before the first overridden attempt. */
+  defaultSelection?: { connectionId: string; modelId: string }
   retries: number
   held?: HeldModelRequest
   turnWindow?: { completed: number; invalidBranches: number }
@@ -169,11 +173,56 @@ export function completedFinding(
   if (binding && binding === saved?.binding) return value
 }
 
+export type StepModelSelection = { model: string; variant: string | null }
+
 export class ModelStore {
   constructor(private readonly db: Database) {}
 
   atomic<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate()
+  }
+
+  stepSelection(executionId: string, stepId: StepInstanceId) {
+    return this.db
+      .query<StepModelSelection, [string, string]>(
+        'SELECT model, variant FROM step_model_selections WHERE execution_id = ? AND step_id = ?',
+      )
+      .get(executionId, stepId)
+  }
+
+  setStepSelection(
+    executionId: string,
+    stepId: StepInstanceId,
+    selection: StepModelSelection | null,
+  ): void {
+    const parts = typeof stepId === 'string' ? stepId.split('.') : []
+    if (
+      typeof executionId !== 'string' ||
+      !executionId.trim() ||
+      parts.length !== 2 ||
+      parts.some((part) => !part.trim()) ||
+      (selection !== null &&
+        (!selection ||
+          Object.keys(selection).length !== 2 ||
+          !isAssistantModelRef(selection.model) ||
+          (selection.variant !== null &&
+            !isReasoningVariant(selection.variant))))
+    )
+      throw new ApiError('VALIDATION_ERROR', 'Invalid STEP model selection.')
+    if (selection === null) {
+      this.db.run(
+        'DELETE FROM step_model_selections WHERE execution_id = ? AND step_id = ?',
+        [executionId, stepId],
+      )
+      return
+    }
+    this.db.run(
+      `INSERT INTO step_model_selections (execution_id, step_id, model, variant)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (execution_id, step_id) DO UPDATE
+         SET model = excluded.model, variant = excluded.variant`,
+      [executionId, stepId, selection.model, selection.variant],
+    )
   }
 
   stepSession(flow: FlowKey, stepId: StepInstanceId): string {
@@ -289,6 +338,8 @@ export class ModelStore {
       if (action === 'select_model') {
         checkpoint.connectionId = ''
         checkpoint.modelId = ''
+        delete checkpoint.variant
+        delete checkpoint.defaultSelection
       }
       if (action === 'retry' && checkpoint.turnLimit) {
         delete checkpoint.turnLimit
@@ -359,6 +410,8 @@ export class ModelStore {
         stepRunId,
         connectionId,
         modelId,
+        variant,
+        defaultSelection,
         prompt,
         text,
         nativeRead,
@@ -371,6 +424,8 @@ export class ModelStore {
         stepRunId,
         connectionId,
         modelId,
+        variant,
+        defaultSelection,
         requestId: randomUUID(),
         retries: 0,
         ...(repairFindingsDigest !== undefined && { repairFindingsDigest }),

@@ -54,10 +54,21 @@ Assistant conversations and delegated gate decisions.
 ## Model changes and session continuity
 
 Record the effective connection and model for a step run using the configuration
-[captured for its execution](configuration.md#configuration-layers). Resuming an
-interrupted LLM invocation in an [eligible execution](engine.md#stale-executions) uses the
-recorded connection and model. If either is unavailable, report the blocker before making
-the model call.
+[captured for its execution](configuration.md#configuration-layers). An execution-only
+selection replaces the connection, model, and optional reasoning variant for one qualified
+STEP instance. Clearing the selection restores the captured model and default reasoning;
+selecting Default reasoning with an explicit model keeps that model and removes the variant.
+Selections survive reopening but do not change the captured workflow, other STEP instances,
+or a new Execute.
+
+At each physical dispatch, use the latest execution-only selection, if any. This
+includes ordinary turns, tool continuations, authorized repair turns, and the acting
+STEP's ticket calls, including read-only inspections. Without a change, eligible Resume
+retains the recorded selection; older checkpoints without an override keep their recorded
+connection and model. An unavailable selection blocks the request without falling back.
+Changing a selection does not trigger a dispatch, release a hold, or Resume an execution.
+An in-flight call, its usage and any provider error remain attributed to the selection
+with which that attempt started. This does not affect Assistant selections.
 
 When a later run resolves a different connection or model, keep the same
 [step session](engine.md#llm-session-context). Q3 Studio retains its session identity,
@@ -71,7 +82,7 @@ Provider-specific conversation state belongs to the connection that produced it.
 
 If the connection rejects a model request temporarily and supplies a retry delay, wait
 at least that long before retrying. Retry within the same task invocation and step session,
-using the recorded connection and model. Record each attempt separately for history and
+using the dispatch selection rules above. Record each attempt separately for history and
 [usage](#usage-and-cost). Before retrying, apply the execution's
 [pause rules](engine.md#pause-and-resume) and [budget](#execution-budget).
 
@@ -109,7 +120,7 @@ For a blocker that requires reauthentication, **Reconnect** opens the affected c
 
 When a connection reports exhausted quota and a future reset time, persist that time with the
 held flow invocation. At or after that time, retry the same request once if the execution is
-active, the invocation is eligible, and the recorded connection, model, and budget allow it.
+active, the invocation is eligible, and the dispatch selection and budget allow it.
 Count this attempt toward the automatic retry allowance and record it in Activities.
 
 If the retry still reports exhausted quota, schedule another attempt only if the connection
@@ -126,8 +137,8 @@ it passes the same dispatch checks.
 If the connection drops while a model response is in progress, record the interruption
 and retain the invocation checkpoint. When the connection is usable and the execution is
 still active, Q3 Studio continues the same task invocation in the same step session from
-that checkpoint. Reuse durably recorded tool results. Apply the recorded model, worktree,
-and access scope to the continuation.
+that checkpoint. Reuse durably recorded tool results. Apply the dispatch selection rules
+and the recorded worktree and access scope to the continuation.
 
 An execution that was explicitly paused or reopened after an application crash waits for
 an explicit [Resume](engine.md#pause-and-resume). The [execution budget](#execution-budget)
@@ -289,7 +300,11 @@ The effective connection is `team_gateway`, and the model ID sent to it is
 - A later run of the same step with another provider keeps the session identity and can use
   authorized decisions and tool evidence from the earlier run.
 - A change to the default model that changes a paused execution's effective model makes
-  that execution stale. An eligible Resume uses the connection and model recorded for that run.
+  that execution stale. An eligible Resume follows the recorded configuration and any
+  execution-only selection for the STEP.
+- Changing a STEP selection during a paid request does not reassign its usage. The next
+  eligible request uses the changed selection. Reset restores the captured model and default
+  reasoning; a fresh Execute does not inherit the selection.
 - A rate-limited request with a retry delay waits for that delay and retries within the
   same invocation and session. Each attempt has its own record and scheduled retries appear in
   Activities. A rate-limit response without quota details is identified as a rate limit.

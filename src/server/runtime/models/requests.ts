@@ -11,6 +11,7 @@ import {
 } from '../../persistence/model-store'
 import { beforeCall, price } from '../usage'
 import { buildPrompt } from './context'
+import { capturedStepModel, modelIdentity } from './step-selection'
 import { invocationFindings, stepSession } from './step-session'
 import {
   nativeContext,
@@ -37,16 +38,10 @@ export class NativeReplayUnavailable extends ApiError {
 }
 
 function selection(ctx: ModelContext) {
-  const value =
-    ctx.step.model ??
-    ctx.record.settings?.find(
-      ([, field]) => field.path[0] === 'llm' && field.path[1] === 'model',
-    )?.[1].value
-  if (typeof value !== 'string') return { connectionId: '', modelId: '' }
-  const slash = value.indexOf('/')
-  return slash < 1
-    ? { connectionId: '', modelId: '' }
-    : { connectionId: value.slice(0, slash), modelId: value.slice(slash + 1) }
+  const { connectionId, modelId } = modelIdentity(
+    capturedStepModel(ctx.record, ctx.step),
+  )
+  return { connectionId, modelId }
 }
 
 function held(
@@ -313,20 +308,6 @@ export async function requestModel(
     }
     return result
   }
-  if (!checkpoint.connectionId) {
-    Object.assign(checkpoint, selection(ctx))
-    if (nativeHistory) store.put(checkpoint)
-  }
-  const { connectionId, modelId } = checkpoint
-  if (!connectionId.trim() || !modelId.trim()) {
-    checkpoint.held = held(
-      checkpoint,
-      'select_model',
-      `Select a model for ${run.stepId}.`,
-    )
-    store.put(checkpoint)
-    return { held: checkpoint.held }
-  }
   for (;;) {
     const waiting = checkpoint.held
     if (waiting && waiting.action !== 'wait') return { held: waiting }
@@ -354,6 +335,32 @@ export async function requestModel(
     if (nativeHistory) requireReplayAuthority()
     if (prompt === undefined) throw new NativeReplayUnavailable()
     if (waiting?.retryAt) verifyRepairFindings()
+    // Read the separate override after waits and replay checks. Never consult
+    // it when returning a saved reply or handling an in-flight attempt.
+    const override = store.stepSelection(run.executionId, run.stepId)
+    const fallback =
+      checkpoint.defaultSelection ??
+      (checkpoint.connectionId
+        ? { connectionId: checkpoint.connectionId, modelId: checkpoint.modelId }
+        : selection(ctx))
+    const { connectionId, modelId } = override
+      ? modelIdentity(override.model)
+      : fallback
+    checkpoint.connectionId = connectionId
+    checkpoint.modelId = modelId
+    if (override) checkpoint.defaultSelection ??= selection(ctx)
+    if (override?.variant) checkpoint.variant = override.variant
+    else delete checkpoint.variant
+    const variant = checkpoint.variant
+    if (!connectionId.trim() || !modelId.trim()) {
+      checkpoint.held = held(
+        checkpoint,
+        'select_model',
+        `Select a model for ${run.stepId}.`,
+      )
+      store.put(checkpoint)
+      return { held: checkpoint.held }
+    }
     if (!beforeCall(state, run.executionId, run.id)) {
       checkpoint.held = held(checkpoint, 'wait', 'Execution budget reached.')
       store.put(checkpoint)
@@ -377,6 +384,7 @@ export async function requestModel(
       reply = await send({
         connectionId,
         modelId,
+        ...(variant !== undefined && { variant }),
         prompt,
         ...(ordinary && { promptKind: 'ordinary-step' as const }),
         ...(nativeEnabled && { nativeRead: true }),

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `0a7ae05` (STEP finding compaction).
+Updated 2026-12-29. Tracked checkpoint: `75a1e03` (STEP reasoning transport).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -69,8 +69,9 @@ at `2574d07`. QC accepted [completed task findings](verification/reviews/S10.md#
 at `f74cd0d` and [ticket and repair continuity](verification/reviews/S10.md#ticket-and-repair-continuity)
 at `97cbe35` and [native read recovery](verification/reviews/S10.md#native-read-recovery)
 at `2829f3b`. QC accepted [finding compaction](verification/reviews/S10.md#finding-compaction)
-at `0a7ae05`. Next: verify per-request reasoning through the STEP SDK adapter.
-Step Inspect selection and execution overrides are not yet available.
+at `0a7ae05` and [STEP reasoning transport](verification/reviews/S10.md#step-reasoning-transport)
+at `75a1e03`. Next: verify execution-only model selection at dispatch.
+Step Inspect selection is not yet available.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
