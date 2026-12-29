@@ -61,8 +61,9 @@ the model call.
 
 When a later run resolves a different connection or model, keep the same
 [step session](engine.md#llm-session-context). Q3 Studio retains its session identity,
-history, checkpoints, decisions, and tool evidence. Build the new model's context from
-the portions of those records allowed by the current [task access scope](step.md#task-access).
+history, checkpoints, decisions, and tool evidence. Build the new model's context using
+the current [task access scope](step.md#task-access) for evidence, plus eligible
+[completed findings](engine.md#llm-session-context) for ordinary built-in LLM tasks.
 Provider-specific conversation state belongs to the connection that produced it.
 
 ## Connection errors and retry
@@ -145,6 +146,10 @@ scope and preceding exchanges still match and Q3 Studio can revalidate the
 result. Each continuation is a separate budget-checked model request and
 counts toward the limits below. Text tools remain available; repair and
 investigation requests do not opt into native artifact reads.
+
+Bind replay scope to the completed findings included in the original request.
+Older checkpoints can retain their existing scoped history but do not establish
+completed findings without a bound final response and completion record.
 
 ## STEP invocation turn limits
 

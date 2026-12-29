@@ -277,6 +277,146 @@ async function start(
   }
 }
 
+linux(
+  'ordinary tasks share final findings but not native read bytes or grants across tasks and Executes',
+  async () => {
+    const privatePath = 'private-input.txt'
+    const canaries = ['FIRST_PRIVATE_FILE_CANARY', 'SECOND_PRIVATE_FILE_CANARY']
+    const marker = 'Keep the independent reset check.'
+    const turns: Parameters<ModelSend>[0][] = []
+    const definition = `---
+schema_version: 1
+version: "1.0.0"
+description: Remember a conclusion without replaying artifact bytes
+gate: manual
+inputs: [{private_input: {required: false}}]
+outputs: {report: {paths: [report.md]}}
+tasks:
+  - inspect: {type: llm, output_format: text, read: [private_input]}
+  - summarize:
+      type: llm
+      output_format: markdown
+      write: [{report: {from: response}}]
+run:
+  - inspect: {next: [summarize]}
+  - summarize
+pass: [{kind: exists, artifact: report}]
+---
+<!-- inspect -->
+Investigate the private input.
+<!-- /inspect -->
+<!-- summarize -->
+Summarize conclusions without opening the input.
+<!-- /summarize -->
+`
+    const t = await start(
+      async (request) => {
+        turns.push(request)
+        switch ((turns.length - 1) % 4) {
+          case 0:
+            return {
+              ...reply,
+              text: '',
+              nativeRead: { callId: `call_${turns.length}`, path: privatePath },
+            }
+          case 1:
+            return {
+              ...reply,
+              text: JSON.stringify({ next: 'summarize', response: marker }),
+            }
+          case 2:
+            return {
+              ...reply,
+              text: `Q3_TOOL ${JSON.stringify({ tool: 'read', path: privatePath })}`,
+            }
+          default:
+            return reply
+        }
+      },
+      definition,
+      '',
+      false,
+      '',
+      false,
+      async ({ c, git, root }) => {
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: doc.content.replace(
+            '\n---\n',
+            `\nsources: {private_input: {paths: [${privatePath}]}}\n---\n`,
+          ),
+        })
+        writeFileSync(join(root, privatePath), canaries[0] ?? '')
+        git('add', privatePath)
+        git('commit', '-qm', 'first input revision')
+      },
+    )
+    try {
+      expect((await t.settled())?.status).toBe('waiting')
+      const first = t.current().runs[0]
+      if (!first) throw Error('Missing first result.')
+      await t.c.review.approve(t.state.results.get(first.id).result.ref)
+
+      writeFileSync(join(t.root, privatePath), canaries[1] ?? '')
+      t.git('add', privatePath)
+      t.git('commit', '-qm', 'change input revision')
+      const preview = await t.c.execution.preview({ flow, force: true })
+      const { executionId } = await t.c.execution.execute({
+        previewId: preview.id,
+      })
+      const second = () => t.state.executions.get(executionId)
+      await until(() => second().state.execution.status !== 'running')
+      expect(second().state.execution.status).toBe('waiting')
+      expect(turns).toHaveLength(8)
+      const contexts = turns.map(({ prompt }) => JSON.parse(prompt))
+      for (const [index, canary] of canaries.entries()) {
+        const offset = index * 4
+        const [initial, read, narrow, denied] = contexts.slice(
+          offset,
+          offset + 4,
+        )
+        expect(turns[offset]?.nativeRead).toBe(true)
+        expect(turns[offset + 2]?.nativeRead).toBeUndefined()
+        expect(turns[offset]?.prompt).not.toContain(canary)
+        expect(read.history).toMatchObject([{ feedback: { result: canary } }])
+        expect(narrow.access.read).toEqual([])
+        expect(narrow.evidence).toEqual([])
+        expect(narrow.historical_findings.items[0]).toMatchObject({
+          step_session_id: initial.step_session_id,
+          invocation_id: initial.assignment.invocation_id,
+          origin_head_revision: initial.workspace.head_revision,
+          response: marker,
+        })
+        for (const { prompt } of turns.slice(offset + 2, offset + 4))
+          for (const bytes of canaries) expect(prompt).not.toContain(bytes)
+        expect(denied.history).toMatchObject([
+          { feedback: { error: 'Invalid or unauthorized tool request.' } },
+        ])
+        expect(denied.historical_findings).toEqual(narrow.historical_findings)
+      }
+      const later = contexts[4]
+      expect(later.step_session_id).toBe(contexts[0].step_session_id)
+      expect(later.work_id).not.toBe(contexts[0].work_id)
+      expect(later.workspace.head_revision).not.toBe(first.revision)
+      expect(later.evidence).toEqual([])
+      expect(later.historical_findings.items).toContainEqual(
+        expect.objectContaining({
+          step_run_id: first.id,
+          origin_head_revision: first.revision,
+          response: marker,
+        }),
+      )
+      expect(contexts[5].historical_findings).toEqual(later.historical_findings)
+    } finally {
+      await t.close()
+    }
+  },
+  30000,
+)
+
 for (const mode of [
   'paused',
   'changed input',
@@ -2254,7 +2394,7 @@ linux(
 )
 
 linux(
-  'a different provider receives authorized STEP history in the same session',
+  'a different provider receives completed findings and scoped tool evidence in the same STEP session',
   async () => {
     const decisions = [
       JSON.stringify({ response: 'Keep the reset check.', next: 'lint' }),
@@ -2407,17 +2547,22 @@ Decide whether to run the reset check.
         worktree_id: first.work.workId,
         revision: first.work.revision,
       }
-      expect(nextPrompt.evidence).toEqual([
+      expect(nextPrompt.historical_findings.items).toEqual([
         {
-          ...origin,
-          kind: 'model',
+          step_session_id: firstPrompt.step_session_id,
+          step: first.work.stepId,
+          flow_execution_id: first.executionId,
+          step_run_id: first.work.id,
+          worktree_id: first.work.workId,
+          origin_head_revision: first.work.revision,
           task_id: 'inspect',
           invocation_id: first.model.id,
-          turn: 0,
-          response: decisions[0],
-          input_fingerprints: firstPrompt.workspace.input_fingerprints,
-          next: 'lint',
+          run_entry: 'inspect',
+          completed_at: first.model.finishedAt,
+          response: 'Keep the reset check.',
         },
+      ])
+      expect(nextPrompt.evidence).toEqual([
         {
           ...origin,
           kind: 'tool',

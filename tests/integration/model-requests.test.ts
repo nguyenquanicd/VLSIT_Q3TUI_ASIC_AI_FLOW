@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ResolvedStep } from '../../src/api/workflow'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
+import {
+  completedFinding,
+  type FindingOrigin,
+} from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import {
   holdAtTurnLimit,
@@ -168,9 +172,38 @@ function reopen() {
 }
 
 test('ordinary dispatch tags the transport input but persists the complete logical JSON', async () => {
+  const origin: FindingOrigin = {
+    step_session_id: 'session',
+    step: ctx.step.id,
+    flow_execution_id: ctx.run.executionId,
+    step_run_id: ctx.run.id,
+    invocation_id: ctx.invocation.id,
+    task_id: ctx.task.id,
+    run_entry: ctx.declaration.id,
+    worktree_id: ctx.run.workId,
+    origin_head_revision: ctx.run.revision,
+    completed_at: new Date().toISOString(),
+  }
   const prompt = JSON.stringify({
     kind: 'invocation',
-    assignment: { system_prompt: 'Stage policy', prompt: 'Edit the file.' },
+    step_session_id: origin.step_session_id,
+    step: origin.step,
+    flow_execution_id: origin.flow_execution_id,
+    work_id: origin.worktree_id,
+    workspace: {
+      worktree_id: origin.worktree_id,
+      head_revision: origin.origin_head_revision,
+    },
+    access: {},
+    assignment: {
+      step_run_id: origin.step_run_id,
+      invocation_id: origin.invocation_id,
+      task_id: origin.task_id,
+      run_entry: origin.run_entry,
+      system_prompt: 'Stage policy',
+      prompt: 'Edit the file.',
+    },
+    evidence: [],
   })
   const inputs: ModelInput[] = []
   const send: ModelSend = async (input) => {
@@ -188,11 +221,45 @@ test('ordinary dispatch tags the transport input but persists the complete logic
     Array.from({ length: 2 }, () => ({ promptKind: 'ordinary-step', prompt })),
   )
   reopen()
-  expect(ctx.state.models.get('inv')?.prompt).toBe(prompt)
+  const checkpoint = ctx.state.models.get('inv')
+  if (!checkpoint) throw Error('Missing checkpoint.')
+  expect(checkpoint.prompt).toBe(prompt)
+  expect(checkpoint.responseBinding).toEqual(expect.any(String))
+  expect(checkpoint.completedFinding).toBeUndefined()
   expect(await requestModel(ctx, prompt, send, () => {})).toEqual({
     text: 'done',
   })
   expect(inputs).toHaveLength(2)
+  const store = ctx.state.models
+  for (const stale of [
+    { ...checkpoint, responseBinding: undefined },
+    { ...checkpoint, text: 'modified response' },
+    { ...checkpoint, requestId: 'another request' },
+    {
+      ...checkpoint,
+      prompt: prompt.replace('Stage policy', 'modified policy'),
+    },
+  ]) {
+    store.put(stale)
+    store.rememberFinding(origin, stale.text ?? '', 'done')
+    expect(store.get('inv')?.completedFinding).toBeUndefined()
+  }
+  store.put(checkpoint)
+  store.rememberFinding({ ...origin, run_entry: 'wrong entry' }, 'done', 'done')
+  expect(store.get('inv')?.completedFinding).toBeUndefined()
+  store.rememberFinding(origin, 'done', 'done')
+  const saved = store.get('inv')
+  if (!saved) throw Error('Missing final checkpoint.')
+  expect(completedFinding(saved, origin)).toEqual({
+    ...origin,
+    response: 'done',
+  })
+  expect(
+    completedFinding(saved, { ...origin, task_id: 'another' }),
+  ).toBeUndefined()
+  store.followUp('inv', { error: 'not a final response' })
+  expect(store.get('inv')?.responseBinding).toBeUndefined()
+  expect(store.get('inv')?.completedFinding).toBeUndefined()
 })
 
 test('a repair association keeps the original prompt untagged even if JSON looks ordinary', async () => {
@@ -225,6 +292,7 @@ test('a repair association keeps the original prompt untagged even if JSON looks
   expect(inputs[0]?.promptKind).toBeUndefined()
   expect(inputs[0]?.nativeRead).toBeUndefined()
   expect(inputs[0]?.prompt).toBe(prompt)
+  expect(ctx.state.models.get('inv')?.responseBinding).toBeUndefined()
 })
 
 function enableNative() {
@@ -282,6 +350,7 @@ test('native replies are metered and persisted before they can be resumed', asyn
     text: '',
     nativeRead,
   })
+  expect(ctx.state.models.get('inv')?.responseBinding).toBeUndefined()
   reopen()
   expect(await request(send)).toEqual(first)
   expect(sent).toBe(1)

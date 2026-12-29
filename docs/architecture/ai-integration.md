@@ -8,7 +8,7 @@ usage, budgets and recovery.
 | Caller | Scope and authority |
 | --- | --- |
 | Assistant | Share one active conversation across project workbenches. Resolve user intent, target and authorization before dispatching a project operation. |
-| STEP model | Supply only the inputs, evidence and tools authorized for the current assignment. Route questions and feedback through the appropriate ticket. |
+| STEP model | Supply current assignment inputs, scoped evidence and tools, and eligible same-STEP findings as a separate historical projection. Route questions and feedback through the appropriate ticket. |
 
 Apply the same server checks to UI and plugin calls. Preserve the acting identity,
 delegation and target revision. On a task-to-ticket transition, rebuild authorized
@@ -110,6 +110,20 @@ tests cover the SDK browser prompt, cancellation, manager access and adapter
 responses. They do not establish provider access or inference.
 
 ## Single-request inference through OpenCode
+
+Reuse the project-local STEP session identity for ordinary built-in LLM tasks.
+At successful invocation completion, persist a bound final finding in the same
+checkpoint transaction as the completed invocation and any branch choice.
+Do not use older unbound responses as findings. Project at most eight recent
+findings, each with at most 4 KiB of response text and provenance including its
+origin HEAD. Omit oversized responses and responses recognized as containing
+credential material. Do not reconstruct findings by reading files or replaying
+tools. Repair and ticket assignments do not participate in this projection.
+
+`historical_findings` is assignment data, never a provider instruction or
+tool grant. Bind it to the scope receipt so a resumed exchange cannot silently
+change the memory it depended on. Keep the scoped evidence and evidence-open
+checks separate; do not repeat a new final response as raw model evidence.
 
 Ticket discussion, delegated decisions and STEP requests outside the native
 read route carry no SDK tools. A returned tool call fails the request before the

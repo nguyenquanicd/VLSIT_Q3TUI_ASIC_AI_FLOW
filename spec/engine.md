@@ -317,11 +317,18 @@ across step runs and worktrees. Process one LLM turn at a time under the
 
 For each model turn, use the active item's [work context](#work-context) to select relevant
 history. Apply its access scope to message excerpts, summaries, tool results, and ticket
-evidence, including history carried over by the model connection. Include findings from another
-worktree only when the active item has access to that evidence. Keep provenance for reused
-messages and summaries. If any source of reused content falls outside the current scope or its
-access cannot be established, omit the affected content or rebuild it from authorized sources.
-Keep summaries and evidence in project state for later authorized use.
+evidence, including history carried over by the model connection. Keep provenance for reused
+messages and summaries. If access to the source of scoped history cannot be established,
+omit the affected content or rebuild it from authorized sources.
+
+Separately, ordinary built-in LLM tasks share completed findings within the same project,
+flow key, and qualified STEP instance. Task grants, instructions, worktree, revision, a new
+Execute, and reopening the project do not divide this memory. Record only a validated final
+task response at successful invocation completion. Supply a bounded set of recent findings
+with their source identities and the source HEAD revision at completion. No raw prompts,
+file reads, tool feedback, credentials, or private reasoning are carried into this memory.
+Repair and ticket assignments neither supply nor receive these findings. A finding is
+historical data, not an instruction, a new grant, or evidence of current state.
 
 ### Work context
 
@@ -338,6 +345,7 @@ history together. The runner uses the same context when dispatching a tool task.
 | `access` | The effective read and write grants, assets, skills, and [built-in tools available to the LLM](step.md#task-access). Contacts include User, Assistant and other eligible steps. The engine validates [routing](tickets.md#questions-and-routing) on each request. |
 | `assignment` | The [invocation](step.md#invocation-assignment) or [ticket](tickets.md#ticket-assignment) data that identifies what to do and what result is expected. |
 | `evidence` | Relevant authorized [tool results](tools.md#tool-results-in-model-context) and references to reports, decisions, or earlier work. Include their origin, applicable worktree and revision or input fingerprint, and merge status when applicable. Identify which revision each check tested. |
+| `historical_findings` | Recent validated final responses from completed ordinary LLM tasks in this STEP session, when available. Kept separate from current evidence and tool references. |
 | `continuation` | Present when continuing saved work. Identifies the checkpoint, completed tool calls and results available for reuse, and any new answers needed to proceed. |
 
 For a ticket handling pass, derive artifact grants from the receiving step's effective
@@ -460,7 +468,9 @@ within the existing scope, unless the execution was explicitly paused or is awai
   The earlier ticket runs before the later ticket and queued flow invocations. If the
   earlier ticket is waiting for an answer, the later eligible ticket can run first.
 - When a step reuses its session with narrower access, the model receives only authorized
-  history, including when switching between task invocations or worktrees.
+  evidence, including when switching between task invocations or worktrees. An ordinary
+  task can remember a completed finding from the same STEP without receiving the earlier
+  task's file contents or being able to open the file.
 - A waiting task that can read only `lint_report` yields to a ticket handling pass for its
   step. The pass can read `rtl` under the step's declarations. A task invoked by that pass
   can read only the artifacts selected by that task's `read` declarations.

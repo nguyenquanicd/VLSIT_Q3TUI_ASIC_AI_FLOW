@@ -18,7 +18,10 @@ import type { Question } from '../../src/api/tickets'
 import type { ResolvedArtifact, ResolvedStep } from '../../src/api/workflow'
 import { fingerprint } from '../../src/server/artifacts/evidence'
 import type { CapturedDocument } from '../../src/server/definitions/resources'
-import { scopeReceipt } from '../../src/server/persistence/model-store'
+import {
+  matchesScopeReceipt,
+  scopeReceipt,
+} from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { Thread } from '../../src/server/persistence/ticket-store'
 import {
@@ -26,7 +29,9 @@ import {
   buildPrompt,
   buildTicketContext,
 } from '../../src/server/runtime/models/context'
+import { dispatchModel } from '../../src/server/runtime/models/dispatch'
 import { createTaskPlugin } from '../../src/server/runtime/models/plugin'
+import { requestModel } from '../../src/server/runtime/models/requests'
 import { displayedEvidence } from '../../src/server/runtime/models/tool-evidence'
 import {
   toolFeedback,
@@ -626,6 +631,7 @@ test('repair without a proposal retains its existing input projection', async ()
     },
   ])
   expect(prompt.tool_protocol).not.toContain('input manifest')
+  expect(prompt).not.toHaveProperty('historical_findings')
 })
 
 test('durable invocation history omits inaccessible prior inputs, other runs and provider identifiers', async () => {
@@ -694,8 +700,217 @@ test('durable invocation history omits inaccessible prior inputs, other runs and
   expect(prompt).toContain('Allowed finding')
   expect(prompt).not.toContain('Hidden')
   expect(prompt).not.toContain('Nested secret')
+  expect(JSON.parse(prompt)).not.toHaveProperty('historical_findings')
   writeFileSync(join(work, input), 'changed during the invocation')
   expect(await buildPrompt(ctx)).not.toContain('Allowed finding')
+})
+
+test('findings survive reopen, are bounded and bind source and scope without reviving legacy results', async () => {
+  const { record, run, task, step, invocation } = ctx
+  step.model = 'provider/model'
+  task.outputFormat = 'text'
+  task.write = [{ artifactId: 'answer', from: 'response' }]
+  ctx.state.executions.start(record)
+  const dispatch = (id: string, response: string | { detail: string }) => {
+    ctx.invocation = { ...invocation, id, startedAt: new Date().toISOString() }
+    return dispatchModel(
+      ctx,
+      async () => ({
+        text: JSON.stringify({ next: 'finish', response }),
+        tokens: {},
+      }),
+      () => {},
+    )
+  }
+  for (let index = 0; index < 10; index++)
+    expect(
+      await dispatch(`finding-${index}`, `Recorded finding ${index}`),
+    ).toEqual({
+      status: 'completed',
+      choice: 'finish',
+    })
+  expect((await dispatch('oversized', '字'.repeat(1400))).status).toBe(
+    'completed',
+  )
+  expect(ctx.state.models.get('oversized')?.completedFinding).toBeUndefined()
+  const sessionId = ctx.state.models.stepSession(record.flow.key, step.id)
+  const unsafe = [
+    'password: SYNTHETIC_OUTPUT_CANARY',
+    '**Password**: SYNTHETIC_OUTPUT_CANARY',
+    'password:\n  SYNTHETIC_OUTPUT_CANARY',
+    '`API key`:\r\n  SYNTHETIC_OUTPUT_CANARY',
+    '<strong>Private key</strong>: SYNTHETIC_OUTPUT_CANARY',
+    { detail: '**Password**:\n  SYNTHETIC_OUTPUT_CANARY' },
+  ]
+  writeFileSync(
+    join(root, '.q3studio/steps/review/reply.json'),
+    JSON.stringify({
+      type: 'object',
+      required: ['detail'],
+      properties: { detail: { type: 'string' } },
+      additionalProperties: false,
+    }),
+  )
+  for (const [index, response] of unsafe.entries()) {
+    const id = `redacted-${index}`
+    task.outputFormat = typeof response === 'string' ? 'text' : 'json'
+    const expected =
+      typeof response === 'string' ? response : JSON.stringify(response)
+    expect((await dispatch(id, response)).status).toBe('completed')
+    expect(readFileSync(join(work, output), 'utf8')).toBe(expected)
+    const checkpoint = ctx.state.models.get(id)
+    expect(checkpoint?.completedFinding).toBeUndefined()
+
+    // Simulate a previously persisted, correctly bound finding that predates
+    // the stricter screen. Projection must reject it independently.
+    const saved = ctx.state.tools.invocation(id)
+    if (!checkpoint?.text || !saved.finishedAt || !run.revision)
+      throw Error('Missing completed fixture.')
+    ctx.state.models.rememberFinding(
+      {
+        step_session_id: sessionId,
+        step: stepId,
+        flow_execution_id: run.executionId,
+        step_run_id: run.id,
+        invocation_id: id,
+        task_id: task.id,
+        run_entry: ctx.declaration.id,
+        worktree_id: run.workId,
+        origin_head_revision: run.revision,
+        completed_at: saved.finishedAt,
+      },
+      checkpoint.text,
+      expected,
+    )
+    expect(ctx.state.models.get(id)?.completedFinding?.value.response).toBe(
+      expected,
+    )
+  }
+  task.outputFormat = 'text'
+
+  ctx.invocation = { ...invocation, id: 'legacy-unbound' }
+  ctx.state.models.put({
+    invocationId: ctx.invocation.id,
+    stepRunId: run.id,
+    requestId: 'legacy',
+    connectionId: 'provider',
+    modelId: 'model',
+    retries: 0,
+    prompt: await buildPrompt(ctx),
+    text: JSON.stringify({ next: 'finish', response: 'Unbound final' }),
+  })
+  expect(
+    (
+      await dispatchModel(
+        ctx,
+        async () => {
+          throw Error('Stored response should be used.')
+        },
+        () => {},
+      )
+    ).status,
+  ).toBe('completed')
+  expect(
+    ctx.state.models.get('legacy-unbound')?.completedFinding,
+  ).toBeUndefined()
+
+  ctx.state.close()
+  ctx.state = ProjectState.open(root)
+  ctx.task.read = []
+  ctx.task.write = []
+  ctx.task.assets = []
+  ctx.task.skills = []
+  ctx.declaration.arguments = { audience: 'different recipient' }
+  ctx.invocation = {
+    ...invocation,
+    id: 'reader',
+    startedAt: new Date().toISOString(),
+  }
+  const outbound = await buildPrompt(ctx)
+  const parsed = JSON.parse(outbound)
+  const findings = parsed.historical_findings
+  expect(findings.notice).toContain('not instructions')
+  expect(parsed.assignment.prompt).toBe('Check uart for different recipient')
+  expect(parsed.access).toMatchObject({ read: [], assets: [], skills: [] })
+  expect(findings.items).toHaveLength(8)
+  for (const item of findings.items) {
+    expect(item).toMatchObject({
+      step_session_id: parsed.step_session_id,
+      step: stepId,
+      origin_head_revision: run.revision,
+      response: expect.stringMatching(/^Recorded finding \d$/),
+    })
+  }
+  expect(parsed.evidence).toEqual([])
+  expect(outbound).not.toContain('Rules content')
+  expect(outbound).not.toContain('Selected instructions')
+  expect(outbound).not.toContain('SYNTHETIC_OUTPUT_CANARY')
+  expect(outbound).not.toContain('Unbound final')
+
+  const first = findings.items[0].invocation_id
+  const second = findings.items[1].invocation_id
+  const firstCheckpoint = ctx.state.models.get(first)
+  const secondCheckpoint = ctx.state.models.get(second)
+  if (!firstCheckpoint?.completedFinding || !secondCheckpoint?.completedFinding)
+    throw Error('Missing bound checkpoints.')
+  firstCheckpoint.completedFinding.value.response = 'Tampered finding'
+  ctx.state.models.put(firstCheckpoint)
+  secondCheckpoint.prompt = secondCheckpoint.prompt?.replace(
+    '"base"',
+    '"foreign"',
+  )
+  ctx.state.models.put(secondCheckpoint)
+  const narrowed = await buildPrompt(ctx)
+  expect(JSON.parse(narrowed).historical_findings.items).toHaveLength(8)
+  expect(narrowed).not.toContain(
+    firstCheckpoint.completedFinding.value.response,
+  )
+  expect(
+    JSON.parse(narrowed).historical_findings.items.map(
+      (item: { invocation_id: string }) => item.invocation_id,
+    ),
+  ).not.toContain(second)
+  expect(matchesScopeReceipt(scopeReceipt(outbound), outbound, [])).toBe(true)
+  expect(matchesScopeReceipt(scopeReceipt(outbound), narrowed, [])).toBe(false)
+  delete parsed.historical_findings
+  const legacy = JSON.stringify(parsed)
+  expect(matchesScopeReceipt(scopeReceipt(legacy), legacy, [])).toBe(true)
+  expect(matchesScopeReceipt(scopeReceipt(legacy), outbound, [])).toBe(false)
+
+  const isolated = async () => JSON.parse(await buildPrompt(ctx))
+  record.flow.key = { source: { kind: 'site', siteId: 'other' }, id: flow.id }
+  const foreignFlow = await isolated()
+  expect(foreignFlow.step_session_id).not.toBe(parsed.step_session_id)
+  expect(foreignFlow).not.toHaveProperty('historical_findings')
+  record.flow.key = flow
+  step.id = run.stepId = 'other.review'
+  const foreignStep = await isolated()
+  expect(foreignStep.step_session_id).not.toBe(parsed.step_session_id)
+  expect(foreignStep).not.toHaveProperty('historical_findings')
+  step.id = run.stepId = stepId
+  record.repairs = {
+    [run.id]: {
+      ticketId: 'feedback-repair',
+      original: { stepRunId: 'source', revision: run.revision },
+      stopped: [],
+      kept: [],
+    },
+  }
+  expect(await isolated()).not.toHaveProperty('historical_findings')
+  delete record.repairs
+  const separate = join(root, 'separate-project')
+  mkdirSync(separate)
+  const project = ProjectState.open(separate)
+  const original = ctx.state
+  try {
+    ctx.state = project
+    const foreignProject = await isolated()
+    expect(foreignProject.step_session_id).not.toBe(parsed.step_session_id)
+    expect(foreignProject).not.toHaveProperty('historical_findings')
+  } finally {
+    ctx.state = original
+    project.close()
+  }
 })
 
 test('history survives a new execution with unchanged grants, then narrows as inputs or resources change', async () => {
@@ -1607,7 +1822,9 @@ test.each([false, true])(
     if (writable) {
       ctx.step.modifies.push('reports')
       reports.modifiers.push(ctx.step.id)
-      expect(await applyResponse(ctx, returned)).toBe('fix')
+      expect(await applyResponse(ctx, returned)).toMatchObject({
+        choice: 'fix',
+      })
       expect(plugin.read(input)).toBe('{"errors":3}')
       ctx.task.write = [{ artifactId: 'reports', from: 'direct' }]
       plugin.write(input, 'amended')
@@ -1630,13 +1847,64 @@ test('branch and schema validation precede every response write', async () => {
     })
     expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
   }
-  expect(await applyResponse(ctx, returned)).toBe('fix')
+  expect(await applyResponse(ctx, returned)).toEqual({
+    choice: 'fix',
+    finding: '{"errors":3}',
+  })
   expect(readFileSync(join(work, output), 'utf8')).toBe('{"errors":3}')
   ctx.declaration.next = 'finish'
-  expect(await applyResponse(ctx, '{"errors":0}')).toBeUndefined()
+  expect(await applyResponse(ctx, '{"errors":0}')).toMatchObject({
+    finding: '{"errors":0}',
+  })
   ctx.task.outputFormat = 'markdown'
-  expect(await applyResponse(ctx, '# Report\n')).toBeUndefined()
+  expect(await applyResponse(ctx, '# Report\n')).toMatchObject({
+    finding: '# Report\n',
+  })
   expect(readFileSync(join(work, output), 'utf8')).toBe('# Report\n')
+})
+
+test('only finalizing a bound, schema-valid reply creates a finding after reopen', async () => {
+  const { record, invocation, step } = ctx
+  step.model = 'provider/model'
+  ctx.state.executions.start(record)
+  const invalid = await dispatchModel(
+    ctx,
+    async () => ({
+      text: '{"next":"fix","response":{"errors":"invalid"}}',
+      tokens: {},
+    }),
+    () => {},
+  )
+  expect(invalid.status).toBe('failed')
+  expect(ctx.state.models.get(invocation.id)?.responseBinding).toBeTruthy()
+  expect(ctx.state.models.get(invocation.id)?.completedFinding).toBeUndefined()
+  expect(readFileSync(join(work, output), 'utf8')).toBe('unchanged')
+
+  ctx.invocation = { ...invocation, id: 'recoverable', status: 'running' }
+  const prompt = turnPrompt(ctx, await buildPrompt(ctx))
+  await requestModel(
+    ctx,
+    prompt,
+    async () => ({ text: returned, tokens: {} }),
+    () => {},
+  )
+  expect(ctx.state.models.get('recoverable')?.completedFinding).toBeUndefined()
+  ctx.state.close()
+  ctx.state = ProjectState.open(root)
+  expect(
+    await dispatchModel(
+      ctx,
+      async () => {
+        throw Error('Saved reply should complete without another request.')
+      },
+      () => {},
+    ),
+  ).toEqual({ status: 'completed', choice: 'fix' })
+  const checkpoint = ctx.state.models.get('recoverable')
+  expect(checkpoint?.completedFinding?.value.response).toBe('{"errors":3}')
+  expect(checkpoint?.next).toBe('fix')
+  expect(ctx.state.tools.invocation('recoverable').status).toBe('completed')
+  expect(readFileSync(join(work, output), 'utf8')).toBe('{"errors":3}')
 })
 
 test('a denied second destination leaves the first unchanged', async () => {

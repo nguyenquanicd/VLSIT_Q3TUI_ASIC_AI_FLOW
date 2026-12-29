@@ -4,7 +4,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { ApiError } from '../../../api/error'
 import type { HeldModelRequest } from '../../../api/settings'
 import type { UsageCall } from '../../../api/usage'
-import type { ModelCheckpoint } from '../../persistence/model-store'
+import {
+  type ModelCheckpoint,
+  responseBinding,
+} from '../../persistence/model-store'
 import { beforeCall, price } from '../usage'
 import { buildPrompt } from './context'
 import {
@@ -409,6 +412,8 @@ export async function requestModel(
         checkpoint.prompt = prompt
         checkpoint.text = reply.text
         if ('nativeRead' in result) checkpoint.nativeRead = result.nativeRead
+        if (ordinary && !('nativeRead' in result))
+          checkpoint.responseBinding = responseBinding(checkpoint)
         state.usage.quota(connectionId, { status: 'available' })
       } else if (failure) {
         if (failure.kind === 'quota' || failure.kind === 'retry') {

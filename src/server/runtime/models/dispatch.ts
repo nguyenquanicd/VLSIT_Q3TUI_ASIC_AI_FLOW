@@ -12,6 +12,7 @@ import {
   NativeReplayUnavailable,
   requestModel,
 } from './requests'
+import { rememberFinding } from './step-session'
 import { displayedEvidence } from './tool-evidence'
 import { nativeReadFeedback, toolFeedback, turnPrompt } from './turn'
 import type { ModelContext, ModelSend } from './types'
@@ -132,9 +133,9 @@ export async function dispatchModel(
         if (question?.blocking) return waiting
         continue
       }
-      let choice: string | undefined
+      let result: Awaited<ReturnType<typeof applyResponse>>
       try {
-        choice = await applyResponse(ctx, outcome.text)
+        result = await applyResponse(ctx, outcome.text)
       } catch (error) {
         if (
           !(
@@ -154,11 +155,14 @@ export async function dispatchModel(
         )
         continue
       }
+      const { choice, finding } = result
+      signal.throwIfAborted()
       state.tickets.atomic(() => {
         if (choice) state.models.choose(invocation.id, choice)
         invocation.status = 'completed'
         invocation.finishedAt = new Date().toISOString()
         save()
+        if (finding !== undefined) rememberFinding(ctx, outcome.text, finding)
         const threads = new Set<string>()
         for (const exchange of state.models.history(invocation.id)) {
           if (!exchange.questionId) continue

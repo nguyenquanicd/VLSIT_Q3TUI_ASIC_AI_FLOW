@@ -24,7 +24,13 @@ import type { ExecutionRecord } from '../../persistence/execution-store'
 import type { Thread } from '../../persistence/ticket-store'
 import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
 import { active, grant, readablePaths, readText, writeResponse } from './plugin'
-import { priorOutputs, sameFlow, stepSession } from './step-session'
+import {
+  historicalFindings,
+  priorOutputs,
+  safeFindingResponse,
+  sameFlow,
+  stepSession,
+} from './step-session'
 import { currentToolEvidence } from './tool-evidence'
 import type { ModelContext } from './types'
 
@@ -292,6 +298,7 @@ function permitted(
         JSON.stringify(instructions.output_schema) ||
       saved.assignment.repair_decisions?.length ||
       saved.continuation ||
+      saved.historical_findings !== undefined ||
       !Array.isArray(saved.access.read) ||
       JSON.stringify(saved.access.read) !== JSON.stringify(reads) ||
       !Array.isArray(saved.access.write) ||
@@ -464,7 +471,14 @@ function history(
         )
           continue
         const exchanges = [...(checkpoint.history ?? [])]
-        if (checkpoint.text !== undefined && checkpoint.prompt !== undefined) {
+        // New ordinary finals use the bounded finding channel instead. Do
+        // not fall back to a branch envelope if a finding is absent or stale.
+        if (
+          checkpoint.responseBinding === undefined &&
+          checkpoint.completedFinding === undefined &&
+          checkpoint.text !== undefined &&
+          checkpoint.prompt !== undefined
+        ) {
           exchanges.push({ prompt: checkpoint.prompt, text: checkpoint.text })
         }
         for (const [turn, exchange] of exchanges.entries()) {
@@ -1067,6 +1081,7 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
       ...history(ctx, scope, sessionId, promptScope, references),
       ...priorOutputs(state, record, step.id, run.workId, artifactInputs),
     ],
+    historical_findings: historicalFindings(ctx, sessionId),
   }
   return JSON.stringify(context)
 }
@@ -1082,7 +1097,7 @@ function json(text: string) {
 export async function applyResponse(
   ctx: ModelContext,
   text: string,
-): Promise<string | undefined> {
+): Promise<{ choice?: string; finding?: string }> {
   active(ctx)
   if (typeof text !== 'string' || !text.trim()) invalid('Empty model response.')
   let next: string | undefined
@@ -1093,7 +1108,7 @@ export async function applyResponse(
       ctx.record.repairs?.[ctx.run.id]?.proposal &&
       ctx.task.id === repairCoordinator
     ) {
-      if (!text.trimStart().startsWith('{')) return 'finish'
+      if (!text.trimStart().startsWith('{')) return { choice: 'finish' }
       const call = json(text)
       if (
         call?.tool !== 'run_task' ||
@@ -1103,7 +1118,7 @@ export async function applyResponse(
         !choices.includes(call.invocation)
       )
         invalid('Invalid model branch choice.')
-      return call.invocation
+      return { choice: call.invocation }
     }
     const envelope = json(text)
     if (
@@ -1129,5 +1144,9 @@ export async function applyResponse(
     text = value
   }
   writeResponse(ctx, text)
-  return next
+  // Do not promote output with recognizable credential material. The response
+  // written to user-declared destinations remains exactly as validated.
+  return safeFindingResponse(text)
+    ? { choice: next, finding: text }
+    : { choice: next }
 }

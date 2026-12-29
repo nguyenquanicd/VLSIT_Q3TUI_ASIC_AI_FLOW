@@ -247,6 +247,9 @@ still block the task; an unavailable optional input has an empty file list.
 Use Q3 Studio's built-in list, read and search tools on demand. File operations
 remain subject to the current invocation's grants and assigned worktree.
 For tickets, supply the context permitted by the [routing rules](tickets.md#questions-and-routing).
+An ordinary built-in LLM task can also receive [historical findings](engine.md#llm-session-context)
+from the same STEP even if the source task had different grants. Those findings do not
+grant access to original inputs or establish their current contents.
 
 Use `ask` for a question and `create_ticket` to report a finding to another step.
 A report names the receiving step, a title, the observed issue and the expected
@@ -364,6 +367,8 @@ the response destinations as they were before the invocation.
 Record a [branch choice](#runtime-branching) separately from the task response, with
 the invocation's execution record. Apply the choice after the invocation completes
 with a valid result and the chosen successor is allowed by `next`.
+For same-STEP memory, record the validated final response, not the branch envelope,
+tool exchanges, or invalid or unfinished results.
 
 ## Resources and work units
 

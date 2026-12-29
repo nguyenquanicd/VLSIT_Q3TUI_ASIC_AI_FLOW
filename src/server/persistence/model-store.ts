@@ -20,7 +20,24 @@ type ScopeReceipt = {
   version: 1
   scope: string
   lineage: string
+  findings?: string
 }
+
+export type FindingOrigin = {
+  step_session_id: string
+  step: StepInstanceId
+  flow_execution_id: string
+  step_run_id: string
+  invocation_id: string
+  task_id: string
+  run_entry: string
+  worktree_id: string
+  origin_head_revision: string
+  completed_at: string
+}
+
+type Finding = FindingOrigin & { response: string }
+export const maxFindingBytes = 4096
 
 function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -56,6 +73,9 @@ export function scopeReceipt(prompt: string): ScopeReceipt | undefined {
         input.evidence,
       ]),
       lineage: digest(input.history ?? []),
+      ...(input.historical_findings !== undefined && {
+        findings: digest(input.historical_findings),
+      }),
     }
   } catch {
     return
@@ -72,7 +92,8 @@ export function matchesScopeReceipt(
     !!active &&
     receipt?.version === active.version &&
     receipt.scope === active.scope &&
-    receipt.lineage === digest(replay)
+    receipt.lineage === digest(replay) &&
+    receipt.findings === active.findings
   )
 }
 
@@ -91,6 +112,56 @@ export interface ModelCheckpoint {
   text?: string
   nativeRead?: NativeRead
   next?: string
+  responseBinding?: string
+  completedFinding?: { value: Finding; binding: string }
+}
+
+// Bind a newly received reply to its exact prompt, scoped dependencies and
+// source checkpoint. A pre-existing reply without this mark is not a source.
+export function responseBinding(checkpoint: ModelCheckpoint) {
+  const { prompt, text, nativeRead, invocationId, stepRunId, requestId } =
+    checkpoint
+  if (!prompt || typeof text !== 'string' || nativeRead !== undefined) return
+  const receipt = scopeReceipt(prompt)
+  if (!receipt) return
+  return digest([
+    'ordinary-step-response-v1',
+    invocationId,
+    stepRunId,
+    requestId,
+    receipt,
+    prompt,
+    text,
+    checkpoint.history ?? [],
+  ])
+}
+
+function boundedResponse(response: unknown): response is string {
+  return (
+    typeof response === 'string' &&
+    Buffer.byteLength(response) <= maxFindingBytes &&
+    !!response.trim()
+  )
+}
+
+function boundFinding(checkpoint: ModelCheckpoint, value: Finding) {
+  const proof = responseBinding(checkpoint)
+  if (!proof || checkpoint.responseBinding !== proof) return
+  return digest(['ordinary-step-finding-v1', proof, checkpoint.next, value])
+}
+
+export function completedFinding(
+  checkpoint: ModelCheckpoint,
+  origin: FindingOrigin,
+) {
+  const saved = checkpoint.completedFinding
+  const response = saved?.value?.response
+  if (!boundedResponse(response)) return
+  // Rebuild the projection from verified source identifiers. Never project
+  // extra fields (or trust identifiers) from a stored finding.
+  const value = { ...origin, response }
+  const binding = boundFinding(checkpoint, value)
+  if (binding && binding === saved?.binding) return value
 }
 
 export class ModelStore {
@@ -141,6 +212,58 @@ export class ModelStore {
       'INSERT INTO model_checkpoints(id,record) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',
       [checkpoint.invocationId, JSON.stringify(checkpoint)],
     )
+  }
+
+  *findingCandidates(sessionId: string, before: string) {
+    const rows = this.db
+      .query<{ id: string; record: string }, [string, string]>(
+        `SELECT id, record FROM model_checkpoints
+         WHERE json_extract(record, '$.completedFinding.value.step_session_id') = ?
+           AND json_extract(record, '$.completedFinding.value.completed_at') <= ?
+         ORDER BY json_extract(record, '$.completedFinding.value.completed_at') DESC, id DESC
+         LIMIT 32`,
+      )
+      .all(sessionId, before)
+    for (const { id, record } of rows) {
+      const checkpoint: ModelCheckpoint = JSON.parse(record)
+      if (checkpoint.invocationId === id) yield checkpoint
+    }
+  }
+
+  rememberFinding(origin: FindingOrigin, text: string, response: string): void {
+    if (!boundedResponse(response)) return
+    const checkpoint = this.get(origin.invocation_id)
+    if (
+      !checkpoint ||
+      checkpoint.invocationId !== origin.invocation_id ||
+      checkpoint.stepRunId !== origin.step_run_id ||
+      checkpoint.text !== text ||
+      checkpoint.completedFinding ||
+      !checkpoint.prompt
+    )
+      return
+    const value = { ...origin, response }
+    const binding = boundFinding(checkpoint, value)
+    if (!binding) return
+    const prompt = JSON.parse(checkpoint.prompt)
+    if (
+      prompt?.kind !== 'invocation' ||
+      prompt.step_session_id !== origin.step_session_id ||
+      prompt.step !== origin.step ||
+      prompt.flow_execution_id !== origin.flow_execution_id ||
+      prompt.work_id !== origin.worktree_id ||
+      prompt.workspace?.worktree_id !== origin.worktree_id ||
+      prompt.workspace?.head_revision !== origin.origin_head_revision ||
+      prompt.assignment?.step_run_id !== origin.step_run_id ||
+      prompt.assignment?.invocation_id !== origin.invocation_id ||
+      prompt.assignment?.task_id !== origin.task_id ||
+      prompt.assignment?.run_entry !== origin.run_entry ||
+      prompt.assignment?.ticket_id !== undefined ||
+      prompt.continuation !== undefined
+    )
+      return
+    checkpoint.completedFinding = { value, binding }
+    this.put(checkpoint)
   }
 
   retry(requestId: string): string {
