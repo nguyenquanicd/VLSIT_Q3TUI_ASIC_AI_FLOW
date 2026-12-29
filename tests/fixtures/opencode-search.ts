@@ -3,6 +3,20 @@ import { join } from 'node:path'
 
 export const searchChildDirectory = process.env.Q3_OFFLINE_SEARCH
 
+/** Installed 2.5.1 indexes the eligible list with Math.random. Child only. */
+export async function withSearchRandom<T>(
+  value: number,
+  run: () => Promise<T>,
+): Promise<T> {
+  const random = Math.random
+  Math.random = () => value
+  try {
+    return await run()
+  } finally {
+    Math.random = random
+  }
+}
+
 export function requireSearchIsolation(directory: string) {
   if (
     process.platform !== 'linux' ||

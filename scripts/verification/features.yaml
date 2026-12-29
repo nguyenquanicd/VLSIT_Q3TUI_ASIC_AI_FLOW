@@ -361,6 +361,8 @@ models:
     - tests/integration/step-web.test.ts
 opencode-search:
   paths:
+    - src/server/runtime/opencode/step-search.ts
+    - src/server/runtime/opencode/step-search-wire.ts
     - tests/fixtures/opencode-search.ts
   suites:
     - tests/integration/opencode-search.test.ts

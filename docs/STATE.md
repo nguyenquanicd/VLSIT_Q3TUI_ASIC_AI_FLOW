@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `9b88ab1` (outbound data checks).
+Updated 2026-12-29. Tracked checkpoint: `73ab5cd` (offline SDK search proof).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -75,7 +75,8 @@ at `ebedbd4`. QC accepted [project client selection](verification/reviews/S10.md
 at `2883683` and [Step Inspect controls](verification/reviews/S10.md#step-inspect-controls)
 at `86993e3`. QC accepted the [isolated HTTPS transport](verification/reviews/S10.md#isolated-https-transport)
 at `6641521` and [outbound data checks](verification/reviews/S10.md#outbound-data-checks)
-at `9b88ab1`. Next: verify embedded SDK search selection and cancellation offline.
+at `9b88ab1`. QC accepted the [embedded SDK search proof](verification/reviews/S10.md#embedded-sdk-search)
+at `73ab5cd`. Next: verify the isolated keyless adapter with mocked responses.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

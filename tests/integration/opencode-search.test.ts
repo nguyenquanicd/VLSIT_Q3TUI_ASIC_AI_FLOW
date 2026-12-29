@@ -3,10 +3,17 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OpenCode } from '@opencode/sdk'
+import { queryStepSearch } from '../../src/server/runtime/opencode/step-search'
+import {
+  type SearchOutbound,
+  searchCatalogReady,
+  searchOutbound,
+} from '../../src/server/runtime/opencode/step-search-wire'
 import {
   requireSearchIsolation,
   runSearchChild,
   searchChildDirectory,
+  withSearchRandom,
 } from '../fixtures/opencode-search'
 
 if (searchChildDirectory === undefined) {
@@ -57,7 +64,7 @@ if (searchChildDirectory === undefined) {
         time: {},
       },
     },
-  }
+  } as const
   type Provider = keyof typeof providers
   type Reply = (
     id: Provider,
@@ -474,4 +481,401 @@ if (searchChildDirectory === undefined) {
       AbortSignal.abort(cancelReason),
     )
   }, 12_000)
+
+  function providerOf(outbound: SearchOutbound): Provider {
+    if (outbound.url === providers.tavily.url) return 'tavily'
+    expect(outbound.url).toBe(providers.tinyfish.url)
+    return 'tinyfish'
+  }
+
+  function expectedBody(provider: Provider, exact: string) {
+    return JSON.stringify(
+      provider === 'tavily'
+        ? {
+            query: exact,
+            search_depth: 'basic',
+            chunks_per_source: 3,
+            max_results: 8,
+          }
+        : {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'search', arguments: { query: exact } },
+          },
+    )
+  }
+
+  type AdapterDeps = Parameters<typeof queryStepSearch>[2]
+  const exactQuery = '  timing d’établissement « α »  '
+
+  function adapter(
+    transport: AdapterDeps['transport'],
+    authorizeAttempt: AdapterDeps['authorizeAttempt'] = () => true,
+    signal = new AbortController().signal,
+    proposal: unknown = { query: exactQuery },
+  ) {
+    return queryStepSearch(location.directory, proposal, {
+      authorizeAttempt,
+      signal,
+      transport,
+    })
+  }
+
+  for (const [random, first, second] of [
+    [0.01, 'tavily', 'tinyfish'],
+    [0.99, 'tinyfish', 'tavily'],
+  ] as const) {
+    test(`adapter chooses ${first}, then sends the exact query once to ${second} on 429`, async () => {
+      const events: string[] = []
+      const outbounds: SearchOutbound[] = []
+      const result = await withSearchRandom(random, () =>
+        adapter(
+          async (outbound) => {
+            const provider = providerOf(outbound)
+            events.push(`send:${provider}`)
+            outbounds.push(outbound)
+            return provider === first
+              ? new Response('Untrusted rate-limit text', { status: 429 })
+              : success(provider)
+          },
+          ({ provider, number }, signal) => {
+            events.push(`authorize:${number}:${provider}`)
+            return !signal.aborted
+          },
+        ),
+      )
+      expect(events).toEqual([
+        `authorize:1:${first}`,
+        `send:${first}`,
+        `authorize:2:${second}`,
+        `send:${second}`,
+      ])
+      expect(outbounds).toEqual(
+        [first, second].map((id) => ({
+          url: providers[id].url,
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            accept:
+              id === 'tavily'
+                ? 'application/json'
+                : 'application/json, text/event-stream',
+            'content-type': 'application/json',
+            [`x-${id}-access-mode`]: 'keyless',
+            ...(id === 'tavily' ? { 'x-client-name': 'opencode2' } : {}),
+          },
+          body: expectedBody(id, exactQuery),
+        })),
+      )
+      const expected = providers[second].result
+      expect(result).toEqual({
+        provider: second,
+        results: [
+          {
+            title: expected.title,
+            excerpt: expected.content,
+            url: expected.url,
+          },
+        ],
+      })
+    }, 12_000)
+  }
+
+  test('adapter rejects a catalog addition and wire drift, including auth and alternate endpoints', () => {
+    expect(searchCatalogReady([{ id: 'tinyfish' }])).toBe(false)
+    expect(() =>
+      searchCatalogReady([{ id: 'tavily' }, { id: 'tinyfish' }, { id: 'exa' }]),
+    ).toThrow('STEP search: protocol rejected')
+    const headers = {
+      accept: 'application/json',
+      b3: `${'0'.repeat(32)}-${'1'.repeat(16)}-1-${'2'.repeat(16)}`,
+      traceparent: `00-${'0'.repeat(32)}-${'1'.repeat(16)}-01`,
+      'content-type': 'application/json',
+      'user-agent': 'opencode/q3-step-search/2.5.1/q3-step-search',
+      'x-tavily-access-mode': 'keyless',
+      'x-client-name': 'opencode2',
+    }
+    const raw = expectedBody('tavily', exactQuery)
+    expect(
+      searchOutbound(
+        new Request(providers.tavily.url, { method: 'POST', headers }),
+        raw,
+        exactQuery,
+      ).provider,
+    ).toBe('tavily')
+    for (const [url, init, body] of [
+      ['https://api.tavily.com/search?extra=1', { headers }, raw],
+      [
+        providers.tavily.url,
+        { headers: { ...headers, authorization: 'not-allowed' } },
+        raw,
+      ],
+      [
+        providers.tavily.url,
+        { headers: { ...headers, 'mcp-session-id': 'not-allowed' } },
+        raw,
+      ],
+      [
+        providers.tavily.url,
+        { headers },
+        expectedBody('tavily', exactQuery.trim()),
+      ],
+      [providers.tavily.url, { headers }, raw.replace(/}$/, ',"extra":true}')],
+    ] as const) {
+      expect(() =>
+        searchOutbound(
+          new Request(url, { ...init, method: 'POST' }),
+          body,
+          exactQuery,
+        ),
+      ).toThrow('STEP search: protocol rejected')
+    }
+  })
+
+  test('adapter denies malformed or credential-bearing proposals and pre-aborted queries before preflight', async () => {
+    let gates = 0
+    let sends = 0
+    const send = async () => {
+      sends++
+      return success('tavily')
+    }
+    const gate = () => {
+      gates++
+      return true
+    }
+    const signal = new AbortController().signal
+    for (const proposal of [
+      { query: 'clock skew', providerID: 'tavily' },
+      { query: ' '.repeat(3) },
+      { query: 'é'.repeat(2049) },
+      { query: 'find https://example.invalid/?%61ccess_token=synthetic' },
+    ]) {
+      await expect(adapter(send, gate, signal, proposal)).rejects.toThrow(
+        'STEP search: request rejected',
+      )
+    }
+    await expect(
+      adapter(send, gate, AbortSignal.abort(cancelReason)),
+    ).rejects.toThrow('STEP search: cancelled')
+    expect([gates, sends]).toEqual([0, 0])
+  })
+
+  test('adapter denies attempt one or two without a send past the gate', async () => {
+    for (const denied of [1, 2]) {
+      const gates: number[] = []
+      let sends = 0
+      await expect(
+        adapter(
+          async () => {
+            sends++
+            return new Response(null, { status: 429 })
+          },
+          ({ number }) => {
+            gates.push(number)
+            if (number === 2) throw new Error('do not expose callback details')
+            return number !== denied
+          },
+        ),
+      ).rejects.toThrow('STEP search: attempt denied')
+      expect(gates).toEqual(denied === 1 ? [1] : [1, 2])
+      expect(sends).toBe(denied - 1)
+    }
+  }, 20_000)
+
+  test('adapter never sends a third attempt or follows redirects or non-429 failures', async () => {
+    for (const [status, expected, sends] of [
+      [429, 'rate limited', 2],
+      [402, 'response rejected', 1],
+      [307, 'response rejected', 1],
+    ] as const) {
+      const called: Provider[] = []
+      await expect(
+        adapter(async (outbound) => {
+          called.push(providerOf(outbound))
+          return new Response('Do not expose this provider failure', {
+            status,
+            headers: { location: 'https://alternate.example.invalid/' },
+          })
+        }),
+      ).rejects.toThrow(`STEP search: ${expected}`)
+      expect(called).toHaveLength(sends)
+      expect(new Set(called).size).toBe(sends)
+    }
+  }, 30_000)
+
+  test('adapter rejects malformed TinyFish output rather than treating it as empty success', async () => {
+    const calls: Provider[] = []
+    await expect(
+      withSearchRandom(0.99, () =>
+        adapter(async (outbound) => {
+          calls.push(providerOf(outbound))
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{ type: 'text', text: 'private provider error' }],
+            },
+          })
+        }),
+      ),
+    ).rejects.toThrow('STEP search: response rejected')
+    expect(calls).toEqual(['tinyfish'])
+  }, 12_000)
+
+  test('adapter bounds streamed bytes, cancels an oversized body and never falls back', async () => {
+    let cancelled = 0
+    let sends = 0
+    const chunk = new Uint8Array(64 * 1024).fill(32)
+    await expect(
+      adapter(async () => {
+        sends++
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.enqueue(chunk)
+            },
+            cancel() {
+              cancelled++
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      }),
+    ).rejects.toThrow('STEP search: response too large')
+    expect([sends, cancelled]).toEqual([1, 1])
+  }, 12_000)
+
+  test('adapter returns bounded untrusted fields and omits unsafe links and metadata', async () => {
+    const urls = [
+      'javascript:alert(0)',
+      'https://userinfo@example.invalid/',
+      'https://example.invalid/?access_token=synthetic',
+      'https://public.example.invalid/paper',
+    ]
+    let sends = 0
+    const result = await withSearchRandom(0.01, () =>
+      adapter(async (outbound) => {
+        sends++
+        expect(providerOf(outbound)).toBe('tavily')
+        return Response.json({
+          results: Array.from({ length: 12 }, (_, index) => ({
+            url: urls[index % urls.length],
+            title: `x\u001b\u202ey${'z'.repeat(400)}`,
+            content: 'a'.repeat(3000),
+            metadata: { notReturned: true },
+          })),
+        })
+      }),
+    )
+    expect(sends).toBe(1)
+    expect(result.results).toHaveLength(8)
+    expect(result.results.slice(0, 4).map(({ url }) => url)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      urls[3],
+    ])
+    expect(result.results[0]).toEqual({
+      title: `x  y${'z'.repeat(252)}`,
+      excerpt: 'a'.repeat(2048),
+      url: undefined,
+    })
+  }, 12_000)
+
+  test('adapter abort during preflight cannot forward a late authorization', async () => {
+    const stop = new AbortController()
+    const started = Promise.withResolvers<AbortSignal>()
+    const authorization = Promise.withResolvers<boolean>()
+    let sends = 0
+    const pending = adapter(
+      async () => {
+        sends++
+        return success('tavily')
+      },
+      (_attempt, signal) => {
+        started.resolve(signal)
+        return authorization.promise
+      },
+      stop.signal,
+    )
+    try {
+      const signal = await waitForStart(started.promise, pending)
+      stop.abort(cancelReason)
+      expect(signal.aborted).toBe(true)
+      await expect(pending).rejects.toThrow('STEP search: cancelled')
+    } finally {
+      authorization.resolve(true)
+    }
+    expect(sends).toBe(0)
+  }, 12_000)
+
+  test('adapter aborts an in-flight streamed response and does not fail over', async () => {
+    const stop = new AbortController()
+    const reading = Promise.withResolvers<AbortSignal>()
+    const cancelled = Promise.withResolvers<void>()
+    let sends = 0
+    const pending = adapter(
+      async (_outbound, signal) => {
+        sends++
+        return new Response(
+          new ReadableStream(
+            {
+              pull() {
+                reading.resolve(signal)
+              },
+              cancel() {
+                cancelled.resolve()
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      },
+      undefined,
+      stop.signal,
+    )
+    const signal = await waitForStart(reading.promise, pending)
+    stop.abort(cancelReason)
+    expect(signal.aborted).toBe(true)
+    await expect(pending).rejects.toThrow('STEP search: cancelled')
+    await beforeDeadline(
+      cancelled.promise,
+      'Adapter did not cancel the response stream.',
+    )
+    expect(sends).toBe(1)
+  }, 12_000)
+
+  test('adapter deadline aborts an unresponsive transport and discards its late body', async () => {
+    const started = Promise.withResolvers<AbortSignal>()
+    const late = Promise.withResolvers<Response>()
+    const discarded = Promise.withResolvers<void>()
+    let sends = 0
+    const pending = adapter(async (_outbound, signal) => {
+      sends++
+      started.resolve(signal)
+      return late.promise
+    })
+    try {
+      const signal = await waitForStart(started.promise, pending)
+      await expect(pending).rejects.toThrow('STEP search: timed out')
+      expect(signal.aborted).toBe(true)
+      expect(sends).toBe(1)
+    } finally {
+      late.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              discarded.resolve()
+            },
+          }),
+        ),
+      )
+    }
+    await beforeDeadline(
+      discarded.promise,
+      'Adapter did not discard a late body.',
+    )
+  }, 15_000)
 }

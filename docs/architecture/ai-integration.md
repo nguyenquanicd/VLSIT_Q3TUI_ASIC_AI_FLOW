@@ -306,3 +306,34 @@ Q3 must independently enforce the STEP grant, consent and outbound data policy,
 control destinations and redirects, bound each attempt and enforce cancellation
 and accounting at its own transport boundary. This assessment adds no settings,
 provider activation or production search path.
+
+### Isolated keyless search adapter
+
+The server has an internal adapter for a future dedicated STEP search worker.
+It does not register any tool or change inference, Assistant or settings.
+The worker must start in a private scratch home and working directory with
+isolated configuration and an allowlisted environment. The SDK uses an
+in-memory database, no project or Claude discovery, and a fetch boundary
+with no default network. The adapter accepts the G2 search proposal, not a
+connection, provider, credential, or project location.
+
+The adapter requires the exact Tavily and TinyFish catalog, then calls
+`websearch.query` without a provider ID. It checks the SDK method, endpoint,
+keyless headers and protocol body against the exact validated query. It
+builds a new POST for an injected transport: no SDK trace, user agent,
+credentials, cookies, or session fields cross that boundary. The transport
+must pin public HTTPS as above and reject redirects. Each outbound attempt
+requires a fresh server authorization and accounting decision from the
+injected gate. Each endpoint can be sent to once per query; only an HTTP
+429 permits an attempt at the other provider. This sends the same query
+to a second service, which may retain it independently.
+
+One ten-second deadline covers the query, including authorization, both
+sends and reads. The adapter bounds each successful identity-encoded JSON
+response to 128 KiB as it reads it and rejects unsupported response formats
+including streaming event payloads. It returns at most eight results with
+bounded plain strings and optional inert HTTPS URL text. Results cannot
+authorize, fetch or execute anything. Errors do not return provider
+messages. The [offline suite](../../tests/integration/opencode-search.test.ts)
+injects transport and accounting; it does not exercise real POST egress,
+provider quota or terms, production grants, or durable accounting.
