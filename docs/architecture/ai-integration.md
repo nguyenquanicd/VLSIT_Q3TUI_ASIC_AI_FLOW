@@ -337,3 +337,21 @@ authorize, fetch or execute anything. Errors do not return provider
 messages. The [offline suite](../../tests/integration/opencode-search.test.ts)
 injects transport and accounting; it does not exercise real POST egress,
 provider quota or terms, production grants, or durable accounting.
+
+### Pinned keyless POST transport
+
+A separate server transport implements the adapter's injection contract but
+is not connected to a production worker. Before DNS it checks the exact
+Tavily or TinyFish request, rechecks the G2 query policy, and rebuilds the
+endpoint, headers and JSON body. It uses the same public-address pin and TLS
+origin checks as GET. POST sends only the keyless protocol and HTTP framing
+headers, with no proxy, credentials, redirects or reusable connection.
+
+The transport closes each attempt after reading at most 128 KiB of identity
+UTF-8 JSON. A 429 returns status only, without waiting for its body; all
+redirects and other non-success statuses are rejected. Cancellation and a
+ten-second per-attempt ceiling cover DNS, the request and the body. The
+adapter's query-wide deadline still applies. The
+[offline HTTPS suite](../../tests/integration/step-web.test.ts) reroutes a
+synthetic public pin to loopback TLS with fixture-only trust. It does not
+contact either provider or verify availability, privacy, quota or accounting.

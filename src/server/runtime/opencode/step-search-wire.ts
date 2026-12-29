@@ -1,3 +1,5 @@
+import { types } from 'node:util'
+
 const endpoints = {
   tavily: 'https://api.tavily.com/search',
   tinyfish: 'https://agent.tinyfish.ai/mcp',
@@ -91,20 +93,18 @@ export function checkSearchReply(provider: SearchProvider, text: string) {
   }
 }
 
-export function searchOutbound(
-  request: Request,
-  raw: string,
-  query: string,
-): { provider: SearchProvider; outbound: SearchOutbound } {
-  const provider =
-    request.url === endpoints.tavily
-      ? 'tavily'
-      : request.url === endpoints.tinyfish
-        ? 'tinyfish'
-        : undefined
-  if (!provider || request.method !== 'POST' || request.redirect !== 'follow')
-    throw new SearchFailure('protocol rejected')
+function searchProvider(url: unknown): SearchProvider | undefined {
+  return url === endpoints.tavily
+    ? 'tavily'
+    : url === endpoints.tinyfish
+      ? 'tinyfish'
+      : undefined
+}
 
+function buildOutbound(
+  provider: SearchProvider,
+  query: string,
+): SearchOutbound {
   const headers = {
     accept:
       provider === 'tavily'
@@ -114,8 +114,92 @@ export function searchOutbound(
     [`x-${provider}-access-mode`]: 'keyless',
     ...(provider === 'tavily' ? { 'x-client-name': 'opencode2' } : {}),
   }
+  const body = JSON.stringify(
+    provider === 'tavily'
+      ? { query, search_depth: 'basic', chunks_per_source: 3, max_results: 8 }
+      : {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'search', arguments: { query } },
+        },
+  )
+  return Object.freeze({
+    url: endpoints[provider],
+    method: 'POST',
+    redirect: 'error',
+    headers: Object.freeze(headers),
+    body,
+  })
+}
+
+function dataObject(value: unknown): object {
+  if (!value || typeof value !== 'object' || types.isProxy(value))
+    throw new SearchFailure('protocol rejected')
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null)
+    throw new SearchFailure('protocol rejected')
+  return value
+}
+
+function ownValue(source: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key)
+  if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value'))
+    throw new SearchFailure('protocol rejected')
+  return descriptor.value
+}
+
+/** Take an independent, canonical snapshot before the transport can do I/O. */
+export function rebuildSearchOutbound(
+  input: unknown,
+  validateQuery: (query: unknown) => string,
+): SearchOutbound {
+  const source = dataObject(input)
+  const provider = searchProvider(ownValue(source, 'url'))
+  const raw = ownValue(source, 'body')
+  if (
+    !provider ||
+    Reflect.ownKeys(source).length !== 5 ||
+    ownValue(source, 'method') !== 'POST' ||
+    ownValue(source, 'redirect') !== 'error' ||
+    typeof raw !== 'string' ||
+    raw.length > 32 * 1024
+  )
+    throw new SearchFailure('protocol rejected')
+
+  const headers = dataObject(ownValue(source, 'headers'))
+  const payload = jsonRecord(raw)
+  const args =
+    provider === 'tavily'
+      ? payload
+      : dataObject(
+          ownValue(dataObject(ownValue(payload, 'params')), 'arguments'),
+        )
+  const query = ownValue(args, 'query')
+  const outbound = buildOutbound(provider, validateQuery(query))
+  if (
+    raw !== outbound.body ||
+    Reflect.ownKeys(headers).length !== Object.keys(outbound.headers).length ||
+    Object.entries(outbound.headers).some(
+      ([name, value]) => ownValue(headers, name) !== value,
+    )
+  )
+    throw new SearchFailure('protocol rejected')
+  return outbound
+}
+
+export function searchOutbound(
+  request: Request,
+  raw: string,
+  query: string,
+): { provider: SearchProvider; outbound: SearchOutbound } {
+  const provider = searchProvider(request.url)
+  if (!provider || request.method !== 'POST' || request.redirect !== 'follow')
+    throw new SearchFailure('protocol rejected')
+
+  const outbound = buildOutbound(provider, query)
   const expected = {
-    ...headers,
+    ...outbound.headers,
     'user-agent': userAgent,
   }
   const sdkHeaders = new Headers(request.headers)
@@ -127,16 +211,6 @@ export function searchOutbound(
   sdkHeaders.forEach(() => {
     headerCount++
   })
-  const body = JSON.stringify(
-    provider === 'tavily'
-      ? { query, search_depth: 'basic', chunks_per_source: 3, max_results: 8 }
-      : {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/call',
-          params: { name: 'search', arguments: { query } },
-        },
-  )
   if (
     !b3 ||
     !/^[a-f0-9]{32}-[a-f0-9]{16}-1-[a-f0-9]{16}$/.test(b3) ||
@@ -146,19 +220,10 @@ export function searchOutbound(
     Object.entries(expected).some(
       ([name, value]) => sdkHeaders.get(name) !== value,
     ) ||
-    raw !== body
+    raw !== outbound.body
   )
     throw new SearchFailure('protocol rejected')
 
-  return {
-    provider,
-    // Never forward the SDK Request or its headers, even if they pass checks.
-    outbound: Object.freeze({
-      url: endpoints[provider],
-      method: 'POST',
-      redirect: 'error',
-      headers: Object.freeze(headers),
-      body,
-    }),
-  }
+  // Never forward the SDK Request or its headers, even if they pass checks.
+  return { provider, outbound }
 }

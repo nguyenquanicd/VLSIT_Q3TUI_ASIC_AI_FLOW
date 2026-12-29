@@ -31,8 +31,9 @@ current file contents, grant access or authorize publication.
 | S10-G3 | S10-G2 | DEV_BE | SDK search assessment | Identify a public query API independent of model inference. | Static review complete |
 | S10-G4 | S10-G3 | DEV_BE | Provider assessment | Inspect built-in provider registration and accounting limits. | Static review complete |
 | S10-G5 | S10-G4 | DEV_BE | Offline SDK search proof | Test fresh and disabled defaults, keyless requests, failover and cancellation using mocked fetch. No production settings or activation. | Delivered at `73ab5cd` |
-| S10-G6 | S10-G5 | DEV_BE | Isolated keyless adapter | Restrict SDK selection to Tavily and TinyFish. Check each request independently, allow one switch after HTTP 429 and bound untrusted results. Use injected transport only. | In progress |
-| S10-G | S10-G6 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G6 | S10-G5 | DEV_BE | Isolated keyless adapter | Restrict SDK selection to Tavily and TinyFish. Check each request independently, allow one switch after HTTP 429 and bound untrusted results. Use injected transport only. | Delivered at `61fa85e` |
+| S10-G7 | S10-G6 | DEV_BE | Pinned search transport | Validate each keyless POST before DNS, connect to the approved address with origin TLS identity and reject redirects. Verify offline without activation. | In progress |
+| S10-G | S10-G7 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 

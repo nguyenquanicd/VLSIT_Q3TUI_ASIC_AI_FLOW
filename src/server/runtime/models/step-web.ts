@@ -49,7 +49,7 @@ type Dependencies = {
   transport?: WebTransport
   timeoutMs?: number
 }
-type SendRequest = (
+export type SendRequest = (
   options: RequestOptions,
   receive: (message: IncomingMessage) => void,
 ) => ClientRequest
@@ -87,7 +87,7 @@ function webUrl(input: string, base?: URL, allowText?: UrlTextCheck): URL {
   return url
 }
 
-async function publicTarget(
+export async function publicTarget(
   url: URL,
   resolve: NonNullable<Dependencies['resolve']>,
 ): Promise<PinnedTarget> {
@@ -120,7 +120,7 @@ async function publicTarget(
   return { hostname, host: url.host, path: url.pathname + url.search, address }
 }
 
-function responseHeader(
+export function responseHeader(
   message: IncomingMessage,
   name: string,
 ): string | undefined {
@@ -133,6 +133,26 @@ function responseHeader(
   return value
 }
 
+// The socket endpoint is numeric; the HTTP and TLS identities stay at the origin.
+export function pinnedHttpsOptions(target: PinnedTarget, signal: AbortSignal) {
+  if (!isPublicStepWebAddress(target.address))
+    throw new StepWebError('destination rejected')
+  return {
+    agent: new Agent({ keepAlive: false, maxCachedSessions: 0 }),
+    protocol: 'https:',
+    hostname: target.address,
+    port: 443,
+    servername: isIP(target.hostname) ? '' : target.hostname.replace(/\.$/, ''),
+    rejectUnauthorized: true,
+    checkServerIdentity: (_, cert) =>
+      checkServerIdentity(target.hostname, cert),
+    lookup: (_name, _options, callback) =>
+      callback(new Error('Unexpected socket lookup'), '', 0),
+    maxHeaderSize: 16 * 1024,
+    signal,
+  } satisfies RequestOptions
+}
+
 // Internal socket adapter. Use only a vetted numeric target, never the URL
 // hostname as the socket address or the global agent for the connection.
 export function createStepWebTransport(
@@ -140,34 +160,18 @@ export function createStepWebTransport(
 ): WebTransport {
   return (target, signal) =>
     new Promise((resolve, reject) => {
-      if (!isPublicStepWebAddress(target.address)) {
-        reject(new StepWebError('destination rejected'))
-        return
-      }
-      const agent = new Agent({ keepAlive: false, maxCachedSessions: 0 })
+      const pinned = pinnedHttpsOptions(target, signal)
+      const agent = pinned.agent
       const options: RequestOptions = {
-        agent,
-        protocol: 'https:',
-        hostname: target.address,
-        port: 443,
+        ...pinned,
         method: 'GET',
         path: target.path,
-        servername: isIP(target.hostname)
-          ? ''
-          : target.hostname.replace(/\.$/, ''),
-        rejectUnauthorized: true,
-        checkServerIdentity: (_, cert) =>
-          checkServerIdentity(target.hostname, cert),
-        lookup: (_name, _options, callback) =>
-          callback(new Error('Unexpected socket lookup'), '', 0),
-        maxHeaderSize: 16 * 1024,
         headers: {
           Host: target.host,
           Accept: mediaTypes.join(', '),
           'Accept-Encoding': 'identity',
           Connection: 'close',
         },
-        signal,
       }
       try {
         const req = send(options, (message) => {
@@ -237,7 +241,7 @@ async function readText(response: WebResponse, checkActive: () => void) {
 }
 
 const transport = createStepWebTransport()
-const resolveHost = async (hostname: string) =>
+export const resolveHost = async (hostname: string) =>
   (await lookup(`${hostname}.`, { all: true })).map(({ address }) => address)
 
 /** Isolated transport, not a model tool or a grant to send project data. */

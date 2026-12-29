@@ -1,10 +1,15 @@
 import { expect, test } from 'bun:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer as createHttpsServer, request } from 'node:https'
+import {
+  createServer as createHttpsServer,
+  type RequestOptions,
+  request,
+} from 'node:https'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DetailedPeerCertificate } from 'node:tls'
+import { createPinnedStepSearchTransport } from '../../src/server/runtime/models/step-search-transport'
 import {
   createStepWebTransport,
   fetchStepWebText,
@@ -13,12 +18,50 @@ import {
   fetchPublicStepWebText,
   resolveStepWebSearch,
 } from '../../src/server/runtime/models/step-web-policy'
+import type { SearchOutbound } from '../../src/server/runtime/opencode/step-search-wire'
 
 const publicUrl = 'https://public.example.com/start'
 const publicV4 = '93.184.216.34'
 const publicV6 = '2606:4700::1111'
 const encode = (text: string) => new TextEncoder().encode(text)
 const resolvePublic = async () => [publicV4]
+const query = 'µm-scale clock skew'
+const searchCap = 128 * 1024
+const searchBody = (term = query) =>
+  JSON.stringify({
+    query: term,
+    search_depth: 'basic',
+    chunks_per_source: 3,
+    max_results: 8,
+  })
+const tavilyPost = () => ({
+  url: 'https://api.tavily.com/search' as const,
+  method: 'POST' as const,
+  redirect: 'error' as const,
+  headers: {
+    accept: 'application/json',
+    'content-type': 'application/json',
+    'x-tavily-access-mode': 'keyless',
+    'x-client-name': 'opencode2',
+  },
+  body: searchBody(),
+})
+const tinyfishPost = () => ({
+  url: 'https://agent.tinyfish.ai/mcp' as const,
+  method: 'POST' as const,
+  redirect: 'error' as const,
+  headers: {
+    accept: 'application/json, text/event-stream',
+    'content-type': 'application/json',
+    'x-tinyfish-access-mode': 'keyless',
+  },
+  body: JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'search', arguments: { query } },
+  }),
+})
 
 function response(
   status: number,
@@ -168,7 +211,7 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
         '-subj',
         '/CN=public.example.com',
         '-addext',
-        'subjectAltName=DNS:public.example.com,IP:127.0.0.1',
+        'subjectAltName=DNS:public.example.com,DNS:api.tavily.com,IP:127.0.0.1',
         '-keyout',
         keyPath,
         '-out',
@@ -182,7 +225,32 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
       readFile(certPath),
     ])
     const requests: unknown[] = []
+    const posts: unknown[] = []
+    const postReply = {
+      status: 200,
+      headers: { 'content-type': 'application/json' } as Record<string, string>,
+      chunks: ['{"results":[]}'],
+      stall: false,
+    }
+    let responseClosed = Promise.withResolvers<void>()
     const server = createHttpsServer({ key, cert }, (req, res) => {
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = []
+        req.on('data', (chunk: Buffer) => chunks.push(chunk))
+        req.once('end', () => {
+          posts.push([
+            req.method,
+            req.url,
+            req.headers,
+            Buffer.concat(chunks).toString(),
+          ])
+          res.once('close', responseClosed.resolve)
+          res.writeHead(postReply.status, postReply.headers)
+          for (const chunk of postReply.chunks) res.write(chunk)
+          if (!postReply.stall) res.end()
+        })
+        return
+      }
       requests.push([req.method, req.headers.host, req.url])
       res.writeHead(200, { 'Content-Type': 'text/plain' })
       res.end('loopback fixture')
@@ -236,6 +304,7 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
         import { request } from 'node:https'
         import { readFile } from 'node:fs/promises'
         import { createStepWebTransport, fetchStepWebText } from ${JSON.stringify(moduleUrl.href)}
+        import { createPinnedStepSearchTransport } from ${JSON.stringify(new URL('./step-search-transport.ts', moduleUrl).href)}
         const ca = await readFile(${JSON.stringify(certPath)})
         const result = await fetchStepWebText(${JSON.stringify(publicUrl)}, undefined, {
           resolve: async () => [${JSON.stringify(publicV4)}],
@@ -244,6 +313,14 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
           timeoutMs: 1000,
         })
         if (result.text !== 'loopback fixture') process.exit(1)
+        const search = createPinnedStepSearchTransport({
+          resolve: async () => [${JSON.stringify(publicV4)}],
+          send: (options, callback) =>
+            request({ ...options, hostname: '127.0.0.1', port: ${port}, ca }, callback),
+          timeoutMs: 1000,
+        })
+        const reply = await search(${JSON.stringify(tavilyPost())}, new AbortController().signal)
+        if (await reply.text() !== '{"results":[]}') process.exit(1)
       `
       const proxyUrl = `http://127.0.0.1:${proxyPort}`
       const child = Bun.spawn([process.execPath, '-e', code], {
@@ -261,6 +338,135 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
       expect(proxyConnections).toBe(0)
       expect(requests.at(-1)).toEqual(['GET', 'public.example.com', '/start'])
       expect(requests).toHaveLength(2)
+      expect(posts).toEqual([
+        [
+          'POST',
+          '/search',
+          {
+            ...tavilyPost().headers,
+            host: 'api.tavily.com',
+            'content-length': String(Buffer.byteLength(searchBody())),
+            connection: 'close',
+          },
+          searchBody(),
+        ],
+      ])
+
+      const lookedUp: string[] = []
+      const dns = Promise.withResolvers<readonly string[]>()
+      let headersSeen = Promise.withResolvers<void>()
+      let sends = 0
+      const search = createPinnedStepSearchTransport({
+        resolve: async (host) => {
+          lookedUp.push(host)
+          return lookedUp.length === 1 ? dns.promise : [publicV4, publicV6]
+        },
+        send: (options, callback) => {
+          sends++
+          expect(options.hostname).toBe(publicV4)
+          expect(options.port).toBe(443)
+          expect(options.servername).toBe(
+            options.path === '/search' ? 'api.tavily.com' : 'agent.tinyfish.ai',
+          )
+          expect(options.auth).toBeUndefined()
+          return request(
+            { ...options, hostname: '127.0.0.1', port, ca: cert },
+            (message) => {
+              callback(message)
+              headersSeen.resolve()
+            },
+          )
+        },
+        timeoutMs: 1000,
+      })
+      const signal = new AbortController().signal
+      const mutable = tavilyPost()
+      const snapshotted = search(mutable, signal)
+      mutable.body = searchBody('later mutation')
+      mutable.headers['x-client-name'] = 'mutated'
+      dns.resolve([publicV4])
+      expect(await (await snapshotted).text()).toBe('{"results":[]}')
+      expect(posts[1]).toEqual(posts[0])
+
+      // The trusted fixture certificate lacks TinyFish's origin name.
+      await expect(search(tinyfishPost(), signal)).rejects.toThrow(
+        /^STEP search: request failed$/,
+      )
+      expect(lookedUp).toEqual(['api.tavily.com', 'agent.tinyfish.ai'])
+      expect(posts).toHaveLength(2)
+
+      postReply.stall = true
+      postReply.status = 429
+      postReply.headers = { 'content-type': 'text/html', 'retry-after': '5' }
+      postReply.chunks = ['never returned']
+      responseClosed = Promise.withResolvers<void>()
+      const limited = await search(tavilyPost(), signal)
+      expect(limited.status).toBe(429)
+      expect(limited.body).toBeNull()
+      const limitedHeaders: string[] = []
+      limited.headers.forEach((_value, name) => {
+        limitedHeaders.push(name)
+      })
+      expect(limitedHeaders).toEqual([])
+      await responseClosed.promise
+
+      const beforeRedirect = sends
+      postReply.status = 307
+      postReply.headers = { location: tinyfishPost().url }
+      responseClosed = Promise.withResolvers<void>()
+      await expect(search(tavilyPost(), signal)).rejects.toThrow(
+        /^STEP search: response rejected$/,
+      )
+      await responseClosed.promise
+      expect(sends).toBe(beforeRedirect + 1)
+      expect(lookedUp.at(-1)).toBe('api.tavily.com')
+
+      postReply.status = 200
+      postReply.stall = false
+      const rejectedHeaders: Record<string, string>[] = [
+        { 'content-type': 'text/event-stream' },
+        { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+        { 'content-type': 'application/json', 'mcp-session-id': 'fixture' },
+      ]
+      for (const headers of rejectedHeaders) {
+        postReply.headers = headers
+        await expect(search(tavilyPost(), signal)).rejects.toThrow(
+          /^STEP search: response rejected$/,
+        )
+      }
+
+      postReply.headers = { 'content-type': 'application/json; charset=utf-8' }
+      const atCap = `{"pad":"${'µ'.repeat((searchCap - 10) / 2)}"}`
+      expect(Buffer.byteLength(atCap)).toBe(searchCap)
+      postReply.chunks = [atCap]
+      expect(await (await search(tavilyPost(), signal)).text()).toBe(atCap)
+      postReply.chunks = [atCap, ' ']
+      await expect(search(tavilyPost(), signal)).rejects.toThrow(
+        /^STEP search: response too large$/,
+      )
+      postReply.headers['content-length'] = String(searchCap + 1)
+      await expect(search(tavilyPost(), signal)).rejects.toThrow(
+        /^STEP search: response too large$/,
+      )
+
+      delete postReply.headers['content-length']
+      postReply.chunks = ['not JSON']
+      await expect(search(tavilyPost(), signal)).rejects.toThrow(
+        /^STEP search: response rejected$/,
+      )
+      postReply.chunks = ['{"results":[']
+      postReply.stall = true
+      for (const outcome of ['cancelled', 'timed out']) {
+        headersSeen = Promise.withResolvers<void>()
+        responseClosed = Promise.withResolvers<void>()
+        const caller = new AbortController()
+        const pending = search(tavilyPost(), caller.signal)
+        void pending.catch(() => {})
+        await headersSeen.promise
+        if (outcome === 'cancelled') caller.abort(new Error('private reason'))
+        await expect(pending).rejects.toThrow(`STEP search: ${outcome}`)
+        await responseClosed.promise
+      }
     } finally {
       await Promise.all([
         new Promise<void>((resolve) => server.close(() => resolve())),
@@ -271,6 +477,143 @@ test('real Bun HTTPS honors the origin TLS name and explicit direct agent', asyn
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('pinned search rejects noncanonical or credential-bearing requests before DNS', async () => {
+  let lookups = 0
+  let sends = 0
+  let accessorReads = 0
+  const search = createPinnedStepSearchTransport({
+    resolve: async () => {
+      lookups++
+      return [publicV4]
+    },
+    send: () => {
+      sends++
+      throw new Error('unexpected connection')
+    },
+  })
+  const signal = new AbortController().signal
+  const post = tavilyPost()
+  const secret = 'Bearer synthetic-fixture-value'
+  for (const invalid of [
+    { ...post, url: `${post.url}?q=synthetic` },
+    { ...post, url: 'https://api.tavily.com:443/search' },
+    { ...post, url: 'https://api.tavily.com/other' },
+    { ...post, url: 'https://api.example.net/search' },
+    { ...post, method: 'GET' },
+    { ...post, redirect: 'follow' },
+    { ...post, headers: { ...post.headers, authorization: secret } },
+    { ...post, headers: { ...post.headers, cookie: 'fixture' } },
+    { ...post, headers: { ...post.headers, host: 'api.example.net' } },
+    { ...post, headers: { ...post.headers, 'x-client-name': 'other' } },
+    { ...post, body: searchBody(secret) },
+    { ...post, body: searchBody('é'.repeat(2049)) },
+    { ...post, body: `${post.body} ` },
+    { ...post, body: post.body.replace('"max_results":8', '"max_results":9') },
+    { ...post, body: post.body.replace('{', '{"query":"hidden",') },
+    {
+      ...tinyfishPost(),
+      body: tinyfishPost().body.replace('tools/call', 'initialize'),
+    },
+    {
+      ...tinyfishPost(),
+      headers: { ...tinyfishPost().headers, 'mcp-session-id': 'fixture' },
+    },
+    { ...post, [Symbol('extra')]: 'fixture' },
+    {
+      ...post,
+      get url() {
+        accessorReads++
+        return post.url
+      },
+    },
+    new Proxy(post, {
+      ownKeys() {
+        accessorReads++
+        return []
+      },
+    }),
+  ]) {
+    await expect(search(invalid as SearchOutbound, signal)).rejects.toThrow(
+      /^STEP search: protocol rejected$/,
+    )
+  }
+  await expect(search(post, AbortSignal.abort(secret))).rejects.toThrow(
+    /^STEP search: cancelled$/,
+  )
+  expect([lookups, sends, accessorReads]).toEqual([0, 0, 0])
+})
+
+test('pinned TinyFish search uses the vetted IPv6 address and rejects a mixed DNS answer', async () => {
+  let mixed = true
+  const hosts: string[] = []
+  const sends: RequestOptions[] = []
+  const search = createPinnedStepSearchTransport({
+    resolve: async (host) => {
+      hosts.push(host)
+      return mixed ? [publicV6, '127.0.0.1'] : [publicV6]
+    },
+    send: (options) => {
+      sends.push(options)
+      throw new Error('fixture socket failure')
+    },
+  })
+  const signal = new AbortController().signal
+  await expect(search(tinyfishPost(), signal)).rejects.toThrow(
+    /^STEP search: request failed$/,
+  )
+  expect(sends).toHaveLength(0)
+  mixed = false
+  await expect(search(tinyfishPost(), signal)).rejects.toThrow(
+    /^STEP search: request failed$/,
+  )
+  expect(sends).toHaveLength(1)
+  expect(sends[0]).toMatchObject({
+    protocol: 'https:',
+    hostname: publicV6,
+    port: 443,
+    method: 'POST',
+    path: '/mcp',
+    servername: 'agent.tinyfish.ai',
+    rejectUnauthorized: true,
+  })
+  expect(sends[0]?.headers).toEqual({
+    ...tinyfishPost().headers,
+    Host: 'agent.tinyfish.ai',
+    'Content-Length': Buffer.byteLength(tinyfishPost().body),
+    Connection: 'close',
+  })
+  expect(hosts).toEqual(['agent.tinyfish.ai', 'agent.tinyfish.ai'])
+})
+
+test.each(['cancelled', 'timed out'] as const)(
+  'pinned search is %s with pending DNS and never sends on a late answer',
+  async (outcome) => {
+    const caller = new AbortController()
+    const started = Promise.withResolvers<void>()
+    const dns = Promise.withResolvers<readonly string[]>()
+    let sends = 0
+    const search = createPinnedStepSearchTransport({
+      timeoutMs: outcome === 'timed out' ? 30 : 1000,
+      resolve: () => {
+        started.resolve()
+        return dns.promise
+      },
+      send: () => {
+        sends++
+        throw new Error('late request')
+      },
+    })
+    const pending = search(tavilyPost(), caller.signal)
+    await started.promise
+    if (outcome === 'cancelled')
+      caller.abort(new Error('private caller reason'))
+    await expect(pending).rejects.toThrow(`STEP search: ${outcome}`)
+    dns.resolve([publicV4])
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(sends).toBe(0)
+  },
+)
 
 test('revalidates relative and cross-origin redirects, pins each send, and returns only text data', async () => {
   const resolved: string[] = []
