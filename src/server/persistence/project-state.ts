@@ -237,6 +237,14 @@ const migrations = [
     variant TEXT,
     PRIMARY KEY (execution_id, step_id)
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS step_web_decisions (
+    step_session_id TEXT NOT NULL REFERENCES step_sessions(id),
+    execution_id TEXT NOT NULL REFERENCES executions(id),
+    decision TEXT NOT NULL CHECK (decision IN ('allow', 'offline')),
+    PRIMARY KEY (step_session_id, execution_id)
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS step_web_approval ON step_web_decisions(step_session_id)
+    WHERE decision = 'allow';`,
 ]
 
 function restoreSession(db: Database): ProjectSession {

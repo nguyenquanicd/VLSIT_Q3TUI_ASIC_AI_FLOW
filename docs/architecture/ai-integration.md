@@ -219,6 +219,22 @@ Assistant. Before connecting it to an agent, enforce the captured permission,
 the required consent for offline memory and the outbound checks below. A public
 destination is not authorization to send project data.
 
+The internal consent gate re-reads the captured execution definition. Only an
+explicit `true` can proceed to consent checks. Project SQLite schema 21 stores
+an explicit allow for the logical STEP session or an offline decision scoped to
+the execution and STEP session. A decline takes precedence for its execution.
+The trusted decision entry point checks that confirmation is still pending for
+the exact current execution and STEP in the same transaction as the write.
+It does not expose finding contents, grant tools, or schedule work.
+
+Detect offline memory from validated ordinary findings in the existing bounded
+candidate window, not from session existence. Findings without a web-eligibility
+marker include pre-upgrade findings, even when web was declared: web was not
+active. At admission, mark findings from web-eligible work so they do not create
+a confirmation requirement for a fresh agent's next task. This records gate
+eligibility, not use of a web tool or permanent approval. The marker is bound
+to the stored finding and is not part of the projected model context.
+
 The isolated policy accepts exactly `{ "query": "…" }` for search and
 `{ "url": "…" }` for fetch. Search validates nonempty text up to 4 KiB without
 calling a provider. Fetch accepts a public HTTPS URL up to 8,192 characters

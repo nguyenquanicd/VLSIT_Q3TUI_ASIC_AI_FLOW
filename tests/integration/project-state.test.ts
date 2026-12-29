@@ -136,7 +136,7 @@ test('upgrades a populated version one database in place', () => {
     state.results.all({ source: { kind: 'project' }, id: 'chip' }),
   ).toEqual([])
   expect(state.assistant.sessions()).toEqual([state.assistant.session()])
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
 })
 
 test('v13 preserves existing records and isolates durable STEP sessions by project', () => {
@@ -155,12 +155,12 @@ test('v13 preserves existing records and isolates durable STEP sessions by proje
   // Recreate the populated pre-v13 schema without changing pre-existing rows.
   const db = inspect()
   db.run(
-    'DROP TABLE tool_evidence; DROP TABLE step_sessions; PRAGMA user_version = 12;',
+    'DROP TABLE step_web_decisions; DROP TABLE tool_evidence; DROP TABLE step_sessions; PRAGMA user_version = 12;',
   )
   const state = open()
   expect(state.models.get(checkpoint.invocationId)).toEqual(checkpoint)
   expect(state.session.id).toBe(oldSession)
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
   const flow = { source: { kind: 'project' }, id: 'chip' } as const
   const id = state.models.stepSession(flow, 'design.rtl')
   expect(open().models.stepSession(flow, 'design.rtl')).toBe(id)
@@ -227,7 +227,7 @@ test('v14 preserves legacy tool calls without reconstructing their evidence', ()
   const db = inspect()
   db.run('DROP TABLE tool_evidence; PRAGMA user_version = 13;')
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
   expect(upgraded.tools.call(call.id)).toEqual(call)
   expect(upgraded.tools.evidence(call.id)).toBeUndefined()
 
@@ -260,7 +260,7 @@ test('selective migration preserves project state and differentiates absent and 
   db.run('DROP TABLE execution_selections; PRAGMA user_version = 16;')
 
   const upgraded = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
   expect(upgraded.session).toEqual(session)
   expect(upgraded.executions.deferred(flow)).toBe('saved-definition')
   expect(upgraded.executions.selection(flow)).toBeNull()
@@ -302,7 +302,7 @@ test('legacy conversation reasoning, Default, model and draft survive the catalo
     model,
     variant: null,
   })
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
 })
 
 test('STEP selection migration preserves checkpoints and isolates execution and STEP keys', () => {
@@ -331,7 +331,7 @@ test('STEP selection migration preserves checkpoints and isolates execution and 
   db.run('DROP TABLE step_model_selections; PRAGMA user_version = 19;')
 
   const { models } = open()
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 })
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
   expect(models.get(checkpoint.invocationId)).toEqual(checkpoint)
   const stepId = 'design review.lint pass'
   const paddedId = ' design review.lint pass '
@@ -369,6 +369,63 @@ test('STEP selection migration preserves checkpoints and isolates execution and 
   expect(models.stepSelection('one', stepId)).toBeNull()
   expect(models.stepSelection('one', paddedId)).toEqual(neighbor)
   expect(reopened.get(checkpoint.invocationId)).toEqual(checkpoint)
+})
+
+test('v21 preserves STEP identity without implying approval and stores exact web decision scopes', () => {
+  const first = open()
+  const db = inspect()
+  const flow = { source: { kind: 'project' }, id: 'chip flow' } as const
+  const step = 'stage name.step name'
+  const session = first.models.stepSession(flow, step)
+  db.run('DROP TABLE step_web_decisions; PRAGMA user_version = 20;')
+  for (const id of ['declined', 'approved', 'later'])
+    db.run('INSERT INTO executions (flow_key, record) VALUES (?, ?)', [
+      'flow',
+      JSON.stringify({
+        state: { execution: { id, status: 'completed' } },
+        version: 0,
+      }),
+    ])
+
+  const { models } = open()
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 })
+  expect(models.findStepSession(flow, step)).toBe(session)
+  expect(models.stepWebDecision(session, 'declined')).toBeUndefined()
+  models.recordStepWebDecision(session, 'declined', 'offline')
+  expect(models.stepWebDecision(session, 'approved')).toBeUndefined()
+  models.recordStepWebDecision(session, 'approved', 'allow')
+  expect(() =>
+    models.recordStepWebDecision(session, 'later', 'allow'),
+  ).toThrow()
+
+  const reopened = open().models
+  expect(reopened.stepWebDecision(session, 'declined')).toBe('offline')
+  expect(reopened.stepWebDecision(session, 'later')).toBe('allow')
+  const site = { ...flow, source: { kind: 'site', siteId: 'site a' } } as const
+  models.recordStepWebDecision(
+    models.stepSession(site, step),
+    'declined',
+    'offline',
+  )
+  for (const other of [
+    models.stepSession(flow, ' stage name.step name '),
+    models.stepSession(flow, 'stage name.other step'),
+    models.stepSession({ ...flow, id: 'other flow' }, step),
+    models.stepSession(site, step),
+    models.stepSession(
+      { ...site, source: { kind: 'site', siteId: 'site b' } },
+      step,
+    ),
+  ]) {
+    expect(other).not.toBe(session)
+    expect(reopened.stepWebDecision(other, 'later')).toBeUndefined()
+  }
+  const separate = ProjectState.open(join(root, 'separate'))
+  try {
+    expect(separate.models.findStepSession(flow, step)).toBeUndefined()
+  } finally {
+    separate.close()
+  }
 })
 
 test('assistant catalog persists identifier pairs by fingerprint and never crosses project state', () => {

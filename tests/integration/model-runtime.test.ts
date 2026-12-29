@@ -20,6 +20,10 @@ import { recoverIntegration } from '../../src/server/artifacts/service'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import {
+  decideStepWebAccess,
+  stepWebAccess,
+} from '../../src/server/runtime/models/step-web-consent'
+import {
   ModelFailure,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
@@ -655,6 +659,173 @@ async function start(
     throw error
   }
 }
+
+linux(
+  'STEP web consent distinguishes fresh and offline findings and persists only explicit decisions',
+  async () => {
+    const turns: Parameters<ModelSend>[0][] = []
+    const release = Promise.withResolvers<void>()
+    const webStep = step.replace(
+      'gate: manual',
+      'gate: manual\ninternet_access: true',
+    )
+    const t = await start(async (request) => {
+      turns.push(request)
+      if (turns.length === 1) await release.promise
+      return reply
+    }, webStep)
+    const { c, state } = t
+    const actor = t.run.stepId
+    const read = (id: string) => state.executions.get(id)
+    const access = (id: string) => stepWebAccess(state, read(id), actor)
+    const define = async (content: string) => {
+      const key = { ...flow, kind: 'step' } as const
+      const { revision } = await c.workflow.getDefinition(key)
+      await c.workflow.saveDefinition({ key, revision, content })
+    }
+    const execute = async () => {
+      const preview = await c.execution.preview({ flow, force: true })
+      return (await c.execution.execute({ previewId: preview.id })).executionId
+    }
+    const waiting = async (id: string) => {
+      await until(() => read(id).state.execution.status !== 'running')
+      expect(read(id).state.execution.status).toBe('waiting')
+    }
+    const approve = async (id: string) => {
+      const [run] = read(id).runs
+      if (!run) throw Error('Missing run.')
+      await c.review.approve(state.results.get(run.id).result.ref)
+      await until(() => read(id).state.execution.status === 'completed')
+    }
+    const completedFinding = (id: string) => {
+      const [run] = read(id).runs
+      if (!run) throw Error('Missing run.')
+      const [invocation] = state.tools.invocations(run.id)
+      if (!invocation) throw Error('Missing invocation.')
+      return state.models.get(invocation.id)?.completedFinding
+    }
+    const conflict = expect.objectContaining({ code: 'CONFLICT' })
+    try {
+      await until(() => turns.length === 1)
+      expect(state.models.findStepSession(flow, actor)).toBeDefined()
+      expect(access(t.id)).toBe('allowed')
+      release.resolve()
+      await waiting(t.id)
+      expect(access(t.id)).toBe('allowed')
+      expect(completedFinding(t.id)).toHaveProperty('webEligible', true)
+      expect(() =>
+        decideStepWebAccess(state, read(t.id), actor, 'allow'),
+      ).toThrow(conflict)
+      await approve(t.id)
+
+      const freshAgain = await execute()
+      await waiting(freshAgain)
+      expect(access(freshAgain)).toBe('allowed')
+      const freshPrompt = JSON.parse(turns.at(-1)?.prompt ?? '{}')
+      expect(freshPrompt.historical_findings.items[0]).toMatchObject({
+        response: reply.text,
+      })
+      expect(freshPrompt.historical_findings.items[0]).not.toHaveProperty(
+        'webEligible',
+      )
+      await approve(freshAgain)
+
+      await define(step)
+      const offline = await execute()
+      await waiting(offline)
+      expect(access(offline)).toBe('offline')
+      expect(completedFinding(offline)).toBeDefined()
+      expect(completedFinding(offline)).not.toHaveProperty('webEligible')
+      const legacy = read(offline)
+      const captured = legacy.flow.stages[0]?.steps[0]
+      if (!captured) throw Error('Missing captured STEP.')
+      captured.internetAccess = true
+      expect(stepWebAccess(state, legacy, actor)).toBe('offline')
+      expect(() => decideStepWebAccess(state, legacy, actor, 'allow')).toThrow(
+        conflict,
+      )
+      await approve(offline)
+      // A pre-upgrade finding could have declared web without ever enabling it.
+      const historical = read(offline)
+      const historicalStep = historical.flow.stages[0]?.steps[0]
+      if (!historicalStep) throw Error('Missing historical STEP.')
+      historicalStep.internetAccess = true
+      state.executions.save(historical)
+
+      await define(webStep)
+      const declined = await execute()
+      await waiting(declined)
+      expect(access(declined)).toBe('confirmation-required')
+      const pending = read(declined)
+      const otherStep = ` ${actor} ` as typeof actor
+      const otherFlow = read(declined)
+      otherFlow.flow.key = { ...flow, source: { kind: 'site', siteId: 'site' } }
+      expect(stepWebAccess(state, otherFlow, actor)).toBe('offline')
+      expect(() =>
+        decideStepWebAccess(state, otherFlow, actor, 'allow'),
+      ).toThrow(conflict)
+      expect(() =>
+        decideStepWebAccess(state, pending, otherStep, 'allow'),
+      ).toThrow(conflict)
+      expect(() =>
+        decideStepWebAccess(state, pending, actor, 'invalid' as 'allow'),
+      ).toThrow(expect.objectContaining({ code: 'VALIDATION_ERROR' }))
+      expect(access(declined)).toBe('confirmation-required')
+      decideStepWebAccess(state, pending, actor, 'offline')
+      expect(() => decideStepWebAccess(state, pending, actor, 'allow')).toThrow(
+        conflict,
+      )
+      expect(access(declined)).toBe('offline')
+      await c.execution.pause(declined)
+      const reopened = ProjectState.open(t.root)
+      try {
+        expect(read(declined).state.execution.status).toBe('paused')
+        expect(stepWebAccess(reopened, pending, actor)).toBe('offline')
+        await c.execution.resume(declined)
+        await waiting(declined)
+        expect(access(declined)).toBe('offline')
+        await approve(declined)
+
+        const allowed = await execute()
+        await waiting(allowed)
+        expect(access(allowed)).toBe('confirmation-required')
+        expect(() =>
+          decideStepWebAccess(reopened, pending, actor, 'allow'),
+        ).toThrow(conflict)
+        expect(access(allowed)).toBe('confirmation-required')
+        decideStepWebAccess(reopened, read(allowed), actor, 'allow')
+        expect(access(allowed)).toBe('allowed')
+        expect(access(declined)).toBe('offline')
+        expect(() =>
+          decideStepWebAccess(state, read(allowed), actor, 'allow'),
+        ).toThrow(conflict)
+        await approve(allowed)
+
+        const next = await execute()
+        await waiting(next)
+        expect(stepWebAccess(reopened, read(next), actor)).toBe('allowed')
+        expect(completedFinding(next)).toHaveProperty('webEligible', true)
+        await approve(next)
+
+        for (const declaration of ['internet_access: false', '']) {
+          await define(
+            step.replace('gate: manual', `gate: manual\n${declaration}`),
+          )
+          const disabled = await execute()
+          await waiting(disabled)
+          expect(access(disabled)).toBe('offline')
+          await approve(disabled)
+        }
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      release.resolve()
+      await t.close()
+    }
+  },
+  30000,
+)
 
 linux(
   'ordinary tasks share final findings but not native read bytes or grants across tasks and Executes',

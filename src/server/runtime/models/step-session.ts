@@ -155,7 +155,18 @@ export function rememberFinding(
     source,
     invocation,
   )
-  if (origin) state.models.rememberFinding(origin, text, response)
+  if (origin)
+    state.models.rememberFinding(
+      origin,
+      text,
+      response,
+      capturedStepWebAccess(
+        state,
+        current,
+        source.stepId,
+        origin.completed_at,
+      ) === 'allowed',
+    )
 }
 
 export function invocationFindings(ctx: ModelContext, sessionId: string) {
@@ -195,18 +206,14 @@ function projection(items: Finding[]) {
     }
 }
 
-export function historicalFindings(
+function* validatedFindings(
   state: ProjectState,
   record: ExecutionRecord,
   actor: ResolvedStep['id'],
   sessionId: string,
   before: string,
   excludeInvocation?: string,
-  bound?: string,
 ) {
-  const items: Finding[] = []
-  const legacy: Finding[] = []
-  const seen = new Map<string, Set<string>>()
   for (const checkpoint of state.models.findingCandidates(sessionId, before)) {
     if (checkpoint.invocationId === excludeInvocation) continue
     const executionId = checkpoint.completedFinding?.value?.flow_execution_id
@@ -226,24 +233,83 @@ export function historicalFindings(
       if (!origin || origin.completed_at > before) continue
       const finding = completedFinding(checkpoint, origin)
       if (!finding || !safeFindingResponse(finding.response)) continue
-      if (bound !== undefined && legacy.length < 8) legacy.push(finding)
-      if (items.length < 8) {
-        let responses = seen.get(finding.task_id)
-        if (!responses) {
-          responses = new Set()
-          seen.set(finding.task_id, responses)
-        }
-        if (!responses.has(finding.response)) {
-          responses.add(finding.response)
-          items.push(finding)
-        }
+      yield {
+        finding,
+        offline: checkpoint.completedFinding?.webEligible !== true,
       }
-      if (items.length === 8 && (bound === undefined || legacy.length === 8))
-        break
     } catch (error) {
       if (!(error instanceof ApiError && error.code === 'NOT_FOUND'))
         throw error
     }
+  }
+}
+
+/** The input record must already have been read from project persistence. */
+export function capturedStepWebAccess(
+  state: ProjectState,
+  record: ExecutionRecord,
+  actor: ResolvedStep['id'],
+  before = new Date().toISOString(),
+): 'offline' | 'confirmation-required' | 'allowed' {
+  const step = record.flow.stages
+    .flatMap(({ steps }) => steps)
+    .find(({ id }) => id === actor)
+  if (step?.internetAccess !== true) return 'offline'
+
+  const sessionId = state.models.findStepSession(record.flow.key, actor)
+  if (!sessionId) return 'allowed'
+  const decision = state.models.stepWebDecision(
+    sessionId,
+    record.state.execution.id,
+  )
+  if (decision === 'offline') return 'offline'
+  if (decision === 'allow') return 'allowed'
+  // Absence of a provenance marker means offline, including pre-v21 findings.
+  for (const { offline } of validatedFindings(
+    state,
+    record,
+    actor,
+    sessionId,
+    before,
+  ))
+    if (offline) return 'confirmation-required'
+  return 'allowed'
+}
+
+export function historicalFindings(
+  state: ProjectState,
+  record: ExecutionRecord,
+  actor: ResolvedStep['id'],
+  sessionId: string,
+  before: string,
+  excludeInvocation?: string,
+  bound?: string,
+) {
+  const items: Finding[] = []
+  const legacy: Finding[] = []
+  const seen = new Map<string, Set<string>>()
+  for (const { finding } of validatedFindings(
+    state,
+    record,
+    actor,
+    sessionId,
+    before,
+    excludeInvocation,
+  )) {
+    if (bound !== undefined && legacy.length < 8) legacy.push(finding)
+    if (items.length < 8) {
+      let responses = seen.get(finding.task_id)
+      if (!responses) {
+        responses = new Set()
+        seen.set(finding.task_id, responses)
+      }
+      if (!responses.has(finding.response)) {
+        responses.add(finding.response)
+        items.push(finding)
+      }
+    }
+    if (items.length === 8 && (bound === undefined || legacy.length === 8))
+      break
   }
   const compacted = projection(items)
   if (bound === undefined || findingsDigest(compacted) === bound)

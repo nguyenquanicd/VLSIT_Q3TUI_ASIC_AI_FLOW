@@ -40,8 +40,15 @@ including ticket and repair work. It does not govern model-provider connections
 or the network access of [trusted commands](#task-access). Q3 Studio captures
 the resolved value with the step. This is a declaration only; it does not
 activate web tools. When runtime support is enabled, enabling web access for an
-agent with memory from prior offline work requires one-time user approval.
-Do not ask for this approval for each query or for a fresh agent.
+agent with eligible findings from prior offline work requires user approval.
+Allow once for the same logical STEP (project, flow key including its source,
+and qualified STEP instance), including after a new Execute or reopen. Declining
+keeps that STEP offline for the current execution, including Resume or reopen.
+Ask again on a new Execute if its captured declaration requests web access and
+the agent still has eligible offline findings without approval. A missing or
+false declaration always keeps the STEP offline regardless of earlier approval.
+Do not ask for this approval for each query or for a fresh agent. An empty
+session is not offline memory.
 
 This is the sole STEP web declaration. When available, web search accepts a
 free-form query for public technical research, and web fetch accepts a public

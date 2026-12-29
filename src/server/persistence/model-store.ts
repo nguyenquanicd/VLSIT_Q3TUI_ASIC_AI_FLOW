@@ -122,7 +122,7 @@ export interface ModelCheckpoint {
   nativeRead?: NativeRead
   next?: string
   responseBinding?: string
-  completedFinding?: { value: Finding; binding: string }
+  completedFinding?: { value: Finding; binding: string; webEligible?: true }
 }
 
 // Bind a newly received reply to its exact prompt, scoped dependencies and
@@ -153,10 +153,20 @@ function boundedResponse(response: unknown): response is string {
   )
 }
 
-function boundFinding(checkpoint: ModelCheckpoint, value: Finding) {
+function boundFinding(
+  checkpoint: ModelCheckpoint,
+  value: Finding,
+  webEligible: boolean,
+) {
   const proof = responseBinding(checkpoint)
   if (!proof || checkpoint.responseBinding !== proof) return
-  return digest(['ordinary-step-finding-v1', proof, checkpoint.next, value])
+  return digest([
+    'ordinary-step-finding-v1',
+    proof,
+    checkpoint.next,
+    value,
+    ...(webEligible ? ['web-eligible'] : []),
+  ])
 }
 
 export function completedFinding(
@@ -169,11 +179,20 @@ export function completedFinding(
   // Rebuild the projection from verified source identifiers. Never project
   // extra fields (or trust identifiers) from a stored finding.
   const value = { ...origin, response }
-  const binding = boundFinding(checkpoint, value)
+  const binding = boundFinding(checkpoint, value, saved?.webEligible === true)
   if (binding && binding === saved?.binding) return value
 }
 
 export type StepModelSelection = { model: string; variant: string | null }
+export type StepWebDecision = 'allow' | 'offline'
+
+function stepFlowKey(flow: FlowKey) {
+  return JSON.stringify([
+    flow.source.kind,
+    flow.source.kind === 'site' ? flow.source.siteId : null,
+    flow.id,
+  ])
+}
 
 export class ModelStore {
   constructor(private readonly db: Database) {}
@@ -225,18 +244,16 @@ export class ModelStore {
     )
   }
 
+  findStepSession(flow: FlowKey, stepId: StepInstanceId) {
+    return this.db
+      .query<{ id: string }, [string, string]>(
+        'SELECT id FROM step_sessions WHERE flow_key = ? AND step_id = ?',
+      )
+      .get(stepFlowKey(flow), stepId)?.id
+  }
+
   stepSession(flow: FlowKey, stepId: StepInstanceId): string {
-    const key = JSON.stringify([
-      flow.source.kind,
-      flow.source.kind === 'site' ? flow.source.siteId : null,
-      flow.id,
-    ])
-    const find = () =>
-      this.db
-        .query<{ id: string }, [string, string]>(
-          'SELECT id FROM step_sessions WHERE flow_key = ? AND step_id = ?',
-        )
-        .get(key, stepId)?.id
+    const find = () => this.findStepSession(flow, stepId)
     return (
       find() ??
       this.atomic(() => {
@@ -245,10 +262,32 @@ export class ModelStore {
         const id = randomUUID()
         this.db.run(
           'INSERT INTO step_sessions (flow_key, step_id, id) VALUES (?, ?, ?)',
-          [key, stepId, id],
+          [stepFlowKey(flow), stepId, id],
         )
         return id
       })
+    )
+  }
+
+  stepWebDecision(sessionId: string, executionId: string) {
+    return this.db
+      .query<{ decision: StepWebDecision }, [string, string]>(
+        `SELECT decision FROM step_web_decisions
+         WHERE step_session_id = ? AND (execution_id = ? OR decision = 'allow')
+         ORDER BY (decision = 'offline') DESC LIMIT 1`,
+      )
+      .get(sessionId, executionId)?.decision
+  }
+
+  recordStepWebDecision(
+    sessionId: string,
+    executionId: string,
+    decision: StepWebDecision,
+  ): void {
+    this.db.run(
+      `INSERT INTO step_web_decisions (step_session_id, execution_id, decision)
+       VALUES (?, ?, ?)`,
+      [sessionId, executionId, decision],
     )
   }
 
@@ -284,7 +323,12 @@ export class ModelStore {
     }
   }
 
-  rememberFinding(origin: FindingOrigin, text: string, response: string): void {
+  rememberFinding(
+    origin: FindingOrigin,
+    text: string,
+    response: string,
+    webEligible = false,
+  ): void {
     if (!boundedResponse(response)) return
     const checkpoint = this.get(origin.invocation_id)
     if (
@@ -297,7 +341,7 @@ export class ModelStore {
     )
       return
     const value = { ...origin, response }
-    const binding = boundFinding(checkpoint, value)
+    const binding = boundFinding(checkpoint, value, webEligible)
     if (!binding) return
     const prompt = JSON.parse(checkpoint.prompt)
     if (
@@ -316,7 +360,11 @@ export class ModelStore {
       prompt.continuation !== undefined
     )
       return
-    checkpoint.completedFinding = { value, binding }
+    checkpoint.completedFinding = {
+      value,
+      binding,
+      ...(webEligible && { webEligible: true }),
+    }
     this.put(checkpoint)
   }
 
