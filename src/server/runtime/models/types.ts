@@ -19,6 +19,8 @@ export interface ModelInput {
   promptKind?: 'ordinary-step'
   /** Internal opt-in to a structured artifact read for this request. */
   nativeRead?: boolean
+  /** Internal opt-in to unexecuted STEP web proposals, independent of reads. */
+  nativeWeb?: boolean
   signal: AbortSignal
   onText: (text: string) => void
 }
@@ -26,6 +28,9 @@ export interface ModelReply {
   text: string
   /** An unexecuted SDK tool call. Q3 owns authorization and execution. */
   nativeRead?: { callId: string; path: string }
+  nativeWeb?:
+    | { callId: string; kind: 'search'; query: string }
+    | { callId: string; kind: 'fetch'; url: string }
   tokens: UsageCall['tokens']
   charge?: Money
   rates?: NonNullable<ModelOptions['pricing']>

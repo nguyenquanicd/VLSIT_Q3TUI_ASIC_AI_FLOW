@@ -8,17 +8,17 @@ import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
 import { allowsReasoning, reasoningIds } from './reasoning'
 import {
+  callReply,
   invocationJson,
-  readDescription,
-  readParameters,
-  readPath,
-  readTool,
+  isResponsesTerminal,
   responsesEnvelope,
   type StepWire,
   splitInvocation,
   stepContext,
   stepRequest,
+  stepTools,
   stepWire,
+  typedCall,
   validCallId,
 } from './step-wire'
 import { subscriptionModels } from './subscriptions'
@@ -37,6 +37,7 @@ type Attempt = {
   credential?: () => Promise<Credential | undefined>
   charge?: ModelReply['charge']
   reported: { input: boolean; output: boolean }
+  nativeUsage?: { counts: ReportedCounts; terminal: boolean }
 }
 type Transport = (request: Request) => Promise<Response>
 
@@ -148,56 +149,186 @@ export async function rejection(response: Response, subscription: boolean) {
 
 // SDK step counters normalize missing values to zero. Track which totals the
 // provider actually reported without storing or re-emitting response content.
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+type ReportedCounts = {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+}
+
+function observeResponsesCounts(
+  counts: ReportedCounts,
+  usage: {
+    input_tokens?: unknown
+    output_tokens?: unknown
+    input_tokens_details?: {
+      cached_tokens?: unknown
+      cache_write_tokens?: unknown
+    }
+    output_tokens_details?: { reasoning_tokens?: unknown }
+  },
+) {
+  // Each value is cumulative but need not be present in each update. Keep
+  // subsets at their last reported values until splitting the final totals.
+  const reported = {
+    input: usage.input_tokens,
+    output: usage.output_tokens,
+    cacheRead: usage.input_tokens_details?.cached_tokens,
+    cacheWrite: usage.input_tokens_details?.cache_write_tokens,
+    reasoning: usage.output_tokens_details?.reasoning_tokens,
+  }
+  for (const key of Object.keys(reported) as (keyof ReportedCounts)[]) {
+    const value = reported[key]
+    if (count(value)) counts[key] = value
+  }
+}
+
+function responsesTokens(counts: ReportedCounts): ModelReply['tokens'] {
+  const { input, output, cacheRead = 0, cacheWrite = 0, reasoning = 0 } = counts
+  const tokens: ModelReply['tokens'] = {}
+  if (input === undefined) {
+    if (counts.cacheRead !== undefined) tokens.cacheRead = cacheRead
+    if (counts.cacheWrite !== undefined) tokens.cacheWrite = cacheWrite
+  } else if (cacheRead <= input && cacheWrite <= input - cacheRead) {
+    tokens.input = input - cacheRead - cacheWrite
+    tokens.cacheRead = cacheRead
+    tokens.cacheWrite = cacheWrite
+    tokens.inputIncludesCache = false
+  }
+  if (output === undefined) {
+    if (counts.reasoning !== undefined) tokens.reasoning = reasoning
+  } else if (reasoning <= output) {
+    tokens.output = output - reasoning
+    tokens.reasoning = reasoning
+  }
+  return tokens
+}
+
 export function observeUsage(
   response: Response,
-  attempt: Pick<Attempt, 'charge' | 'reported'>,
-  observeFrame?: (frame: unknown) => void,
+  attempt: Pick<Attempt, 'charge' | 'reported' | 'nativeUsage'>,
+  observeFrame?: (frame: unknown, raw: string) => void,
 ) {
   if (!response.body) return response
   const decoder = new TextDecoder()
+  if (observeFrame) attempt.nativeUsage = { counts: {}, terminal: false }
+  const nativeUsage = observeFrame ? attempt.nativeUsage : undefined
+  const maxEventSize = 1048576
   let pending = ''
+  let skipLF = false
+  let oversizedLine = false
+  let oversizedEvent = false
+  let data: string[] = []
+  let dataLength = 0
+
+  function observeData(raw: string) {
+    if ((!observeFrame && !raw.includes('"usage"')) || raw.trim() === '[DONE]')
+      return
+    try {
+      const frame = JSON.parse(raw)
+      observeFrame?.(frame, raw)
+      // Subsequent delivered frames still participate in envelope validation,
+      // but cannot alter any of the metering that the first terminal fixed.
+      if (nativeUsage?.terminal) return
+      if (nativeUsage && isResponsesTerminal(frame.type))
+        nativeUsage.terminal = true
+      const usage = frame.response?.usage ?? frame.message?.usage ?? frame.usage
+      if (!usage) return
+      const amount = usage.cost?.amount ?? usage.cost ?? usage.charge?.amount
+      const currency =
+        usage.cost?.currency ?? usage.currency ?? usage.charge?.currency
+      if (
+        typeof amount === 'number' &&
+        Number.isFinite(amount) &&
+        amount >= 0 &&
+        typeof currency === 'string' &&
+        /^[A-Z]{3}$/.test(currency)
+      )
+        attempt.charge = { amount, currency }
+      const input = usage.input_tokens ?? usage.prompt_tokens
+      const output = usage.output_tokens ?? usage.completion_tokens
+      if (count(input)) attempt.reported.input = true
+      if (count(output)) attempt.reported.output = true
+      if (nativeUsage) observeResponsesCounts(nativeUsage.counts, usage)
+    } catch {
+      // The SDK decodes the stream independently. A malformed event must not
+      // disappear from the native response cross-check.
+      observeFrame?.(undefined, '')
+    }
+  }
+
+  function oversized() {
+    if (!oversizedEvent) observeFrame?.(undefined, '')
+    oversizedEvent = true
+    data = []
+    dataLength = 0
+  }
+
+  function endLine(line: string) {
+    if (!line) {
+      if (!oversizedEvent && dataLength > 0) observeData(data.join('\n'))
+      data = []
+      dataLength = 0
+      oversizedEvent = false
+    } else if (
+      !oversizedEvent &&
+      (line.startsWith('data:') || line === 'data')
+    ) {
+      const field = line.slice(line.startsWith('data: ') ? 6 : 5)
+      // Count the join separator too, so empty data fields still cost space.
+      dataLength += field.length + 1
+      if (dataLength > maxEventSize) oversized()
+      else data.push(field)
+    }
+  }
+
+  function linePart(part: string, ends: boolean) {
+    if (!oversizedLine) {
+      if (pending.length + part.length > maxEventSize) {
+        oversized()
+        oversizedLine = true
+        pending = ''
+      } else pending += part
+    }
+    if (ends) {
+      if (!oversizedLine) endLine(pending)
+      pending = ''
+      oversizedLine = false
+    }
+  }
+
+  function observeChunk(text: string) {
+    if (text.length === 0) return
+    // CR terminates a line immediately, including at the end of a chunk.
+    // If its paired LF arrives later, it is not a second line break.
+    let cursor = skipLF && text.startsWith('\n') ? 1 : 0
+    skipLF = text.endsWith('\r')
+    const endings = /\r\n?|\n/g
+    endings.lastIndex = cursor
+    for (const end of text.matchAll(endings)) {
+      linePart(text.slice(cursor, end.index), true)
+      cursor = end.index + end[0].length
+    }
+    linePart(text.slice(cursor), false)
+  }
+
   const stream = response.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
+        // Check every complete frame in the delivered bytes before the SDK can
+        // act on a terminal event in this same chunk. Forward original bytes.
+        observeChunk(decoder.decode(chunk, { stream: true }))
         controller.enqueue(chunk)
-        const lines = (pending + decoder.decode(chunk, { stream: true })).split(
-          '\n',
-        )
-        pending = (lines.pop() ?? '').slice(-1048576)
-        for (const line of lines) {
-          if (
-            !line.startsWith('data:') ||
-            (!observeFrame && !line.includes('"usage"'))
-          )
-            continue
-          try {
-            const frame = JSON.parse(line.slice(5))
-            observeFrame?.(frame)
-            const usage =
-              frame.response?.usage ?? frame.message?.usage ?? frame.usage
-            if (!usage) continue
-            const amount =
-              usage.cost?.amount ?? usage.cost ?? usage.charge?.amount
-            const currency =
-              usage.cost?.currency ?? usage.currency ?? usage.charge?.currency
-            if (
-              typeof amount === 'number' &&
-              Number.isFinite(amount) &&
-              amount >= 0 &&
-              typeof currency === 'string' &&
-              /^[A-Z]{3}$/.test(currency)
-            )
-              attempt.charge = { amount, currency }
-            const input = usage.input_tokens ?? usage.prompt_tokens
-            const output = usage.output_tokens ?? usage.completion_tokens
-            if (Number.isSafeInteger(input) && input >= 0)
-              attempt.reported.input = true
-            if (Number.isSafeInteger(output) && output >= 0)
-              attempt.reported.output = true
-          } catch {
-            // The SDK parses and validates the SSE stream.
-          }
-        }
+      },
+      flush() {
+        observeChunk(decoder.decode())
+        if (dataLength > 0 || pending.startsWith('data:'))
+          observeFrame?.(undefined, '')
       },
     }),
   )
@@ -309,19 +440,17 @@ export function inference(transport: Transport, gateway?: string) {
       await ctx.tool.transform((editor) => {
         for (const tool of editor.list()) editor.remove(tool.id)
         if (!gateway)
-          editor.add({
-            name: readTool,
-            description: readDescription,
-            input: readParameters,
-            options: { codemode: false },
-            async execute(_input, context) {
-              // The SDK needs a registered function definition. This stub has
-              // no implementation; only Q3 can act on the typed call event.
-              if (!attempts.get(context.sessionID)?.step)
+          for (const { name, description, parameters } of stepTools)
+            editor.add({
+              name,
+              description,
+              input: parameters,
+              options: { codemode: false },
+              async execute() {
+                // Registration supplies definitions, never effects or feedback.
                 throw new ModelFailure('invalid')
-              return { content: 'Q3 handles this call in a separate request.' }
-            },
-          })
+              },
+            })
       })
       await ctx.session.hook('title', (event) => {
         event.result = 'Q3'
@@ -459,13 +588,14 @@ export function inference(transport: Transport, gateway?: string) {
       throw new ModelFailure('invalid')
     const step =
       input.promptKind === 'ordinary-step' &&
-      input.nativeRead === true &&
+      (input.nativeRead === true || input.nativeWeb === true) &&
       config.provider === 'openai' &&
       config.base_url === undefined &&
       selected.capabilities.tools === true
         ? stepWire(
             prompt,
             selected.modelID,
+            input,
             selected.variants?.find(({ id }) => id === variant)?.settings,
           )
         : undefined
@@ -493,9 +623,11 @@ export function inference(transport: Transport, gateway?: string) {
         location: { directory: process.cwd() },
         permissions: [
           { action: '*', resource: '*', effect: 'deny' },
-          ...(step
-            ? [{ action: readTool, resource: '*', effect: 'allow' as const }]
-            : []),
+          ...(step?.tools.map((action) => ({
+            action,
+            resource: '*',
+            effect: 'allow' as const,
+          })) ?? []),
         ],
       },
       { signal },
@@ -505,7 +637,7 @@ export function inference(transport: Transport, gateway?: string) {
       input,
       ...wirePrompt,
       step,
-      envelope: step ? responsesEnvelope() : undefined,
+      envelope: step ? responsesEnvelope(step) : undefined,
       config,
       credential,
       sent: false,
@@ -534,8 +666,9 @@ export function inference(transport: Transport, gateway?: string) {
     let finished = false
     let started = false
     let callId: string | undefined
+    let callName: string | undefined
     let rawInput: string | undefined
-    let nativeRead: ModelReply['nativeRead']
+    let call: ReturnType<typeof typedCall>
     let invalidCall = false
     try {
       for await (const event of events) {
@@ -554,29 +687,35 @@ export function inference(transport: Transport, gateway?: string) {
           const { id, name } = event.data
           if (
             callId !== undefined ||
-            name !== readTool ||
+            !step.tools.some((tool) => tool === name) ||
             !validCallId(id) ||
             step.ids.has(id)
           )
             invalidCall = true
           callId = id
+          callName = name
         } else if (event.type === 'session.tool.input.ended') {
           if (!step || rawInput !== undefined || event.data.id !== callId)
             invalidCall = true
           rawInput = event.data.text
         } else if (event.type === 'session.tool.called') {
           const { id, input, executed } = event.data
-          const path = readPath(input, rawInput)
-          if (!step || id !== callId || executed || !path || nativeRead)
-            invalidCall = true
-          else nativeRead = { callId: id, path }
+          const proposal =
+            step && typedCall(step, callName, id, input, rawInput)
+          if (id !== callId || executed || !proposal || call) invalidCall = true
+          else call = proposal
         } else if (
           event.type === 'session.step.ended' ||
           event.type === 'session.step.failed'
         ) {
           if (event.type === 'session.step.failed' && !step) continue
           const t = event.data.tokens
-          if (t)
+          // The native observer preserves reported counts by category, even on
+          // errors where SDK counters may include untrusted trailing events or
+          // default a missing value to zero.
+          if (attempt.nativeUsage)
+            tokens = responsesTokens(attempt.nativeUsage.counts)
+          else if (t)
             tokens = {
               ...(attempt.reported.input ||
               (config.provider === 'claude-agent' && t.input > 0)
@@ -593,25 +732,28 @@ export function inference(transport: Transport, gateway?: string) {
                 : {}),
             }
           if (event.type === 'session.step.failed') {
-            if (callId !== undefined && !attempt.failure)
+            if ((invalidCall || callId !== undefined) && !attempt.failure)
               attempt.failure = new ModelFailure('invalid')
             break
           }
           if (
             step &&
-            (callId !== undefined || event.data.finish === 'tool-calls')
+            (invalidCall ||
+              callId !== undefined ||
+              event.data.finish === 'tool-calls')
           ) {
             if (
               !invalidCall &&
               attempt.sent &&
-              nativeRead &&
-              attempt.envelope?.accepts(nativeRead) &&
+              call &&
+              (!step.web || !text) &&
+              attempt.envelope?.accepts(call, rawInput) &&
               event.data.finish === 'tool-calls'
             ) {
               signal.throwIfAborted()
               return {
                 text: '',
-                nativeRead,
+                ...callReply(call),
                 tokens,
                 rates,
                 subscription,
@@ -666,7 +808,9 @@ export function inference(transport: Transport, gateway?: string) {
         ? 'interrupted'
         : (attempt.failure?.kind ?? (text ? 'interrupted' : 'invalid'))
       throw new ModelFailure(kind, attempt.failure?.retryAt, {
-        tokens,
+        tokens: attempt.nativeUsage
+          ? responsesTokens(attempt.nativeUsage.counts)
+          : tokens,
         charge: attempt.charge,
         rates,
         subscription,

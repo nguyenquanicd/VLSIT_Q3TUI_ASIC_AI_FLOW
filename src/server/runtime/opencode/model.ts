@@ -39,6 +39,7 @@ type RequestMessage =
         | 'prompt'
         | 'promptKind'
         | 'nativeRead'
+        | 'nativeWeb'
       >
     }
 type Reply = { id: string } & (
@@ -243,6 +244,7 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
         prompt,
         promptKind,
         nativeRead,
+        nativeWeb,
         signal,
         onText,
       } = input
@@ -293,6 +295,7 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
             prompt,
             promptKind,
             nativeRead,
+            nativeWeb,
           },
         }
         child.send(message, (error) => {

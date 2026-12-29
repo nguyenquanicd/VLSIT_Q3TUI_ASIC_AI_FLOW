@@ -161,7 +161,7 @@ The read-only child, Assistant, and user-answer classifier do not receive it.
 Findings are private model context, not published messages or attachments.
 
 Ticket discussion, delegated decisions and STEP requests outside the native
-read route carry no SDK tools. A returned tool call fails the request before the
+STEP route carry no SDK tools. A returned tool call fails the request before the
 SDK can execute it or follow up. The offline transport checks this.
 
 For ordinary STEP invocations on the OpenAI-compatible Chat Completions
@@ -174,32 +174,43 @@ message. Checkpoints and injected model senders still see the complete logical
 prompt.
 
 On first-party OpenAI Responses, an ordinary STEP request with the internal
-native-read opt-in, a tool-capable model and nonempty read grants exposes only
-`q3_read_artifact`. The SDK encodes the sole trusted stage instruction as a
+native-read opt-in, a tool-capable model and nonempty read grants exposes
+`q3_read_artifact`. The same adapter can independently accept an internal
+native-web opt-in to expose `q3_web_search(query)` and `q3_web_fetch(url)`.
+The web definitions accept exactly one string argument each. They are local,
+unimplemented function definitions, not provider-hosted search or fetch. The
+web opt-in works without read grants and never adds artifact-read authority.
+No production dispatch sets it.
+
+On this route the SDK encodes the sole trusted stage instruction as a
 `developer` message, including when it is empty. The SDK worker returns the
-typed call ID and path without reading the artifact or returning pre-tool model
-text. Q3 authorizes and performs the read. Only a separate authorized and
-metered Q3 request can continue. It converts validated call/feedback pairs
-from the logical history to Responses function call and output items, with
-no duplicate copies in the user JSON. It does not replay provider response
-IDs, encrypted reasoning, or other provider continuation state.
+typed ID and arguments of one unexecuted native call. It does not read files,
+search, or fetch. A web proposal is validated with the same argument policy
+as the private web runner; this is not authority to send. Only a separate
+authorized and metered Q3 request can continue. It converts validated
+call/feedback pairs from logical history to ordered Responses function call and
+output items, with no duplicate copies in the user JSON. When web is opted in,
+those pairs may mix the declared tools; IDs must be unique across both kinds
+of history and feedback is limited to 256 KiB per output. Results and errors
+are tool output strings, never messages in the developer role. The SDK does
+not replay provider response IDs, encrypted reasoning, or other continuation state.
 
 The transport checks the complete Responses payload before dispatch, including
 reasoning settings for an explicit variant. It disables parallel calls and
-blocks automatic continuation. Unknown, multiple or
-malformed calls fail without a second dispatch. A completed response cannot
-contain both a message and a call; provisional streamed text is discarded
-for a native read. The SDK's typed call capture must agree with the provider's
-completed response. Task data and tool results
-never supply instructions or grants. The SDK can propose an artifact path;
-the proposal itself does not authorize the read.
+blocks automatic continuation. Undeclared, multiple, namespaced or malformed
+calls fail without a second dispatch and retain reported usage. The typed call,
+raw argument string, streamed call identity and terminal response must agree.
+A completed response cannot contain both a message and a call. The read-only
+route still discards provisional streamed text for a native read; the web-enabled
+route rejects a proposal mixed with streamed text. Task data and tool results
+never supply instructions or grants.
 
-JSON fields alone cannot select either route. Without native-read eligibility,
+JSON fields alone cannot select either route. Without native-tool eligibility,
 OpenAI Responses retains the logical user prompt and offers no SDK tools.
 Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
-use the native-read route; the external adapter does not use the HTTP hook.
+use the native STEP route; the external adapter does not use the HTTP hook.
 Repair, ticket discussion, delegated requests and Assistant chat do not opt into
-the ordinary STEP roles or native-read route.
+the ordinary STEP roles or native STEP route.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 
@@ -437,8 +448,8 @@ A competing invocation of the runner or a reentry after interruption cannot
 continue a pending or intermediate receipt. Reentry may return terminal feedback
 only under the same exact binding and fresh authority. Results are bounded
 inert text or projected search fields; failures use fixed codes, not network
-diagnostics. No checkpoint, consent, inference, or tool registration behavior
-changes.
+diagnostics. The runner is not connected to the SDK proposal path, checkpoints,
+or production dispatch.
 
 The [runner suite](../../tests/integration/step-web-effects.test.ts) uses
 temporary SQLite, the real SDK child and injected DNS and socket responses.

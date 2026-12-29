@@ -38,8 +38,9 @@ current file contents, grant access or authorize publication.
 | S10-G10 | S10-G9 | DEV_UI | Step Inspect consent | Explain disclosure and decision scope. Allow explicit manager choices only for the displayed pending STEP. Protect read-only and stale views. | Delivered at `5a0c4bc` |
 | S10-G11 | S10-G7 | DEV_BE | Private SDK search worker | Run one query in a private child. Validate each request in the server, authorize attempts separately and stop on cancellation or timeout. Verify with injected transport only. | Delivered at `01559e6` |
 | S10-G12 | S10-G11 | DEV_BE | Web effect journal | Reserve each send once. Bind receipts to the request and scope. Prevent duplicate sends after reopen when an outcome is unknown or final. | Delivered at `114ee5a` |
-| S10-G13 | S10-G12 | DEV_BE | Search and fetch effects | Reserve before DNS. Recheck permission before each send and before returning data. Verify cancellation, competition and replay offline. | In progress |
-| S10-G | S10-G10, S10-G13 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G13 | S10-G12 | DEV_BE | Search and fetch effects | Reserve before DNS. Recheck permission before each send and before returning data. Verify cancellation, competition and replay offline. | Delivered at `535be11` |
+| S10-G14 | S10-G13 | DEV_BE | SDK web proposals | Accept one unexecuted proposal only on explicit opt-in. Validate arguments and ordered tool history independently of artifact read grants. | In progress |
+| S10-G | S10-G10, S10-G14 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 
