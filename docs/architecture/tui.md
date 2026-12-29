@@ -141,6 +141,19 @@ Bind reads and pending choices to the displayed execution and qualified STEP.
 Refresh on invalidations and submit the displayed prior selection with each
 write. Clearing an override does not require a catalog read.
 
+## STEP Internet permission
+
+Step Inspect Overview uses the [client consent operations](client-server.md#client-boundary)
+for the displayed execution and qualified STEP. Only a captured declaration of
+`true` enables the section; reused results use their own execution's capture.
+The server supplies permission status and editability. Inline TCN buttons
+require explicit activation and never take focus on arrival. Invalidate write
+authority before reloading on execution or scope changes, ignore outdated reads
+and write completions, and reread after a rejected decision before offering it
+again. Routine execution refresh keeps the existing tab stops, but neither Enter
+nor a click can decide until the fresh state arrives. The section neither reads
+findings nor controls execution.
+
 ## Settings
 
 Keep the Settings SidePanel visible and resizable. Its Settings tab uses the shared

@@ -28,6 +28,12 @@ export const executionFocus = {
       ? [commonKeymap.navigate, commonKeymap.select, commonKeymap.close]
       : [commonKeymap.close],
   }),
+  stepWeb: (label: string, ready = true): FocusInfo => ({
+    path: ['Step Inspect', 'Overview', label],
+    hints: ready
+      ? [commonKeymap.select, commonKeymap.focus]
+      : [commonKeymap.focus],
+  }),
   contents: {
     path: ['Step Inspect', 'Outputs', 'Contents'],
     hints: [keys.navigate, keys.expand, inspectKeys.read],

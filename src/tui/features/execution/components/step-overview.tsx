@@ -13,6 +13,7 @@ import { stepStatus } from '../lib/step-status'
 import type { TreeStep } from '../utils/flow-tree'
 import { BranchDecision } from './branch-decision'
 import { StepModelSelector } from './step-model-selector'
+import { StepWebConsent } from './step-web-consent'
 
 function checkLabel(check: PassCheck) {
   switch (check.kind) {
@@ -34,6 +35,7 @@ export function StepOverview({
   checks,
   outputs,
   executionId,
+  capturedExecutionId,
   historical,
   onOpenTicket,
   onOpenOutput,
@@ -45,6 +47,7 @@ export function StepOverview({
   checks: CheckResult[]
   outputs: OutputGroup[]
   executionId?: string
+  capturedExecutionId?: string
   historical: boolean
   onOpenTicket: (id: string) => void
   onOpenOutput: (key: string) => void
@@ -77,6 +80,7 @@ export function StepOverview({
     }
   }
   const { step, run } = item
+  const usesEarlierCapture = executionId !== capturedExecutionId
   const hasLlm = step.tasks.some((task) => task.type === 'llm')
   const parents = flow.dependencies
     .filter((edge) => edge.to === step.id)
@@ -116,6 +120,14 @@ export function StepOverview({
       />
       {item.status === 'skipped' && item.reason && (
         <text fg={theme.mutedForeground}>{`Skipped: ${item.reason}`}</text>
+      )}
+      {executionId && (usesEarlierCapture || step.internetAccess === true) && (
+        <StepWebConsent
+          target={{ executionId, stepId: step.id }}
+          flow={flow.key}
+          declared={usesEarlierCapture ? 'resolve' : true}
+          readOnly={historical}
+        />
       )}
       {tasks.map(({ id, taskId, waitingQuestion }) =>
         waitingQuestion ? (

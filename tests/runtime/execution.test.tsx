@@ -20,6 +20,8 @@ import type {
   ExecutionState,
   SelectiveStepPlan,
   StepModelState,
+  StepRun,
+  StepWebAccessState,
 } from '../../src/api/execution'
 import type { ResultRef, ReviewItem, StepResult } from '../../src/api/review'
 import type { ConnectionInfo } from '../../src/api/settings'
@@ -5214,7 +5216,7 @@ function withClientEvents(client: ProjectClient) {
 const modelStep: StepModelState['stepId'] = 'rtl.spec draft'
 const otherModelStep: StepModelState['stepId'] = 'rtl.generate'
 
-async function stepModelFixture() {
+async function stepModelFixture(web?: StepWebAccessState['status']) {
   const project = await openUartAuthoringProject()
   const { client } = project
   const snapshot = await client.getSnapshot()
@@ -5231,6 +5233,7 @@ async function stepModelFixture() {
           ? {
               ...step,
               id: step.id === 'rtl.spec' ? modelStep : step.id,
+              internetAccess: web !== undefined && step.id === 'rtl.spec',
               tasks: [
                 {
                   id: 'design',
@@ -5284,6 +5287,7 @@ async function stepModelFixture() {
     catalogUnavailable: false,
     selectedFlow: snapshot.selectedFlow as ProjectSnapshot['selectedFlow'],
     historical: false,
+    web,
   }
   const emit = withClientEvents(client)
   let revision = snapshot.revision
@@ -5330,6 +5334,22 @@ async function stepModelFixture() {
       update()
     },
   )
+  const getStepWebAccess = mock<typeof client.execution.getStepWebAccess>(
+    async (target) => ({
+      ...target,
+      status: data.web ?? 'offline',
+      editable:
+        data.access === 'manager' &&
+        !data.historical &&
+        data.web === 'confirmation-required',
+    }),
+  )
+  const decideStepWebAccess = mock<typeof client.execution.decideStepWebAccess>(
+    async ({ decision }) => {
+      data.web = decision === 'allow' ? 'allowed' : 'offline'
+      update()
+    },
+  )
   const unexpected = mock(async () => {
     throw Error(
       'Selecting a STEP model must not control execution or Assistant',
@@ -5373,6 +5393,8 @@ async function stepModelFixture() {
       getStepModel,
       getStepModelVariants,
       setStepModel,
+      getStepWebAccess,
+      decideStepWebAccess,
       execute: unexpected,
       resume: unexpected,
     },
@@ -5387,10 +5409,316 @@ async function stepModelFixture() {
     getStepModel,
     getStepModelVariants,
     setStepModel,
+    getStepWebAccess,
+    decideStepWebAccess,
     unexpected,
     [Symbol.asyncDispose]: () => project[Symbol.asyncDispose](),
   }
 }
+
+for (const [width, decision] of [
+  [65, 'offline'],
+  [115, 'allow'],
+] as const) {
+  const title = `STEP Internet consent chooses ${decision} at ${width} columns`
+  linux(title, async () => {
+    await using fixture = await stepModelFixture('confirmation-required')
+    const s = await renderExecution(fixture.client, 40, width)
+    try {
+      await s.clickLeftmost('Specification')
+      await s.waitFor('Confirmation required')
+      await s.waitForEnabled('step-web-offline')
+      await s.waitForEnabled('step-web-allow')
+      const offline = s.control('step-web-offline')
+      const allow = s.control('step-web-allow')
+      expect(offline?.width).toBeGreaterThanOrEqual('Continue offline'.length)
+      expect(allow?.width).toBeGreaterThanOrEqual('Allow for this STEP'.length)
+      if (width === 65)
+        expect(offline?.screenY).toBeLessThan(allow?.screenY ?? 0)
+      else expect(offline?.screenY).toBe(allow?.screenY)
+      await s.key('RETURN') // Flow Tree → Step Inspect, not a consent action.
+      expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+      await s.click('Log')
+      await s.waitFor('Run history')
+      await s.key('ESCAPE')
+      await s.click('Overview')
+      await s.waitForEnabled('step-web-offline')
+      expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+      if (decision === 'offline') {
+        for (
+          let i = 0;
+          i < 4 && s.focusedControl()?.id !== 'step-web-offline';
+          i++
+        )
+          await s.key('TAB')
+        expect(s.focusedControl()?.id).toBe('step-web-offline')
+        expect(s.screen().trimEnd().split('\n').at(-1)).toContain('Select')
+        await s.key('RETURN')
+      } else {
+        await s.waitFor('provider after a rate limit')
+        await s.clickControl('step-web-allow')
+      }
+      await s.waitFor(
+        decision === 'offline' ? 'Offline for this execution' : 'Allowed',
+      )
+      expect(s.control('step-web-offline')).toBeUndefined()
+      expect(s.control('step-web-allow')).toBeUndefined()
+      expect(fixture.decideStepWebAccess.mock.calls).toEqual([
+        [{ executionId: 'fixture-execution', stepId: modelStep, decision }],
+      ])
+      await act(async () => fixture.update()) // Resume/progress-style refresh.
+      expect(s.control('step-web-allow')).toBeUndefined()
+      expect(fixture.unexpected).not.toHaveBeenCalled()
+    } finally {
+      await s.close()
+    }
+  })
+}
+
+linux('STEP Internet consent is read-only in history', async () => {
+  await using fixture = await stepModelFixture('confirmation-required')
+  fixture.data.access = 'read_only'
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Confirmation required')
+    expect(s.control('step-web-allow')).toBeUndefined()
+    await s.key('RETURN')
+    expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+
+    await act(async () => {
+      fixture.data.access = 'manager'
+      fixture.data.historical = true
+      fixture.data.execution.execution.status = 'completed'
+      fixture.update()
+    })
+    await s.waitFor('Select a step to inspect.')
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Confirmation required')
+    expect(s.control('step-web-offline')).toBeUndefined()
+    await s.clickLeftmost('RTL Generation')
+    await s.waitFor('RTL Design / RTL Generation')
+    expect(s.screen()).not.toContain('STEP Internet permission')
+    expect(
+      fixture.getStepWebAccess.mock.calls.every(
+        ([target]) => target.stepId === modelStep,
+      ),
+    ).toBe(true)
+    expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
+
+linux('STEP Internet consent uses the reused run capture', async () => {
+  await using fixture = await stepModelFixture('allowed')
+  const run: StepRun = {
+    id: 'reused-run',
+    executionId: 'earlier-execution',
+    stepId: modelStep,
+    workId: 'earlier-work',
+    worktree: '/fixture/work',
+    status: 'completed',
+    freshness: 'fresh',
+    revision: 'earlier-revision',
+    startedAt: '2026-01-01T00:00:00Z',
+    finishedAt: '2026-01-01T00:00:01Z',
+  }
+  const captured = fixture.client.execution.getResolvedFlow
+  fixture.client.execution.getResolvedFlow = async (id, options) => {
+    const flow = await captured(id, options)
+    if (id === run.executionId) return flow
+    return {
+      ...flow,
+      stages: flow.stages.map((stage) => ({
+        ...stage,
+        steps: stage.steps.map((step) => ({ ...step, internetAccess: false })),
+      })),
+    }
+  }
+  const undeclaredRun = {
+    ...run,
+    id: 'undeclared-run',
+    executionId: 'undeclared-execution',
+  }
+  fixture.client.execution.getStepRun = async (id) =>
+    id === run.id ? run : undeclaredRun
+  fixture.client.execution.listInvocations = async () => ({ items: [] })
+  fixture.data.execution.steps[modelStep] = {
+    status: 'completed',
+    freshness: 'fresh',
+    currentRunId: run.id,
+    reused: true,
+  }
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('STEP Internet permission · Allowed')
+    expect(s.control('step-web-allow')).toBeUndefined()
+    expect(s.control('step-web-offline')).toBeUndefined()
+    expect(fixture.getStepWebAccess.mock.calls[0]?.[0]).toEqual({
+      executionId: run.executionId,
+      stepId: modelStep,
+    })
+    fixture.getStepWebAccess.mockImplementation(async (target) => ({
+      ...target,
+      status: 'confirmation-required',
+      editable: true,
+    }))
+    await act(async () => fixture.update())
+    await s.waitFor('Confirmation required')
+    expect(s.control('step-web-allow')).toBeUndefined()
+    expect(s.control('step-web-offline')).toBeUndefined()
+    expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+
+    await act(async () => {
+      fixture.data.execution.steps[modelStep] = {
+        status: 'completed',
+        freshness: 'fresh',
+        currentRunId: undeclaredRun.id,
+        reused: true,
+      }
+      fixture.update()
+    })
+    await s.waitFor(undeclaredRun.id)
+    await s.waitFor('STEP Internet permission', false)
+    const reads = fixture.getStepWebAccess.mock.calls.length
+    for (let i = 0; i < 2; i++) {
+      await act(async () => fixture.update())
+      await s.frame()
+      expect(s.screen()).not.toContain('STEP Internet permission')
+      expect(fixture.getStepWebAccess).toHaveBeenCalledTimes(reads)
+    }
+    expect(
+      fixture.getStepWebAccess.mock.calls.every(
+        ([target]) => target.executionId === run.executionId,
+      ),
+    ).toBe(true)
+  } finally {
+    await s.close()
+  }
+})
+
+linux('STEP Internet consent ignores obsolete replies', async () => {
+  await using fixture = await stepModelFixture('confirmation-required')
+  const read = Promise.withResolvers<StepWebAccessState>()
+  const write = Promise.withResolvers<void>()
+  fixture.getStepWebAccess.mockImplementationOnce(() => read.promise)
+  fixture.decideStepWebAccess.mockImplementationOnce(() => write.promise)
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Checking STEP Internet permission')
+    const [target, options] = fixture.getStepWebAccess.mock.calls[0] ?? []
+    if (!target) throw Error('Expected a consent read')
+    await s.clickLeftmost('RTL Generation')
+    expect(options?.signal?.aborted).toBe(true)
+    await act(async () =>
+      read.resolve({ ...target, status: 'allowed', editable: false }),
+    )
+    expect(s.screen()).not.toContain('STEP Internet permission')
+
+    await s.clickLeftmost('Specification')
+    await s.clickControl('step-web-offline')
+    await s.waitFor('Saving Internet decision')
+    expect(s.control('step-web-allow')?.focusable).toBe(false)
+    await s.clickLeftmost('RTL Generation')
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Checking STEP Internet permission')
+    expect(s.control('step-web-allow')).toBeUndefined()
+    await act(async () => write.reject(Error('Obsolete write failed')))
+    await s.waitForEnabled('step-web-allow')
+    expect(s.screen()).not.toContain('Unable to save the decision')
+    expect(fixture.decideStepWebAccess).toHaveBeenCalledTimes(1)
+    expect(fixture.unexpected).not.toHaveBeenCalled()
+  } finally {
+    read.resolve({
+      executionId: 'fixture-execution',
+      stepId: modelStep,
+      status: 'allowed',
+      editable: false,
+    })
+    write.resolve()
+    await s.close()
+  }
+})
+
+linux('STEP Internet consent reloads failed reads and conflicts', async () => {
+  await using fixture = await stepModelFixture('confirmation-required')
+  fixture.getStepWebAccess.mockImplementationOnce(async (target) => ({
+    ...target,
+    executionId: 'different-execution',
+    status: 'confirmation-required',
+    editable: true,
+  }))
+  fixture.decideStepWebAccess.mockImplementationOnce(async () => {
+    fixture.data.web = 'allowed'
+    throw new ApiError('CONFLICT', 'Changed elsewhere')
+  })
+  const s = await renderExecution(fixture.client, 40, 115)
+  try {
+    await s.clickLeftmost('Specification')
+    await s.waitFor('Unable to load STEP Internet permission.')
+    expect(s.control('step-web-allow')).toBeUndefined()
+    await s.clickControl('step-web-reload')
+    await s.waitForEnabled('step-web-allow')
+
+    await s.click('Overview')
+    for (let i = 0; i < 4 && s.focusedControl()?.id !== 'step-web-offline'; i++)
+      await s.key('TAB')
+    const offline = s.control('step-web-offline')
+    if (!offline) throw Error('Expected the offline choice')
+    expect(s.focusedControl()).toBe(offline)
+    const footer = () => s.screen().trimEnd().split('\n').at(-1)
+    expect(footer()).toContain('Select')
+
+    const beginRefresh = async () => {
+      const refresh = Promise.withResolvers<StepWebAccessState>()
+      fixture.getStepWebAccess.mockImplementationOnce(() => refresh.promise)
+      await act(async () => fixture.update())
+      await s.waitFor('Checking STEP Internet permission')
+      return async () => {
+        await act(async () =>
+          refresh.resolve({
+            executionId: 'fixture-execution',
+            stepId: modelStep,
+            status: 'confirmation-required',
+            editable: true,
+          }),
+        )
+        await s.waitFor('Checking STEP Internet permission', false)
+      }
+    }
+
+    const finishRefresh = await beginRefresh()
+    expect(s.focusedControl()).toBe(offline)
+    expect(footer()).not.toContain('Select')
+    await s.key('RETURN')
+    await s.clickControl('step-web-offline')
+    expect(fixture.decideStepWebAccess).not.toHaveBeenCalled()
+    await finishRefresh()
+    expect(s.focusedControl()).toBe(offline)
+    expect(footer()).toContain('Select')
+
+    const finishNextRefresh = await beginRefresh()
+    await s.key('TAB')
+    expect(s.focusedControl()?.id).toBe('step-web-allow')
+    await s.key('TAB')
+    const moved = s.focusedControl()
+    expect(moved?.id).toBe('step-model-connections')
+    await finishNextRefresh()
+    expect(s.focusedControl()).toBe(moved)
+
+    await s.clickControl('step-web-offline')
+    await s.waitFor('The decision is no longer current.')
+    await s.waitFor('Allowed')
+    expect(s.control('step-web-offline')).toBeUndefined()
+    expect(fixture.decideStepWebAccess).toHaveBeenCalledTimes(1)
+    expect(fixture.unexpected).not.toHaveBeenCalled()
+  } finally {
+    await s.close()
+  }
+})
 
 linux('STEP model picker edits one STEP', async () => {
   await using fixture = await stepModelFixture()

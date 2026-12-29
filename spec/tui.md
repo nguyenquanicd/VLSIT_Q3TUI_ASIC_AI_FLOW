@@ -420,6 +420,17 @@ Offer Default and only the reasoning levels reported for the exact model.
 Observers and historical views cannot edit. Changing these values does not
 start, resume or retry work and does not change the Assistant.
 
+For a displayed captured STEP that [declares Internet access](step.md#agent-web-access-declaration),
+show its Internet permission in Overview, not its connectivity or tool availability.
+When confirmation is required, explain that the agent has prior offline findings
+without showing them. Explain that requests can share details with public sites
+and search providers, including a fallback provider after a rate limit.
+Only a manager with an editable decision can choose **Allow for this STEP**
+(including future executions of the same STEP) or **Continue offline**
+(this execution, including Resume). Browsing or leaving Overview makes no decision.
+Observers and historical views are read-only. A decision does not dispatch or
+resume work or activate web tools.
+
 Use the built-in [output views](step.md#output-views) for both built-in and extension
 runners. The initial TUI delivers these views. Custom renderers are deferred.
 

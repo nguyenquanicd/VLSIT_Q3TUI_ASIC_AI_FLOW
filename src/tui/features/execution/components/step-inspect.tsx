@@ -756,6 +756,7 @@ export function StepInspect({
                           executionId={
                             displayed?.executionId ?? data.state?.execution.id
                           }
+                          capturedExecutionId={data.state?.execution.id}
                           historical={
                             previousRun ||
                             (!!displayed &&
