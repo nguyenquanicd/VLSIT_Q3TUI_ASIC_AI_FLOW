@@ -33,7 +33,12 @@ type RequestMessage =
       key?: string
       input: Pick<
         ModelInput,
-        'connectionId' | 'modelId' | 'prompt' | 'promptKind' | 'nativeRead'
+        | 'connectionId'
+        | 'modelId'
+        | 'variant'
+        | 'prompt'
+        | 'promptKind'
+        | 'nativeRead'
       >
     }
 type Reply = { id: string } & (
@@ -234,6 +239,7 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
       const {
         connectionId,
         modelId,
+        variant,
         prompt,
         promptKind,
         nativeRead,
@@ -283,6 +289,7 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
           input: {
             connectionId,
             modelId,
+            variant,
             prompt,
             promptKind,
             nativeRead,

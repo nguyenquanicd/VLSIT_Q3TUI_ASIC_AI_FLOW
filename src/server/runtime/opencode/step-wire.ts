@@ -171,7 +171,11 @@ export function splitInvocation(context: Record<string, unknown>) {
   return { system, user }
 }
 
-export function stepWire(prompt: string, model: string) {
+export function stepWire(
+  prompt: string,
+  model: string,
+  variant?: Record<string, unknown>,
+) {
   const context = invocationJson(prompt)
   const access = context.access
   if (
@@ -211,7 +215,25 @@ export function stepWire(prompt: string, model: string) {
       return false
     })
   }
-  return { system, user: JSON.stringify(user), pairs, ids, model }
+  const id = model.toLowerCase()
+  const gpt5Reasoning =
+    id.includes('gpt-5') &&
+    !id.includes('gpt-5-chat') &&
+    !id.includes('gpt-5-pro')
+  // Validate the SDK's encoding of the selected catalog variant, not the
+  // variant ID as an effort value. Leave all other wire checks in force.
+  const effort =
+    variant?.reasoningEffort ?? (gpt5Reasoning ? 'medium' : undefined)
+  const summary =
+    variant?.reasoningSummary ?? (gpt5Reasoning ? 'auto' : undefined)
+  const reasoning =
+    effort !== undefined || summary !== undefined
+      ? {
+          ...(effort !== undefined && { effort }),
+          ...(summary !== undefined && { summary }),
+        }
+      : undefined
+  return { system, user: JSON.stringify(user), pairs, ids, model, reasoning }
 }
 
 export type StepWire = NonNullable<ReturnType<typeof stepWire>>
@@ -293,11 +315,6 @@ export function stepRequest(
   const cacheKey = event.sessionID
     .replace(/^ses_(?=[0-9a-f]{64}$)/, '')
     .slice(0, 64)
-  const id = step.model.toLowerCase()
-  const gpt5Reasoning =
-    id.includes('gpt-5') &&
-    !id.includes('gpt-5-chat') &&
-    !id.includes('gpt-5-pro')
   return isDeepStrictEqual(body, {
     model: step.model,
     input: sdkInput,
@@ -308,9 +325,7 @@ export function stepRequest(
     ...(body.prompt_cache_key === undefined
       ? {}
       : { prompt_cache_key: cacheKey }),
-    ...(gpt5Reasoning
-      ? { reasoning: { effort: 'medium', summary: 'auto' } }
-      : {}),
+    ...(step.reasoning && { reasoning: step.reasoning }),
     tools: [
       {
         type: 'function',

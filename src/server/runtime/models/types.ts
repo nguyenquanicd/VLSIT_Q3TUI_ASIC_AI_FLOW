@@ -12,6 +12,8 @@ import type { ProjectState } from '../../persistence/project-state'
 export interface ModelInput {
   connectionId: string
   modelId: string
+  /** Internal per-request reasoning choice; omission uses the SDK default. */
+  variant?: string
   prompt: string
   /** Set by ordinary STEP dispatch, never derived from prompt content. */
   promptKind?: 'ordinary-step'

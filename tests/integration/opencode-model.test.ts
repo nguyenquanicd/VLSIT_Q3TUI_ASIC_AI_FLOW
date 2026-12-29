@@ -261,7 +261,7 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     'limited'
   let fixtureCalls: FixtureCall[] = []
   let terminalPreamble = false
-  let mutateNativeContext: 'opaque' | 'system' | undefined
+  let mutateNativeContext: 'opaque' | 'system' | 'reasoning' | undefined
   const calls: string[] = []
   const authorized: boolean[] = []
   const runtime = inference(async (request) => {
@@ -454,6 +454,8 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
                 event.options.include = ['reasoning.encrypted_content']
               if (mutateNativeContext === 'system')
                 event.system.push({ type: 'text', text: 'Unexpected policy' })
+              if (mutateNativeContext === 'reasoning')
+                event.options.reasoningEffort = 'low'
             })
           },
         },
@@ -616,6 +618,9 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
           send({ prompt: invalid, promptKind: 'ordinary-step' }),
         ).rejects.toMatchObject({ kind: 'invalid' })
       }
+      await expect(
+        send({ promptKind: 'ordinary-step', variant: 'high' }),
+      ).rejects.toMatchObject({ kind: 'invalid', usage: undefined })
       expect(requests).toHaveLength(3)
 
       extraSystem = true
@@ -790,12 +795,15 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     content: [{ type: 'input_text', text: prompt }],
   })
 
-  test('ordinary OpenAI STEP native calls and exact stateless continuation each use one request', async () => {
+  test('ordinary OpenAI STEP native calls and stateless continuation keep the per-request variant', async () => {
     const start = calls.length
     mode = 'native'
     fixtureCalls = [{}]
     const chunks: string[] = []
-    const read = await sendStep({ onText: (delta) => chunks.push(delta) })
+    const read = await sendStep({
+      variant: 'high',
+      onText: (delta) => chunks.push(delta),
+    })
     expect(read).toMatchObject({
       text: '',
       nativeRead: { callId: 'call_0', path: artifactPath },
@@ -831,6 +839,7 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       stream: true,
       store: false,
       parallel_tool_calls: false,
+      reasoning: { effort: 'high', summary: 'auto' },
     })
     const historicalData = [
       {
@@ -843,6 +852,7 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     const error = 'Cannot read the requested path.'
     mode = 'normal'
     const result = await sendStep({
+      variant: 'high',
       prompt: JSON.stringify({
         ...invocation,
         history: [
@@ -856,7 +866,11 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       }),
       onText: (delta) => chunks.push(delta),
     })
-    expect(result.text).toBe('Hello')
+    expect(result).toMatchObject({
+      text: 'Hello',
+      tokens: { input: 6, output: 3, reasoning: 2, cacheRead: 4 },
+      charge: undefined,
+    })
     expect(result.nativeRead).toBeUndefined()
     expect(chunks.join('')).toBe('Hello')
     expect(calls.length).toBe(start + 2)
@@ -888,12 +902,72 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       },
     ])
     expect(second.tools).toEqual(first.tools)
+    expect(second.reasoning).toEqual(first.reasoning)
     for (const body of [first, second]) {
       expect(body.previous_response_id).toBeUndefined()
       expect(body.instructions).toBeUndefined()
       expect(body.include).toBeUndefined()
       expect(JSON.stringify(body)).not.toContain('UNAUTHORIZED_AMBIENT_CONTEXT')
     }
+
+    // A later request uses Default; neither the host nor prompt retains a choice.
+    const prompt = JSON.stringify({ ...invocation, variant: 'high' })
+    const reset = await sendStep({ prompt })
+    expect(reset).toEqual(result)
+    expect(calls).toHaveLength(start + 3)
+    const third = JSON.parse(calls[start + 2] ?? '')
+    expect(third.reasoning).toEqual({ effort: 'medium', summary: 'auto' })
+    expect(third.input).toEqual([
+      stage,
+      userMessage(
+        JSON.stringify({ ...invocation, assignment, variant: 'high' }),
+      ),
+    ])
+  }, 45_000)
+
+  test('OpenAI Responses also sends explicit reasoning without native tools', async () => {
+    mode = 'normal'
+    const start = calls.length
+    for (const [variant, effort] of [
+      ['high', 'high'],
+      [undefined, 'medium'],
+    ] as const) {
+      const result = await sendStep({ variant, nativeRead: false })
+      expect(result).toMatchObject({
+        text: 'Hello',
+        tokens: { input: 6, output: 3, reasoning: 2, cacheRead: 4 },
+        charge: undefined,
+      })
+      const body = JSON.parse(calls.at(-1) ?? '')
+      expect(body.model).toBe('gpt-5.4')
+      expect(body.input).toEqual([userMessage(stepPrompt)])
+      expect(body.tools).toBeUndefined()
+      expect(body.reasoning).toEqual({ effort, summary: 'auto' })
+    }
+    expect(calls).toHaveLength(start + 2)
+  }, 45_000)
+
+  test('unsupported explicit variants fail before inference, without usage or fallback', async () => {
+    const start = calls.length
+    for (const overrides of [
+      { variant: '' },
+      { variant: 'default' },
+      { variant: 'priority' },
+      { variant: 'minimal' },
+      { variant: 'high', modelId: 'gpt-4.1-mini' },
+    ]) {
+      await expect(sendStep(overrides)).rejects.toMatchObject({
+        kind: 'invalid',
+        usage: undefined,
+      })
+    }
+    await expect(
+      sendStep(
+        { variant: 'high' },
+        { provider: 'openai', base_url: 'https://custom.example.invalid/v1' },
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid', usage: undefined })
+    expect(calls).toHaveLength(start)
   }, 45_000)
 
   test('OpenAI native routing requires the internal tag, opt-in, grants and default destination', async () => {
@@ -983,9 +1057,11 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       content: '',
     })
     try {
-      for (const field of ['opaque', 'system'] as const) {
+      for (const field of ['opaque', 'system', 'reasoning'] as const) {
         mutateNativeContext = field
-        await expect(sendStep()).rejects.toMatchObject({ kind: 'invalid' })
+        await expect(sendStep({ variant: 'high' })).rejects.toMatchObject({
+          kind: 'invalid',
+        })
       }
       expect(calls.length).toBe(start + 1)
     } finally {

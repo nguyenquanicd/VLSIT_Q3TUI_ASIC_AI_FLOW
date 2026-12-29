@@ -111,6 +111,14 @@ responses. They do not establish provider access or inference.
 
 ## Single-request inference through OpenCode
 
+The one-shot model worker accepts an optional internal reasoning variant per
+request. Omission keeps the SDK default. An explicit choice must be advertised
+as a reasoning variant for the exact selected model on a supported native
+connection. Custom destinations and non-reasoning overlays are rejected before
+inference. Pass the choice in the SDK model reference, not in the prompt.
+This transport does not set production STEP selection or change Assistant
+preferences, request routing, or accounting.
+
 Reuse the project-local STEP session identity for ordinary built-in LLM tasks.
 At successful invocation completion, persist a bound final finding in the same
 checkpoint transaction as the completed invocation and any branch choice.
@@ -165,8 +173,9 @@ from the logical history to Responses function call and output items, with
 no duplicate copies in the user JSON. It does not replay provider response
 IDs, encrypted reasoning, or other provider continuation state.
 
-The transport checks the complete Responses payload before dispatch, disables
-parallel calls and blocks automatic continuation. Unknown, multiple or
+The transport checks the complete Responses payload before dispatch, including
+reasoning settings for an explicit variant. It disables parallel calls and
+blocks automatic continuation. Unknown, multiple or
 malformed calls fail without a second dispatch. A completed response cannot
 contain both a message and a call; provisional streamed text is discarded
 for a native read. The SDK's typed call capture must agree with the provider's

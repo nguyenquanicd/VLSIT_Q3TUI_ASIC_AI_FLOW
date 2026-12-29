@@ -6,6 +6,7 @@ import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
 import type { Credential } from './agent-credentials'
 import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
+import { allowsReasoning, reasoningIds } from './reasoning'
 import {
   invocationJson,
   readDescription,
@@ -413,7 +414,7 @@ export function inference(transport: Transport, gateway?: string) {
     input: ModelInput,
     credential?: Attempt['credential'],
   ): Promise<ModelReply> {
-    const { modelId, prompt, signal, onText } = input
+    const { modelId, variant, prompt, signal, onText } = input
     signal.throwIfAborted()
     if (
       connectionProblem(config) ||
@@ -451,13 +452,22 @@ export function inference(transport: Transport, gateway?: string) {
       selected = await find()
     }
     if (!selected) throw new ModelFailure('invalid')
+    if (
+      variant !== undefined &&
+      (!allowsReasoning(config) || !reasoningIds(selected).includes(variant))
+    )
+      throw new ModelFailure('invalid')
     const step =
       input.promptKind === 'ordinary-step' &&
       input.nativeRead === true &&
       config.provider === 'openai' &&
       config.base_url === undefined &&
       selected.capabilities.tools === true
-        ? stepWire(prompt, selected.modelID)
+        ? stepWire(
+            prompt,
+            selected.modelID,
+            selected.variants?.find(({ id }) => id === variant)?.settings,
+          )
         : undefined
     const price = selected.cost.find((c) => !c.tier)
     const rates =
@@ -475,7 +485,11 @@ export function inference(transport: Transport, gateway?: string) {
     const session = await host.sessions.create(
       {
         title: 'Q3',
-        model: { providerID, id: selectedId },
+        model: {
+          providerID,
+          id: selectedId,
+          ...(variant !== undefined && { variant }),
+        },
         location: { directory: process.cwd() },
         permissions: [
           { action: '*', resource: '*', effect: 'deny' },

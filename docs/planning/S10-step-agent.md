@@ -19,9 +19,10 @@ current file contents, grant access or authorize publication.
 | S10-D | S10-D6 | DEV_BE | Invocation runtime | Recheck each native call against current grants and worktree. Bound requests, corrections and costs. Verify cancellation, output schema, branching and restart without repeating effects. | Verified for native reads through `2829f3b` |
 | S10-E1 | S10-D4, S10-D5 | DEV_BE | Completed task findings | Recall validated outcomes across task grants and executions without replaying raw inputs or inheriting permissions. Verify provenance on reopen. | Delivered at `f74cd0d` |
 | S10-E2 | S10-E1 | DEV_BE | Ticket and repair continuity | Supply only the assigned STEP's findings. Keep nested inspections isolated and enforce current evidence and repair grants. | Delivered at `97cbe35` |
-| S10-E3 | S10-D, S10-E2 | DEV_BE | Finding compaction | Keep the newest exact repeat per task without losing distinct decisions or changing bound replay. | In progress |
-| S10-E | S10-E3 | DEV_BE | Continuity | Carry decisions through compaction, worktree changes and restart. Distinguish historical evidence from current state. Reject expired grants. | In progress |
-| S10-F | S10-E | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Planned |
+| S10-E3 | S10-D, S10-E2 | DEV_BE | Finding compaction | Keep the newest exact repeat per task without losing distinct decisions or changing bound replay. | Delivered at `0a7ae05` |
+| S10-E | S10-E3 | DEV_BE | Continuity | Carry decisions through compaction, worktree changes and restart. Distinguish historical evidence from current state. Reject expired grants. | Verified for completed findings through `0a7ae05` |
+| S10-F1 | S10-E | DEV_BE | Reasoning transport | Validate an optional variant against the selected model before inference. Preserve Default and native read checks. | In progress |
+| S10-F | S10-F1 | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Planned |
 | S10-G | S10-A, S10-E | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
