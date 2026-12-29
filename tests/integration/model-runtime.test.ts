@@ -15,7 +15,9 @@ import type {
   SettingPath,
 } from '../../src/api/settings'
 import type { SubmitAnswerRequest } from '../../src/api/tickets'
+import { connectProject } from '../../src/api/transport/project-client'
 import { recoverIntegration } from '../../src/server/artifacts/service'
+import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import {
   ModelFailure,
@@ -24,6 +26,7 @@ import {
 import * as agentModule from '../../src/server/runtime/opencode/agent'
 import { modelSender } from '../../src/server/runtime/opencode/model'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
+import { discoverProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
 import { q3, replyingAgent } from '../fixtures/agent'
 import { restoreUserHome } from '../fixtures/home'
@@ -61,6 +64,236 @@ const reply = {
   tokens: { input: 20, output: 3 },
   charge: { amount: 1, currency: 'USD' },
 }
+
+for (const valid of [true, false]) {
+  linux(
+    `resumed native read ${valid ? 'records the validated branch and response' : 'rejects an invalid response without branching'}`,
+    async () => {
+      const nativeRead = { callId: 'call_recovery', path: 'evidence.txt' }
+      const evidence = 'Reviewed fixture evidence.\n'
+      const history = [{ nativeRead, feedback: { result: evidence } }]
+      const original = '{"count":0}\n'
+      const response = { count: valid ? 1 : 'one' }
+      const turns: Parameters<ModelSend>[0][] = []
+      const send: ModelSend = async (input) => {
+        turns.push(input)
+        switch (turns.length) {
+          case 1:
+            return { ...reply, text: '', nativeRead }
+          case 2:
+            return new Promise((_, reject) => {
+              const interrupt = () =>
+                reject(
+                  new ModelFailure('interrupted', undefined, {
+                    tokens: { input: 11 },
+                    charge: { amount: 2, currency: 'USD' },
+                  }),
+                )
+              if (input.signal.aborted) interrupt()
+              else
+                input.signal.addEventListener('abort', interrupt, {
+                  once: true,
+                })
+            })
+          case 3:
+            return {
+              ...reply,
+              text: JSON.stringify({ next: 'accept', response }),
+              charge: { amount: 3, currency: 'USD' },
+            }
+          default:
+            throw Error('Unexpected model dispatch.')
+        }
+      }
+      const t = await setup(
+        `/bin/sh -c 'case "$1" in prepare) printf "Reviewed fixture evidence.\\n" >> evidence.txt;; *) printf "%s\\n" "$1" >> branch.txt;; esac' fixture {action}`,
+        '    cwd: .\n',
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Recover an ordinary native read
+gate: manual
+model: team/vendor/model
+outputs:
+  evidence: {paths: [evidence.txt]}
+  report: {paths: [report.json]}
+  branch: {paths: [branch.txt]}
+tasks:
+  - prepare: {type: tool, tool: lint, write: [evidence], with: {action: prepare}}
+  - route:
+      type: llm
+      read: [evidence]
+      output_format: json
+      output_schema: response.json
+      write: [{report: {from: response}}]
+  - reject: {type: tool, tool: lint, write: [branch], with: {action: reject}}
+  - accept: {type: tool, tool: lint, write: [branch], with: {action: accept}}
+run:
+  - prepare
+  - route: {next: [reject, accept]}
+  - reject: {next: accept}
+  - accept
+pass: [{kind: exists, artifact: report}]
+---
+<!-- route -->
+Read the evidence, report a count, and select the next task.
+<!-- /route -->
+`,
+      )
+      try {
+        const definition = await t.c.workflow.getDefinition({
+          ...flow,
+          kind: 'step',
+        })
+        writeFileSync(
+          join(dirname(definition.path), 'response.json'),
+          JSON.stringify({
+            type: 'object',
+            required: ['count'],
+            properties: { count: { type: 'integer' } },
+            additionalProperties: false,
+          }),
+        )
+        const home = join(t.root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+        )
+        writeFileSync(join(t.root, 'report.json'), original)
+        writeFileSync(
+          join(t.root, 'untouched.txt'),
+          'Outside the task grants.\n',
+        )
+        t.git('add', 'report.json', 'untouched.txt')
+        t.git('commit', '-qm', 'fixture baseline')
+        await t.trust()
+        await Promise.all([t.c.close(), t.observer.close()])
+
+        const project = await discoverProject(t.root)
+        async function withServer<T>(
+          suffix: string,
+          check: (
+            client: Awaited<ReturnType<typeof connectProject>>,
+            state: ProjectState,
+          ) => Promise<T>,
+        ) {
+          const state = ProjectState.open(t.root)
+          const socket = join(t.root, `${suffix}.sock`)
+          const server = serveProject(
+            socket,
+            project,
+            state,
+            () => {},
+            15000,
+            send,
+          )
+          try {
+            const client = await connectProject(socket)
+            try {
+              return await check(client, state)
+            } finally {
+              await client.close()
+            }
+          } finally {
+            await server.stop(true)
+            state.close()
+          }
+        }
+
+        const { executionId, run, invocationId, savedHistory } =
+          await withServer('initial', async (client, state) => {
+            const preview = await client.execution.preview({ flow })
+            const { executionId } = await client.execution.execute({
+              previewId: preview.id,
+            })
+            await until(() => turns.length === 2)
+            const [run] = state.executions.get(executionId).runs
+            if (!run) throw Error('Missing native recovery step run.')
+            const route = state.tools
+              .invocations(run.id)
+              .find(({ taskId }) => taskId === 'route')
+            if (!route) throw Error('Missing native recovery invocation.')
+            expect(turns[0]?.nativeRead).toBe(true)
+            expect(turns[0]?.prompt).not.toContain(evidence.trim())
+            expect(JSON.parse(turns[1]?.prompt ?? '{}').history).toEqual(
+              history,
+            )
+            await client.execution.pause(executionId)
+            const savedHistory = state.models.history(route.id)
+            expect(savedHistory).toMatchObject(history)
+            expect(state.usage.executionCalls(executionId)).toHaveLength(2)
+            return { executionId, run, invocationId: route.id, savedHistory }
+          })
+
+        await withServer('reopened', async (client, state) => {
+          expect(
+            (await client.execution.getState(executionId)).execution.status,
+          ).toBe('paused')
+          expect(turns).toHaveLength(2)
+          expect(state.models.history(invocationId)).toEqual(savedHistory)
+          await client.execution.resume(executionId)
+          const current = () => state.executions.get(executionId)
+          await until(() => current().state.execution.status !== 'running')
+          expect(current().state.steps[run.stepId]).toMatchObject(
+            valid
+              ? { status: 'waiting' }
+              : {
+                  status: 'failed',
+                  reason: 'Model response does not match the output schema.',
+                },
+          )
+          expect(turns).toHaveLength(3)
+          expect(turns[2]?.nativeRead).toBe(true)
+          expect(turns[2]?.prompt).toBe(turns[1]?.prompt)
+          expect(state.models.history(invocationId)).toEqual(savedHistory)
+          const calls = state.usage.executionCalls(executionId).reverse()
+          expect(calls).toHaveLength(3)
+          expect(new Set(calls.map(({ id }) => id)).size).toBe(3)
+          const [initial, interrupted, resumed] = calls
+          expect(initial?.requestId).not.toBe(resumed?.requestId)
+          expect(interrupted?.requestId).toBe(resumed?.requestId)
+          expect(calls).toMatchObject(
+            [1, 2, 3].map((amount) => ({
+              executionId,
+              stepRunId: run.id,
+              taskInvocationId: invocationId,
+              cost: { kind: 'reported', charge: { amount, currency: 'USD' } },
+            })),
+          )
+          expect(interrupted?.tokens).toEqual({ input: 11 })
+
+          const invocations = state.tools.invocations(run.id)
+          expect(invocations.map(({ taskId }) => taskId).sort()).toEqual(
+            valid ? ['accept', 'prepare', 'route'] : ['prepare', 'route'],
+          )
+          expect(
+            invocations.find(({ id }) => id === invocationId)?.status,
+          ).toBe(valid ? 'completed' : 'failed')
+          expect(state.models.choice(invocationId)).toBe(
+            valid ? 'accept' : undefined,
+          )
+          expect(readFileSync(join(run.worktree, 'evidence.txt'), 'utf8')).toBe(
+            evidence,
+          )
+          expect(
+            readFileSync(join(run.worktree, 'untouched.txt'), 'utf8'),
+          ).toBe('Outside the task grants.\n')
+          expect(readFileSync(join(run.worktree, 'report.json'), 'utf8')).toBe(
+            valid ? JSON.stringify(response) : original,
+          )
+          const branch = join(run.worktree, 'branch.txt')
+          if (valid) expect(readFileSync(branch, 'utf8')).toBe('accept\n')
+          else expect(existsSync(branch)).toBe(false)
+        })
+      } finally {
+        await t.close()
+      }
+    },
+    30000,
+  )
+}
+
 linux(
   'selective STEP native reads deny omitted bytes and project only scoped results',
   async () => {
