@@ -13,7 +13,7 @@ import {
   isResponsesTerminal,
   responsesEnvelope,
   type StepWire,
-  splitInvocation,
+  splitAssignment,
   stepContext,
   stepRequest,
   stepTools,
@@ -50,7 +50,7 @@ function splitPrompt(
     config.provider !== 'openai-compatible'
   )
     return { user: input.prompt }
-  const { system, user } = splitInvocation(invocationJson(input.prompt))
+  const { system, user } = splitAssignment(invocationJson(input.prompt))
   return { system, user: JSON.stringify(user) }
 }
 
@@ -587,8 +587,9 @@ export function inference(transport: Transport, gateway?: string) {
     )
       throw new ModelFailure('invalid')
     const step =
-      input.promptKind === 'ordinary-step' &&
-      (input.nativeRead === true || input.nativeWeb === true) &&
+      ((input.promptKind === 'ordinary-step' &&
+        (input.nativeRead === true || input.nativeWeb === true)) ||
+        (input.promptKind === 'repair-step' && input.nativeWeb === true)) &&
       config.provider === 'openai' &&
       config.base_url === undefined &&
       selected.capabilities.tools === true

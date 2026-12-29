@@ -353,19 +353,24 @@ export function responsesEnvelope(step: StepWire) {
   }
 }
 
-export function invocationJson(prompt: string) {
+function promptJson(prompt: string) {
   let context: unknown
   try {
     context = JSON.parse(prompt)
   } catch {
     throw new ModelFailure('invalid')
   }
-  if (!record(context) || context.kind !== 'invocation')
-    throw new ModelFailure('invalid')
+  if (!record(context)) throw new ModelFailure('invalid')
   return context
 }
 
-export function splitInvocation(context: Record<string, unknown>) {
+export function invocationJson(prompt: string) {
+  const context = promptJson(prompt)
+  if (context.kind !== 'invocation') throw new ModelFailure('invalid')
+  return context
+}
+
+export function splitAssignment(context: Record<string, unknown>) {
   const assignment = context.assignment
   if (
     !record(assignment) ||
@@ -374,31 +379,48 @@ export function splitInvocation(context: Record<string, unknown>) {
   )
     throw new ModelFailure('invalid')
   const { system_prompt: system, ...task } = assignment
-  const user: Record<string, unknown> = { ...context, assignment: task }
+  const user: Record<string, unknown> & { assignment: typeof task } = {
+    ...context,
+    assignment: task,
+  }
   return { system, user }
 }
 
 export function stepWire(
   prompt: string,
   model: string,
-  options: Pick<ModelInput, 'nativeRead' | 'nativeWeb'>,
+  options: Pick<ModelInput, 'promptKind' | 'nativeRead' | 'nativeWeb'>,
   variant?: Record<string, unknown>,
 ) {
-  const context = invocationJson(prompt)
+  const repair = options.promptKind === 'repair-step'
+  const web = options.nativeWeb === true
+  if (repair && (!web || options.nativeRead === true))
+    throw new ModelFailure('invalid')
+  const context = repair ? promptJson(prompt) : invocationJson(prompt)
   const access = context.access
   const canRead =
+    !repair &&
     options.nativeRead === true &&
     record(access) &&
     Array.isArray(access.read) &&
     access.read.length > 0 &&
     access.read.every((grant) => typeof grant === 'string' && grant.trim())
-  const web = options.nativeWeb === true
   const tools: ToolName[] = []
   if (canRead) tools.push(readTool)
   if (web) tools.push(searchTool, fetchTool)
   if (!tools.length) return undefined
   if (web && !uniqueJsonKeys(prompt)) throw new ModelFailure('invalid')
-  const { system, user } = splitInvocation(context)
+  const { system, user } = splitAssignment(context)
+  const { assignment } = user
+  if (
+    context.kind === 'invocation'
+      ? Object.hasOwn(assignment, 'ticket_id')
+      : !repair ||
+        context.kind !== 'ticket' ||
+        typeof assignment.ticket_id !== 'string' ||
+        !assignment.ticket_id.trim()
+  )
+    throw new ModelFailure('invalid')
   const pairs: Pair[] = []
   const ids = new Set<string>()
   if (Object.hasOwn(context, 'history')) {

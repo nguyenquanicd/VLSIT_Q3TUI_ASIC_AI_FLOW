@@ -17,8 +17,8 @@ export interface ModelInput {
   /** Internal per-request reasoning choice; omission uses the SDK default. */
   variant?: string
   prompt: string
-  /** Set by ordinary STEP dispatch, never derived from prompt content. */
-  promptKind?: 'ordinary-step'
+  /** Internal STEP dispatch discriminator, never derived from prompt content. */
+  promptKind?: 'ordinary-step' | 'repair-step'
   /** Internal opt-in to a structured artifact read for this request. */
   nativeRead?: boolean
   /** Internal opt-in to unexecuted STEP web proposals, independent of reads. */

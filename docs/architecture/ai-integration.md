@@ -180,9 +180,15 @@ native-web opt-in to expose `q3_web_search(query)` and `q3_web_fetch(url)`.
 The web definitions accept exactly one string argument each. They are local,
 unimplemented function definitions, not provider-hosted search or fetch. The
 web opt-in works without read grants and never adds artifact-read authority.
-No production dispatch sets it.
+The same wire accepts an explicitly marked repair request with the native-web
+opt-in on the same eligible models. It accepts invocation-shaped repair prompts
+without a ticket ID and proposal repair prompts with `kind: "ticket"` and a
+nonempty `assignment.ticket_id`. An ordinary request cannot use a ticket shape
+on this wire. Repair never exposes native reads, even with declared read grants;
+a competing native-read opt-in or native-read history fails validation.
+No production dispatch enables native web.
 
-On this route the SDK encodes the sole trusted stage instruction as a
+On this route the SDK encodes only the trusted `assignment.system_prompt` as a
 `developer` message, including when it is empty. The SDK worker returns the
 typed ID and arguments of one unexecuted native call. It does not read files,
 search, or fetch. A web proposal is validated with the same argument policy
@@ -191,9 +197,11 @@ authorized and metered Q3 request can continue. It converts validated
 call/feedback pairs from logical history to ordered Responses function call and
 output items, with no duplicate copies in the user JSON. When web is opted in,
 those pairs may mix the declared tools; IDs must be unique across both kinds
-of history and feedback is limited to 256 KiB per output. Results and errors
-are tool output strings, never messages in the developer role. The SDK does
-not replay provider response IDs, encrypted reasoning, or other continuation state.
+of history and feedback is limited to 256 KiB per output. Repair history supports
+only web pairs. Results and errors are tool output strings, never messages in the
+developer role. Ticket and assignment data, repair decisions and findings remain
+user data. The SDK does not replay provider response IDs, encrypted reasoning,
+or other continuation state.
 
 The transport checks the complete Responses payload before dispatch, including
 reasoning settings for an explicit variant. It disables parallel calls and
@@ -209,8 +217,9 @@ JSON fields alone cannot select either route. Without native-tool eligibility,
 OpenAI Responses retains the logical user prompt and offers no SDK tools.
 Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
 use the native STEP route; the external adapter does not use the HTTP hook.
-Repair, ticket discussion, delegated requests and Assistant chat do not opt into
-the ordinary STEP roles or native STEP route.
+Repair without the explicit opt-in, ticket discussion, nested inspection, delegated
+requests and Assistant chat do not opt into the ordinary STEP roles or native STEP
+route. The repair proposal wire has no runtime caller.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 

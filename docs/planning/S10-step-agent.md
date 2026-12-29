@@ -40,8 +40,9 @@ current file contents, grant access or authorize publication.
 | S10-G12 | S10-G11 | DEV_BE | Web effect journal | Reserve each send once. Bind receipts to the request and scope. Prevent duplicate sends after reopen when an outcome is unknown or final. | Delivered at `114ee5a` |
 | S10-G13 | S10-G12 | DEV_BE | Search and fetch effects | Reserve before DNS. Recheck permission before each send and before returning data. Verify cancellation, competition and replay offline. | Delivered at `535be11` |
 | S10-G14 | S10-G13 | DEV_BE | SDK web proposals | Accept one unexecuted proposal only on explicit opt-in. Validate arguments and ordered tool history independently of artifact read grants. | Delivered at `7826c35` |
-| S10-G15 | S10-G10, S10-G14 | DEV_BE | Ordinary STEP web continuations | Save proposals before effects. Recheck assignment and consent before sending or reusing results. Verify recovery and accounting with injected network operations. | In progress |
-| S10-G | S10-G15 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G15 | S10-G10, S10-G14 | DEV_BE | Ordinary STEP web continuations | Save proposals before effects. Recheck assignment and consent before sending or reusing results. Verify recovery and accounting with injected network operations. | Delivered at `7818b2d` |
+| S10-G16 | S10-G15 | DEV_BE | SDK web proposals for repairs | Require explicit repair and web opt-in. Keep ticket data and web results separate from trusted instructions. Do not grant native artifact reads. | In progress |
+| S10-G | S10-G16 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 
