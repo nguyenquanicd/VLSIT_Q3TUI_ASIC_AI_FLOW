@@ -216,9 +216,24 @@ does not activate tools. Do not use the SDK's built-in fetch for STEP access:
 its permission check does not establish which address the socket connects to.
 The isolated server transport is not registered with a model or used by the
 Assistant. Before connecting it to an agent, enforce the captured permission,
-the required consent for offline memory and a separate outbound-data policy
-for URLs, queries and redirects. A public destination is not authorization
-to send project data.
+the required consent for offline memory and the outbound checks below. A public
+destination is not authorization to send project data.
+
+The isolated policy accepts exactly `{ "query": "…" }` for search and
+`{ "url": "…" }` for fetch. Search validates nonempty text up to 4 KiB without
+calling a provider. Fetch accepts a public HTTPS URL up to 8,192 characters
+whether or not it came from search. No topic or domain catalog is used.
+Proposals cannot supply headers or a body. Before DNS, screen the initial URL
+and each redirect for recognizable credentials and private key material,
+including percent-encoded components. Screening does not rewrite the outbound
+values. Redirects still pass the same public HTTPS checks as the first hop.
+
+Instruct the agent to use web access for public technical research only and
+never send project content, file paths, tickets, memory or credentials. Do not
+attach project context or prompt history to either operation. There is no
+per-query approval. Credential screening is heuristic: it can reject some
+benign text and cannot detect every secret or determine whether free text
+reveals private project details. The policy does not activate tools.
 
 The transport takes an HTTPS URL, sends GET on port 443 with fixed headers
 and no body, credentials, cookies or proxy, and authorizes each redirect from

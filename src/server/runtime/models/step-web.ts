@@ -54,12 +54,15 @@ type SendRequest = (
   receive: (message: IncomingMessage) => void,
 ) => ClientRequest
 
-function webUrl(input: string, base?: URL): URL {
+type UrlTextCheck = (text: string) => boolean
+
+function webUrl(input: string, base?: URL, allowText?: UrlTextCheck): URL {
   if (
     !input ||
     input.length > maxUrlLength ||
     /[\s\\\p{Cc}]/u.test(input) ||
-    (!base && !/^https:\/\//i.test(input))
+    (!base && !/^https:\/\//i.test(input)) ||
+    (allowText && !allowText(input))
   ) {
     throw new StepWebError('destination rejected')
   }
@@ -76,7 +79,8 @@ function webUrl(input: string, base?: URL): URL {
     url.port ||
     url.username ||
     url.password ||
-    url.href.length > maxUrlLength
+    url.href.length > maxUrlLength ||
+    (allowText && url.href !== input && !allowText(url.href))
   ) {
     throw new StepWebError('destination rejected')
   }
@@ -241,6 +245,7 @@ export async function fetchStepWebText(
   input: string,
   callerSignal?: AbortSignal,
   dependencies: Dependencies = {},
+  allowUrlText?: UrlTextCheck,
 ): Promise<{ mediaType: MediaType; text: string }> {
   const controller = new AbortController()
   const signal = controller.signal
@@ -264,7 +269,7 @@ export async function fetchStepWebText(
   if (callerSignal?.aborted) cancel()
   const timeout = setTimeout(expire, duration)
   const run = async () => {
-    let url = webUrl(input)
+    let url = webUrl(input, undefined, allowUrlText)
     for (let hop = 0; ; hop++) {
       checkActive()
       const target = await publicTarget(
@@ -292,7 +297,7 @@ export async function fetchStepWebText(
           throw new StepWebError('redirect limit exceeded')
         const location = response.header('location')
         if (!location) throw new StepWebError('response rejected')
-        url = webUrl(location, url)
+        url = webUrl(location, url, allowUrlText)
       } finally {
         signal.removeEventListener('abort', close)
         close()

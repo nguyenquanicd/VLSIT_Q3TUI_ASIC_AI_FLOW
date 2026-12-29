@@ -26,8 +26,9 @@ current file contents, grant access or authorize publication.
 | S10-F3 | S10-F2 | DEV_BE | Project client selection | Check manager authority, execution, target, prior selection and catalog. Reject stale writes and notify clients after saving. | Delivered at `2883683` |
 | S10-F4 | S10-F3 | DEV_UI | Step Inspect controls | Show the effective selection, narrow by connection, select a model and reasoning level, and restore the workflow model. Protect read-only and stale views. | Delivered at `86993e3` |
 | S10-F | S10-F4 | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Verified offline through `86993e3` |
-| S10-G1 | S10-A, S10-E | DEV_BE | Isolated HTTPS transport | Verify public addresses at every hop, connect to the approved address with origin TLS identity and bound the response. No tool activation. | In progress |
-| S10-G | S10-G1 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G1 | S10-A, S10-E | DEV_BE | Isolated HTTPS transport | Verify public addresses at every hop, connect to the approved address with origin TLS identity and bound the response. No tool activation. | Delivered at `6641521` |
+| S10-G2 | S10-G1 | DEV_BE | Outbound data checks | Accept free-form queries and independent public HTTPS URLs. Screen for recognizable credentials, including redirects before DNS. No tool activation. | In progress |
+| S10-G | S10-G2 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 

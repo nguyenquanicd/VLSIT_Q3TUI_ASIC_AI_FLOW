@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `86993e3` (Step Inspect model controls).
+Updated 2026-12-29. Tracked checkpoint: `6641521` (isolated HTTPS transport).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -73,7 +73,8 @@ at `0a7ae05` and [STEP reasoning transport](verification/reviews/S10.md#step-rea
 at `75a1e03` and [selection storage and dispatch](verification/reviews/S10.md#selection-storage-and-dispatch)
 at `ebedbd4`. QC accepted [project client selection](verification/reviews/S10.md#project-client-selection)
 at `2883683` and [Step Inspect controls](verification/reviews/S10.md#step-inspect-controls)
-at `86993e3`. Next: verify the isolated HTTPS transport with offline fixtures.
+at `86993e3`. QC accepted the [isolated HTTPS transport](verification/reviews/S10.md#isolated-https-transport)
+at `6641521`. Next: verify free-form research queries and public HTTPS URLs.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

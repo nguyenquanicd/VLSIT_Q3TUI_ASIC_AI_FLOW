@@ -9,6 +9,10 @@ import {
   createStepWebTransport,
   fetchStepWebText,
 } from '../../src/server/runtime/models/step-web'
+import {
+  fetchPublicStepWebText,
+  resolveStepWebSearch,
+} from '../../src/server/runtime/models/step-web-policy'
 
 const publicUrl = 'https://public.example.com/start'
 const publicV4 = '93.184.216.34'
@@ -561,4 +565,234 @@ test('pre-abort avoids DNS; cancellation during a stalled body closes the respon
   caller.abort()
   await expect(pending).rejects.toThrow('cancelled')
   expect(closed).toBe(1)
+})
+
+const privateFixture = 'synthetic-private-ticket-123'
+const argsRejected = /^STEP web: arguments rejected$/
+const queryRejected = /^STEP web: query rejected$/
+const destinationRejected = /^STEP web: destination rejected$/
+const researchUrl = 'https://research.example.net/articles/clock%20trees'
+const redirectUrl =
+  'https://papers.example.org/archive/%E6%8A%80%E8%A1%93?q=EDA'
+
+test('returns novel and multilingual public research queries unchanged, up to 4 KiB', () => {
+  for (const query of [
+    '  Compare directional via enclosures for staggered 2.5D microbumps  ',
+    'クロックツリーの遅延と配線容量 — مقالات عن تخطيط الدارات',
+    'source impedance vs. phase noise: ±0.5 dB, 100% nominal load',
+    'é'.repeat(2048),
+  ]) {
+    expect(resolveStepWebSearch({ query })).toBe(query)
+  }
+  expect(() => resolveStepWebSearch({ query: 'é'.repeat(2049) })).toThrow(
+    queryRejected,
+  )
+})
+
+test('rejects nonexact proposal shapes without I/O or reading properties', async () => {
+  let lookups = 0
+  let sends = 0
+  let propertyReads = 0
+  const dependencies = {
+    resolve: async () => {
+      lookups++
+      return [publicV4]
+    },
+    transport: async () => {
+      sends++
+      return response(200, { 'content-type': 'text/plain' })
+    },
+  }
+  const invalidFor = (field: 'query' | 'url', value: string) => [
+    null,
+    [],
+    {},
+    value,
+    { id: 'retired-choice' },
+    { [field]: '' },
+    { [field]: ' \t' },
+    { [field]: 1 },
+    { [field]: [value] },
+    { [field]: value, headers: {} },
+    { [field]: value, body: privateFixture },
+    { [field]: value, context: privateFixture },
+    { [field]: value, [Symbol('extra')]: privateFixture },
+    Object.defineProperty({ [field]: value }, 'extra', {
+      value: privateFixture,
+    }),
+    Object.defineProperty({}, field, { value }),
+    Object.create({ [field]: value }),
+    {
+      get [field]() {
+        propertyReads++
+        return value
+      },
+    },
+    new Proxy(
+      { [field]: value },
+      {
+        ownKeys() {
+          propertyReads++
+          throw new Error(privateFixture)
+        },
+      },
+    ),
+  ]
+  for (const proposal of invalidFor('query', 'clock phase noise')) {
+    expect(() => resolveStepWebSearch(proposal)).toThrow(argsRejected)
+  }
+  for (const proposal of invalidFor('url', researchUrl)) {
+    await expect(
+      fetchPublicStepWebText(proposal, undefined, dependencies),
+    ).rejects.toThrow(argsRejected)
+  }
+  expect([lookups, sends, propertyReads]).toEqual([0, 0, 0])
+})
+
+test('rejects recognizable secrets and malformed text in search without echoing inputs', () => {
+  for (const query of [
+    `find logs using Bearer ${privateFixture}`,
+    `password=${privateFixture}`,
+    'explain sk-syntheticFixtureOnly',
+    '-----BEGIN OPENSSH PRIVATE KEY----- placeholder',
+    '-----BEGIN PGP PRIVATE KEY BLOCK----- placeholder',
+    'find https://papers.example.org/?%61ccess_token=synthetic',
+    'clock\u0000skew',
+    'clock\ud800skew',
+  ]) {
+    expect(() => resolveStepWebSearch({ query })).toThrow(queryRejected)
+  }
+})
+
+test('fetches an independent public URL and revalidates cross-origin and relative redirects', async () => {
+  const lookups: string[] = []
+  const sends: unknown[] = []
+  let closed = 0
+  const dependencies = {
+    resolve: async (hostname) => {
+      lookups.push(hostname)
+      return [lookups.length === 1 ? publicV4 : publicV6]
+    },
+    transport: async (target) => {
+      sends.push(target)
+      const close = () => closed++
+      if (sends.length === 1)
+        return response(302, { location: redirectUrl }, [], close)
+      if (sends.length === 2)
+        return response(307, { location: '../final?q=clock+skew' }, [], close)
+      return response(
+        200,
+        { 'content-type': 'text/html' },
+        [encode('<script>untrusted result</script>')],
+        close,
+      )
+    },
+  } satisfies NonNullable<Parameters<typeof fetchPublicStepWebText>[2]>
+  const proposal = { url: researchUrl }
+  const pending = fetchPublicStepWebText(proposal, undefined, dependencies)
+  proposal.url = `https://${privateFixture}.example.net/`
+  expect(await pending).toEqual({
+    mediaType: 'text/html',
+    text: '<script>untrusted result</script>',
+  })
+  expect(lookups).toEqual([
+    'research.example.net',
+    'papers.example.org',
+    'papers.example.org',
+  ])
+  expect(sends).toEqual([
+    {
+      hostname: 'research.example.net',
+      host: 'research.example.net',
+      address: publicV4,
+      path: '/articles/clock%20trees',
+    },
+    {
+      hostname: 'papers.example.org',
+      host: 'papers.example.org',
+      address: publicV6,
+      path: '/archive/%E6%8A%80%E8%A1%93?q=EDA',
+    },
+    {
+      hostname: 'papers.example.org',
+      host: 'papers.example.org',
+      address: publicV6,
+      path: '/final?q=clock+skew',
+    },
+  ])
+  expect(closed).toBe(3)
+})
+
+test('rejects credential-bearing URLs and oversized or non-HTTPS URLs before DNS', async () => {
+  let lookups = 0
+  let sends = 0
+  for (const url of [
+    researchUrl.replace('https:', 'http:'),
+    `${researchUrl}/${'a'.repeat(8192)}`,
+    `https://user:${privateFixture}@research.example.net/`,
+    `${researchUrl}?password=${privateFixture}`,
+    `${researchUrl}?%2561ccess_token=${privateFixture}`,
+    `${researchUrl}/%73k-syntheticFixtureOnly/../final`,
+    `${researchUrl}#-----BEGIN%20OPENSSH%20PRIVATE%20KEY-----`,
+    `${researchUrl}?q=%FF&x-amz-signature=${privateFixture}`,
+    `${researchUrl}?q=%FF%26%70assword%3D${privateFixture}`,
+  ]) {
+    await expect(
+      fetchPublicStepWebText({ url }, undefined, {
+        resolve: async () => {
+          lookups++
+          return [publicV4]
+        },
+        transport: async () => {
+          sends++
+          return response(200, { 'content-type': 'text/plain' })
+        },
+      }),
+    ).rejects.toThrow(destinationRejected)
+  }
+  expect([lookups, sends]).toEqual([0, 0])
+})
+
+test('rejects credential-bearing redirects before the next DNS lookup or send', async () => {
+  for (const location of [
+    `/download?%74oken=${privateFixture}`,
+    `/download?q=Bearer+${privateFixture}`,
+    `/download?q=-----BEGIN%2520PRIVATE%2520KEY-----`,
+    `${redirectUrl}&x-goog-signature=${privateFixture}`,
+    `//name:${privateFixture}@papers.example.org/archive`,
+  ]) {
+    const lookups: string[] = []
+    let sent = 0
+    let closed = 0
+    await expect(
+      fetchPublicStepWebText({ url: researchUrl }, undefined, {
+        resolve: async (host) => {
+          lookups.push(host)
+          return [publicV4]
+        },
+        transport: async () => {
+          sent++
+          return response(302, { location }, [], () => closed++)
+        },
+      }),
+    ).rejects.toThrow(destinationRejected)
+    expect(lookups).toEqual(['research.example.net'])
+    expect([sent, closed]).toEqual([1, 1])
+  }
+})
+
+test('fetch policy retains G1 DNS denial for a redirect without recognizable credentials', async () => {
+  let lookups = 0
+  let sent = 0
+  await expect(
+    fetchPublicStepWebText({ url: researchUrl }, undefined, {
+      resolve: async () =>
+        ++lookups === 1 ? [publicV4] : [publicV4, '10.1.2.3'],
+      transport: async () => {
+        sent++
+        return response(302, { location: redirectUrl })
+      },
+    }),
+  ).rejects.toThrow(destinationRejected)
+  expect([lookups, sent]).toEqual([2, 1])
 })
