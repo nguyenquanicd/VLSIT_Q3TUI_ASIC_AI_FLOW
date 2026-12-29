@@ -362,11 +362,18 @@ models:
     - tests/integration/step-web.test.ts
 opencode-search:
   paths:
+    - src/cli/main.ts
+    - src/server/main.ts
     - src/server/runtime/opencode/step-search.ts
+    - src/server/runtime/opencode/step-search-host.ts
+    - src/server/runtime/opencode/step-search-protocol.ts
     - src/server/runtime/opencode/step-search-wire.ts
+    - src/server/runtime/opencode/step-search-worker.ts
     - tests/fixtures/opencode-search.ts
+    - tests/fixtures/step-search-worker.ts
   suites:
     - tests/integration/opencode-search.test.ts
+    - tests/integration/step-search-worker.test.ts
 tickets:
   paths:
     [

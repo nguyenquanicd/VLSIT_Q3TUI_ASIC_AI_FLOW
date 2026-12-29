@@ -11,8 +11,8 @@ import {
   searchOutbound,
 } from './step-search-wire'
 
-const deadlineMs = 10_000
-const maxResponseBytes = 128 * 1024
+export const searchDeadlineMs = 10_000
+export const maxSearchResponseBytes = 128 * 1024
 const maxRequestBytes = 32 * 1024 // Includes JSON escaping of the G2 query.
 const selectionPlugin = 'q3-step-search-selection'
 
@@ -24,8 +24,8 @@ type SearchDependencies = {
     attempt: Readonly<{ provider: SearchProvider; number: 1 | 2 }>,
     signal: AbortSignal,
   ) => boolean | Promise<boolean>
-  // The future worker must use pinned public HTTPS with no redirects, proxy,
-  // ambient headers or credentials. The adapter never uses global fetch.
+  // The worker relays through IPC; tests may inject an offline transport.
+  // The adapter never uses global fetch.
   transport: (
     outbound: SearchOutbound,
     signal: AbortSignal,
@@ -70,7 +70,7 @@ async function readUtf8(
   }
 }
 
-function inertUrl(value: string) {
+export function inertUrl(value: string) {
   const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1]
   if (
     value.length > 2048 ||
@@ -96,7 +96,7 @@ function inertUrl(value: string) {
   }
 }
 
-function textField(value: string, limit: number) {
+export function textField(value: string, limit: number) {
   return value
     .slice(0, limit)
     .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, ' ')
@@ -117,7 +117,7 @@ function privateWorker(directory: string) {
 }
 
 /**
- * Offline adapter for a dedicated, privately configured worker. The trusted
+ * Adapter for a dedicated, privately configured worker. The trusted
  * directory is the worker's scratch HOME/cwd, never a project location.
  */
 export async function queryStepSearch(
@@ -139,7 +139,7 @@ export async function queryStepSearch(
   )
     throw new SearchFailure('worker unavailable')
 
-  const deadline = AbortSignal.timeout(deadlineMs)
+  const deadline = AbortSignal.timeout(searchDeadlineMs)
   const stop = new AbortController()
   const signal = AbortSignal.any([caller, deadline, stop.signal])
   const location = { directory }
@@ -197,35 +197,16 @@ export async function queryStepSearch(
         discard(response.body)
         attemptSignal.throwIfAborted()
       }
-      if (
-        response.redirected ||
-        (response.url && response.url !== outbound.url)
-      ) {
-        discard(response.body)
-        throw new SearchFailure('response rejected')
-      }
       lastStatus = response.status
-      if (lastStatus === 429) {
-        discard(response.body)
-        return new Response(null, { status: 429 })
-      }
-      const media = response.headers.get('content-type')?.toLowerCase().trim()
-      const encoding = response.headers.get('content-encoding')
-      if (
-        lastStatus !== 200 ||
-        !media ||
-        !/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(media) ||
-        (encoding !== null && encoding !== 'identity') ||
-        response.headers.has('mcp-session-id')
-      ) {
-        discard(response.body)
-        throw new SearchFailure('response rejected')
-      }
-      const content = await readUtf8(response, maxResponseBytes, attemptSignal)
-      attemptSignal.throwIfAborted()
-      checkSearchReply(provider, content)
+      const reply = await searchTransportReply(
+        outbound,
+        response,
+        attemptSignal,
+      )
+      if (reply.status === 429) return new Response(null, { status: 429 })
+      checkSearchReply(provider, reply.content)
       winner = provider
-      return new Response(content, {
+      return new Response(reply.content, {
         headers: { 'content-type': 'application/json' },
       })
     } catch (error) {
@@ -352,5 +333,36 @@ export async function queryStepSearch(
     if (lastStatus === 429) throw new SearchFailure('rate limited')
     if (error instanceof SearchFailure) throw error
     throw new SearchFailure('request failed')
+  }
+}
+
+/** Project a transport response onto the two permitted IPC reply shapes. */
+export async function searchTransportReply(
+  outbound: SearchOutbound,
+  response: Response,
+  signal: AbortSignal,
+) {
+  let reading = false
+  try {
+    signal.throwIfAborted()
+    if (response.redirected || (response.url && response.url !== outbound.url))
+      throw new SearchFailure('response rejected')
+    if (response.status === 429) return { status: 429 } as const
+    const media = response.headers.get('content-type')?.toLowerCase().trim()
+    const encoding = response.headers.get('content-encoding')
+    if (
+      response.status !== 200 ||
+      !media ||
+      !/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(media) ||
+      (encoding !== null && encoding !== 'identity') ||
+      response.headers.has('mcp-session-id')
+    )
+      throw new SearchFailure('response rejected')
+    reading = true
+    const content = await readUtf8(response, maxSearchResponseBytes, signal)
+    signal.throwIfAborted()
+    return { status: 200, content } as const
+  } finally {
+    if (!reading) discard(response.body)
   }
 }

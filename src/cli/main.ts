@@ -46,6 +46,15 @@ export async function main(args: string[]) {
     await serverMain(command)
     return
   }
+  if (
+    command === '--internal-step-search' &&
+    args.length === 1 &&
+    process.send
+  ) {
+    const { serverMain } = await import('../server/main')
+    await serverMain(command)
+    return
+  }
   throw new ApiError('VALIDATION_ERROR', help)
 }
 

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `6a443fb` (project client consent API).
+Updated 2026-12-29. Tracked checkpoint: `5a0c4bc` (Step Inspect consent).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -80,7 +80,8 @@ at `73ab5cd` and the [isolated keyless adapter](verification/reviews/S10.md#isol
 at `61fa85e`. QC accepted the [pinned search transport](verification/reviews/S10.md#pinned-search-transport)
 at `b26c1a1` and [STEP consent storage](verification/reviews/S10.md#step-consent-storage)
 at `ad3bbc9`. QC accepted the [project client consent API](verification/reviews/S10.md#project-client-consent-api)
-at `6a443fb`. Next: verify Internet permission controls in Step Inspect Overview.
+at `6a443fb` and [Step Inspect consent](verification/reviews/S10.md#step-inspect-consent)
+at `5a0c4bc`. Next: verify the private SDK search worker and server-side request checks.
 Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

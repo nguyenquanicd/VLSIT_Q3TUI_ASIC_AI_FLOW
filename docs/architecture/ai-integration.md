@@ -325,13 +325,15 @@ provider activation or production search path.
 
 ### Isolated keyless search adapter
 
-The server has an internal adapter for a future dedicated STEP search worker.
-It does not register any tool or change inference, Assistant or settings.
-The worker must start in a private scratch home and working directory with
-isolated configuration and an allowlisted environment. The SDK uses an
-in-memory database, no project or Claude discovery, and a fetch boundary
-with no default network. The adapter accepts the G2 search proposal, not a
-connection, provider, credential, or project location.
+The server has an internal adapter for a dedicated STEP search worker. It
+does not register any tool or change inference, Assistant or settings.
+The Linux worker starts in a fresh private scratch home and working directory
+with an allowlisted environment. It refuses machine OpenCode configuration.
+The SDK uses an in-memory database, no project or Claude discovery, and a
+fetch boundary with no default network. The parent validates the G2 search
+proposal and passes only the exact query by private IPC. It does not pass a
+connection, provider, credential, or project location. The worker does not
+start an agent or model session.
 
 The adapter requires the exact Tavily and TinyFish catalog, then calls
 `websearch.query` without a provider ID. It checks the SDK method, endpoint,
@@ -354,10 +356,11 @@ messages. The [offline suite](../../tests/integration/opencode-search.test.ts)
 injects transport and accounting; it does not exercise real POST egress,
 provider quota or terms, production grants, or durable accounting.
 
-### Pinned keyless POST transport
+### Pinned keyless POST transport and worker relay
 
-A separate server transport implements the adapter's injection contract but
-is not connected to a production worker. Before DNS it checks the exact
+A separate server transport implements the adapter's injection contract.
+The private worker host requires trusted transport injection and is not
+called by model dispatch. Before DNS the pinned transport checks the exact
 Tavily or TinyFish request, rechecks the G2 query policy, and rebuilds the
 endpoint, headers and JSON body. It uses the same public-address pin and TLS
 origin checks as GET. POST sends only the keyless protocol and HTTP framing
@@ -371,3 +374,16 @@ adapter's query-wide deadline still applies. The
 [offline HTTPS suite](../../tests/integration/step-web.test.ts) reroutes a
 synthetic public pin to loopback TLS with fixture-only trust. It does not
 contact either provider or verify availability, privacy, quota or accounting.
+
+The parent rebuilds each canonical POST against the original query and
+rechecks provider order before consulting the asynchronous authorization and
+accounting callback. Denial, cancellation or loss of the worker stops the
+relay. Only a transport response with HTTP 429 allows a second provider. IPC
+relays bounded JSON or status alone for 429, never transport errors or SDK
+headers. The parent enforces the query-wide deadline, discards late responses,
+reaps the single-use worker and removes its scratch directory. The
+[worker suite](../../tests/integration/step-search-worker.test.ts) runs the
+installed SDK in a real child with injected server transport. It does not
+exercise production grants, durable accounting, a compiled executable or
+live network. The process separation limits supplied data and SDK access
+paths; it is not an OS sandbox.

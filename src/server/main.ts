@@ -72,5 +72,10 @@ export async function serverMain(command: string) {
       './runtime/opencode/subscription-worker'
     )
     runSubscriptionWorker()
+  } else if (command === '--internal-step-search') {
+    const { runStepSearchWorker } = await import(
+      './runtime/opencode/step-search-worker'
+    )
+    runStepSearchWorker()
   } else await main(command)
 }

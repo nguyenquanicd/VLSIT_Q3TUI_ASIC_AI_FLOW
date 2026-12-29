@@ -15,20 +15,23 @@ export type SearchOutbound = Readonly<{
   body: string
 }>
 
+export const searchFailureReasons = [
+  'request rejected',
+  'worker unavailable',
+  'protocol rejected',
+  'attempt denied',
+  'response rejected',
+  'response too large',
+  'rate limited',
+  'cancelled',
+  'timed out',
+  'request failed',
+] as const
+
+export type SearchFailureReason = (typeof searchFailureReasons)[number]
+
 export class SearchFailure extends Error {
-  constructor(
-    reason:
-      | 'request rejected'
-      | 'worker unavailable'
-      | 'protocol rejected'
-      | 'attempt denied'
-      | 'response rejected'
-      | 'response too large'
-      | 'rate limited'
-      | 'cancelled'
-      | 'timed out'
-      | 'request failed',
-  ) {
+  constructor(readonly reason: SearchFailureReason) {
     super(`STEP search: ${reason}`)
   }
 }
@@ -93,7 +96,7 @@ export function checkSearchReply(provider: SearchProvider, text: string) {
   }
 }
 
-function searchProvider(url: unknown): SearchProvider | undefined {
+export function searchProvider(url: unknown): SearchProvider | undefined {
   return url === endpoints.tavily
     ? 'tavily'
     : url === endpoints.tinyfish
