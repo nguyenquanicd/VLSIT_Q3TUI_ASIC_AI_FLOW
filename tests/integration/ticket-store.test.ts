@@ -7,6 +7,7 @@ import type { Answer, TicketResolution } from '../../src/api/tickets'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { StoredResult } from '../../src/server/persistence/result-store'
 import {
+  type DiscussionWebCheckpoint,
   queueDiscussion,
   type Thread,
 } from '../../src/server/persistence/ticket-store'
@@ -168,6 +169,59 @@ test('ticket and question lookup survive reopen with stable flow identity and cr
   expect(() => state.tickets.get('unknown')).toThrow(missing)
   expect(() => state.tickets.question('unknown')).toThrow(missing)
   expect(() => state.tickets.put(thread('ticket', site))).toThrow(conflict)
+})
+
+test('web checkpoint CAS edits only the matching running STEP head', () => {
+  const initial = thread()
+  const head = {
+    actor: { type: 'step', stepId: 'dv.sim' },
+    messageId: 'message-ticket',
+    status: 'running',
+    context,
+  } as const
+  const tail = { ...head, status: 'pending' } as const
+  initial.discussion = [head, tail]
+  const store = state.tickets
+  store.put(initial)
+  const latest = store.get('ticket')
+  latest.guidanceId = 'new-guidance'
+  latest.allowance = { discussion: 4, repair: 1 }
+  store.put(latest)
+  const checkpoint: DiscussionWebCheckpoint = {
+    phase: 'reply',
+    invocationId: crypto.randomUUID(),
+    requestId: crypto.randomUUID(),
+    scopeDigest: 'digest',
+    history: [],
+  }
+  expect(
+    store.withDiscussionWeb('ticket', head, (fresh) => {
+      expect(fresh.guidanceId).toBe('new-guidance')
+      return { value: 'saved', checkpoint }
+    }),
+  ).toBe('saved')
+  expect(store.get('ticket')).toEqual({
+    ...latest,
+    discussion: [{ ...head, web: checkpoint }, tail],
+  })
+  const forbidden = () => {
+    throw new Error('stale guard must not run')
+  }
+  expect(() => store.withDiscussionWeb('ticket', head, forbidden)).toThrow(
+    conflict,
+  )
+  const replaced = store.get('ticket')
+  replaced.discussion = [{ ...head, answerId: 'answer' }]
+  store.put(replaced)
+  expect(() => store.withDiscussionWeb('ticket', head, forbidden)).toThrow(
+    conflict,
+  )
+  replaced.discussion = [{ ...head, status: 'pending' }]
+  store.put(replaced)
+  expect(() => store.withDiscussionWeb('ticket', head, forbidden)).toThrow(
+    conflict,
+  )
+  expect(store.get('ticket')).toEqual(replaced)
 })
 
 test('duplicate entry IDs roll back their entire thread and index', () => {

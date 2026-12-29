@@ -12,6 +12,7 @@ import type {
   TicketContext,
   TicketResolution,
 } from '../../api/tickets'
+import type { StepWebBinding } from './step-web-store'
 
 export type AnswerApplication = {
   answerId: string
@@ -36,6 +37,24 @@ export interface InspectionCheckpoint {
   result?: string
 }
 
+export type DiscussionWebPhase = 'reply' | 'parent' | 'resumed-parent'
+
+export interface DiscussionWebExchange {
+  nativeWeb:
+    | { kind: 'search'; callId: string; query: string }
+    | { kind: 'fetch'; callId: string; url: string }
+  binding: StepWebBinding
+}
+
+export interface DiscussionWebCheckpoint {
+  phase: DiscussionWebPhase
+  invocationId: string
+  scopeDigest: string
+  requestId: string
+  history: DiscussionWebExchange[]
+  proposal?: DiscussionWebExchange
+}
+
 export interface DiscussionJob {
   answerId?: string
   messageId: string
@@ -44,6 +63,7 @@ export interface DiscussionJob {
   status: 'pending' | 'running' | 'budget' | 'unavailable'
   held?: HeldModelRequest
   inspection?: InspectionCheckpoint
+  web?: DiscussionWebCheckpoint
 }
 
 export type Thread = {
@@ -269,6 +289,49 @@ export class TicketStore {
     const thread = this.find(id)
     if (!thread) throw new ApiError('NOT_FOUND', 'Ticket not found.')
     return thread
+  }
+
+  /** Compare the running head, not the caller's copy of the thread. */
+  withDiscussionWeb<T>(
+    id: string,
+    expected: Pick<
+      DiscussionJob,
+      'actor' | 'messageId' | 'context' | 'inspection' | 'web'
+    >,
+    check: (thread: Thread) => {
+      value: T
+      checkpoint?: DiscussionWebCheckpoint
+    },
+  ): T {
+    return this.atomic(() => {
+      const thread = this.get(id)
+      const head = thread.discussion?.[0]
+      if (
+        !head ||
+        thread.ticket.id !== id ||
+        thread.ticket.status === 'done' ||
+        thread.ticket.status === 'resolved' ||
+        thread.ticket.escalation ||
+        thread.ticket.action ||
+        head.status !== 'running' ||
+        head.actor.type !== 'step' ||
+        head.answerId !== undefined ||
+        head.messageId !== expected.messageId ||
+        !isDeepStrictEqual(head.actor, expected.actor) ||
+        !isDeepStrictEqual(head.context, expected.context) ||
+        !isDeepStrictEqual(head.inspection, expected.inspection) ||
+        !isDeepStrictEqual(head.web, expected.web)
+      )
+        conflict()
+      const { value, checkpoint } = check(structuredClone(thread))
+      // A trusted predicate is read-only. Do not overwrite reentrant changes.
+      if (!isDeepStrictEqual(thread, this.get(id))) conflict()
+      if (checkpoint) {
+        head.web = checkpoint
+        this.put(thread)
+      }
+      return value
+    })
   }
 
   all(flow?: FlowKey): Thread[] {

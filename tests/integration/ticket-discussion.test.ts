@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -20,6 +21,10 @@ import {
   responseBinding,
 } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import type {
+  DiscussionWebCheckpoint,
+  Thread,
+} from '../../src/server/persistence/ticket-store'
 import type { ModelSend } from '../../src/server/runtime/models/types'
 import { usage } from '../../src/server/runtime/usage'
 import { discussion } from '../../src/server/tickets/discussion'
@@ -27,6 +32,7 @@ import {
   DiscussionBudgetHold,
   discussionModel,
 } from '../../src/server/tickets/discussion-model'
+import { discussionWeb } from '../../src/server/tickets/discussion-web'
 import {
   askDuringTask,
   askQuestion,
@@ -129,7 +135,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function thread(id = 'a', limit = 6) {
+function thread(id = 'a', limit = 6, parent = false) {
   const stepId = 'dv'
   const record = state.executions.get('exec')
   record.settings = [
@@ -162,7 +168,9 @@ function thread(id = 'a', limit = 6) {
       openQuestions: [],
       needsUserReply: false,
       escalation: null,
-      evidence: [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
+      evidence: parent
+        ? [{ kind: 'step_ticket', id: 'dv' }]
+        : [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
     },
     messages: [],
     questions: [],
@@ -189,6 +197,351 @@ async function drain(respond: Parameters<typeof discussion>[1]) {
     await group.close()
   }
 }
+
+const webPrompt = JSON.stringify({
+  instructions: 'Explain the result.',
+  discussion: {
+    actor: 'chip.dv',
+    replyTo: 'web-message',
+    ticket: { id: 'a' },
+    history: [
+      { nativeWeb: { callId: 'ordinary-data' }, feedback: 'data only' },
+    ],
+  },
+})
+const searchCall = {
+  kind: 'search',
+  callId: 'first',
+  query: 'reset synchronizer',
+}
+const fetchCall = {
+  kind: 'fetch',
+  callId: 'second',
+  url: 'https://example.org/',
+}
+const denied = expect.objectContaining({ code: 'PERMISSION_DENIED' })
+const webConflict = expect.objectContaining({ code: 'CONFLICT' })
+
+function webFixture(parent = false) {
+  thread('a', 6, parent)
+  const current = state.tickets.get('a')
+  const { context } = current.ticket
+  const head = {
+    actor: { type: 'step', stepId: 'chip.dv' },
+    messageId: 'web-message',
+    status: 'running',
+    context,
+  } as const
+  current.messages.push({
+    id: head.messageId,
+    ticketId: 'a',
+    sender: user,
+    recipients: [head.actor],
+    content: 'Explain this result.',
+    mentions: [],
+    answers: [],
+    createdAt: time,
+    context,
+  })
+  current.discussion = [head]
+  state.tickets.put(current)
+  return {
+    head,
+    source: context,
+    ticketId: 'a',
+    executionId: 'exec',
+    phase: parent ? ('parent' as const) : ('reply' as const),
+    basePrompt: webPrompt,
+    assignmentScope: 'current assignment',
+  }
+}
+
+function replaceWeb(checkpoint: DiscussionWebCheckpoint) {
+  const latest = state.tickets.get('a')
+  const head = latest.discussion?.[0]
+  if (!head) throw new Error('Missing fixture head')
+  head.web = checkpoint
+  state.tickets.put(latest)
+}
+
+test('discussion web reopens and rebuilds ordered success and error feedback without modifying discussion', () => {
+  const scope = webFixture()
+  const authorize = (fresh: Thread, prompt: string) =>
+    fresh.ticket.id === 'a' &&
+    fresh.messages[0]?.id === scope.head.messageId &&
+    prompt === webPrompt
+  let web = discussionWeb(state, scope, authorize)
+  const start = web.begin()
+  const first = web.save(start, start.requestId, webPrompt, searchCall)
+  const firstEffect = first.proposal
+  expect(state.stepWeb.requestIds(start.invocationId)).toEqual([
+    start.requestId,
+  ])
+  expect(web.read(first)).toEqual({
+    status: 'unstarted',
+    proposal: firstEffect,
+  })
+  state.close()
+  state = ProjectState.open(root)
+  web = discussionWeb(state, scope, authorize)
+  expect(web.read(first)).toEqual({
+    status: 'unstarted',
+    proposal: firstEffect,
+  })
+  const { binding } = firstEffect
+  const token = state.stepWeb.reserve(binding, { provider: 'tavily' })
+  expect(web.authorizeEffect(first, binding)).toBe(true)
+  expect(web.authorizeEffect(first, { ...binding, callId: 'other' })).toBe(
+    false,
+  )
+  state.stepWeb.settle(binding, token, {
+    kind: 'result',
+    text: 'Untrusted result',
+  })
+  expect(web.read(first)).toEqual({ status: 'terminal' })
+  const second = web.advance(first)
+  expect(second.requestId).not.toBe(first.requestId)
+  expect(second.invocationId).toBe(first.invocationId)
+  expect(() => web.advance(first)).toThrow(webConflict)
+  const pair = {
+    nativeWeb: searchCall,
+    feedback: { result: 'Untrusted result' },
+  }
+  const continuation = web.read(second)
+  if (continuation.status !== 'model') throw new Error('Missing continuation')
+  expect(JSON.parse(continuation.prompt)).toEqual({
+    ...JSON.parse(webPrompt),
+    web_history: [pair],
+  })
+  expect(() =>
+    web.save(second, second.requestId, webPrompt, fetchCall),
+  ).toThrow(denied)
+  expect(() =>
+    web.save(second, first.requestId, continuation.prompt, fetchCall),
+  ).toThrow(denied)
+  expect(() =>
+    web.save(second, second.requestId, continuation.prompt, searchCall),
+  ).toThrow(denied)
+  expect(() =>
+    web.save(second, second.requestId, continuation.prompt, {
+      ...fetchCall,
+      url: 'http://example.org',
+    }),
+  ).toThrow(denied)
+  const saved = web.save(
+    second,
+    second.requestId,
+    continuation.prompt,
+    fetchCall,
+  )
+  const fetch = saved.proposal.binding
+  const hop = state.stepWeb.reserve(fetch, { hop: 0 })
+  state.stepWeb.settle(fetch, hop, { kind: 'error', code: 'timeout' })
+  const done = web.advance(saved)
+  expect(JSON.stringify(done)).not.toContain('Untrusted result')
+  expect(JSON.stringify(done)).not.toContain('timeout')
+  expect(JSON.stringify(done)).not.toContain(webPrompt)
+  state.close()
+  state = ProjectState.open(root)
+  web = discussionWeb(state, scope, authorize)
+  const outcome = web.read(done)
+  if (outcome.status !== 'model') throw new Error('Missing replay')
+  expect(JSON.parse(outcome.prompt)).toEqual({
+    ...JSON.parse(webPrompt),
+    web_history: [
+      pair,
+      { nativeWeb: fetchCall, feedback: { error: 'timeout' } },
+    ],
+  })
+  expect(state.tickets.get('a').ticket.discussionTurns).toBe(0)
+  expect(state.tickets.get('a').messages.map(({ content }) => content)).toEqual(
+    ['Explain this result.'],
+  )
+  replaceWeb({ ...done, history: done.history.toReversed() })
+  expect(() =>
+    web.read({ ...done, history: done.history.toReversed() }),
+  ).toThrow(denied)
+  const extra = { ...fetch, requestId: crypto.randomUUID() }
+  state.stepWeb.bind(extra)
+  replaceWeb(done)
+  expect(() => web.read(done)).toThrow(denied)
+})
+
+test('discussion web rejects changed assignment, phase, prompt and authority without committing', () => {
+  const scope = webFixture()
+  let permitted = true
+  const web = discussionWeb(state, scope, () => permitted)
+  const start = web.begin()
+  const saved = web.save(start, start.requestId, webPrompt, searchCall)
+  const binding = saved.proposal.binding
+  state.stepWeb.finish(binding, 0, 'blocked')
+  permitted = false
+  expect(() => web.advance(saved)).toThrow(denied)
+  expect(() => web.authorizeEffect(saved, binding)).toThrow(denied)
+  const truthy = () => 1 as unknown as boolean
+  const asynchronous = (async () => true) as unknown as () => boolean
+  expect(() => discussionWeb(state, scope, truthy).read(saved)).toThrow(denied)
+  expect(() => discussionWeb(state, scope, asynchronous).read(saved)).toThrow(
+    denied,
+  )
+  expect(() =>
+    discussionWeb(state, { ...scope, phase: 'parent' }, () => true).read(saved),
+  ).toThrow(denied)
+  expect(() =>
+    discussionWeb(
+      state,
+      { ...scope, basePrompt: `${webPrompt} ` },
+      () => true,
+    ).read(saved),
+  ).toThrow(denied)
+  expect(() =>
+    discussionWeb(
+      state,
+      { ...scope, source: { ...scope.source, workId: 'other' } },
+      () => true,
+    ).read(saved),
+  ).toThrow(denied)
+  expect(() =>
+    discussionWeb(
+      state,
+      { ...scope, assignmentScope: 'other' },
+      () => true,
+    ).read(saved),
+  ).toThrow(denied)
+  const actor = { type: 'step', stepId: 'chip.rtl' } as const
+  expect(() =>
+    discussionWeb(
+      state,
+      { ...scope, head: { ...scope.head, actor } },
+      () => true,
+    ).read(saved),
+  ).toThrow(webConflict)
+  expect(state.tickets.get('a').discussion?.[0]?.web).toEqual(saved)
+  permitted = true
+  const advanced = web.advance(saved)
+  // A syntactically valid but absent receipt is not historical feedback.
+  const changed = {
+    ...advanced,
+    history: [
+      {
+        ...saved.proposal,
+        binding: { ...binding, requestId: crypto.randomUUID() },
+      },
+    ],
+  }
+  replaceWeb(changed)
+  expect(() => web.read(changed)).toThrow(denied)
+  const omitted = { ...advanced, history: [] }
+  replaceWeb(omitted)
+  expect(() => web.read(omitted)).toThrow(denied)
+  const malformed = { ...advanced, history: [saved.proposal, saved.proposal] }
+  replaceWeb(malformed)
+  expect(() => web.read(malformed)).toThrow(denied)
+})
+
+test('discussion web never returns an existing nonterminal effect for restart after reopen', () => {
+  const scope = webFixture()
+  let web = discussionWeb(state, scope, () => true)
+  const start = web.begin()
+  const saved = web.save(start, start.requestId, webPrompt, searchCall)
+  const { binding } = saved.proposal
+  expect(() => web.advance(saved)).toThrow(denied)
+  const token = state.stepWeb.reserve(binding, { provider: 'tavily' })
+  state.close()
+  state = ProjectState.open(root)
+  web = discussionWeb(state, scope, () => true)
+  expect(web.read(saved)).toEqual({ status: 'blocked' })
+  expect(() => web.advance(saved)).toThrow(denied)
+  // Simulate settlement by the original reservation owner.
+  state.stepWeb.settle(binding, token, 'rate_limited')
+  state.close()
+  state = ProjectState.open(root)
+  web = discussionWeb(state, scope, () => true)
+  expect(web.read(saved)).toEqual({ status: 'blocked' })
+  expect(() => web.advance(saved)).toThrow(denied)
+  expect(() => web.save(saved, saved.requestId, webPrompt, fetchCall)).toThrow(
+    denied,
+  )
+  expect(state.tickets.get('a').discussion?.[0]?.web).toEqual(saved)
+})
+
+test('discussion web does not recreate a missing intent on reopen', () => {
+  const scope = webFixture()
+  const web = discussionWeb(state, scope, () => true)
+  const start = web.begin()
+  const saved = web.save(start, start.requestId, webPrompt, searchCall)
+  state.close()
+  const db = new Database(join(root, '.q3studio', 'state', 'project.sqlite'))
+  try {
+    db.run(
+      'DELETE FROM step_web_intents WHERE invocation_id = ? AND request_id = ?',
+      [start.invocationId, start.requestId],
+    )
+  } finally {
+    db.close()
+  }
+  state = ProjectState.open(root)
+  const reopened = discussionWeb(state, scope, () => true)
+  expect(() => reopened.read(saved)).toThrow(denied)
+  expect(() => reopened.advance(saved)).toThrow(denied)
+  expect(() => reopened.authorizeEffect(saved, saved.proposal.binding)).toThrow(
+    denied,
+  )
+  expect(state.stepWeb.requestIds(start.invocationId)).toEqual([])
+})
+
+test('resumed parent starts a fresh web lineage only after a completed inspection', () => {
+  const scope = webFixture(true)
+  const web = discussionWeb(state, scope, () => true)
+  const start = web.begin()
+  const saved = web.save(start, start.requestId, webPrompt, searchCall)
+  state.stepWeb.finish(saved.proposal.binding, 0, 'blocked')
+  const previous = web.advance(saved)
+  const latest = state.tickets.get('a')
+  const inspection = {
+    invocation: 'check',
+    scope: 'read-scope',
+    requestId: 'child',
+    resumeId: 'resume',
+  }
+  const head = latest.discussion?.[0]
+  if (!head) throw new Error('Missing fixture head')
+  head.inspection = inspection
+  state.tickets.put(latest)
+  const resumedScope = {
+    ...scope,
+    phase: 'resumed-parent' as const,
+    basePrompt: JSON.stringify({
+      instructions: 'Explain',
+      inspection: { invocation: 'check', result: 'data' },
+    }),
+  }
+  const child = discussionWeb(
+    state,
+    { ...resumedScope, head: { ...scope.head, inspection } },
+    () => true,
+  )
+  expect(() => child.begin(previous)).toThrow(denied)
+  const completed = { ...inspection, result: 'data' }
+  head.inspection = completed
+  state.tickets.put(latest)
+  expect(() => web.read(previous)).toThrow(webConflict)
+  const resumed = discussionWeb(
+    state,
+    { ...resumedScope, head: { ...scope.head, inspection: completed } },
+    () => true,
+  )
+  const next = resumed.begin(previous)
+  expect(next.invocationId).not.toBe(previous.invocationId)
+  expect(next.requestId).not.toBe(previous.requestId)
+  expect(next.history).toEqual([])
+  expect(resumed.read(next)).toEqual({
+    status: 'model',
+    requestId: next.requestId,
+    prompt: resumedScope.basePrompt,
+  })
+  expect(state.tickets.get('a').discussion?.[0]?.inspection).toEqual(completed)
+})
 
 const discussionCharge = {
   owner: 'step',

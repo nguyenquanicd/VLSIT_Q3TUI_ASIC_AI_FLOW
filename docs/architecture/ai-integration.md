@@ -237,7 +237,7 @@ before returning the result. It returns text or one validated, unexecuted web
 proposal. Proposals cannot contain final or streamed text, request a native read,
 or reuse an ID from `web_history`. Rejected or cancelled replies retain reported
 usage. Text-only dispatch rejects unsolicited native calls. The ticket dispatcher
-has no production caller or discussion persistence.
+has no production caller and does not write discussion checkpoints.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 
@@ -538,3 +538,23 @@ the repair projection again after DNS, before each send, and before supplying
 or replaying feedback. Recovery reuses only matching terminal receipts and
 never re-sends a completed effect. The offline dispatch suite exercises these paths with
 injected operations only; production access remains disabled.
+
+### STEP ticket web checkpoints
+
+The private discussion helper checkpoints a single running STEP reply, parent
+investigation, or resumed parent on the ticket's active job. Compare the
+current head, including its inspection and previous web checkpoint, inside the
+ticket transaction. Require renewed synchronous caller authorization against
+the fresh thread and exact base prompt. The caller still owns assignment,
+checkout, consent and cancellation checks. The binding covers the discussion
+invocation, source revision, phase, exact outbound prompt and validated call.
+
+Commit a proposal and its journal intent together before effects. Only a
+matching terminal journal receipt can advance to a fresh model request ID.
+Rebuild ordered `web_history` from the linked receipts, not from copied feedback or thread
+messages. Only a matching intent without reservations is exposed as
+unstarted; missing, pending or intermediate journal state cannot be restarted.
+A completed inspection starts the resumed parent's web lineage separately.
+These helpers do not change queue or inspection behavior and have no runtime
+caller. The [discussion tests](../../tests/integration/ticket-discussion.test.ts)
+exercise the helper with temporary SQLite and simulated journal transitions.

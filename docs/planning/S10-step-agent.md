@@ -44,8 +44,9 @@ current file contents, grant access or authorize publication.
 | S10-G16 | S10-G15 | DEV_BE | SDK web proposals for repairs | Require explicit repair and web opt-in. Keep ticket data and web results separate from trusted instructions. Do not grant native artifact reads. | Delivered at `6382872` |
 | S10-G17 | S10-G16 | DEV_BE | Repair web continuations | Check the current repair assignment, scoped plan, ticket, consent and checkout before sending or reusing results. Verify recovery with injected network operations. | Delivered at `2f316de` |
 | S10-G18 | S10-G17 | DEV_BE | SDK web proposals for STEP ticket discussions | Require explicit opt-in for STEP replies and parent investigations. Keep discussion history separate from web calls and feedback. Exclude nested inspections and decision classification. | Delivered at `1bf617a` |
-| S10-G19 | S10-G18 | DEV_BE | STEP ticket model dispatch | Recheck authority, selection and budget on every attempt. Preserve usage on rejection and return validated web proposals without executing them. | In progress |
-| S10-G | S10-G19 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G19 | S10-G18 | DEV_BE | STEP ticket model dispatch | Recheck authority, selection and budget on every attempt. Preserve usage on rejection and return validated web proposals without executing them. | Delivered at `21b1a0b` |
+| S10-G20 | S10-G19 | DEV_BE | Ticket web checkpoints | Save proposals on the active STEP discussion job. Rebuild ordered web history only from terminal receipts matching the current assignment, prompt and phase. | In progress |
+| S10-G | S10-G20 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 
