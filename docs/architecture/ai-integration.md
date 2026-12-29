@@ -208,3 +208,29 @@ per connection with a persistent SDK session per conversation, the SDK's working
 tools and Q3 operations as typed tools. The server decides every permission,
 runs the operations, and meters each model call before it is sent. Provider and
 subscription behavior still need live verification.
+
+## Isolated STEP web transport
+
+The [STEP web declaration](../../spec/step.md#agent-web-access-declaration)
+does not activate tools. Do not use the SDK's built-in fetch for STEP access:
+its permission check does not establish which address the socket connects to.
+The isolated server transport is not registered with a model or used by the
+Assistant. Before connecting it to an agent, enforce the captured permission,
+the required consent for offline memory and a separate outbound-data policy
+for URLs, queries and redirects. A public destination is not authorization
+to send project data.
+
+The transport takes an HTTPS URL, sends GET on port 443 with fixed headers
+and no body, credentials, cookies or proxy, and authorizes each redirect from
+scratch. It rejects an entire DNS answer if any address is nonpublic or
+special-use. It connects to one approved numeric address with a fresh agent,
+using the original host for the HTTP Host header and TLS identity. DNS names
+also supply SNI. No connection is carried from one authorization to the next.
+
+The call allows up to three redirects, ten seconds including DNS and
+256 KiB of streamed response data. It only returns successful UTF-8 HTML,
+plain text or Markdown with identity encoding. The returned text is untrusted
+data, not rendered markup, instructions, evidence or a tool grant. Offline
+fixtures exercise this boundary without public requests or provider calls.
+The loopback HTTPS test uses the installed OpenSSL to create a disposable
+certificate in a private temporary directory. Only fixture requests trust it.

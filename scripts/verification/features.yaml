@@ -358,6 +358,7 @@ models:
     - tests/integration/model-runtime.test.ts
     - tests/integration/opencode-model.test.ts
     - tests/integration/step-native.test.ts
+    - tests/integration/step-web.test.ts
 tickets:
   paths:
     [

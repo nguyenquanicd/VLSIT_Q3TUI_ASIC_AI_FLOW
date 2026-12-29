@@ -1,0 +1,564 @@
+import { expect, test } from 'bun:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer as createHttpsServer, request } from 'node:https'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DetailedPeerCertificate } from 'node:tls'
+import {
+  createStepWebTransport,
+  fetchStepWebText,
+} from '../../src/server/runtime/models/step-web'
+
+const publicUrl = 'https://public.example.com/start'
+const publicV4 = '93.184.216.34'
+const publicV6 = '2606:4700::1111'
+const encode = (text: string) => new TextEncoder().encode(text)
+const resolvePublic = async () => [publicV4]
+
+function response(
+  status: number,
+  headers: Record<string, string>,
+  chunks: Uint8Array[] = [],
+  close = () => {},
+) {
+  return {
+    status,
+    header: (name: string) => headers[name],
+    body: (async function* () {
+      yield* chunks
+    })(),
+    close,
+  }
+}
+
+test('uses the numeric pin for HTTPS GET, retaining the origin Host and certificate identity', async () => {
+  let lookupCalls = 0
+  let sent = false
+  const transport = createStepWebTransport((options) => {
+    expect(options).toMatchObject({
+      protocol: 'https:',
+      hostname: publicV4,
+      port: 443,
+      method: 'GET',
+      path: '/start?q=term',
+      servername: 'public.example.com',
+      rejectUnauthorized: true,
+      headers: {
+        Host: 'public.example.com',
+        Accept: 'text/plain, text/html, text/markdown',
+        'Accept-Encoding': 'identity',
+        Connection: 'close',
+      },
+    })
+    expect(options.lookup).toBeFunction()
+    expect(options.agent).not.toBeUndefined()
+    expect(options.auth).toBeUndefined()
+    const cert = (subjectaltname: string) =>
+      ({ subjectaltname }) as DetailedPeerCertificate
+    const identity = options.checkServerIdentity
+    expect(identity).toBeFunction()
+    expect(identity?.(publicV4, cert('DNS:public.example.com'))).toBeUndefined()
+    expect(identity?.(publicV4, cert(`IP Address:${publicV4}`))).toBeInstanceOf(
+      Error,
+    )
+    sent = true
+    throw new Error('transport detail must not escape')
+  })
+  await expect(
+    fetchStepWebText(`${publicUrl}?q=term#not-sent`, undefined, {
+      resolve: async (hostname) => {
+        expect(hostname).toBe('public.example.com')
+        lookupCalls++
+        return [publicV4, publicV6]
+      },
+      transport,
+    }),
+  ).rejects.toThrow(/^STEP web: request failed$/)
+  expect(lookupCalls).toBe(1)
+  expect(sent).toBe(true)
+})
+
+function listenOnLoopback(server: ReturnType<typeof createServer>) {
+  return new Promise<number>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const bound = server.address()
+      if (!bound || typeof bound === 'string')
+        reject(new Error('Fixture bind failed'))
+      else resolve(bound.port)
+    })
+  })
+}
+
+function sniExtension(hello: Buffer): Buffer | undefined {
+  // Skip record and handshake headers, legacy version, and random.
+  let next = 43
+  next += 1 + hello.readUInt8(next) // session ID
+  next += 2 + hello.readUInt16BE(next) // cipher suites
+  next += 1 + hello.readUInt8(next) // compression methods
+  const extensionsEnd = next + 2 + hello.readUInt16BE(next)
+  for (next += 2; next < extensionsEnd; ) {
+    const type = hello.readUInt16BE(next)
+    const size = hello.readUInt16BE(next + 2)
+    next += 4
+    if (type === 0) return hello.subarray(next, next + size)
+    next += size
+  }
+}
+
+test.each([
+  [publicUrl, 'public.example.com'],
+  [`https://${publicV4}/start`, undefined],
+])(
+  'sends SNI only for DNS names in a real ClientHello: %s',
+  async (url, name) => {
+    let hello = Buffer.alloc(0)
+    const server = createServer((socket) => {
+      socket.on('data', (chunk: Buffer) => {
+        hello = Buffer.concat([hello, chunk])
+        if (hello.length < 5 || hello.length < 5 + hello.readUInt16BE(3)) return
+        socket.destroy()
+      })
+    })
+    try {
+      const port = await listenOnLoopback(server)
+      await expect(
+        fetchStepWebText(url, undefined, {
+          resolve: resolvePublic,
+          transport: createStepWebTransport((options, callback) =>
+            request({ ...options, hostname: '127.0.0.1', port }, callback),
+          ),
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow(/^STEP web: request failed$/)
+      expect(hello[0]).toBe(22)
+      expect(hello[5]).toBe(1)
+      const extension = sniExtension(hello)
+      if (name) expect(extension?.subarray(5).toString()).toBe(name)
+      else expect(extension).toBeUndefined()
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  },
+)
+
+test('real Bun HTTPS honors the origin TLS name and explicit direct agent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'q3-step-web-'))
+  try {
+    const keyPath = join(root, 'key.pem')
+    const certPath = join(root, 'cert.pem')
+    const generate = Bun.spawn(
+      [
+        'openssl',
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:P-256',
+        '-nodes',
+        '-sha256',
+        '-days',
+        '1',
+        '-subj',
+        '/CN=public.example.com',
+        '-addext',
+        'subjectAltName=DNS:public.example.com,IP:127.0.0.1',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+      ],
+      { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' },
+    )
+    expect(await generate.exited).toBe(0)
+    const [key, cert] = await Promise.all([
+      readFile(keyPath),
+      readFile(certPath),
+    ])
+    const requests: unknown[] = []
+    const server = createHttpsServer({ key, cert }, (req, res) => {
+      requests.push([req.method, req.headers.host, req.url])
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('loopback fixture')
+    })
+    let proxyConnections = 0
+    const proxy = createServer((socket) => {
+      proxyConnections++
+      socket.destroy()
+    })
+    try {
+      const port = await listenOnLoopback(server)
+      const proxyPort = await listenOnLoopback(proxy)
+      const fetchLocal = (url: string, ca?: Buffer) =>
+        fetchStepWebText(url, undefined, {
+          resolve: resolvePublic,
+          transport: createStepWebTransport((options, callback) => {
+            // Change only the socket endpoint and fixture trust, not TLS identity.
+            return request(
+              { ...options, hostname: '127.0.0.1', port, ca },
+              callback,
+            )
+          }),
+          timeoutMs: 1000,
+        })
+      expect(await fetchLocal(`${publicUrl}?q=fixture#fragment`, cert)).toEqual(
+        {
+          mediaType: 'text/plain',
+          text: 'loopback fixture',
+        },
+      )
+      await expect(
+        fetchLocal('https://wrong.example.com/start', cert),
+      ).rejects.toThrow(/^STEP web: request failed$/)
+      await expect(fetchLocal(publicUrl)).rejects.toThrow(
+        /^STEP web: request failed$/,
+      )
+      await expect(
+        fetchLocal(`https://${publicV4}/start`, cert),
+      ).rejects.toThrow(/^STEP web: request failed$/)
+      expect(requests).toEqual([
+        ['GET', 'public.example.com', '/start?q=fixture'],
+      ])
+
+      // Enable ambient proxy settings only in a child. Both possible endpoints
+      // are loopback sockets; the child gets no inherited environment or secrets.
+      const moduleUrl = new URL(
+        '../../src/server/runtime/models/step-web.ts',
+        import.meta.url,
+      )
+      const code = `
+        import { request } from 'node:https'
+        import { readFile } from 'node:fs/promises'
+        import { createStepWebTransport, fetchStepWebText } from ${JSON.stringify(moduleUrl.href)}
+        const ca = await readFile(${JSON.stringify(certPath)})
+        const result = await fetchStepWebText(${JSON.stringify(publicUrl)}, undefined, {
+          resolve: async () => [${JSON.stringify(publicV4)}],
+          transport: createStepWebTransport((options, callback) =>
+            request({ ...options, hostname: '127.0.0.1', port: ${port}, ca }, callback)),
+          timeoutMs: 1000,
+        })
+        if (result.text !== 'loopback fixture') process.exit(1)
+      `
+      const proxyUrl = `http://127.0.0.1:${proxyPort}`
+      const child = Bun.spawn([process.execPath, '-e', code], {
+        env: {
+          HTTP_PROXY: proxyUrl,
+          HTTPS_PROXY: proxyUrl,
+          ALL_PROXY: proxyUrl,
+          NO_PROXY: '',
+          NODE_USE_ENV_PROXY: '1',
+        },
+        stdout: 'ignore',
+        stderr: 'ignore',
+      })
+      expect(await child.exited).toBe(0)
+      expect(proxyConnections).toBe(0)
+      expect(requests.at(-1)).toEqual(['GET', 'public.example.com', '/start'])
+      expect(requests).toHaveLength(2)
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => proxy.close(() => resolve())),
+      ])
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('revalidates relative and cross-origin redirects, pins each send, and returns only text data', async () => {
+  const resolved: string[] = []
+  const targets: Array<[string, string, string]> = []
+  let closed = 0
+  const close = () => closed++
+  const result = await fetchStepWebText(publicUrl, undefined, {
+    resolve: async (hostname) => {
+      resolved.push(hostname)
+      return [resolved.length === 1 ? publicV4 : publicV6]
+    },
+    transport: async ({ host, address, path }) => {
+      targets.push([host, address, path])
+      if (targets.length === 1)
+        return response(302, { location: '../second' }, [], close)
+      if (targets.length === 2) {
+        return response(
+          307,
+          { location: 'https://different.example.com/final' },
+          [],
+          close,
+        )
+      }
+      const bytes = encode('<script>untrusted</script>µ')
+      return response(
+        200,
+        { 'content-type': 'text/html; charset="UTF-8"' },
+        [bytes.slice(0, -1), bytes.slice(-1)],
+        close,
+      )
+    },
+  })
+  expect(resolved).toEqual([
+    'public.example.com',
+    'public.example.com',
+    'different.example.com',
+  ])
+  expect(targets).toEqual([
+    ['public.example.com', publicV4, '/start'],
+    ['public.example.com', publicV6, '/second'],
+    ['different.example.com', publicV6, '/final'],
+  ])
+  expect(closed).toBe(3)
+  expect(result).toEqual({
+    mediaType: 'text/html',
+    text: '<script>untrusted</script>µ',
+  })
+})
+
+test.each([
+  'http://public.example.com/',
+  'file:///tmp/item',
+  'https:public.example.com',
+  'https:///public.example.com',
+  'https://public.example.com:444/',
+  'https://name@public.example.com/',
+  'https://@public.example.com/',
+  'https://public.example.com\\other/',
+  'https://localhost/',
+  'https://service.local/',
+  'https://127.1/',
+  'https://2130706433/',
+  'https://0x7f000001/',
+  'https://[::ffff:127.0.0.1]/',
+  'https://[::1]/',
+])('rejects %s before even resolving or requesting', async (url) => {
+  const unexpected = async () => {
+    throw new Error('unexpected I/O')
+  }
+  await expect(
+    fetchStepWebText(url, undefined, {
+      resolve: unexpected,
+      transport: unexpected,
+    }),
+  ).rejects.toThrow('destination rejected')
+})
+
+test.each([
+  '0.1.2.3',
+  '10.0.0.1',
+  '100.127.255.255',
+  '127.0.0.1',
+  '168.63.129.16',
+  '169.254.169.254',
+  '172.31.255.255',
+  '192.0.0.9',
+  '192.0.2.1',
+  '192.168.1.1',
+  '198.19.255.255',
+  '198.51.100.1',
+  '203.0.113.1',
+  '224.0.0.1',
+  '240.0.0.1',
+  '::',
+  '::1',
+  '::ffff:5db8:d822',
+  '::ffff:169.254.169.254',
+  '64:ff9b::a00:1',
+  '100::1',
+  '2001::1',
+  '2001:db8::1',
+  '2002::1',
+  '3fff:0fff::1',
+  'fc00::1',
+  'fe80::1%eth0',
+  'ff02::1',
+  'not-an-ip',
+])(
+  'rejects a DNS answer mixing %s with public IPs without a send',
+  async (address) => {
+    await expect(
+      fetchStepWebText(publicUrl, undefined, {
+        resolve: async () => [publicV4, address, publicV6],
+        transport: async () => {
+          throw new Error('unexpected connection')
+        },
+      }),
+    ).rejects.toThrow('destination rejected')
+  },
+)
+
+test.each([
+  'https://private.example.com/',
+  '//169.254.169.254/',
+  'http://public.example.com/',
+])('denies redirect to %s with no second send', async (location) => {
+  let sent = 0
+  let closed = 0
+  await expect(
+    fetchStepWebText(publicUrl, undefined, {
+      resolve: async (host) =>
+        host === 'private.example.com' ? ['10.1.2.3'] : [publicV4],
+      transport: async () => {
+        sent++
+        return response(302, { location }, [], () => closed++)
+      },
+    }),
+  ).rejects.toThrow('destination rejected')
+  expect(sent).toBe(1)
+  expect(closed).toBe(1)
+})
+
+test('bounds redirects and accepts a default-port public IP literal without DNS', async () => {
+  let sent = 0
+  await expect(
+    fetchStepWebText(`https://[${publicV6}]:443/start`, undefined, {
+      resolve: async () => {
+        throw new Error('unexpected DNS')
+      },
+      transport: async (target) => {
+        expect(target.address).toBe(publicV6)
+        expect(target.host).toBe(`[${publicV6}]`)
+        sent++
+        return response(308, { location: '/again' })
+      },
+    }),
+  ).rejects.toThrow('redirect limit exceeded')
+  expect(sent).toBe(4)
+})
+
+test('refuses empty DNS answers and redacts resolver errors', async () => {
+  const transport = async () => {
+    throw new Error('unexpected connection')
+  }
+  await expect(
+    fetchStepWebText(publicUrl, undefined, {
+      resolve: async () => [],
+      transport,
+    }),
+  ).rejects.toThrow('destination rejected')
+  await expect(
+    fetchStepWebText(publicUrl, undefined, {
+      resolve: async () => {
+        throw new Error('raw resolver diagnostics')
+      },
+      transport,
+    }),
+  ).rejects.toThrow(/^STEP web: request failed$/)
+})
+
+test.each([
+  [404, 'text/plain', 'identity'],
+  [200, 'application/octet-stream', 'identity'],
+  [200, 'text/plain', 'gzip'],
+  [200, 'text/plain; charset=iso-8859-1', 'identity'],
+])(
+  'rejects status %s/type %s/encoding %s without consuming the body',
+  async (status, type, encoding) => {
+    let closed = 0
+    let read = 0
+    await expect(
+      fetchStepWebText(publicUrl, undefined, {
+        resolve: resolvePublic,
+        transport: async () => ({
+          ...response(
+            status,
+            { 'content-type': type, 'content-encoding': encoding },
+            [],
+            () => closed++,
+          ),
+          body: (async function* () {
+            read++
+            yield encode('must not be read')
+          })(),
+        }),
+      }),
+    ).rejects.toThrow('response rejected')
+    expect(read).toBe(0)
+    expect(closed).toBe(1)
+  },
+)
+
+test('accepts the exact byte cap, rejects larger advertised or streamed bodies and incomplete text', async () => {
+  const cap = 256 * 1024
+  const full = encode('x'.repeat(cap))
+  const fetchBody = (
+    chunks: Uint8Array[],
+    headers: Record<string, string> = {},
+  ) =>
+    fetchStepWebText(publicUrl, undefined, {
+      resolve: resolvePublic,
+      transport: async () =>
+        response(200, { 'content-type': 'text/plain', ...headers }, chunks),
+    })
+  expect((await fetchBody([full])).text.length).toBe(cap)
+  await expect(
+    fetchBody([], { 'content-length': `${cap + 1}` }),
+  ).rejects.toThrow('response too large')
+  await expect(fetchBody([full, encode('x')])).rejects.toThrow(
+    'response too large',
+  )
+  await expect(
+    fetchBody([encode('short')], { 'content-length': '6' }),
+  ).rejects.toThrow('response rejected')
+  await expect(fetchBody([Uint8Array.of(0xff)])).rejects.toThrow(
+    /^STEP web: request failed$/,
+  )
+})
+
+test.each(['cancelled', 'timed out'] as const)(
+  'ends pending DNS when %s and never sends after a late answer',
+  async (outcome) => {
+    const caller = new AbortController()
+    const dns = Promise.withResolvers<readonly string[]>()
+    let sent = 0
+    const pending = fetchStepWebText(publicUrl, caller.signal, {
+      timeoutMs: outcome === 'timed out' ? 15 : undefined,
+      resolve: () => dns.promise,
+      transport: async () => {
+        sent++
+        return response(200, { 'content-type': 'text/plain' })
+      },
+    })
+    if (outcome === 'cancelled')
+      caller.abort(new Error('private caller reason'))
+    await expect(pending).rejects.toThrow(`STEP web: ${outcome}`)
+    dns.resolve([publicV4])
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(sent).toBe(0)
+  },
+)
+
+test('pre-abort avoids DNS; cancellation during a stalled body closes the response', async () => {
+  await expect(
+    fetchStepWebText(publicUrl, AbortSignal.abort(), {
+      resolve: async () => {
+        throw new Error('unexpected DNS')
+      },
+    }),
+  ).rejects.toThrow('cancelled')
+
+  const caller = new AbortController()
+  const reading = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  let closed = 0
+  const pending = fetchStepWebText(publicUrl, caller.signal, {
+    resolve: resolvePublic,
+    transport: async (_target, signal) => ({
+      ...response(200, { 'content-type': 'text/plain' }, [], () => {
+        closed++
+        expect(signal.aborted).toBe(true)
+        finish.resolve()
+      }),
+      body: (async function* () {
+        reading.resolve()
+        await finish.promise
+        yield encode('late')
+      })(),
+    }),
+  })
+  await reading.promise
+  caller.abort()
+  await expect(pending).rejects.toThrow('cancelled')
+  expect(closed).toBe(1)
+})
