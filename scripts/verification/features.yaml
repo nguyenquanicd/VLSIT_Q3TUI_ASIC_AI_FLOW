@@ -359,6 +359,11 @@ models:
     - tests/integration/opencode-model.test.ts
     - tests/integration/step-native.test.ts
     - tests/integration/step-web.test.ts
+opencode-search:
+  paths:
+    - tests/fixtures/opencode-search.ts
+  suites:
+    - tests/integration/opencode-search.test.ts
 tickets:
   paths:
     [

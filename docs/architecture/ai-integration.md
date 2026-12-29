@@ -249,3 +249,60 @@ data, not rendered markup, instructions, evidence or a tool grant. Offline
 fixtures exercise this boundary without public requests or provider calls.
 The loopback HTTPS test uses the installed OpenSSL to create a disposable
 certificate in a private temporary directory. Only fixture requests trust it.
+
+### Embedded SDK search assessment
+
+The [offline SDK search suite](../../tests/integration/opencode-search.test.ts)
+exercises the installed `@opencode/sdk` 2.5.1 public API on Linux. It uses an
+isolated child with a private working directory, home and state, an allowlisted
+environment and an in-memory database. Project and Claude discovery are disabled;
+the fixture refuses to run with machine OpenCode configuration present. It loads
+no external plugins or credentials, disables local model discovery probes, and
+replaces outbound fetch. It uses no public DNS, sockets, user data, model
+inference or live services.
+
+On a fresh host, `websearch.providers({ location })` lists Exa, Firecrawl,
+Parallel, Tavily and TinyFish after initialization. This is a registration list,
+not a default or an availability check. `websearch.query({ location, query })`
+rejects with `InvalidRequestError`, kind `websearch_provider_required`, field
+`providerID` and message “Web search provider is required,” without prompting or
+calling fetch. A disabled default instead rejects with `websearch_disabled` and
+“Web search is disabled.” An explicit provider ID bypasses that default, so
+disabling the SDK default does not enforce Q3's STEP grant.
+
+With the SDK default explicitly set to `random` and only Tavily and TinyFish
+eligible in the fixture, a query with no ID uses one provider, then sends the
+same query to the other after the first returns a simulated HTTP 429. Either
+initial pick is allowed; the fallback is unambiguous. An explicit ID makes
+only one attempt under the same simulated failure, even with the default set
+to `random`. These are embedded API observations, not claims about CLI
+selection prompts, saved preferences, credentials, or defaults in another
+process or version.
+
+Without credentials, Tavily sends a JSON POST to `https://api.tavily.com/search`
+with `X-Tavily-Access-Mode: keyless` and `X-Client-Name: opencode2`. TinyFish sends a
+JSON-RPC `tools/call` POST to `https://agent.tinyfish.ai/mcp` with
+`X-TinyFish-Access-Mode: keyless` and no MCP initialization or session header.
+Neither carries authentication, cookies, project context or model/session
+inputs. Alongside protocol fields, the SDK sends its `User-Agent` and trace
+headers (`b3`, `traceparent`). The synthetic responses return a provider ID
+and normalized results, not usage or charges.
+
+An in-flight caller abort rejects the public SDK call with the caller's reason
+and aborts both the SDK fetch signal and the derived request signal. The suite
+observes both abort events before releasing the mock or closing the host. A
+separate test-only fetch boundary combines the original caller signal with the
+SDK fetch signal. It rejects before forwarding when the caller is already
+cancelled, and interrupts the mock when cancelled in flight, without another
+attempt or fallback for the explicit ID. Neither test proves that a remote
+service stops processing or does not charge.
+
+The SDK requests permit fetch's default redirect handling. The mocks do not
+follow redirects, resolve addresses, or verify real egress. A provider may log
+queries and metadata, and automatic failover discloses the query to another
+provider. Keyless wire behavior establishes neither live availability nor free
+quota, billing, privacy terms or budget enforcement. Before any activation,
+Q3 must independently enforce the STEP grant, consent and outbound data policy,
+control destinations and redirects, bound each attempt and enforce cancellation
+and accounting at its own transport boundary. This assessment adds no settings,
+provider activation or production search path.
