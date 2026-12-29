@@ -188,6 +188,18 @@ function selects(artifact: ResolvedArtifact, name: string) {
   return artifact.paths.some(matches) && !artifact.excludes.some(matches)
 }
 
+export function readablePaths(ctx: ModelContext, id: string) {
+  return guarded(() => {
+    const root = ctx.run.worktree
+    return matchingPaths(root, grant(ctx, id, 'read')).map((path) => {
+      if (path !== concrete(path)) deny()
+      if (!checked(root, path).entry)
+        throw new ApiError('NOT_FOUND', 'Declared input is missing.')
+      return path
+    })
+  })
+}
+
 function destinations(
   ctx: ModelContext,
   mode: 'direct' | 'response',
@@ -277,11 +289,7 @@ export function createTaskPlugin(ctx: ModelContext): TaskPlugin {
     active(ctx)
     return guarded(() =>
       [
-        ...new Set(
-          ctx.task.read.flatMap((id) =>
-            matchingPaths(ctx.run.worktree, grant(ctx, id, 'read')),
-          ),
-        ),
+        ...new Set(ctx.task.read.flatMap((id) => readablePaths(ctx, id))),
       ].sort(),
     )
   }

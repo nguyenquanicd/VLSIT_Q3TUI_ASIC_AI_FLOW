@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { Plugin } from '@opencode/plugin'
 import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
@@ -9,6 +10,8 @@ import { subscriptionModels } from './subscriptions'
 
 type Attempt = {
   input: ModelInput
+  user: string
+  system?: string
   sent: boolean
   failure?: ModelFailure
   subscription: boolean
@@ -18,6 +21,95 @@ type Attempt = {
   reported: { input: boolean; output: boolean }
 }
 type Transport = (request: Request) => Promise<Response>
+
+function splitPrompt(
+  input: ModelInput,
+  config: ConnectionConfig,
+): Pick<Attempt, 'user' | 'system'> {
+  if (
+    input.promptKind !== 'ordinary-step' ||
+    config.provider !== 'openai-compatible'
+  )
+    return { user: input.prompt }
+  let context: unknown
+  try {
+    context = JSON.parse(input.prompt)
+  } catch {
+    throw new ModelFailure('invalid')
+  }
+  if (
+    !context ||
+    typeof context !== 'object' ||
+    !('kind' in context) ||
+    context.kind !== 'invocation' ||
+    !('assignment' in context)
+  )
+    throw new ModelFailure('invalid')
+  const assignment = context.assignment
+  if (
+    !assignment ||
+    typeof assignment !== 'object' ||
+    !('system_prompt' in assignment) ||
+    !Object.hasOwn(assignment, 'system_prompt') ||
+    typeof assignment.system_prompt !== 'string'
+  )
+    throw new ModelFailure('invalid')
+  const { system_prompt: system, ...task } = assignment
+  return { system, user: JSON.stringify({ ...context, assignment: task }) }
+}
+
+// Reject unexpected content, tool or continuation fields instead of trying to
+// strip them from the final SDK request.
+const gatewayRequestFields = new Set([
+  'model',
+  'messages',
+  'stream',
+  'stream_options',
+  'max_completion_tokens',
+  'max_tokens',
+  'store',
+])
+
+function allowedRequest(
+  body: Record<string, unknown> & {
+    tools?: { length: number }
+    system?: { length: number }
+    instructions?: { length: number }
+  },
+  attempt: Attempt,
+) {
+  if (attempt.system !== undefined)
+    return (
+      Object.keys(body).every((field) => gatewayRequestFields.has(field)) &&
+      body.model === gatewayModel &&
+      body.stream === true &&
+      (body.store === undefined || body.store === false) &&
+      isDeepStrictEqual(body.messages, [
+        { role: 'system', content: attempt.system },
+        { role: 'user', content: attempt.user },
+      ])
+    )
+
+  const messages = body.input ?? body.messages
+  if (
+    body.tools?.length ||
+    body.system?.length ||
+    body.instructions?.length ||
+    body.previous_response_id ||
+    !Array.isArray(messages) ||
+    messages.length !== 1 ||
+    messages[0]?.role !== 'user'
+  )
+    return false
+  const content = messages[0].content
+  return (
+    content === attempt.user ||
+    (Array.isArray(content) &&
+      content.length === 1 &&
+      ['input_text', 'text'].includes(content[0]?.type) &&
+      content[0]?.text === attempt.user)
+  )
+}
 
 export async function rejection(response: Response, subscription: boolean) {
   const { status, headers } = response
@@ -225,12 +317,15 @@ export function inference(transport: Transport, gateway?: string) {
       await ctx.session.hook('context', async (event) => {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
-        event.system = []
+        event.system =
+          attempt.system === undefined
+            ? []
+            : [{ type: 'text', text: attempt.system }]
         event.tools = {}
         event.messages = [
           {
             role: 'user',
-            content: [{ type: 'text', text: attempt.input.prompt }],
+            content: [{ type: 'text', text: attempt.user }],
           },
         ]
         // Claude Agent dispatches through the isolated external SDK, without HTTP hooks.
@@ -256,25 +351,10 @@ export function inference(transport: Transport, gateway?: string) {
           return
         const request = event.request
         const body = await request.clone().json()
-        const messages = body.input ?? body.messages
-        const message = messages?.[0]
-        const content = message?.content
-        const prompt = attempt.input.prompt
         if (
-          body.tools?.length ||
-          body.system?.length ||
-          body.instructions?.length ||
-          body.previous_response_id ||
-          !Array.isArray(messages) ||
-          messages.length !== 1 ||
-          message?.role !== 'user' ||
-          !(
-            content === prompt ||
-            (Array.isArray(content) &&
-              content.length === 1 &&
-              ['input_text', 'text'].includes(content[0]?.type) &&
-              content[0]?.text === prompt)
-          )
+          attempt.sent ||
+          attempt.input.signal.aborted ||
+          !allowedRequest(body, attempt)
         )
           return
         attempt.sent = true
@@ -320,6 +400,7 @@ export function inference(transport: Transport, gateway?: string) {
         (config.provider === 'openai-compatible' ? config.base_url : undefined)
     )
       throw new ModelFailure('invalid')
+    const wirePrompt = splitPrompt(input, config)
     const subscription =
       config.provider === 'chatgpt' || config.provider === 'claude-agent'
     const providerID = integrationId(config)
@@ -374,6 +455,7 @@ export function inference(transport: Transport, gateway?: string) {
     const sessionID = session.id
     const attempt: Attempt = {
       input,
+      ...wirePrompt,
       config,
       credential,
       sent: false,

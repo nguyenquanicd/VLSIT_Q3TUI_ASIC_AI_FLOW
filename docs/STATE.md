@@ -1,12 +1,12 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `184a391` (Flow Manager connector spacing).
+Updated 2026-12-29. Tracked checkpoint: `3e8d9d2` (STEP declaration and SDK proof).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
 
 Resume from this checkpoint, the [roadmap](ROADMAP.md) and the
-[S06 feedback plan](planning/S06-integration-acceptance.md#outstanding-items).
+[STEP agent plan](planning/S10-step-agent.md).
 Confirm the checkout and current diff against the assignment before editing.
 
 ## Delivered and still open
@@ -61,8 +61,9 @@ at `4d5f50c`. QC accepted [Task Details](verification/reviews/S06.md#task-detail
 at `fa23284` and [editor wrapping](verification/reviews/S06.md#editor-wrapping)
 at `0422cef`. QC accepted [Flow Manager diagrams](verification/reviews/S06.md#flow-manager-diagram-readability)
 at `b67fda1` and [connector spacing](verification/reviews/S06.md#flow-manager-connector-spacing)
-at `184a391`. Next: verify [S10](planning/S10-step-agent.md) definition capture,
-legacy resume compatibility and the isolated native read before changing production routing.
+at `184a391`. QC accepted [S10-A through C](verification/reviews/S10.md)
+at `3e8d9d2`. Next: verify on-demand artifact reads and system message
+separation for ordinary invocations. Web tools remain disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

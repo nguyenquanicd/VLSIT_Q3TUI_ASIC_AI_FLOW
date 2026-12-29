@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Ordinary STEP model tasks now receive a list of readable files and can
+  request their contents as needed. For OpenAI-compatible Chat Completions
+  gateways, stage instructions are sent separately as a system message.
 - Added the optional `internet_access` boolean to `STEP.md`. It defaults
   to `false`. The workflow captures this setting but does not yet enable web tools.
 

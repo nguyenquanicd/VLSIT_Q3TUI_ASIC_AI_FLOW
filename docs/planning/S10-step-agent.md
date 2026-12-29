@@ -7,10 +7,12 @@ current file contents, grant access or authorize publication.
 
 | Task | Depends on | Owner | Scope | Acceptance criteria | Status |
 | --- | --- | --- | --- | --- | --- |
-| S10-A | - | DEV_BE | Web declaration | Validate and capture the STEP boolean. Preserve legacy resume when omitted. No network activation. | In progress |
-| S10-B | - | DEV_BE | SDK feasibility | Identify reusable Assistant mechanisms and boundaries requiring independent checks. | Audit complete |
-| S10-C | - | DEV_BE | Isolated SDK read | A scripted gateway observes separate roles, a single native read tool and a bounded follow-up. No ambient tools or production routing. | In progress |
-| S10-D | S10-C | DEV_BE | Invocation runtime | Supply manifests, not file dumps. Recheck each call against current grants and worktree. Bound requests, corrections and costs. Verify cancellation, output schema, branching and restart without repeating effects. | Planned |
+| S10-A | - | DEV_BE | Web declaration | Validate and capture the STEP boolean. Preserve legacy resume when omitted. No network activation. | Delivered at `3e8d9d2` |
+| S10-B | - | DEV_BE | SDK feasibility | Identify reusable Assistant mechanisms and boundaries requiring independent checks. | Delivered at `3e8d9d2` |
+| S10-C | - | DEV_BE | Isolated SDK read | A scripted gateway observes separate roles, a single native read tool and a bounded follow-up. No ambient tools or production routing. | Delivered at `3e8d9d2` |
+| S10-D1 | S10-C | DEV_BE | Ordinary task inputs | Supply file paths, not file contents. Preserve current read grants, worktree checks and evidence freshness. | In progress |
+| S10-D2 | S10-C | DEV_BE | Ordinary task instructions | Separate stage instructions from assignment data on the OpenAI-compatible gateway without promoting user data. | In progress |
+| S10-D | S10-D1, S10-D2 | DEV_BE | Invocation runtime | Recheck each native call against current grants and worktree. Bound requests, corrections and costs. Verify cancellation, output schema, branching and restart without repeating effects. | Planned |
 | S10-E | S10-D | DEV_BE | Continuity | Carry decisions through tasks, tickets, repair, compaction, worktree changes and restart. Distinguish historical evidence from current state. Reject expired grants. | Planned |
 | S10-F | S10-E | DEV_BE, DEV_UI | Step Inspect selection | Override connection, model and reasoning for one execution including resume. Pin in-flight requests. Use the override at the next dispatch and restore workflow defaults on new Execute. | Planned |
 | S10-G | S10-A, S10-E | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |

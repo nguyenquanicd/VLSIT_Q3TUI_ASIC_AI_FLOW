@@ -31,7 +31,10 @@ type RequestMessage =
       cancel: false
       config: ConnectionConfig
       key?: string
-      input: Pick<ModelInput, 'connectionId' | 'modelId' | 'prompt'>
+      input: Pick<
+        ModelInput,
+        'connectionId' | 'modelId' | 'prompt' | 'promptKind'
+      >
     }
 type Reply = { id: string } & (
   | { delta: string }
@@ -228,7 +231,8 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
       }
     },
     send(config: ConnectionConfig, input: ModelInput) {
-      const { connectionId, modelId, prompt, signal, onText } = input
+      const { connectionId, modelId, prompt, promptKind, signal, onText } =
+        input
       const key = environmentKey(config)
       if (env && !key) throw new ModelFailure('auth')
       return new Promise<ModelReply>((accept, reject) => {
@@ -273,6 +277,7 @@ function worker(database: string, config: ConnectionConfig, entry: string) {
             connectionId,
             modelId,
             prompt,
+            promptKind,
           },
         }
         child.send(message, (error) => {

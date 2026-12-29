@@ -13,6 +13,8 @@ export interface ModelInput {
   connectionId: string
   modelId: string
   prompt: string
+  /** Set by ordinary STEP dispatch, never derived from prompt content. */
+  promptKind?: 'ordinary-step'
   signal: AbortSignal
   onText: (text: string) => void
 }

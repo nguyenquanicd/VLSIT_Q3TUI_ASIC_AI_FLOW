@@ -65,6 +65,11 @@ linux(
   'selective model input excludes unsourced and unapproved optional bytes from managed reads',
   async () => {
     const requests: string[] = []
+    const otherPaths = Array.from(
+      { length: 48 },
+      (_, i) => `fixtures/input-${String(i).padStart(2, '0')}.txt`,
+    )
+    const canary = 'NEVER_REQUESTED_MANIFEST_CANARY'
     const send: ModelSend = async ({ prompt }) => {
       requests.push(prompt)
       const tool = [
@@ -103,7 +108,7 @@ tasks:
         flowDoc.path,
         flowDoc.content.replace(
           '\n---\n',
-          '\nsources: {valid: {paths: [valid.txt]}}\n---\n',
+          '\nsources: {valid: {paths: [valid.txt, "fixtures/*.txt"]}}\n---\n',
         ),
       )
       const consumer = await t.c.workflow.getDefinition({
@@ -122,7 +127,10 @@ tasks:
       )
       writeFileSync(join(t.root, 'optional.txt'), 'unapproved test marker')
       writeFileSync(join(t.root, 'valid.txt'), 'valid test marker')
-      t.git('add', 'optional.txt', 'valid.txt')
+      mkdirSync(join(t.root, 'fixtures'))
+      for (const path of otherPaths)
+        writeFileSync(join(t.root, path), `${canary}:${path}\n`.repeat(100))
+      t.git('add', 'optional.txt', 'valid.txt', 'fixtures')
       t.git('commit', '-qm', 'fixture inputs')
       mkdirSync(join(t.root, 'user'), { recursive: true })
       writeFileSync(
@@ -153,19 +161,22 @@ tasks:
       )
       expect(requests).toHaveLength(4)
       expect(requests.join('\n')).not.toContain('unapproved test marker')
+      expect(requests.join('\n')).not.toContain(canary)
+      expect(requests.slice(0, 3).join('\n')).not.toContain('valid test marker')
+      const paths = [...otherPaths, 'valid.txt']
       const last = JSON.parse(requests[3] ?? '{}')
       expect(last.assignment?.inputs).toEqual([
         { artifact_id: 'draft', files: [] },
         {
           artifact_id: 'valid',
-          files: [{ path: 'valid.txt', content: 'valid test marker' }],
+          files: paths.map((path) => ({ path })),
         },
         { artifact_id: 'unsourced', files: [] },
       ])
       expect(
         last.history.map(({ feedback }: { feedback: unknown }) => feedback),
       ).toMatchObject([
-        { result: ['valid.txt'] },
+        { result: paths },
         { error: 'Invalid or unauthorized tool request.' },
         { result: 'valid test marker' },
       ])
@@ -574,7 +585,7 @@ Inspect the lint report using the task prompt.
             inputs: [
               {
                 artifact_id: 'lint_report',
-                files: [{ path: 'lint report.json', content: `${json}\n` }],
+                files: [{ path: 'lint report.json' }],
               },
             ],
           },
@@ -779,7 +790,7 @@ Read the existing lint report, then choose a successor.
           inputs: [
             {
               artifact_id: 'previous_lint',
-              files: [{ path: reportPath, content: reportBytes }],
+              files: [{ path: reportPath }],
             },
           ],
         },
@@ -788,6 +799,7 @@ Read the existing lint report, then choose a successor.
       expect(initial).not.toContain(privateToken)
       expect(initial).not.toContain(libraryName)
       expect(initial).not.toContain(libraryBytes.trim())
+      expect(initial).not.toContain(reportBytes.trim())
       const denied = { error: 'Invalid or unauthorized tool request.' }
       const feedback = [
         { result: [reportPath] },
@@ -986,13 +998,14 @@ linux(
           inputs: [
             {
               artifact_id: 'rtl',
-              files: [{ path: 'selected/chip.sv', content: selected }],
+              files: [{ path: 'selected/chip.sv' }],
             },
           ],
         },
       })
       expect(prompt).not.toContain('excluded.sv')
       expect(prompt).not.toContain('generated.sv')
+      expect(prompt).not.toContain(selected.trimEnd())
       expect(git('rev-parse', 'HEAD').toString()).toBe(head)
       expect(existsSync(join(root, 'report.md'))).toBe(false)
       expect(readFileSync(join(run.worktree, 'report.md'), 'utf8')).toBe(report)
@@ -5244,7 +5257,15 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
         const request = JSON.parse(prompt)
         if (postPublication && request.step === consumer) {
           consumerCalls.push({ prompt, head: targetHead() })
-          await consume.promise
+          if (consumerCalls.length === 1) {
+            await consume.promise
+            return {
+              ...reply,
+              text: requestTool({ tool: 'read', path: 'dv.txt' }),
+            }
+          }
+          if (consumerCalls.length !== 2)
+            throw Error('Unexpected post-publication consumer turn.')
           return { ...reply, text: 'Accepted published DV proof.\n' }
         }
         if (discussionRouting && request.discussion?.application)
@@ -5413,11 +5434,18 @@ ${continuation ? '  inspect:\n    cwd: .\n    cmd: /bin/cat report.md\n' : ''}ex
               }),
           }
         }
-        if (turn !== 2) throw Error('Unexpected reporter verification turn.')
+        if (turn === 2) {
+          expect(request.assignment.inputs).toEqual([
+            { artifact_id: 'report', files: [{ path: 'report.md' }] },
+          ])
+          return {
+            ...reply,
+            text: requestTool({ tool: 'read', path: 'report.md' }),
+          }
+        }
+        if (turn !== 3) throw Error('Unexpected reporter verification turn.')
         const input = request.workspace.input_fingerprints.report
-        const bytes = request.assignment.inputs.find(
-          (item: { artifact_id: string }) => item.artifact_id === 'report',
-        )?.files[0]?.content
+        const bytes = request.history?.at(-1)?.feedback?.result
         checked.set(lane, {
           workId: request.work_id,
           runId: request.assignment.step_run_id,
@@ -6671,7 +6699,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
                 inputs: [
                   {
                     artifact_id: 'dv_proof',
-                    files: [{ path: 'dv.txt', content: proofBytes }],
+                    files: [{ path: 'dv.txt' }],
                   },
                 ],
               },
@@ -6679,6 +6707,7 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
             expect(state.executions.get(executionId).inputs?.[run.id]).toEqual({
               dv_proof: proof.revision,
             })
+            expect(prompt).not.toContain(proofBytes.trimEnd())
             for (const marker of [
               bytesFor('lint'),
               'lint.txt',
@@ -6724,7 +6753,15 @@ ${nested ? `sources:\n  lint_report: {paths: [${scopedLintPath}]}\n` : ''}---
             expect(await invocations()).toMatchObject([
               { id: invocation.id, status: 'completed' },
             ])
-            expect(consumerCalls).toHaveLength(1)
+            expect(consumerCalls).toHaveLength(2)
+            expect(
+              JSON.parse(consumerCalls[1]?.prompt ?? '{}').history,
+            ).toEqual([
+              {
+                text: requestTool({ tool: 'read', path: 'dv.txt' }),
+                feedback: { result: proofBytes },
+              },
+            ])
             expect(state.results.get(winningReporter.id)).toMatchObject({
               commit: proofCommit,
               result: { approval: goalApproval },

@@ -239,9 +239,13 @@ A scalar such as `profile: quick` passes the value `quick`.
 ### Task access
 
 Resolve each invocation's access from its effective declarations and assigned worktree. An
-LLM receives its applicable prompts, artifacts selected by `read`, selected assets and skills,
-and authorized evidence. During its task, it can use Q3 Studio's built-in tools for operations
-such as reading files and searching their contents within that invocation's access scope.
+LLM receives its applicable prompts, selected assets and skills, and authorized evidence.
+For an ordinary LLM invocation, `read` and `write` grant access, not obligations
+to read or write files. The initial assignment lists each readable artifact and its
+matching worktree-relative paths, not the files' contents. Missing required inputs
+still block the task; an unavailable optional input has an empty file list.
+Use Q3 Studio's built-in list, read and search tools on demand. File operations
+remain subject to the current invocation's grants and assigned worktree.
 For tickets, supply the context permitted by the [routing rules](tickets.md#questions-and-routing).
 
 Use `ask` for a question and `create_ticket` to report a finding to another step.

@@ -14,12 +14,7 @@ import type {
   Parameters,
   ResolvedStep,
 } from '../../../api/workflow'
-import {
-  capture,
-  fingerprint,
-  matchingPaths,
-  readBlob,
-} from '../../artifacts/evidence'
+import { capture, fingerprint, readBlob } from '../../artifacts/evidence'
 import { sanitize } from '../../assistant/context'
 import {
   type CapturedDocument,
@@ -28,7 +23,7 @@ import {
 import type { ExecutionRecord } from '../../persistence/execution-store'
 import type { Thread } from '../../persistence/ticket-store'
 import { canReadTicketArtifact, reportInputs } from '../../tickets/service'
-import { active, grant, readText, writeResponse } from './plugin'
+import { active, grant, readablePaths, readText, writeResponse } from './plugin'
 import { priorOutputs, sameFlow, stepSession } from './step-session'
 import { currentToolEvidence } from './tool-evidence'
 import type { ModelContext } from './types'
@@ -191,6 +186,7 @@ function schema(ctx: ResponseContext, pinnedOnly = false) {
 type Resource = { id: string; content: string }
 type Scope = {
   inputs: Record<string, string>
+  inputPaths: Record<string, string[]>
   artifactInputs: Record<string, string>
   selectors: Record<string, string>
   assets: Resource[]
@@ -204,6 +200,62 @@ type Instructions = {
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+
+function matchesInput(
+  files: { path: unknown; content?: unknown }[],
+  paths: string[],
+  fingerprint: string,
+  legacyOnly = false,
+) {
+  if (
+    files.length !== paths.length ||
+    files.some((file, i) => file?.path !== paths[i])
+  )
+    return false
+  if (!legacyOnly && files.every((file) => Object.keys(file).length === 1))
+    return true
+  // Legacy prompts embedded text. Verify it against the same current
+  // fingerprint, but never copy the saved input bytes into the projection.
+  const digests = []
+  for (const file of files) {
+    if (Object.keys(file).length !== 2 || typeof file.content !== 'string')
+      return false
+    digests.push([file.path, hash(file.content)])
+  }
+  return hash(JSON.stringify(digests)) === fingerprint
+}
+
+// Reconstruct only the receipt comparison input. The legacy bytes are already
+// stored locally; never reread them from disk or send this projection.
+export function legacyScopePrompt(current: string, saved: string) {
+  try {
+    const active = JSON.parse(current)
+    const prior = JSON.parse(saved)
+    const inputs = active.assignment.inputs
+    const before = prior.assignment.inputs
+    if (!Array.isArray(before) || before.length !== inputs.length) return
+    for (const [index, input] of inputs.entries()) {
+      const old = before[index]
+      const id = input.artifact_id
+      if (
+        old?.artifact_id !== id ||
+        Object.keys(old).length !== 2 ||
+        !Array.isArray(old.files) ||
+        !matchesInput(
+          old.files,
+          input.files.map(({ path }: { path: string }) => path),
+          active.workspace.input_fingerprints[id],
+          true,
+        )
+      )
+        return
+    }
+    active.assignment.inputs = before
+    return JSON.stringify(active)
+  } catch {
+    return
+  }
+}
 
 // Check the actual outbound scope of a prior exchange. Only the reply is
 // replayed. An earlier prompt may itself contain historical evidence.
@@ -255,20 +307,16 @@ function permitted(
     if (saved.assignment.inputs.length !== reads.length) return false
     for (const [index, id] of reads.entries()) {
       const input = saved.assignment.inputs[index]
+      const currentPaths = scope.inputPaths[id]
+      const currentFingerprint = scope.inputs[id]
       if (
         input?.artifact_id !== id ||
         !Array.isArray(input.files) ||
-        !Object.hasOwn(scope.inputs, id) ||
+        !currentPaths ||
+        !currentFingerprint ||
         saved.workspace.selector_fingerprints[id] !== scope.selectors[id] ||
-        saved.workspace.input_fingerprints[id] !== scope.inputs[id] ||
-        hash(
-          JSON.stringify(
-            input.files.map((file: { path: string; content: string }) => [
-              file.path,
-              hash(file.content),
-            ]),
-          ),
-        ) !== scope.inputs[id]
+        saved.workspace.input_fingerprints[id] !== currentFingerprint ||
+        !matchesInput(input.files, currentPaths, currentFingerprint)
       )
         return false
     }
@@ -871,21 +919,32 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
   )
   const selectors: Record<string, string> = Object.create(null)
   const artifactInputs: Record<string, string> = Object.create(null)
+  const inputPaths: Record<string, string[]> = Object.create(null)
+  const inputFingerprints: Record<string, string> = Object.create(null)
   const inputs = task.read.map((id) => {
     const artifact = grant(ctx, id, 'read')
     artifactInputs[id] = fingerprint(run.worktree, artifact)
     selectors[id] = hash(JSON.stringify([artifact.paths, artifact.excludes]))
-    const files = matchingPaths(run.worktree, artifact).map((path) => ({
-      path,
-      content: readText(run.worktree, path),
-    }))
+    const paths = readablePaths(ctx, id)
     if (
-      !files.length &&
+      !paths.length &&
       id !== proposal?.artifactId &&
       step.inputs.find((i) => i.id === id)?.required !== false
     )
       throw new ApiError('BLOCKED', 'Missing declared model input.')
-    return { artifact_id: id, files }
+    inputPaths[id] = paths
+    if (repair) {
+      const files = paths.map((path) => ({
+        path,
+        content: readText(run.worktree, path),
+      }))
+      inputFingerprints[id] = hash(
+        JSON.stringify(files.map((f) => [f.path, hash(f.content)])),
+      )
+      return { artifact_id: id, files }
+    }
+    inputFingerprints[id] = artifactInputs[id]
+    return { artifact_id: id, files: paths.map((path) => ({ path })) }
   })
   const outputs = task.write.map(({ artifactId, from }) => {
     const { paths, excludes } = grant(ctx, artifactId, from)
@@ -904,12 +963,8 @@ export async function buildPrompt(ctx: ModelContext): Promise<string> {
   const scope: Scope = {
     selectors,
     artifactInputs,
-    inputs: Object.fromEntries(
-      inputs.map(({ artifact_id, files }) => [
-        artifact_id,
-        hash(JSON.stringify(files.map((f) => [f.path, hash(f.content)]))),
-      ]),
-    ),
+    inputPaths,
+    inputs: inputFingerprints,
     assets: resources(ctx, instructions.fields, 'assets'),
     skills: resources(ctx, instructions.fields, 'skills'),
   }

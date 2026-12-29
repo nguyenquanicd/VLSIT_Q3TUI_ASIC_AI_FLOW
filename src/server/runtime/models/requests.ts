@@ -218,6 +218,9 @@ export async function requestModel(
         connectionId,
         modelId,
         prompt,
+        ...(ctx.record.repairs?.[run.id]
+          ? {}
+          : { promptKind: 'ordinary-step' }),
         signal,
         onText: () => notify(),
       })

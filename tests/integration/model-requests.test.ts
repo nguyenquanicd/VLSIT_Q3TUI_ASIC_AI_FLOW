@@ -9,6 +9,7 @@ import { requestModel } from '../../src/server/runtime/models/requests'
 import {
   type ModelContext,
   ModelFailure,
+  type ModelInput,
   type ModelSend,
 } from '../../src/server/runtime/models/types'
 
@@ -162,6 +163,64 @@ function reopen() {
   controller = new AbortController()
   ctx.signal = controller.signal
 }
+
+test('ordinary dispatch tags the transport input but persists the complete logical JSON', async () => {
+  const prompt = JSON.stringify({
+    kind: 'invocation',
+    assignment: { system_prompt: 'Stage policy', prompt: 'Edit the file.' },
+  })
+  const inputs: ModelInput[] = []
+  const send: ModelSend = async (input) => {
+    inputs.push(input)
+    if (inputs.length === 1)
+      throw new ModelFailure('retry', new Date().toISOString())
+    return reply
+  }
+  expect(await requestModel(ctx, prompt, send, () => {})).toEqual({
+    text: 'done',
+  })
+  expect(
+    inputs.map(({ promptKind, prompt }) => ({ promptKind, prompt })),
+  ).toEqual(
+    Array.from({ length: 2 }, () => ({ promptKind: 'ordinary-step', prompt })),
+  )
+  reopen()
+  expect(ctx.state.models.get('inv')?.prompt).toBe(prompt)
+  expect(await requestModel(ctx, prompt, send, () => {})).toEqual({
+    text: 'done',
+  })
+  expect(inputs).toHaveLength(2)
+})
+
+test('a repair association keeps the original prompt untagged even if JSON looks ordinary', async () => {
+  ctx.record.repairs = {
+    [ctx.run.id]: {
+      ticketId: 'repair',
+      original: {
+        stepRunId: ctx.run.id,
+        revision: ctx.run.revision,
+      },
+      stopped: [],
+      kept: [],
+    },
+  }
+  const prompt = '{"kind":"invocation","assignment":{"system_prompt":"data"}}'
+  const inputs: ModelInput[] = []
+  expect(
+    await requestModel(
+      ctx,
+      prompt,
+      async (input) => {
+        inputs.push(input)
+        return reply
+      },
+      () => {},
+    ),
+  ).toEqual({ text: 'done' })
+  expect(inputs).toHaveLength(1)
+  expect(inputs[0]?.promptKind).toBeUndefined()
+  expect(inputs[0]?.prompt).toBe(prompt)
+})
 
 test('three retries share a request and record each dispatch, then require explicit authorization', async () => {
   let sent = 0

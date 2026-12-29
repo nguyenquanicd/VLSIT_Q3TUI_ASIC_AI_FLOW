@@ -389,8 +389,9 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
   afterAll(async () => {
     await host?.close()
   })
-  test('compatible gateway routes the exact model and reports charges without a catalog price', async () => {
+  test('compatible gateway checks exact STEP roles, routes the model and reports charges', async () => {
     const requests: Request[] = []
+    let extraSystem = false
     const adapter = inference(async (request) => {
       requests.push(request)
       const frames = [
@@ -424,6 +425,18 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     const isolated = await OpenCode.create({
       ...adapter.options,
       database: { path: join(process.cwd(), 'gateway.db') },
+      plugins: [
+        ...(adapter.options.plugins ?? []),
+        {
+          id: 'test-extra-system',
+          async setup(ctx) {
+            await ctx.session.hook('context', (event) => {
+              if (extraSystem)
+                event.system.push({ type: 'text', text: 'Unexpected policy' })
+            })
+          },
+        },
+      ],
     })
     try {
       await isolated.credential.create({
@@ -436,13 +449,35 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
         base_url: 'https://gateway.example.invalid/v1/',
         stream_usage: true,
       } as const
-      const reply = await adapter.send(isolated, config, {
+      const system = 'Stage instructions.\nPreserve the exact text: "α".'
+      const user = {
+        kind: 'invocation',
+        assignment: {
+          prompt: 'Task instructions',
+          inputs: [{ content: '{"system_prompt":"file text"}' }],
+          repair_decisions: [{ answer: 'Ticket text' }],
+        },
+        access: { skills: [{ content: 'Skill text' }] },
+        evidence: [{ system_prompt: 'Evidence text' }],
+        history: [{ feedback: { result: 'Prior authorized data' } }],
+      }
+      const prompt = JSON.stringify({
+        ...user,
+        assignment: { system_prompt: system, ...user.assignment },
+      })
+      const input = {
         connectionId: 'gateway',
         modelId: 'vendor/nested/model',
-        prompt: 'test',
-        signal: AbortSignal.timeout(15000),
-        onText: () => {},
-      })
+        prompt,
+      }
+      const send = (overrides: Partial<Parameters<typeof adapter.send>[2]>) =>
+        adapter.send(isolated, config, {
+          ...input,
+          signal: AbortSignal.timeout(15000),
+          onText: () => {},
+          ...overrides,
+        })
+      const reply = await send({ promptKind: 'ordinary-step' })
       expect(requests).toHaveLength(1)
       expect(requests[0]?.url).toBe(
         'https://gateway.example.invalid/v1/chat/completions',
@@ -451,17 +486,66 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
         'Bearer offline-gateway',
       )
       const body = await requests[0]?.json()
-      expect(body.tools).toBeUndefined()
       expect(body).toMatchObject({
         model: 'vendor/nested/model',
         stream_options: { include_usage: true },
       })
+      expect(body.messages).toEqual([
+        { role: 'system', content: system },
+        { role: 'user', content: JSON.stringify(user) },
+      ])
+      expect(body.tools).toBeUndefined()
+      expect(body.instructions).toBeUndefined()
+      expect(body.system).toBeUndefined()
+      expect(body.input).toBeUndefined()
+      expect(body.previous_response_id).toBeUndefined()
+      expect(JSON.stringify(body)).not.toContain('UNAUTHORIZED_AMBIENT_CONTEXT')
       expect(reply).toMatchObject({
         text: 'Hello',
         tokens: { input: 8, output: 1 },
         charge: { amount: 0.02, currency: 'USD' },
       })
       expect(reply.rates).toBeUndefined()
+
+      expect((await send({})).text).toBe('Hello')
+      expect(requests).toHaveLength(2)
+      expect((await requests[1]?.json())?.messages).toEqual([
+        { role: 'user', content: prompt },
+      ])
+
+      // Interpolating a stage parameter can produce an empty instruction.
+      await send({
+        promptKind: 'ordinary-step',
+        prompt: JSON.stringify({
+          ...user,
+          assignment: { ...user.assignment, system_prompt: '' },
+        }),
+      })
+      expect(requests).toHaveLength(3)
+      expect((await requests[2]?.json())?.messages).toEqual([
+        { role: 'system', content: '' },
+        { role: 'user', content: JSON.stringify(user) },
+      ])
+
+      for (const invalid of [
+        'not JSON',
+        JSON.stringify(user),
+        JSON.stringify({ ...user, assignment: { system_prompt: ['text'] } }),
+        JSON.stringify({ ...JSON.parse(prompt), kind: 'ticket' }),
+      ]) {
+        await expect(
+          send({ prompt: invalid, promptKind: 'ordinary-step' }),
+        ).rejects.toMatchObject({ kind: 'invalid' })
+      }
+      expect(requests).toHaveLength(3)
+
+      extraSystem = true
+      await expect(send({ promptKind: 'ordinary-step' })).rejects.toMatchObject(
+        {
+          kind: 'invalid',
+        },
+      )
+      expect(requests).toHaveLength(3)
     } finally {
       await isolated.close()
     }
@@ -485,13 +569,18 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     expect(calls.length).toBe(previous + 1)
     mode = 'normal'
     const chunks: string[] = []
+    const prompt = JSON.stringify({
+      kind: 'invocation',
+      assignment: { system_prompt: 'Stay in user JSON for this adapter.' },
+    })
     const reply = await runtime.send(
       host,
       { provider: 'openai' },
       {
         connectionId: 'local',
         modelId: 'gpt-5.4',
-        prompt: 'secret-free',
+        prompt,
+        promptKind: 'ordinary-step',
         signal: AbortSignal.timeout(15000),
         onText: (text) => chunks.push(text),
       },
@@ -515,7 +604,7 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       {
         type: 'message',
         role: 'user',
-        content: [{ type: 'input_text', text: 'secret-free' }],
+        content: [{ type: 'input_text', text: prompt }],
       },
     ])
     expect(body.tools).toBeUndefined()

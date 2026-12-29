@@ -115,6 +115,22 @@ STEP, ticket discussion and delegated decision requests carry no tools. A
 returned tool call fails the request before the SDK can execute it or follow up.
 The offline transport checks this.
 
+For ordinary STEP invocations on the OpenAI-compatible Chat Completions
+adapter, the server marks the request internally. The SDK sends the stage's
+`assignment.system_prompt` as the sole system message and the remaining
+assignment JSON as one user message. The outbound check requires those exact
+messages and denies ambient tools, context and continuation. Task instructions,
+skills, file data, evidence and authorized ticket feedback stay in the user
+message. Checkpoints and injected model senders still see the complete logical
+prompt.
+
+JSON fields alone cannot select this behavior. Repair, ticket discussion and
+delegated requests keep their existing prompt behavior; Assistant chat is
+unchanged. Other adapters, including OpenAI Responses, ChatGPT, Anthropic and
+the external Claude Agent adapter, retain the logical prompt as before. The
+external adapter does not use the HTTP hook. The separate roles are verified
+against an offline scripted gateway, not against a live provider.
+
 Assistant chat instead runs on the [agent host](backend/assistant.md): a worker
 per connection with a persistent SDK session per conversation, the SDK's working
 tools and Q3 operations as typed tools. The server decides every permission,

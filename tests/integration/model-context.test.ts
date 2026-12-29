@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,6 +17,7 @@ import type { Question } from '../../src/api/tickets'
 import type { ResolvedArtifact, ResolvedStep } from '../../src/api/workflow'
 import { fingerprint } from '../../src/server/artifacts/evidence'
 import type { CapturedDocument } from '../../src/server/definitions/resources'
+import { scopeReceipt } from '../../src/server/persistence/model-store'
 import { ProjectState } from '../../src/server/persistence/project-state'
 import type { Thread } from '../../src/server/persistence/ticket-store'
 import {
@@ -559,13 +561,65 @@ test('captured stage, task and selected resources are scoped to the active invoc
     prompt: 'Check uart for reviewers',
     next: ['fix', 'finish'],
   })
-  expect(prompt).toContain('lint: warning')
+  expect(parsed.assignment.inputs).toEqual([
+    { artifact_id: 'reports', files: [{ path: input }] },
+  ])
+  expect(prompt).not.toContain('lint: warning')
   expect(prompt).toContain('Rules content')
   expect(prompt).toContain('Selected instructions')
   writeFileSync(join(work, input), 'new finding')
   expect(
     JSON.parse(await buildPrompt(ctx)).workspace.input_fingerprint,
   ).not.toEqual(parsed.workspace.input_fingerprint)
+})
+
+test('manifest still checks required availability and defers decoding to a requested read', async () => {
+  unlinkSync(join(work, input))
+  await expect(buildPrompt(ctx)).rejects.toMatchObject({
+    code: 'BLOCKED',
+    message: 'Missing declared model input.',
+  })
+  const declared = ctx.step.inputs.find(({ id }) => id === 'reports')
+  if (!declared) throw Error('Missing fixture input.')
+  declared.required = false
+  expect(JSON.parse(await buildPrompt(ctx)).assignment.inputs).toEqual([
+    { artifact_id: 'reports', files: [] },
+  ])
+  writeFileSync(join(work, input), Buffer.from([0, 255]))
+  const base = await buildPrompt(ctx)
+  expect(JSON.parse(base).assignment.inputs).toEqual([
+    { artifact_id: 'reports', files: [{ path: input }] },
+  ])
+  expect(
+    toolFeedback(ctx, `Q3_TOOL {"tool":"read","path":"${input}"}`),
+  ).toEqual({
+    error: 'Invalid or unauthorized tool request.',
+  })
+})
+
+function legacyPrompt(prompt: string, content = 'lint: warning') {
+  const saved = JSON.parse(prompt)
+  saved.assignment.inputs[0].files = [{ path: input, content }]
+  return JSON.stringify(saved)
+}
+
+test('repair without a proposal retains its existing input projection', async () => {
+  ctx.record.repairs = {
+    [ctx.run.id]: {
+      ticketId: 'feedback-repair',
+      original: { stepRunId: 'source', revision: ctx.run.revision },
+      stopped: [],
+      kept: [],
+    },
+  }
+  const prompt = JSON.parse(turnPrompt(ctx, await buildPrompt(ctx)))
+  expect(prompt.assignment.inputs).toEqual([
+    {
+      artifact_id: 'reports',
+      files: [{ path: input, content: 'lint: warning' }],
+    },
+  ])
+  expect(prompt.tool_protocol).not.toContain('input manifest')
 })
 
 test('durable invocation history omits inaccessible prior inputs, other runs and provider identifiers', async () => {
@@ -655,6 +709,11 @@ test('history survives a new execution with unchanged grants, then narrows as in
     retries: 0,
     history: [
       { prompt, text: 'Earlier exchange' },
+      { prompt: legacyPrompt(prompt), text: 'Earlier legacy exchange' },
+      {
+        prompt: legacyPrompt(prompt, 'Hidden mismatched input'),
+        text: 'Hidden mismatched legacy exchange',
+      },
       { prompt: '', text: 'Hidden unscoped exchange' },
     ],
     prompt,
@@ -681,8 +740,11 @@ test('history survives a new execution with unchanged grants, then narrows as in
   )
   expect(next).toContain('Previous completed response')
   expect(next).toContain('Earlier exchange')
+  expect(next).toContain('Earlier legacy exchange')
+  expect(next).not.toContain('lint: warning')
   expect(next).not.toContain('Hidden')
   writeFileSync(join(ctx.run.worktree, input), 'changed')
+  expect(await buildPrompt(ctx)).not.toContain('Earlier legacy exchange')
   expect(await buildPrompt(ctx)).not.toContain('Previous completed response')
   writeFileSync(join(ctx.run.worktree, input), 'lint: warning')
   const reports = ctx.record.flow.artifacts.find((a) => a.id === 'reports')
@@ -753,7 +815,7 @@ test('outbound replay drops stale reads, searches and all derived turns', async 
   writeFileSync(join(work, input), 'fresh evidence only')
   const changed = turnPrompt(ctx, await buildPrompt(ctx))
   expect(JSON.parse(changed).history).toEqual([])
-  expect(changed).toContain('fresh evidence only')
+  expect(changed).not.toContain('fresh evidence only')
   expect(changed).not.toContain('lint: warning')
   expect(changed).not.toContain('Derived finding')
   writeFileSync(join(work, input), 'lint: warning')
@@ -762,6 +824,66 @@ test('outbound replay drops stale reads, searches and all derived turns', async 
   expect(JSON.parse(narrowed).history).toEqual([])
   expect(narrowed).not.toContain('lint: warning')
   expect(narrowed).not.toContain('Derived finding')
+})
+
+test('persisted manifest and verifiable legacy turns resume, while unproven replies fail closed', async () => {
+  const base = await buildPrompt(ctx)
+  const prompt = turnPrompt(ctx, base)
+  const text = `Q3_TOOL {"tool":"read","path":"${input}"}`
+  const identity = {
+    invocationId: ctx.invocation.id,
+    stepRunId: ctx.run.id,
+    requestId: 'checkpoint-request',
+    connectionId: 'offline',
+    modelId: 'fixture',
+    retries: 0,
+  }
+  const feedback = { result: 'lint: warning' }
+  const initial = { ...identity, prompt, text }
+  ctx.state.models.put(initial)
+  ctx.state.models.followUp(ctx.invocation.id, feedback)
+  ctx.state.close()
+  ctx.state = ProjectState.open(root)
+  const resumed = turnPrompt(ctx, await buildPrompt(ctx))
+  expect(JSON.parse(resumed).history).toEqual([{ text, feedback }])
+  const checkpoint = ctx.state.models.get(ctx.invocation.id)
+  if (!checkpoint) throw Error('Missing persisted checkpoint.')
+  ctx.state.models.put({ ...checkpoint, prompt: resumed, text: returned })
+  expect(turnPrompt(ctx, base)).toBe(resumed)
+
+  writeFileSync(join(work, input), 'different input')
+  const changed = await buildPrompt(ctx)
+  expect(() => turnPrompt(ctx, changed)).toThrow(
+    'Model checkpoint scope changed.',
+  )
+  writeFileSync(join(work, input), 'lint: warning')
+
+  const legacy = legacyPrompt(prompt)
+  ctx.state.models.put({
+    ...identity,
+    history: [{ prompt: '', receipt: scopeReceipt(legacy), text, feedback }],
+  })
+  const fromLegacy = turnPrompt(ctx, base)
+  expect(JSON.parse(fromLegacy).history).toEqual([])
+  expect(fromLegacy).not.toContain('lint: warning')
+  ctx.state.models.put({
+    ...identity,
+    history: [{ prompt: legacy, text, feedback }],
+  })
+  expect(JSON.parse(turnPrompt(ctx, base)).history).toEqual([
+    { text, feedback },
+  ])
+  ctx.state.models.put({ ...identity, prompt: legacy, text })
+  expect(turnPrompt(ctx, base)).toBe(prompt)
+  expect(() => turnPrompt(ctx, changed)).toThrow(
+    'Model checkpoint scope changed.',
+  )
+  ctx.state.models.put({
+    ...identity,
+    prompt: legacyPrompt(prompt, 'not the captured content'),
+    text,
+  })
+  expect(() => turnPrompt(ctx, base)).toThrow('Model checkpoint scope changed.')
 })
 
 const repairBindings = [
@@ -1328,7 +1450,7 @@ test('a selected supplied output is readable only in the effective task scope', 
   expect(prompt.assignment.inputs).toEqual([
     {
       artifact_id: 'reports',
-      files: [{ path: input, content: 'lint: warning' }],
+      files: [{ path: input }],
     },
   ])
   expect(prompt.access.read).toEqual(['reports'])
