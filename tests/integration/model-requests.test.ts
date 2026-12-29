@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { ResolvedStep } from '../../src/api/workflow'
 import {
   BudgetHold,
+  offlineTicketStepDispatch,
   ticketStepDispatch,
 } from '../../src/server/assistant/model'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
@@ -184,9 +185,12 @@ function reopen(invocationId = 'inv') {
 function ticketRequest(
   send: ModelSend,
   options: Parameters<ReturnType<typeof ticketStepDispatch>>[5],
+  mode: 'web' | 'offline' = 'web',
 ) {
   const { state, record, run, signal } = ctx
-  return ticketStepDispatch(state, usage(state), send, () => {})(
+  const dispatch =
+    mode === 'web' ? ticketStepDispatch : offlineTicketStepDispatch
+  return dispatch(state, usage(state), send, () => {})(
     {
       owner: 'step',
       executionId: run.executionId,
@@ -210,6 +214,61 @@ function ticketRequest(
     options,
   )
 }
+
+test('offline ticket authority never opts into tools or bills a denied request', async () => {
+  let calls = 0
+  const send: ModelSend = async (input) => {
+    calls++
+    expect(input).not.toHaveProperty('promptKind')
+    expect(input).not.toHaveProperty('nativeWeb')
+    expect(input).not.toHaveProperty('nativeRead')
+    return {
+      text: '',
+      nativeWeb: {
+        kind: 'fetch',
+        callId: 'offline',
+        url: 'https://example.org/',
+      },
+      tokens: { input: 3 },
+    }
+  }
+  await expect(
+    ticketRequest(send, { authorize: () => false }, 'offline'),
+  ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  expect(calls).toBe(0)
+  expect(ctx.state.usage.calls()).toEqual([])
+  await expect(
+    ticketRequest(send, { authorize: () => true }, 'offline'),
+  ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  expect(calls).toBe(1)
+  expect(ctx.state.usage.calls()).toMatchObject([{ tokens: { input: 3 } }])
+})
+
+test('an offline ticket retry checks authority again after the retry observer', async () => {
+  let authorized = true
+  let calls = 0
+  const request = ticketRequest(
+    async () => {
+      calls++
+      throw new ModelFailure(
+        'retry',
+        new Date(Date.now() + 100).toISOString(),
+        { tokens: { input: 1 } },
+      )
+    },
+    {
+      authorize: () => authorized,
+      onRetryWait: (wait) => {
+        if (wait === null) authorized = false
+      },
+    },
+    'offline',
+  )
+  await expect(request).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  expect(authorized).toBe(false)
+  expect(calls).toBe(1)
+  expect(ctx.state.usage.calls()).toMatchObject([{ tokens: { input: 1 } }])
+})
 
 test('a timed ticket retry uses the current selection and reasoning but keeps its request ID', async () => {
   const { state, run } = ctx

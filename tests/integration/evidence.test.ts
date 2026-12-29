@@ -21,6 +21,8 @@ import type { ResolvedArtifact } from '../../src/api/workflow'
 import {
   capture,
   diff,
+  fingerprint,
+  inspectEvidence,
   readBlob,
   readPage,
 } from '../../src/server/artifacts/evidence'
@@ -95,6 +97,20 @@ test('captures the sorted union minus excludes with stable immutable SHA-256 evi
   expect(readBlob(root, hash).toString()).toBe('abc')
   file('extra.sv', 'new')
   expect(capture(root, tree, spec).revision).not.toBe(second.revision)
+})
+
+test('live evidence inspection matches capture without creating or publishing blobs', () => {
+  file('text.txt', 'reset')
+  file('binary.bin', Buffer.from([0, 1]))
+  const spec = declaration()
+  const evidence = inspectEvidence(tree, spec)
+  expect(fingerprint(tree, spec)).toBe(evidence.revision)
+  expect(existsSync(join(root, '.q3studio'))).toBe(false)
+  expect(capture(root, tree, spec)).toEqual(evidence)
+  file('text.txt', 'changed')
+  const changed = inspectEvidence(tree, spec)
+  expect(changed.revision).not.toBe(evidence.revision)
+  expect(() => readBlob(root, changed.hashes['text.txt'] ?? '')).toThrow()
 })
 
 test('project checkout globs omit private state and credential locations', () => {

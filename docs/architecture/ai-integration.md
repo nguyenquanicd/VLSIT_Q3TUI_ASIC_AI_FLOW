@@ -492,8 +492,8 @@ internal context explicitly carries trusted DNS and send dependencies, the
 managed checkout and assignment are current, and the consent gate returns
 allowed. This is independent of artifact reads. Missing dependencies, pending
 confirmation and an offline decision leave the flag off. The production
-server does not inject those dependencies. Ticket discussion, nested inspection
-and Assistant requests remain unchanged.
+server does not inject those dependencies. Nested inspection and Assistant
+requests do not opt in.
 
 The server meters the model reply and saves one validated proposal before
 starting any effect. Bind it to the exact outbound prompt, ordered lineage,
@@ -555,6 +555,44 @@ Rebuild ordered `web_history` from the linked receipts, not from copied feedback
 messages. Only a matching intent without reservations is exposed as
 unstarted; missing, pending or intermediate journal state cannot be restarted.
 A completed inspection starts the resumed parent's web lineage separately.
-These helpers do not change queue or inspection behavior and have no runtime
-caller. The [discussion tests](../../tests/integration/ticket-discussion.test.ts)
-exercise the helper with temporary SQLite and simulated journal transitions.
+Child inspections, Assistant replies and user-answer classification never opt in.
+An active handler owns the complete job snapshot, including inspection and
+web checkpoints. Only its committed transitions advance that claim. A stale
+handler cannot publish, hold or clear a replacement job with the same trigger.
+When a cited result is superseded, discussion recovery can ask for direction
+against the verified replacement on the same run and worktree. The question
+keeps the original evidence and adds the replacement result. Answering rechecks
+that result and records direction without reopening the stale discussion or
+authorizing repair or verification.
+An explicit STEP mention can select another Work for the reply, but this
+changes neither the ticket's cited result nor its freshness requirement.
+Validate that result independently at claim, web boundaries and publication.
+The explicitly selected STEP run must also remain the current selection for
+that Work, even if another run there has the same checkout revision. Do not
+retarget the original mention to the new run.
+Superseded-result guidance stays on the ticket's Work, even if the separately
+selected Work also changed.
+Text-only STEP replies and investigations also recheck the owned job, route
+and cited result before billing and sending each model attempt, including
+retries. This check does not enable native tools.
+
+Only an explicit internal DNS and send injection can activate this path.
+The discussion runner checks the current execution, routing, scheduler pass
+where required, consent, live evidence and actual managed checkout. A ticket
+may cite a result revision independently of the Git HEAD. Rebuild the exact
+phase prompt without publishing evidence or creating sessions during
+authorization. Recheck before model attempts, DNS, every physical send,
+feedback, inspection transitions and atomic publication. Each physical model
+call uses the current STEP selection and execution budget; one published reply
+counts as one ticket discussion turn. The safety ceiling is 32 distinct
+web-capable requests across both parent phases of that turn, excluding
+provider retries and the offline child.
+
+Known model holds preserve the checkpoint. After interruption, only the
+matching ready intent or a terminal receipt can continue an effect; a model
+request already attempted with no saved outcome or a reservation with no
+terminal settlement requires existing ticket guidance. A persisted web
+checkpoint cannot fall back to a non-web reply. The [discussion tests](../../tests/integration/ticket-discussion.test.ts)
+use temporary SQLite, managed Git fixtures, scripted model replies and
+injected network operations. They do not establish production activation or
+live access.

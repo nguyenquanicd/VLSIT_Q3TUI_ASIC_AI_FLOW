@@ -2,11 +2,12 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { FlowKey } from '../../src/api/common'
+import type { DetailRef, FlowKey } from '../../src/api/common'
 import type { StepRun } from '../../src/api/execution'
 import type {
   Participant,
   Question,
+  SubmitAnswerRequest,
   TicketContext,
 } from '../../src/api/tickets'
 import type { ExecutionRecord } from '../../src/server/persistence/execution-store'
@@ -15,9 +16,11 @@ import {
   askDuringTask,
   askQuestion,
   escalate,
+  escalateDiscussion,
   markApplied,
   markInformational,
   recordDiscussionTurn,
+  save,
   submitAnswer,
   verifyRepair,
 } from '../../src/server/tickets/questions'
@@ -123,8 +126,14 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function thread(id: string, requester: Participant = user, stepId = 'dv') {
-  const source = state.executions.run(stepId)
+function thread(
+  id: string,
+  requester: Participant = user,
+  stepId = 'dv',
+  evidence: DetailRef[] = [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
+  sourceId = stepId,
+) {
+  const source = state.executions.run(sourceId)
   const context: TicketContext = {
     stepRunId: source.id,
     workId: source.workId,
@@ -150,7 +159,7 @@ function thread(id: string, requester: Participant = user, stepId = 'dv') {
       openQuestions: [],
       needsUserReply: false,
       escalation: null,
-      evidence: [{ kind: 'artifact', id: 'rtl', revision: 'source' }],
+      evidence,
     },
     messages: [],
     questions: [],
@@ -339,6 +348,80 @@ test('configured discussion limit escalates once and retains counters after dire
     repairRounds: 0,
     escalation: null,
     needsUserReply: false,
+  })
+})
+
+test('direction on a superseded STEP report does not requeue its open investigation', () => {
+  const historical = [
+    { kind: 'step_ticket', id: 'reporter', revision: 'base' },
+    { kind: 'result', id: 'dv', revision: 'original-result' },
+  ]
+  result('dv', 'original-result')
+  thread('a', step('dv'), 'rtl', historical, 'dv')
+  const issue = askQuestion(state, 'a', {
+    asker: step('dv'),
+    recipient: step('rtl'),
+    content: 'Investigate the reported result.',
+    blocking: true,
+  })
+  expect(state.tickets.get('a').discussion?.[0]?.messageId).toBe(
+    issue.messageId,
+  )
+  result('dv', 'replacement-result')
+  const q = state.tickets.atomic(() => {
+    const current = state.tickets.get('a')
+    delete current.discussion
+    const q = escalateDiscussion(
+      state,
+      current,
+      issue.context,
+      'The original request cannot finish.',
+    )
+    save(state, current)
+    return q
+  })
+  expect(q.evidence).toEqual([
+    ...historical,
+    { kind: 'result', id: 'dv', revision: 'replacement-result' },
+  ])
+  const additionalEvidence = {
+    kind: 'artifact',
+    id: 'rtl',
+    revision: 'more-evidence',
+  }
+  const latest = state.tickets.get('a')
+  latest.ticket.evidence.push(additionalEvidence)
+  state.tickets.put(latest)
+  const request: SubmitAnswerRequest = {
+    content: 'Record this for a separate review.',
+    questions: [target(q)],
+  }
+  expect(() =>
+    submitAnswer(state, request, { kind: 'delegation', id: 'fixture' }),
+  ).toThrow('requires a user decision')
+  expect(() =>
+    submitAnswer(state, {
+      ...request,
+      intervention: { kind: 'extend', attempts: 1 },
+    }),
+  ).toThrow()
+  expect(() =>
+    submitAnswer(state, { ...request, intervention: { kind: 'verify' } }),
+  ).toThrow()
+  expect(submitAnswer(state, request).targets[0]?.application).toBe(
+    'not_required',
+  )
+  const saved = state.tickets.get('a')
+  expect(saved.discussion).toBeUndefined()
+  expect(saved.guidanceId).toBeUndefined()
+  expect(saved.allowance).toBeUndefined()
+  expect(saved.questions[0]).toEqual(issue)
+  expect(saved.ticket).toMatchObject({
+    context: issue.context,
+    evidence: [...historical, additionalEvidence],
+    escalation: null,
+    discussionTurns: 0,
+    repairRounds: 0,
   })
 })
 

@@ -28,6 +28,13 @@ interface Scope {
 }
 
 type Authorize = (thread: Thread, basePrompt: string) => boolean
+export interface DiscussionClaim {
+  require(thread: Thread): void
+  advanceWeb(
+    before: DiscussionWebCheckpoint | undefined,
+    after: DiscussionWebCheckpoint,
+  ): void
+}
 type History = {
   nativeWeb: DiscussionWebExchange['nativeWeb']
   feedback: { result: string } | { error: string }
@@ -54,7 +61,12 @@ function authorizedScope(scope: Scope, thread: Thread, authorize: Authorize) {
   const { head, phase, source, assignmentScope, basePrompt } = scope
   const message = thread.messages.find(({ id }) => id === head.messageId)
   if (
+    ticket.id !== scope.ticketId ||
     ticket.executionId !== scope.executionId ||
+    ticket.status === 'done' ||
+    ticket.status === 'resolved' ||
+    ticket.escalation ||
+    ticket.action ||
     message?.ticketId !== ticket.id ||
     head.actor.type !== 'step' ||
     typeof assignmentScope !== 'string' ||
@@ -227,7 +239,7 @@ function replay(
   if (journal.size) unavailable()
   // The intent was committed with the proposal. Inspect that existing row;
   // never create a replacement intent during replay.
-  const status = proposal && state.stepWeb.bind(proposal.binding).status
+  const status = proposal && state.stepWeb.existing(proposal.binding).status
   return {
     prompt: outbound(scope.basePrompt, history),
     calls,
@@ -245,6 +257,7 @@ export function discussionWeb(
   state: ProjectState,
   input: Scope,
   authorize: Authorize,
+  claim?: DiscussionClaim,
 ) {
   const scope = structuredClone(input)
   const { ticketId, head, phase, basePrompt } = scope
@@ -272,11 +285,20 @@ export function discussionWeb(
     },
   ): T {
     state.stepWeb.assertOutsideTransaction()
-    return state.tickets.withDiscussionWeb(
+    let written: DiscussionWebCheckpoint | undefined
+    const value = state.tickets.withDiscussionWeb(
       ticketId,
       { ...head, web: expected },
-      (thread) => check(authorizedScope(scope, thread, authorize)),
+      (thread) => {
+        claim?.require(thread)
+        const change = check(authorizedScope(scope, thread, authorize))
+        written = change.checkpoint
+        return change
+      },
     )
+    // Advance the in-memory claim only for the exact checkpoint we committed.
+    if (written) claim?.advanceWeb(expected, written)
+    return value
   }
 
   function current<T>(
@@ -293,7 +315,29 @@ export function discussionWeb(
     })
   }
 
+  // Publication and inspection transitions already own the ticket transaction.
+  // This path only compares its snapshot and reads receipts; it cannot save or
+  // reserve an effect.
+  function validate(thread: Thread, expected: DiscussionWebCheckpoint) {
+    const current = thread.discussion?.[0]
+    if (
+      current?.status !== 'running' ||
+      current.answerId !== undefined ||
+      current.messageId !== head.messageId ||
+      !isDeepStrictEqual(current.actor, head.actor) ||
+      !isDeepStrictEqual(current.context, head.context) ||
+      !isDeepStrictEqual(current.inspection, head.inspection) ||
+      !isDeepStrictEqual(current.web, expected) ||
+      expected.phase !== phase ||
+      expected.proposal !== undefined ||
+      expected.scopeDigest !== authorizedScope(scope, thread, authorize)
+    )
+      unavailable()
+    return replay(state, scope, expected).prompt
+  }
+
   return {
+    validate,
     begin(previous?: DiscussionWebCheckpoint) {
       return access(previous, (scopeDigest) => {
         if (previous !== undefined) {

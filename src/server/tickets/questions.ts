@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { DetailRef } from '../../api/common'
 import { ApiError } from '../../api/error'
 import type { StepRun } from '../../api/execution'
@@ -18,6 +19,7 @@ import { authorizeLoop } from '../engine/loop-limit'
 import type { ProjectState } from '../persistence/project-state'
 import type { StoredResult } from '../persistence/result-store'
 import {
+  type DiscussionJob,
   queueDiscussion,
   repairQuestion,
   type Thread,
@@ -384,6 +386,7 @@ export function escalateThread(
   reason: string,
   evidence: DetailRef[],
   context: TicketContext,
+  mode?: 'guidance-only',
 ) {
   const { ticket } = thread
   if (!text(reason)) invalid()
@@ -399,10 +402,15 @@ export function escalateThread(
     blocking: true,
     context,
     evidence,
-    content: `${ticket.title} at revision ${context.revision}: ${reason} What direction or further attempts do you authorize?`,
+    content: `${ticket.title} at revision ${context.revision}: ${reason} ${
+      mode === 'guidance-only'
+        ? 'What direction should be recorded? This answer will not retry the discussion or authorize further work.'
+        : 'What direction or further attempts do you authorize?'
+    }`,
   })
   const failed = thread.resolutions.at(-1)
   const canVerify =
+    mode !== 'guidance-only' &&
     ticket.evidence[0]?.kind === 'step_ticket' &&
     failed?.repair?.handback &&
     failed.verification?.outcome === 'failed' &&
@@ -416,6 +424,172 @@ export function escalateThread(
     ...(canVerify ? { actions: ['verify' as const] } : {}),
   }
   return question
+}
+
+function originalResult(stepRunId: string, evidence: DetailRef[]) {
+  const refs = evidence.filter(
+    (ref) => ref.kind === 'result' && ref.id === stepRunId,
+  )
+  return refs.length === 1 && refs[0]?.revision ? refs[0] : undefined
+}
+
+function ticketOriginResult(
+  state: ProjectState,
+  ticket: Ticket,
+  revision?: string,
+) {
+  const { executionId, flow, context } = ticket
+  try {
+    const record = state.executions.get(executionId)
+    const run = record.runs.find(({ id }) => id === context.stepRunId)
+    if (
+      !run ||
+      run.executionId !== executionId ||
+      run.workId !== context.workId ||
+      !isDeepStrictEqual(record.flow.key, flow) ||
+      !isDeepStrictEqual(record.state.execution.flow, flow)
+    )
+      return
+    const data = state.results.get(run.id, revision)
+    if (
+      data.executionId === executionId &&
+      data.workId === run.workId &&
+      isDeepStrictEqual(data.flow, flow) &&
+      data.result.stepId === run.stepId &&
+      data.result.ref.stepRunId === run.id &&
+      text(data.result.ref.revision) &&
+      (revision === undefined || data.result.ref.revision === revision)
+    )
+      return {
+        resultRevision: data.result.ref.revision,
+        checkoutRevision: run.revision,
+      }
+  } catch (error) {
+    if (!(error instanceof ApiError && error.code === 'NOT_FOUND')) throw error
+  }
+}
+
+/** A discussion may override its route, but not the ticket's cited result. */
+function validateDiscussionOrigin(state: ProjectState, ticket: Ticket) {
+  const { context } = ticket
+  const cited = ticket.evidence.find(
+    (ref) => ref.kind === 'result' && ref.id === context.stepRunId,
+  )
+  if (!cited) return
+  const current = ticketOriginResult(state, ticket)
+  if (
+    !current ||
+    current.resultRevision !== cited.revision ||
+    (context.revision !== current.resultRevision &&
+      context.revision !== current.checkoutRevision)
+  )
+    stale()
+}
+
+/** Validate the captured route without moving either the job or the ticket. */
+export function validateDiscussionRoute(
+  state: ProjectState,
+  ticket: Ticket,
+  job: DiscussionJob,
+  trigger: Message,
+  context: TicketContext,
+) {
+  validateDiscussionOrigin(state, ticket)
+  validateContext(state, ticket, context, ticket.evidence, true)
+  const { actor } = job
+  if (actor.type !== 'step' || job.answerId !== undefined) return
+  const alternate = trigger.mentions.find(
+    ({ participant, workId }) =>
+      participant.type === 'step' &&
+      participant.stepId === actor.stepId &&
+      workId !== undefined &&
+      workId !== ticket.context.workId,
+  )?.workId
+  if (alternate === undefined) return
+
+  // Match the explicit Work selection used to enqueue this mention. The
+  // stored run, not merely the worktree or Git HEAD, must still be current.
+  const selected = state.executions
+    .get(ticket.executionId)
+    .runs.findLast(
+      (run) => run.stepId === actor.stepId && run.workId === alternate,
+    )
+  if (
+    !selected ||
+    selected.executionId !== ticket.executionId ||
+    selected.id !== context.stepRunId ||
+    selected.workId !== context.workId ||
+    selected.revision !== context.revision
+  )
+    stale()
+}
+
+function verifiedReplacement(state: ProjectState, ticket: Ticket) {
+  if (ticket.proposal || ticket.action) return
+  const previous = originalResult(ticket.context.stepRunId, ticket.evidence)
+  if (!previous?.revision) return
+  const old = ticketOriginResult(state, ticket, previous.revision)
+  const current = old && ticketOriginResult(state, ticket)
+  if (
+    current &&
+    current.resultRevision !== previous.revision &&
+    (ticket.context.revision === previous.revision ||
+      ticket.context.revision === current.checkoutRevision)
+  )
+    return {
+      previous,
+      replacement: { ...previous, revision: current.resultRevision },
+    }
+}
+
+/** Record direction on the replacement result without moving the underlying ticket. */
+export function escalateDiscussion(
+  state: ProjectState,
+  thread: Thread,
+  route: TicketContext | undefined,
+  reason: string,
+) {
+  const { ticket } = thread
+  if (
+    !ticket.evidence.some(({ kind }) =>
+      ['merge_decision', 'repair_acceptance', 'step_loop'].includes(kind),
+    )
+  ) {
+    const changed = verifiedReplacement(state, ticket)
+    if (changed) {
+      const { previous, replacement } = changed
+      const assignedWork =
+        route && route.workId !== ticket.context.workId
+          ? ' The separately selected Work for this reply was not retargeted.'
+          : ''
+      return escalateThread(
+        thread,
+        `Result revision ${previous.revision} was superseded by ${replacement.revision}. ${reason}${assignedWork}`,
+        [...ticket.evidence, replacement],
+        { ...ticket.context, revision: replacement.revision },
+        'guidance-only',
+      )
+    }
+  }
+  return escalateThread(thread, reason, ticket.evidence, ticket.context)
+}
+
+// The guidance-only shape retains the whole original evidence projection and
+// appends exactly the checked replacement result on the original run and work.
+function supersededDiscussionGuidance(ticket: Ticket, q: Question) {
+  const historical = q.evidence.slice(0, -1)
+  const old = originalResult(ticket.context.stepRunId, historical)
+  const ref = q.evidence.at(-1)
+  return (
+    !!old?.revision &&
+    q.context.stepRunId === ticket.context.stepRunId &&
+    q.context.workId === ticket.context.workId &&
+    ref?.kind === 'result' &&
+    ref.id === old.id &&
+    ref.revision === q.context.revision &&
+    ref.revision !== old.revision &&
+    isDeepStrictEqual(historical, ticket.evidence.slice(0, historical.length))
+  )
 }
 
 export function escalate(
@@ -669,6 +843,8 @@ export function submitAnswer(
           e.revision === q.context.revision,
       )
       const escalation = thread.ticket.escalation?.questionId === q.id
+      const guidance =
+        escalation && supersededDiscussionGuidance(thread.ticket, q)
       const action = request.intervention
       if (action !== undefined) {
         if (
@@ -676,6 +852,7 @@ export function submitAnswer(
           authorization ||
           request.questions.length !== 1 ||
           !escalation ||
+          guidance ||
           !thread.ticket.escalation?.actions?.includes(action.kind)
         )
           invalid()
@@ -689,7 +866,10 @@ export function submitAnswer(
           q.evidence,
           !!message.replyTo,
         )
-      if (
+      if (guidance) {
+        const current = verifiedReplacement(state, thread.ticket)
+        if (current?.replacement.revision !== q.context.revision) stale()
+      } else if (
         escalation &&
         q.evidence.some(
           (e) =>
@@ -705,7 +885,16 @@ export function submitAnswer(
         )
           stale()
       }
-      return { thread, q, message, acceptance, escalation, merge, branch }
+      return {
+        thread,
+        q,
+        message,
+        acceptance,
+        escalation,
+        merge,
+        branch,
+        guidance,
+      }
     })
     const answer: Answer = {
       id: crypto.randomUUID(),
@@ -716,11 +905,12 @@ export function submitAnswer(
       kind: 'decision',
       createdAt: now(),
       targets: selected.map(
-        ({ q, acceptance, escalation, merge, branch }, i) => ({
+        ({ q, acceptance, escalation, merge, branch, guidance }, i) => ({
           questionId: q.id,
           workId: q.context.workId,
           revision: q.context.revision,
-          evidence: merge ? q.evidence : request.questions[i]?.evidence,
+          evidence:
+            merge || guidance ? q.evidence : request.questions[i]?.evidence,
           application:
             branch ||
             merge ||
@@ -740,7 +930,17 @@ export function submitAnswer(
       acceptance,
       escalation,
       branch,
+      guidance,
     } of selected) {
+      if (guidance) {
+        // Direction here is a historical answer only, not a decision that
+        // requeues the old assignment or starts repair/verification.
+        thread.ticket.escalation = null
+        q.status = 'answered'
+        q.answer = answer
+        message.answers.push(answer)
+        continue
+      }
       if (branch) acceptBranchAnswer(state, thread, q, answer.content)
       if (authorizeLoop(thread, q, answer.content)) {
         const target = answer.targets.find((t) => t.questionId === q.id)

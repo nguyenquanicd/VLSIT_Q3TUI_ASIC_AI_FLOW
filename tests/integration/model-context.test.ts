@@ -350,8 +350,8 @@ function ticketPass() {
     questions: [],
     resolutions: [],
   }
-  const build = () =>
-    buildTicketContext(ctx, thread, context, receiver.id, 'issue')
+  const build = (mode?: 'revalidate') =>
+    buildTicketContext(ctx, thread, context, receiver.id, 'issue', mode)
   return { build, thread, receiver, reports, revision }
 }
 
@@ -418,6 +418,18 @@ test('ticket dispatch rechecks receiver ownership, reporting grants and working 
   ctx.task.read = ['reports']
   writeFileSync(join(work, input), 'changed after dispatch')
   expect(build).toThrow('Reported input changed')
+})
+
+test('read-only ticket projection requires existing session and evidence and matches initial projection', () => {
+  const { build, receiver } = ticketPass()
+  expect(() => build('revalidate')).toThrow('session changed')
+  expect(ctx.state.models.findStepSession(flow, receiver.id)).toBeUndefined()
+  ctx.state.models.stepSession(flow, receiver.id)
+  expect(() => build('revalidate')).toThrow()
+  const original = build()
+  expect(build('revalidate')).toEqual(original)
+  writeFileSync(join(work, input), 'replaced while authorizing')
+  expect(() => build('revalidate')).toThrow('Reported input changed')
 })
 
 test.each(['reporter', 'receiver'] as const)(

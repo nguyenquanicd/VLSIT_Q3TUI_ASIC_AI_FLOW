@@ -16,17 +16,19 @@ import {
   type DiscussionReply,
   MissingDecisionStep,
   participantName as name,
+  resolveDiscussion as resolve,
 } from './discussion-model'
+import type { DiscussionClaim } from './discussion-web'
+import { DiscussionInterrupted } from './discussion-web-turn'
 import {
   checkLimits,
   discussionQuestion,
-  escalate,
+  escalateDiscussion,
   escalateThread,
   markInformational,
   resumeQuestion,
   save,
   settleTaskThread,
-  validateContext,
 } from './questions'
 import { stepProposal } from './repair'
 import { participants } from './service'
@@ -40,21 +42,11 @@ type Respond = (
   checkpoint: (
     before: InspectionCheckpoint | undefined,
     after: InspectionCheckpoint,
+    validate?: (latest: Thread) => void,
   ) => void,
+  interrupted?: boolean,
+  claim?: DiscussionClaim,
 ) => Promise<DiscussionReply>
-function resolve(state: ProjectState, thread: Thread, job: DiscussionJob) {
-  const { ticket } = thread
-  const message = thread.messages.find((m) => m.id === job.messageId)
-  const actor = job.actor
-  const candidate = participants(state, ticket).find(
-    (c) => name(c.participant) === name(actor),
-  )
-  if (!message || !candidate) throw Error('Participant unavailable')
-  const context = job.context ?? message.context ?? ticket.context
-  validateContext(state, ticket, context, ticket.evidence, true)
-  return { message, context }
-}
-
 function publish(
   state: ProjectState,
   thread: Thread,
@@ -297,6 +289,14 @@ function closed(thread: Thread) {
   )
 }
 
+const interruption =
+  'A discussion request was interrupted. Check the last message before retrying.'
+
+function guidanceContext(thread: Thread, head: DiscussionJob) {
+  const trigger = thread.messages.find(({ id }) => id === head.messageId)
+  return trigger && (head.context ?? trigger.context ?? thread.ticket.context)
+}
+
 export function discussion(
   state: ProjectState,
   respond: Respond,
@@ -306,19 +306,59 @@ export function discussion(
   const controller = new AbortController()
   const { signal } = controller
   const active = new Map<string, Promise<void>>()
+  const draining = new Set<string>()
   const store = state.tickets
   async function drain(
     id: string,
     recovery?: 'settings' | { connectionId: string },
     signal = controller.signal,
   ) {
+    if (draining.has(id)) return
+    draining.add(id)
+    try {
+      await drainJobs(id, recovery, signal)
+    } finally {
+      draining.delete(id)
+    }
+  }
+  async function drainJobs(
+    id: string,
+    recovery: 'settings' | { connectionId: string } | undefined,
+    signal: AbortSignal,
+  ) {
     while (!signal.aborted) {
       const thread = store.get(id)
       const job = thread.discussion?.[0]
       if (!job) return
+      let owned = structuredClone(job)
+      const owns = (current: Thread) =>
+        isDeepStrictEqual(current.discussion?.[0], owned)
+      function withHead(write: (latest: Thread, head: DiscussionJob) => void) {
+        return store.atomic(() => {
+          const latest = store.get(id)
+          const head = latest.discussion?.[0]
+          if (!head || !owns(latest)) return false
+          write(latest, head)
+          return true
+        })
+      }
+      const claim: DiscussionClaim = {
+        require(current) {
+          if (!owns(current)) throw Error('Discussion changed')
+        },
+        advanceWeb(before, after) {
+          if (!isDeepStrictEqual(owned.web, before))
+            throw Error('Discussion changed')
+          owned.web = structuredClone(after)
+        },
+      }
       if (closed(thread)) {
-        delete thread.discussion
-        store.put(thread)
+        withHead((latest) => {
+          if (closed(latest)) {
+            delete latest.discussion
+            store.put(latest)
+          }
+        })
         return
       }
       if (
@@ -334,24 +374,39 @@ export function discussion(
         state.usage.budget(thread.ticket.executionId)?.ticketId
       )
         return
-      if (job.status === 'running') {
-        store.atomic(() => {
-          delete thread.discussion
-          store.put(thread)
-          escalate(
-            state,
-            id,
-            'A discussion request was interrupted. Check the last message before retrying.',
-          )
-        })
-        notify()
+      const interrupted = job.status === 'running'
+      if (interrupted && !job.web) {
+        if (
+          withHead((latest, head) => {
+            delete latest.discussion
+            if (closed(latest)) {
+              store.put(latest)
+              return
+            }
+            escalateDiscussion(
+              state,
+              latest,
+              guidanceContext(latest, head),
+              interruption,
+            )
+            save(state, latest)
+          })
+        )
+          notify()
         return
       }
       checkLimits(state, thread, thread.ticket.context)
       if (closed(thread)) {
-        delete thread.discussion
-        save(state, thread)
-        notify()
+        if (
+          withHead((latest) => {
+            checkLimits(state, latest, latest.ticket.context)
+            if (closed(latest)) {
+              delete latest.discussion
+              save(state, latest)
+            }
+          })
+        )
+          notify()
         return
       }
       const question = thread.questions.find(
@@ -362,115 +417,148 @@ export function discussion(
         question.status !== 'open' &&
         name(question.recipient) === name(job.actor)
       ) {
-        thread.discussion?.shift()
-        store.put(thread)
+        if (
+          !withHead((latest) => {
+            latest.discussion?.shift()
+            store.put(latest)
+          })
+        )
+          return
         notify()
         if (schedule && thread.ticket.evidence[0]?.kind === 'step_ticket')
           return
         continue
       }
       try {
-        const { message, context } = resolve(state, thread, job)
-        delete job.held
+        let started:
+          | {
+              thread: Thread
+              head: DiscussionJob
+              route: ReturnType<typeof resolve>
+            }
+          | undefined
         if (
-          thread.ticket.evidence[0]?.kind === 'step_ticket' &&
-          (thread.ticket.status === 'open' ||
-            thread.ticket.status === 're-open')
-        ) {
-          thread.ticket.status = 'in-progress'
-          thread.ticket.updatedAt = new Date().toISOString()
-        }
-        job.status = 'running'
-        store.put(thread)
+          !withHead((latest, head) => {
+            if (closed(latest)) {
+              delete latest.discussion
+              store.put(latest)
+              return
+            }
+            const route = resolve(state, latest, head)
+            delete head.held
+            if (
+              latest.ticket.evidence[0]?.kind === 'step_ticket' &&
+              (latest.ticket.status === 'open' ||
+                latest.ticket.status === 're-open')
+            ) {
+              latest.ticket.status = 'in-progress'
+              latest.ticket.updatedAt = new Date().toISOString()
+            }
+            head.status = 'running'
+            store.put(latest)
+            started = { thread: latest, head, route }
+          }) ||
+          !started
+        )
+          return
+        const {
+          thread: claimed,
+          head,
+          route: { message, context },
+        } = started
+        owned = structuredClone(head)
         notify()
+        claim.require(store.get(id))
         const reply = await respond(
-          thread,
+          claimed,
           message,
-          job.actor,
+          head.actor,
           context,
           signal,
-          (before, after) => {
+          (before, after, validate) => {
             signal.throwIfAborted()
-            store.atomic(() => {
-              const latest = store.get(id)
-              const head = latest.discussion?.[0]
-              if (
-                closed(latest) ||
-                !head ||
-                head.status !== 'running' ||
-                head.messageId !== job.messageId ||
-                head.answerId !== job.answerId ||
-                name(head.actor) !== name(job.actor) ||
-                !isDeepStrictEqual(head.inspection, before) ||
-                !isDeepStrictEqual(
-                  resolve(state, latest, head).context,
-                  context,
+            if (
+              !withHead((latest, head) => {
+                if (
+                  closed(latest) ||
+                  head.status !== 'running' ||
+                  !isDeepStrictEqual(head.inspection, before) ||
+                  !isDeepStrictEqual(
+                    resolve(state, latest, head).context,
+                    context,
+                  )
                 )
-              )
-                throw Error('Discussion changed')
-              head.inspection = after
-              store.put(latest)
-            })
+                  throw Error('Discussion changed')
+                validate?.(latest)
+                signal.throwIfAborted()
+                claim.require(store.get(id))
+                head.inspection = after
+                store.put(latest)
+              })
+            )
+              throw Error('Discussion changed')
+            owned.inspection = structuredClone(after)
           },
+          interrupted,
+          claim,
         )
         if (signal.aborted) return
-        store.atomic(() => {
-          const latest = store.get(id)
-          if (!closed(latest)) reply.validateInspection?.(latest)
-          const head = latest.discussion?.shift()
-          if (
-            head?.messageId !== job.messageId ||
-            head.answerId !== job.answerId ||
-            name(head.actor) !== name(job.actor)
-          )
-            throw Error('Discussion changed')
-          if (closed(latest)) {
-            delete latest.discussion
-            store.put(latest)
-            return
-          }
-          const decision = publish(state, latest, job, reply, context)
-          if (latest.guidanceId === thread.guidanceId) delete latest.guidanceId
-          save(state, latest)
-          if (decision && reply.application?.kind === 'information')
-            markInformational(state, decision.id)
-        })
+        if (
+          !withHead((latest) => {
+            if (closed(latest)) {
+              delete latest.discussion
+              store.put(latest)
+              return
+            }
+            reply.validatePublication?.(latest)
+            signal.throwIfAborted()
+            claim.require(store.get(id))
+            latest.discussion?.shift()
+            const decision = publish(state, latest, head, reply, context)
+            if (latest.guidanceId === claimed.guidanceId)
+              delete latest.guidanceId
+            save(state, latest)
+            if (decision && reply.application?.kind === 'information')
+              markInformational(state, decision.id)
+          })
+        )
+          return
       } catch (error) {
         if (signal.aborted) return
-        store.atomic(() => {
-          const latest = store.get(id)
-          const head = latest.discussion?.[0]
+        const handled = withHead((latest, head) => {
           if (closed(latest)) {
             delete latest.discussion
             store.put(latest)
-          } else if (error instanceof DiscussionBudgetHold && head) {
+          } else if (error instanceof DiscussionBudgetHold) {
             head.status = 'budget'
             store.put(latest)
-          } else if (error instanceof MissingDecisionStep && head) {
+          } else if (error instanceof MissingDecisionStep) {
             head.status = 'unavailable'
             store.put(latest)
-          } else if (error instanceof Hold && head) {
+          } else if (error instanceof Hold) {
             head.status = 'unavailable'
             head.held = error.request
             store.put(latest)
           } else {
             delete latest.discussion
-            store.put(latest)
-            if (!closed(latest))
-              escalate(
-                state,
-                id,
-                error instanceof ApiError &&
-                  thread.ticket.evidence[0]?.kind === 'step_ticket' &&
-                  error.code === 'BLOCKED'
+            escalateDiscussion(
+              state,
+              latest,
+              guidanceContext(latest, head),
+              error instanceof DiscussionInterrupted || interrupted
+                ? interruption
+                : error instanceof ApiError &&
+                    thread.ticket.evidence[0]?.kind === 'step_ticket' &&
+                    error.code === 'BLOCKED'
                   ? error.message
                   : 'Could not complete the reply from ' +
-                      name(job.actor) +
-                      '. Check the model, participant and worktree before retrying.',
-              )
+                    name(job.actor) +
+                    '. Check the model, participant and worktree before retrying.',
+            )
+            save(state, latest)
           }
         })
-        notify()
+        if (handled) notify()
         return
       }
       notify()
@@ -481,9 +569,11 @@ export function discussion(
     if (signal.aborted) return
     let queued = false
     for (const id of store.pendingDiscussions()) {
-      if (schedule) {
-        const thread = store.get(id)
-        if (thread.ticket.evidence[0]?.kind === 'step_ticket') {
+      if (
+        schedule &&
+        store.atomic(() => {
+          const thread = store.get(id)
+          if (thread.ticket.evidence[0]?.kind !== 'step_ticket') return false
           const job = thread.discussion?.[0]
           if (
             job &&
@@ -497,9 +587,11 @@ export function discussion(
             job.status = 'pending'
             store.put(thread)
           }
-          queued = true
-          continue
-        }
+          return true
+        })
+      ) {
+        queued = true
+        continue
       }
       if (active.has(id)) continue
       const pending = Promise.resolve()

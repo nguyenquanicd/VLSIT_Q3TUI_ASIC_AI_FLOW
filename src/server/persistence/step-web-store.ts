@@ -223,28 +223,36 @@ export class StepWebStore {
             binding.scopeDigest,
           ],
         )
-        const row = this.intent(key, binding)
-        const last = this.latest(key)
-        const attempts = last?.ordinal ?? 0
-        if (row.result !== null)
-          return {
-            status: 'terminal',
-            attempts,
-            feedback: { kind: 'result', text: row.result },
-          }
-        if (row.errorCode !== null)
-          return {
-            status: 'terminal',
-            attempts,
-            feedback: { kind: 'error', code: row.errorCode },
-          }
-        if (!last) return { status: 'ready', attempts: 0 }
-        if (last.outcome === null) return { status: 'pending', attempts }
-        if (last.outcome === 'rate_limited' || last.outcome === 'redirect')
-          return { status: 'settled', attempts, outcome: last.outcome }
-        return conflict()
+        return this.existing(binding)
       })
       .immediate()
+  }
+
+  /** Read the exact existing intent; never create or replace an intent. */
+  existing(binding: StepWebBinding): StepWebState {
+    return this.db.transaction((): StepWebState => {
+      const key = bindingKey(binding)
+      const row = this.intent(key, binding)
+      const last = this.latest(key)
+      const attempts = last?.ordinal ?? 0
+      if (row.result !== null)
+        return {
+          status: 'terminal',
+          attempts,
+          feedback: { kind: 'result', text: row.result },
+        }
+      if (row.errorCode !== null)
+        return {
+          status: 'terminal',
+          attempts,
+          feedback: { kind: 'error', code: row.errorCode },
+        }
+      if (!last) return { status: 'ready', attempts: 0 }
+      if (last.outcome === null) return { status: 'pending', attempts }
+      if (last.outcome === 'rate_limited' || last.outcome === 'redirect')
+        return { status: 'settled', attempts, outcome: last.outcome }
+      return conflict()
+    })()
   }
 
   /** Only the reservation winner receives its settlement token. */

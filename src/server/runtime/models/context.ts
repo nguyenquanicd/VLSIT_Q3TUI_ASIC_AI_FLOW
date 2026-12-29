@@ -14,7 +14,12 @@ import type {
   Parameters,
   ResolvedStep,
 } from '../../../api/workflow'
-import { capture, fingerprint, readBlob } from '../../artifacts/evidence'
+import {
+  capture,
+  fingerprint,
+  inspectEvidence,
+  readBlob,
+} from '../../artifacts/evidence'
 import { sanitize } from '../../assistant/context'
 import {
   type CapturedDocument,
@@ -534,6 +539,7 @@ export function buildTicketContext(
   context: TicketContext,
   actor: ResolvedStep['id'],
   messageId: string,
+  mode?: 'revalidate',
 ) {
   const { ticket } = thread
   const report = ticket.evidence[0]
@@ -568,6 +574,12 @@ export function buildTicketContext(
     .find((i) => i.id === report.id)
   const read = reporter && invocation && reportInputs(reporter, invocation)
   if (!reporter || !read) invalid('Invalid ticket origin.')
+  const sessionId =
+    mode === 'revalidate'
+      ? state.models.findStepSession(record.flow.key, actor)
+      : undefined
+  if (mode === 'revalidate' && !sessionId)
+    invalid('Ticket STEP session changed.')
 
   // An investigation can only read the intersection of the original report
   // and the current grants. Never reuse files from an earlier handling pass.
@@ -588,7 +600,10 @@ export function buildTicketContext(
     )
       invalid('Ticket evidence is no longer authorized.')
     if (Object.hasOwn(revisions, ref.id)) continue
-    const snapshot = capture(state.root, run.worktree, artifact)
+    const snapshot =
+      mode === 'revalidate'
+        ? inspectEvidence(run.worktree, artifact)
+        : capture(state.root, run.worktree, artifact)
     if (snapshot.revision !== ref.revision) invalid('Reported input changed.')
     revisions[ref.id] = snapshot.revision
     for (const file of snapshot.files) {
@@ -658,7 +673,7 @@ export function buildTicketContext(
   const expected = 'Explain the finding and identify any necessary change.'
   return {
     kind: 'ticket',
-    step_session_id: stepSession(state, record, actor),
+    step_session_id: sessionId ?? stepSession(state, record, actor),
     work_id: run.workId,
     step: actor,
     flow_execution_id: run.executionId,

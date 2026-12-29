@@ -58,6 +58,35 @@ type TicketDispatchResult =
   | { kind: 'text'; text: string }
   | { kind: 'proposal'; nativeWeb: NonNullable<ModelReply['nativeWeb']> }
 
+function ticketAuthority(
+  attribution: DiscussionAttribution,
+  options: TicketDispatchOptions,
+  prompt: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted()
+  if (
+    attribution.owner !== 'step' ||
+    typeof attribution.taskInvocationId !== 'string' ||
+    !/^discussion:\S+$/.test(attribution.taskInvocationId) ||
+    typeof options?.authorize !== 'function'
+  )
+    throw new ApiError(
+      'PERMISSION_DENIED',
+      'Discussion request is not authorized.',
+    )
+  const { authorize } = options
+  return () => {
+    signal.throwIfAborted()
+    if (authorize(prompt) !== true)
+      throw new ApiError(
+        'PERMISSION_DENIED',
+        'Discussion request is not authorized.',
+      )
+    signal.throwIfAborted()
+  }
+}
+
 export function assistantModel(
   state: ProjectState,
   settings: SettingsApi,
@@ -159,6 +188,44 @@ function ticketHistoryIds(prompt: string) {
   }
 }
 
+/** Per-attempt STEP discussion authority, with the existing text-only wire. */
+export function offlineTicketStepDispatch(
+  state: ProjectState,
+  usage: UsageApi,
+  send: ModelSend,
+  notify: () => void,
+) {
+  const dispatch = meteredDispatch(state, usage, send, notify)
+  return async (
+    attribution: DiscussionAttribution,
+    ref: unknown,
+    prompt: string,
+    signal: AbortSignal,
+    requestId: string,
+    options: TicketDispatchOptions,
+  ): Promise<string> => {
+    const require = ticketAuthority(attribution, options, prompt, signal)
+    try {
+      return await dispatch(
+        attribution,
+        ref,
+        prompt,
+        signal,
+        requestId,
+        textReply,
+        undefined,
+        options.retries,
+        options.onRetryWait,
+        require,
+      )
+    } catch (error) {
+      // A known model hold is not authority to keep a stale assignment alive.
+      if (error instanceof Hold) require()
+      throw error
+    }
+  }
+}
+
 /** Explicit, web-only discussion dispatch. Proposals never execute here. */
 export function ticketStepDispatch(
   state: ProjectState,
@@ -175,18 +242,8 @@ export function ticketStepDispatch(
     requestId: string,
     options: TicketDispatchOptions,
   ): Promise<TicketDispatchResult> => {
-    signal.throwIfAborted()
-    if (
-      attribution.owner !== 'step' ||
-      typeof attribution.taskInvocationId !== 'string' ||
-      !/^discussion:\S+$/.test(attribution.taskInvocationId) ||
-      typeof options?.authorize !== 'function'
-    )
-      throw new ApiError(
-        'PERMISSION_DENIED',
-        'Discussion request is not authorized.',
-      )
-    const { authorize, retries, onRetryWait } = options
+    const require = ticketAuthority(attribution, options, prompt, signal)
+    const { retries, onRetryWait } = options
     const ids = ticketHistoryIds(prompt)
     return dispatch<TicketDispatchResult>(
       attribution,
@@ -211,14 +268,8 @@ export function ticketStepDispatch(
       undefined,
       retries,
       onRetryWait,
-      () => {
-        if (authorize(prompt) !== true)
-          throw new ApiError(
-            'PERMISSION_DENIED',
-            'Discussion request is not authorized.',
-          )
-        signal.throwIfAborted()
-      },
+      require,
+      'ticket-web',
     )
   }
 }
@@ -240,6 +291,7 @@ function meteredDispatch(
     retries = 0,
     onRetryWait?: RetryWait,
     requireTicketAuthority?: () => void,
+    wire?: 'ticket-web',
   ) => {
     let resuming = false
     for (;;) {
@@ -302,6 +354,7 @@ function meteredDispatch(
         tokens: {},
         cost: { kind: 'unknown' },
       }
+      requireTicketAuthority?.()
       state.usage.put(call)
       let streamed = false
       let retryAt: string | undefined
@@ -311,7 +364,7 @@ function meteredDispatch(
           connectionId,
           modelId,
           ...(selection?.variant && { variant: selection.variant }),
-          ...(requireTicketAuthority && {
+          ...(wire === 'ticket-web' && {
             promptKind: 'ticket-step',
             nativeWeb: true,
           }),

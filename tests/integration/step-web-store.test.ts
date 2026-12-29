@@ -143,6 +143,23 @@ test('the exact binding is required on every operation and terminal replay', () 
   })
 })
 
+test('reading exact existing intent state cannot create a missing or mismatched intent', () => {
+  const { stepWeb: store } = open()
+  expect(() => store.existing(search)).toThrow(conflict)
+  expect(store.requestIds(search.invocationId)).toEqual([])
+  expect(store.bind(search)).toEqual(store.existing(search))
+  expect(() => store.existing(fetch)).toThrow(conflict)
+  const token = store.reserve(search, tavily)
+  expect(store.existing(search)).toEqual({ status: 'pending', attempts: 1 })
+  store.settle(search, token, result)
+  expect(store.existing(search)).toEqual({
+    status: 'terminal',
+    attempts: 1,
+    feedback: result,
+  })
+  expect(store.requestIds(search.invocationId)).toEqual([search.requestId])
+})
+
 test('competing SQLite writers cannot reserve the same physical send', () => {
   open().stepWeb.bind(search)
   const winnerDb = inspect()

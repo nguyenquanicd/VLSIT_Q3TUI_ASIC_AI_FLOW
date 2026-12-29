@@ -959,18 +959,16 @@ sources:
       expect(git('show', `${candidate}:rtl.sv`).toString()).toBe(oldRTL)
       expect(stored().mergeState).toBe('pending')
       expect(gitText('rev-parse', 'main')).toBe(base)
-      for (const prompt of entered.values())
-        expect(JSON.parse(prompt)).toMatchObject({
+      for (const prompt of entered.values()) {
+        const request = JSON.parse(prompt)
+        expect(request).toMatchObject({
           workspace: { head_revision: candidate },
-          assignment: {
-            inputs: [
-              {
-                artifact_id: 'netlist',
-                files: [{ path: 'netlist.sv', content: netlist }],
-              },
-            ],
-          },
+          assignment: { inputs: [{ artifact_id: 'netlist' }] },
         })
+        expect(request.assignment.inputs[0].files).toEqual([
+          { path: 'netlist.sv' },
+        ])
+      }
 
       writeFileSync(join(root, 'rtl.sv'), newRTL)
       git('add', 'rtl.sv')

@@ -283,12 +283,28 @@ export function matchingPaths(worktree: string, artifact: ResolvedArtifact) {
 
 // A freshness probe never publishes blobs or writes to the project.
 export function fingerprint(worktree: string, artifact: ResolvedArtifact) {
+  return inspectEvidence(worktree, artifact).revision
+}
+
+/** Compute the same live metadata as capture, without publishing blobs. */
+export function inspectEvidence(
+  worktree: string,
+  artifact: ResolvedArtifact,
+): Evidence {
   return guarded(() => {
     const base = resolve(worktree)
     const selected = paths(base, artifact)
-    return digest(
-      selected.map((path) => [path, scan(join(base, path), () => {}).hash]),
-    )
+    const hashes: Record<string, string> = Object.create(null)
+    const files = selected.map((path) => {
+      const { hash, size, binary } = scan(join(base, path), () => {})
+      hashes[path] = hash
+      return { path, size, binary }
+    })
+    return {
+      files,
+      hashes,
+      revision: digest(selected.map((path) => [path, hashes[path]])),
+    }
   })
 }
 
