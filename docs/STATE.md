@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `75a1e03` (STEP reasoning transport).
+Updated 2026-12-29. Tracked checkpoint: `ebedbd4` (STEP model selection at dispatch).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -70,7 +70,8 @@ at `f74cd0d` and [ticket and repair continuity](verification/reviews/S10.md#tick
 at `97cbe35` and [native read recovery](verification/reviews/S10.md#native-read-recovery)
 at `2829f3b`. QC accepted [finding compaction](verification/reviews/S10.md#finding-compaction)
 at `0a7ae05` and [STEP reasoning transport](verification/reviews/S10.md#step-reasoning-transport)
-at `75a1e03`. Next: verify execution-only model selection at dispatch.
+at `75a1e03` and [selection storage and dispatch](verification/reviews/S10.md#selection-storage-and-dispatch)
+at `ebedbd4`. Next: verify project client access and model catalog checks.
 Step Inspect selection is not yet available.
 Web tools remain disabled.
 

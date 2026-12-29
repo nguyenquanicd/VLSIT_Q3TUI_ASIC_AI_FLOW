@@ -252,7 +252,39 @@ export interface ListActivitiesRequest extends PageRequest {
   executionId: ExecutionId
 }
 
+export interface StepModelTarget {
+  executionId: ExecutionId
+  stepId: StepInstanceId
+}
+
+export interface StepModelSelection {
+  model: string
+  variant: string | null
+}
+
+export interface StepModelState extends StepModelTarget {
+  capturedModel: string | null
+  selection: StepModelSelection | null
+  editable: boolean
+}
+
+export interface SetStepModelRequest extends StepModelTarget {
+  /** Null restores the captured model and default reasoning. */
+  selection: StepModelSelection | null
+  /** The selection displayed to the manager, before this edit. */
+  expected: StepModelSelection | null
+}
+
 export interface ExecutionApi {
+  getStepModel(
+    target: StepModelTarget,
+    options?: RequestOptions,
+  ): Promise<StepModelState>
+  getStepModelVariants(
+    request: StepModelTarget & { model: string },
+    options?: RequestOptions,
+  ): Promise<string[]>
+  setStepModel(request: SetStepModelRequest): Promise<void>
   /** Null means no saved preference; an empty selection is intentional. */
   getSelection(
     flow: FlowKey,

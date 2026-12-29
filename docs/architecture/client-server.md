@@ -43,6 +43,27 @@ describes that run in its own worktree. Flow grouping uses the current step
 state. Refresh on changes to execution, workflow or artifacts. Keep these
 queries available to read-only clients.
 
+`execution.getStepModel({ executionId, stepId })` reads the captured model and
+the persisted execution-only selection independently, including on historical
+executions and for observers. It returns those IDs and an `editable` flag.
+Use the exact qualified STEP instance ID, including spaces in its aliases.
+Only an attached manager can edit a STEP with LLM tasks in the current running,
+waiting, blocked, or paused execution. A captured model need not still be
+available in the catalog.
+
+Use `connections.list`, `connections.listModels`, and `assistant.cachedModels`
+to populate the picker without changing the Assistant session.
+`execution.getStepModelVariants({ executionId, stepId, model })` reads the
+available variant IDs for the exact catalog reference; an empty list offers
+only Default. `execution.setStepModel({ executionId, stepId, selection, expected })`
+takes the previous selection (or `null`) as a compare-and-set precondition.
+An explicit selection is `{ model, variant }`, with `variant: null` for Default;
+`selection: null` clears the override without a catalog lookup. Reject malformed
+or unavailable choices, unauthorized edits and stale writes. Recheck the
+client, execution, STEP and previous selection after catalog waits, which do
+not occupy the project command queue. A successful write publishes an execution
+invalidation without resuming, retrying, releasing holds, or changing the capture.
+
 | Channel | Use |
 | --- | --- |
 | HTTP GET | Snapshot, lists, detail views, history and bounded log reads. |

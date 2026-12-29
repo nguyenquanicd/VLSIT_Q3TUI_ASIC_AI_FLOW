@@ -61,6 +61,15 @@ selecting Default reasoning with an explicit model keeps that model and removes 
 Selections survive reopening but do not change the captured workflow, other STEP instances,
 or a new Execute.
 
+A managing client can set or clear the selection for a qualified STEP with LLM
+tasks in the current running, waiting, blocked, or paused execution. Read-only
+clients and history can display the captured model and stored selection but
+cannot edit them. Use an exact connection/model reference from the configured
+catalog and, when not Default, a variant offered for that model. Do not infer
+a connection, start sign-in, or change the selection when the previous value
+or target has changed. Clearing remains possible if the connection is no
+longer available.
+
 At each physical dispatch, use the latest execution-only selection, if any. This
 includes ordinary turns, tool continuations, authorized repair turns, and the acting
 STEP's ticket calls, including read-only inspections. Without a change, eligible Resume

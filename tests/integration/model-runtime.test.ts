@@ -24,6 +24,7 @@ import {
   type ModelSend,
 } from '../../src/server/runtime/models/types'
 import * as agentModule from '../../src/server/runtime/opencode/agent'
+import { connectionKey } from '../../src/server/runtime/opencode/hosts'
 import { modelSender } from '../../src/server/runtime/opencode/model'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { discoverProject } from '../../src/server/workspace/project'
@@ -141,6 +142,27 @@ Read the evidence, report a count, and select the next task.
 `,
       )
       try {
+        if (valid) {
+          for (const [kind, declaration] of [
+            ['flow', 'stages: [{chip: {as: "design review"}}]'],
+            ['stage', 'steps: [{chip: {as: "lint pass"}}]'],
+          ] as const) {
+            const key = { ...flow, kind }
+            const { revision } = await t.c.workflow.getDefinition(key)
+            await t.c.workflow.saveDefinition({
+              key,
+              revision,
+              content: `---
+schema_version: 1
+version: "1.0.0"
+description: Preserve qualified aliases
+${declaration}
+---
+${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-- /SYSTEM PROMPT -->\n' : ''}
+`,
+            })
+          }
+        }
         const definition = await t.c.workflow.getDefinition({
           ...flow,
           kind: 'step',
@@ -158,7 +180,11 @@ Read the evidence, report a count, and select the next task.
         mkdirSync(home, { recursive: true })
         writeFileSync(
           join(home, 'config.yaml'),
-          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+          `llm:
+  connections:
+    team: {provider: openai, models: {vendor/model: {}}}
+    alternate: {provider: chatgpt}
+`,
         )
         writeFileSync(join(t.root, 'report.json'), original)
         writeFileSync(
@@ -176,6 +202,7 @@ Read the evidence, report a count, and select the next task.
           check: (
             client: Awaited<ReturnType<typeof connectProject>>,
             state: ProjectState,
+            observer: Awaited<ReturnType<typeof connectProject>>,
           ) => Promise<T>,
         ) {
           const state = ProjectState.open(t.root)
@@ -191,7 +218,12 @@ Read the evidence, report a count, and select the next task.
           try {
             const client = await connectProject(socket)
             try {
-              return await check(client, state)
+              const observer = await connectProject(socket)
+              try {
+                return await check(client, state, observer)
+              } finally {
+                await observer.close()
+              }
             } finally {
               await client.close()
             }
@@ -201,8 +233,13 @@ Read the evidence, report a count, and select the next task.
           }
         }
 
+        const selected = { model: 'alternate/vendor/selected', variant: 'high' }
         const { executionId, run, invocationId, savedHistory } =
-          await withServer('initial', async (client, state) => {
+          await withServer('initial', async (client, state, observer) => {
+            state.assistantCatalog.write(
+              connectionKey('alternate', { provider: 'chatgpt' }),
+              [['vendor/selected', ['high']]],
+            )
             const preview = await client.execution.preview({ flow })
             const { executionId } = await client.execution.execute({
               previewId: preview.id,
@@ -219,12 +256,74 @@ Read the evidence, report a count, and select the next task.
             expect(JSON.parse(turns[1]?.prompt ?? '{}').history).toEqual(
               history,
             )
-            if (valid)
-              state.models.setStepSelection(executionId, run.stepId, {
-                model: 'alternate/vendor/selected',
-                variant: 'high',
-              })
             await client.execution.pause(executionId)
+            if (valid) {
+              const target = { executionId, stepId: run.stepId }
+              expect(run.stepId).toBe('design review.lint pass')
+              const before = await client.execution.getStepModel(target)
+              expect(before).toEqual({
+                ...target,
+                capturedModel: 'team/vendor/model',
+                selection: null,
+                editable: true,
+              })
+              expect(await observer.execution.getStepModel(target)).toEqual({
+                ...before,
+                editable: false,
+              })
+              expect(
+                await client.execution.getStepModelVariants({
+                  ...target,
+                  model: selected.model,
+                }),
+              ).toEqual(['high'])
+              const request = { ...target, selection: selected, expected: null }
+              await expect(
+                observer.execution.setStepModel(request),
+              ).rejects.toMatchObject({
+                code: 'PERMISSION_DENIED',
+              })
+              await expect(
+                client.execution.setStepModel({
+                  ...request,
+                  selection: { ...selected, variant: 'low' },
+                }),
+              ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+              expect(await client.execution.getStepModel(target)).toEqual(
+                before,
+              )
+              const chat = await client.assistant.getSession()
+              const changes = Promise.withResolvers<void>()
+              const unsubscribe = observer.subscribe((event) => {
+                if (
+                  event.type === 'project.changed' &&
+                  event.areas.includes('execution')
+                )
+                  changes.resolve()
+              })
+              try {
+                await client.execution.setStepModel(request)
+                await changes.promise
+              } finally {
+                unsubscribe()
+              }
+              await expect(
+                client.execution.setStepModel({
+                  ...request,
+                  selection: null,
+                }),
+              ).rejects.toMatchObject({ code: 'CONFLICT' })
+              expect(await observer.execution.getStepModel(target)).toEqual({
+                ...before,
+                editable: false,
+                selection: selected,
+              })
+              expect(await client.assistant.getSession()).toEqual(chat)
+              expect(
+                (await client.execution.getState(executionId)).execution.status,
+              ).toBe('paused')
+              expect(turns).toHaveLength(2)
+            }
             const savedHistory = state.models.history(route.id)
             expect(savedHistory).toMatchObject(history)
             expect(state.usage.executionCalls(executionId)).toHaveLength(2)
@@ -237,6 +336,15 @@ Read the evidence, report a count, and select the next task.
           ).toBe('paused')
           expect(turns).toHaveLength(2)
           expect(state.models.history(invocationId)).toEqual(savedHistory)
+          const target = { executionId, stepId: run.stepId }
+          if (valid) {
+            expect(await client.execution.getStepModel(target)).toEqual({
+              ...target,
+              capturedModel: 'team/vendor/model',
+              selection: selected,
+              editable: true,
+            })
+          }
           await client.execution.resume(executionId)
           const current = () => state.executions.get(executionId)
           await until(() => current().state.execution.status !== 'running')
@@ -299,8 +407,30 @@ Read the evidence, report a count, and select the next task.
             valid ? JSON.stringify(response) : original,
           )
           const branch = join(run.worktree, 'branch.txt')
-          if (valid) expect(readFileSync(branch, 'utf8')).toBe('accept\n')
-          else expect(existsSync(branch)).toBe(false)
+          if (valid) {
+            expect(readFileSync(branch, 'utf8')).toBe('accept\n')
+            await client.execution.setStepModel({
+              ...target,
+              expected: selected,
+              selection: { ...selected, variant: null },
+            })
+            expect(
+              (await client.execution.getStepModel(target)).selection,
+            ).toEqual({
+              ...selected,
+              variant: null,
+            })
+            await client.execution.setStepModel({
+              ...target,
+              expected: { ...selected, variant: null },
+              selection: null,
+            })
+            expect(await client.execution.getStepModel(target)).toMatchObject({
+              capturedModel: 'team/vendor/model',
+              selection: null,
+            })
+            expect(turns).toHaveLength(3)
+          } else expect(existsSync(branch)).toBe(false)
         })
       } finally {
         await t.close()

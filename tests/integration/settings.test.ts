@@ -29,6 +29,7 @@ import type {
 import { createOperations } from '../../src/server/application/operations'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import { ModelFailure } from '../../src/server/runtime/models/types'
 import * as accounts from '../../src/server/runtime/opencode/connections'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { initializeProject } from '../../src/server/workspace/project'
@@ -1210,6 +1211,196 @@ test.skipIf(process.platform !== 'linux')(
       restoreUserHome(previous)
     }
   },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'STEP selection catalog waits do not serialize reads or allow stale and detached writes',
+  async () => {
+    const gates = ['stale', 'replaced', 'detached'].map((id) => ({
+      id,
+      entered: Promise.withResolvers<AbortSignal | undefined>(),
+      release: Promise.withResolvers<void>(),
+      delivered: Promise.withResolvers<void>(),
+    }))
+    const [stale, replaced, detached] = gates
+    if (!stale || !replaced || !detached) throw Error('Missing catalog gate.')
+    const unexpected = async () => {
+      throw Error('Unexpected account mutation.')
+    }
+    const mock = spyOn(accounts, 'connections').mockImplementation(() => ({
+      list: async () => [],
+      listModels: async (id) => [`${id}/model`],
+      cachedModels: async () => [],
+      reasoningVariants: async (model, options) => {
+        const gate = gates.find(({ id }) => model === `${id}/model`)
+        if (gate) {
+          gate.entered.resolve(options?.signal)
+          // Deliberately ignore cancellation so the operation must reauthorize
+          // after the catalog resolves, even if the provider did not stop.
+          await gate.release.promise
+          gate.delivered.resolve()
+        }
+        return ['high']
+      },
+      withdrawReasoning() {},
+      close: async () => {},
+      authenticate: unexpected,
+      reconnect: unexpected,
+      cancelAuthentication: unexpected,
+    }))
+    const started = Promise.withResolvers<void>()
+    let t: Awaited<ReturnType<typeof setup>> | undefined
+    try {
+      t = await setup(
+        '/bin/true',
+        '',
+        `---
+schema_version: 1
+version: "1.0.0"
+description: Delay the STEP model catalog
+gate: manual
+model: original/model
+outputs:
+  report: {paths: [report.md]}
+tasks:
+  - draft: {type: llm, output_format: markdown, write: [{report: {from: response}}]}
+---
+<!-- draft -->
+Write a report.
+<!-- /draft -->
+`,
+        true,
+        '',
+        async ({ signal }) => {
+          started.resolve()
+          return new Promise((_, reject) => {
+            const stop = () => reject(new ModelFailure('interrupted'))
+            if (signal.aborted) stop()
+            else signal.addEventListener('abort', stop, { once: true })
+          })
+        },
+      )
+      const { c, observer, state } = t
+      const executionId = await t.start()
+      await started.promise
+      await c.execution.pause(executionId)
+      const target = { executionId, stepId: 'chip.chip' } as const
+      const tool = { executionId, stepId: 'chip.verify' } as const
+      const choice = { model: 'fast/model', variant: null }
+      expect(await c.execution.getStepModel(tool)).toMatchObject({
+        editable: false,
+      })
+      await expect(
+        c.execution.setStepModel({
+          ...tool,
+          selection: choice,
+          expected: null,
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+      const extra = {
+        ...target,
+        selection: choice,
+        expected: null,
+        extra: true,
+      }
+      const nestedExtra = {
+        ...target,
+        selection: { ...choice, extra: true },
+        expected: null,
+      }
+      for (const request of [
+        extra,
+        nestedExtra,
+        { ...extra, extra: undefined, stepId: 'chip. ' } as const,
+        {
+          ...target,
+          selection: { ...choice, model: 'fast/unknown' },
+          expected: null,
+        },
+      ]) {
+        await expect(c.execution.setStepModel(request)).rejects.toMatchObject({
+          code: 'VALIDATION_ERROR',
+        })
+      }
+      await expect(
+        c.execution.getStepModel({
+          ...target,
+          stepId: 'chip.missing',
+        }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+      const pending = (id: string, ref = target) =>
+        c.execution
+          .setStepModel({
+            ...ref,
+            selection: { model: `${id}/model`, variant: 'high' },
+            expected: null,
+          })
+          .then(
+            () => null,
+            (error: unknown) => error,
+          )
+      const staleResult = pending(stale.id)
+      await stale.entered.promise
+      expect(await observer.execution.getStepModel(target)).toMatchObject({
+        selection: null,
+        editable: false,
+      })
+      expect((await observer.getSnapshot()).execution?.execution.status).toBe(
+        'paused',
+      )
+      await c.execution.setStepModel({
+        ...target,
+        selection: choice,
+        expected: null,
+      })
+      stale.release.resolve()
+      expect(await staleResult).toMatchObject({ code: 'CONFLICT' })
+      expect(state.models.stepSelection(executionId, target.stepId)).toEqual(
+        choice,
+      )
+      await c.execution.setStepModel({
+        ...target,
+        selection: null,
+        expected: choice,
+      })
+
+      const replacedResult = pending(replaced.id)
+      await replaced.entered.promise
+      const replacement = await t.start()
+      expect(replacement).not.toBe(executionId)
+      replaced.release.resolve()
+      expect(await replacedResult).toMatchObject({ code: 'CONFLICT' })
+      expect(await c.execution.getStepModel(target)).toMatchObject({
+        selection: null,
+        editable: false,
+      })
+      await c.execution.pause(replacement)
+
+      const latest = { ...target, executionId: replacement }
+      const detachedResult = pending(detached.id, latest)
+      const signal = await detached.entered.promise
+      expect(signal?.aborted).toBe(false)
+      await c.close()
+      await until(() => signal?.aborted === true)
+      detached.release.resolve()
+      await detached.delivered.promise
+      expect(await detachedResult).not.toBeNull()
+      expect(await observer.execution.getStepModel(latest)).toMatchObject({
+        selection: null,
+        editable: false,
+      })
+      expect(state.models.stepSelection(replacement, target.stepId)).toBeNull()
+    } finally {
+      for (const gate of gates) gate.release.resolve()
+      try {
+        await t?.close()
+      } finally {
+        mock.mockRestore()
+      }
+    }
+  },
+  30000,
 )
 
 test('only user connections persist and unknown connection properties are filtered', async () => {

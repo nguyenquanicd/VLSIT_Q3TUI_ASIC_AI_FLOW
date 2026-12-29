@@ -2783,6 +2783,40 @@ export async function connectProject(socket: string): Promise<Client> {
         ),
     },
     execution: {
+      getStepModel: (input, options) =>
+        call(
+          'execution/getStepModel',
+          'GET',
+          input,
+          (value) =>
+            record(value) &&
+            Object.keys(value).length === 5 &&
+            value.executionId === input.executionId &&
+            stepId(value.stepId) &&
+            value.stepId === input.stepId &&
+            (value.capturedModel === null || string(value.capturedModel)) &&
+            (value.selection === null ||
+              (record(value.selection) &&
+                Object.keys(value.selection).length === 2 &&
+                isAssistantModelRef(value.selection.model) &&
+                (value.selection.variant === null ||
+                  isReasoningVariant(value.selection.variant)))) &&
+            boolean(value.editable),
+          options,
+        ),
+      getStepModelVariants: (input, options) =>
+        call(
+          'execution/getStepModelVariants',
+          'GET',
+          input,
+          (value) =>
+            Array.isArray(value) &&
+            value.every(isReasoningVariant) &&
+            new Set(value).size === value.length,
+          options,
+        ),
+      setStepModel: (input) =>
+        call('execution/setStepModel', 'POST', input, null),
       getSelection: (input, options) =>
         call(
           'execution/getSelection',

@@ -32,13 +32,16 @@ interface Client {
   lifetime: AbortController
 }
 
-// These reads do not need the project mutation queue. A slow model catalog
-// must not hold up another connection or a user command.
-const independentReads = new Set([
+// Catalog waits do not need the project command queue. STEP selection commits
+// synchronously after rechecking attachment, execution, and prior selection.
+const independentRequests = new Set([
   'GET /connections/list',
   'GET /connections/listModels',
   'GET /assistant/cachedModels',
   'GET /assistant/getReasoning',
+  'GET /execution/getStepModel',
+  'GET /execution/getStepModelVariants',
+  'POST /execution/setStepModel',
 ])
 
 const statuses: Record<ApiErrorCode, number> = {
@@ -222,7 +225,7 @@ export function serveProject(
   let busy = 0
   let stopping = false
   const stoppingSignal = new AbortController()
-  const reads = new Set<Promise<Response>>()
+  const independent = new Set<Promise<Response>>()
   function serialize<T>(run: () => Promise<T>) {
     busy++
     const result = queue.then(run)
@@ -337,7 +340,7 @@ export function serveProject(
   }
   function idleCheck() {
     if (clients.size || stopping) return
-    if (busy || reads.size || active?.background())
+    if (busy || independent.size || active?.background())
       idle = setTimeout(idleCheck, idleMs)
     else onIdle()
   }
@@ -434,7 +437,7 @@ export function serveProject(
           'This operation requires manager access.',
         )
       const stillAttached = () => clients.has(token)
-      if (independentReads.has(route)) {
+      if (independentRequests.has(route)) {
         const owner = session
         const attached = () => !stopping && owner === session && stillAttached()
         if (!attached())
@@ -446,17 +449,20 @@ export function serveProject(
         ])
         const pending = operations()
           .dispatch(request, client.info.access, attached, undefined, signal)
-          .then(({ value }) => {
+          .then(({ value, changed }) => {
+            if (changed?.length && owner === session) publish(changed)
             if (!attached())
               return failure(401, 'PERMISSION_DENIED', 'Client disconnected')
             signal.throwIfAborted()
-            return Response.json(value)
+            return value === undefined
+              ? new Response(null, { status: 204 })
+              : Response.json(value)
           })
-        reads.add(pending)
+        independent.add(pending)
         try {
           return await pending
         } finally {
-          reads.delete(pending)
+          independent.delete(pending)
         }
       }
       return serialize(async () => {
@@ -560,7 +566,7 @@ export function serveProject(
         const ended = active
         active = undefined
         for (const key of clients.keys()) detach(key, event)
-        await Promise.allSettled(reads)
+        await Promise.allSettled(independent)
         await ended?.close().catch(() => {})
         return new Response(null, { status: 204 })
       })
@@ -592,7 +598,7 @@ export function serveProject(
       if (force) for (const key of clients.keys()) detach(key)
       await server.stop(force)
       await queue
-      await Promise.allSettled(reads)
+      await Promise.allSettled(independent)
       clearTimeout(idle)
       await active?.close()
     },

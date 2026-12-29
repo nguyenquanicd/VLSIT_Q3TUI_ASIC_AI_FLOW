@@ -78,6 +78,7 @@ import { assistantRequest } from './assistant-requests'
 import { problemRequest } from './problem-requests'
 import { problems } from './problems'
 import { resultRequest } from './result-requests'
+import { stepModelRequests } from './step-model-requests'
 import { ticketRequest } from './ticket-requests'
 import { usageRequest } from './usage-requests'
 
@@ -377,6 +378,7 @@ export function createOperations(
     state.assistantCatalog,
   )
   const store = state.executions
+  const stepModels = stepModelRequests(state, accounts)
   function requireUpdate(
     { flow, documents }: ReturnType<typeof definitions.captureFlow>,
     revision: string,
@@ -948,6 +950,10 @@ export function createOperations(
         return { value: results.executionState(identifier(input)) }
       case 'GET /execution/getSelection':
         return { value: store.selection(flowKey(input)) }
+      case 'GET /execution/getStepModel':
+        return { value: stepModels.get(input, access) }
+      case 'GET /execution/getStepModelVariants':
+        return { value: await stepModels.variants(input, signal, attached) }
       case 'GET /execution/getResolvedFlow':
         return { value: store.get(identifier(input)).flow }
       case 'GET /execution/getStepRun':
@@ -1048,6 +1054,10 @@ export function createOperations(
         'Only the manager can edit this project.',
         { target: editTarget(route, input, obj) },
       )
+    if (route === 'POST /execution/setStepModel') {
+      await stepModels.set(input, signal, attached)
+      return { value: undefined, changed: ['execution'] }
+    }
     if (route.startsWith('POST /assistant/')) {
       const value = await assistantRequest(route, input, chat.api, {
         setReasoning: (input) =>
@@ -1444,6 +1454,9 @@ export function createOperations(
         recoverConnection(response.value.id, response.changed)
       }
       if (
+        // The STEP selection publication is a UI invalidation, not an
+        // opportunity to dispatch a pending delegated model call.
+        new URL(args[0].url).pathname !== '/execution/setStepModel' &&
         response.changed?.some(
           (area) =>
             area === 'execution' ||
