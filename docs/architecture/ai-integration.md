@@ -160,9 +160,9 @@ the projection when the parent resumes after inspection in the same pass.
 The read-only child, Assistant, and user-answer classifier do not receive it.
 Findings are private model context, not published messages or attachments.
 
-Ticket discussion, delegated decisions and STEP requests outside the native
-STEP route carry no SDK tools. A returned tool call fails the request before the
-SDK can execute it or follow up. The offline transport checks this.
+Delegated decisions and STEP requests outside the native STEP route carry no
+SDK tools. A returned tool call fails the request before the SDK can execute it
+or follow up. The offline transport checks this.
 
 For ordinary STEP invocations on the OpenAI-compatible Chat Completions
 adapter, the server marks the request internally. The SDK sends the stage's
@@ -186,10 +186,17 @@ without a ticket ID and proposal repair prompts with `kind: "ticket"` and a
 nonempty `assignment.ticket_id`. An ordinary request cannot use a ticket shape
 on this wire. Repair never exposes native reads, even with declared read grants;
 a competing native-read opt-in or native-read history fails validation.
+An internally marked `ticket-step` request can use the same web-only wire with
+the native-web opt-in. It accepts assigned STEP discussion replies and parent
+investigations, including after inspection, but not answer classification or
+the nested inspection task. It checks the STEP session, discussion actor and
+reply target, and the ticket ID in the corresponding reply or parent shape.
 No production dispatch enables native web.
 
-On this route the SDK encodes only the trusted `assignment.system_prompt` as a
-`developer` message, including when it is empty. The SDK worker returns the
+The SDK encodes only the trusted `assignment.system_prompt` as a `developer`
+message for an invocation or repair, including when it is empty. For an opted-in
+ticket reply or parent investigation it encodes only the top-level
+Q3-generated `instructions` in that role. The SDK worker returns the
 typed ID and arguments of one unexecuted native call. It does not read files,
 search, or fetch. A web proposal is validated with the same argument policy
 as the private web runner; this is not authority to send. Only a separate
@@ -198,10 +205,13 @@ call/feedback pairs from logical history to ordered Responses function call and
 output items, with no duplicate copies in the user JSON. When web is opted in,
 those pairs may mix the declared tools; IDs must be unique across both kinds
 of history and feedback is limited to 256 KiB per output. Repair history supports
-only web pairs. Results and errors are tool output strings, never messages in the
-developer role. Ticket and assignment data, repair decisions and findings remain
-user data. The SDK does not replay provider response IDs, encrypted reasoning,
-or other continuation state.
+only web pairs. Ticket requests use a separate top-level `web_history` array of
+web pairs, stripped from user JSON. Discussion history is preserved as user data,
+even when it resembles a tool pair. Results and errors are tool output strings,
+never messages in the developer role. Nested instructions, ticket and assignment
+data, inspection results, repair decisions, and findings remain user data. The SDK
+does not replay provider response IDs, encrypted reasoning, or other continuation
+state.
 
 The transport checks the complete Responses payload before dispatch, including
 reasoning settings for an explicit variant. It disables parallel calls and
@@ -217,9 +227,9 @@ JSON fields alone cannot select either route. Without native-tool eligibility,
 OpenAI Responses retains the logical user prompt and offers no SDK tools.
 Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
 use the native STEP route; the external adapter does not use the HTTP hook.
-Repair without the explicit opt-in, ticket discussion, nested inspection, delegated
-requests and Assistant chat do not opt into the ordinary STEP roles or native STEP
-route. Only the injected repair continuation path opts into this wire.
+Repair and ticket discussion without the explicit opt-in, nested inspection,
+delegated requests and Assistant chat do not use native STEP roles or tools.
+The ticket wire has no runtime caller or persistence.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 

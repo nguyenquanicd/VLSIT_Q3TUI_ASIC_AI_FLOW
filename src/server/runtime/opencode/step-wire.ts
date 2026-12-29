@@ -386,6 +386,97 @@ export function splitAssignment(context: Record<string, unknown>) {
   return { system, user }
 }
 
+function nonempty(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim()
+}
+
+// These are the discussion dispatcher shapes, not WorkContext assignments
+// for an invocation. Only the internal discriminator selects this split.
+function splitTicket(context: Record<string, unknown>) {
+  const { instructions, web_history: _webHistory, ...user } = context
+  const { discussion, assignment, inspection } = user
+  if (
+    !nonempty(instructions) ||
+    !nonempty(user.step_session_id) ||
+    !record(discussion) ||
+    !nonempty(discussion.actor) ||
+    discussion.actor === 'Assistant' ||
+    discussion.actor === 'User' ||
+    !nonempty(discussion.replyTo) ||
+    Object.hasOwn(discussion, 'application') ||
+    (Object.hasOwn(user, 'history') && !Array.isArray(user.history))
+  )
+    throw new ModelFailure('invalid')
+
+  if (user.kind === 'ticket') {
+    if (
+      user.step !== discussion.actor ||
+      !record(discussion.investigation) ||
+      Object.hasOwn(discussion, 'ticket') ||
+      !record(assignment) ||
+      assignment.recipient !== discussion.actor ||
+      !nonempty(assignment.ticket_id) ||
+      ['invocation_id', 'task_id', 'run_entry', 'system_prompt'].some((key) =>
+        Object.hasOwn(assignment, key),
+      ) ||
+      (Object.hasOwn(user, 'inspection') &&
+        (!record(inspection) ||
+          !exact(inspection, ['invocation', 'result']) ||
+          !nonempty(inspection.invocation) ||
+          typeof inspection.result !== 'string'))
+    )
+      throw new ModelFailure('invalid')
+  } else if (
+    Object.hasOwn(user, 'kind') ||
+    Object.hasOwn(user, 'assignment') ||
+    Object.hasOwn(user, 'inspection') ||
+    Object.hasOwn(discussion, 'investigation') ||
+    !record(discussion.ticket) ||
+    !nonempty(discussion.ticket.id)
+  )
+    throw new ModelFailure('invalid')
+  return { system: instructions, user }
+}
+
+function historyPair(
+  step: Pick<StepWire, 'tools' | 'ids'> & { web: boolean },
+  entry: Record<string, unknown>,
+  key: 'nativeRead' | 'nativeWeb',
+): Pair {
+  const { feedback, [key]: prior } = entry
+  if (!exact(entry, [key, 'feedback']) || !record(prior) || !record(feedback))
+    throw new ModelFailure('invalid')
+  const name =
+    key === 'nativeRead' && exact(prior, ['callId', 'path'])
+      ? readTool
+      : key === 'nativeWeb' &&
+          prior.kind === 'search' &&
+          exact(prior, ['callId', 'kind', 'query'])
+        ? searchTool
+        : key === 'nativeWeb' &&
+            prior.kind === 'fetch' &&
+            exact(prior, ['callId', 'kind', 'url'])
+          ? fetchTool
+          : undefined
+  if (!name) throw new ModelFailure('invalid')
+  const arg = argumentKeys[name]
+  const call = checkedCall(step, name, prior.callId, { [arg]: prior[arg] })
+  const output =
+    exact(feedback, ['result']) && typeof feedback.result === 'string'
+      ? feedback.result
+      : exact(feedback, ['error']) && typeof feedback.error === 'string'
+        ? JSON.stringify(feedback)
+        : undefined
+  if (
+    !call ||
+    output === undefined ||
+    (step.web && Buffer.byteLength(output) > maxFeedbackBytes)
+  )
+    throw new ModelFailure('invalid')
+  step.ids.add(call.callId)
+  return { ...call, output }
+}
+
 export function stepWire(
   prompt: string,
   model: string,
@@ -393,13 +484,15 @@ export function stepWire(
   variant?: Record<string, unknown>,
 ) {
   const repair = options.promptKind === 'repair-step'
+  const ticket = options.promptKind === 'ticket-step'
   const web = options.nativeWeb === true
-  if (repair && (!web || options.nativeRead === true))
+  if ((repair || ticket) && (!web || options.nativeRead === true))
     throw new ModelFailure('invalid')
-  const context = repair ? promptJson(prompt) : invocationJson(prompt)
+  const context = repair || ticket ? promptJson(prompt) : invocationJson(prompt)
   const access = context.access
   const canRead =
     !repair &&
+    !ticket &&
     options.nativeRead === true &&
     record(access) &&
     Array.isArray(access.read) &&
@@ -410,69 +503,45 @@ export function stepWire(
   if (web) tools.push(searchTool, fetchTool)
   if (!tools.length) return undefined
   if (web && !uniqueJsonKeys(prompt)) throw new ModelFailure('invalid')
-  const { system, user } = splitAssignment(context)
-  const { assignment } = user
-  if (
-    context.kind === 'invocation'
-      ? Object.hasOwn(assignment, 'ticket_id')
-      : !repair ||
-        context.kind !== 'ticket' ||
-        typeof assignment.ticket_id !== 'string' ||
-        !assignment.ticket_id.trim()
-  )
-    throw new ModelFailure('invalid')
   const pairs: Pair[] = []
   const ids = new Set<string>()
-  if (Object.hasOwn(context, 'history')) {
-    if (!Array.isArray(context.history)) throw new ModelFailure('invalid')
-    user.history = context.history.filter((entry: unknown) => {
-      if (!record(entry)) return true
-      const key = Object.hasOwn(entry, 'nativeRead')
-        ? 'nativeRead'
-        : Object.hasOwn(entry, 'nativeWeb')
-          ? 'nativeWeb'
-          : undefined
-      if (!key) return true
-      const { feedback, [key]: prior } = entry
-      if (
-        !exact(entry, [key, 'feedback']) ||
-        !record(prior) ||
-        !record(feedback)
-      )
-        throw new ModelFailure('invalid')
-      const name =
-        key === 'nativeRead' && exact(prior, ['callId', 'path'])
-          ? readTool
-          : key === 'nativeWeb' &&
-              prior.kind === 'search' &&
-              exact(prior, ['callId', 'kind', 'query'])
-            ? searchTool
-            : key === 'nativeWeb' &&
-                prior.kind === 'fetch' &&
-                exact(prior, ['callId', 'kind', 'url'])
-              ? fetchTool
-              : undefined
-      if (!name) throw new ModelFailure('invalid')
-      const arg = argumentKeys[name]
-      const call = checkedCall({ tools, ids }, name, prior.callId, {
-        [arg]: prior[arg],
-      })
-      const output =
-        exact(feedback, ['result']) && typeof feedback.result === 'string'
-          ? feedback.result
-          : exact(feedback, ['error']) && typeof feedback.error === 'string'
-            ? JSON.stringify(feedback)
+  const historyScope = { tools, ids, web }
+  const { system, user } = ticket
+    ? splitTicket(context)
+    : splitAssignment(context)
+  if (ticket) {
+    if (Object.hasOwn(context, 'web_history')) {
+      if (!Array.isArray(context.web_history)) throw new ModelFailure('invalid')
+      for (const entry of context.web_history) {
+        if (!record(entry)) throw new ModelFailure('invalid')
+        pairs.push(historyPair(historyScope, entry, 'nativeWeb'))
+      }
+    }
+  } else {
+    const { assignment } = user
+    if (
+      !record(assignment) ||
+      (context.kind === 'invocation'
+        ? Object.hasOwn(assignment, 'ticket_id')
+        : !repair ||
+          context.kind !== 'ticket' ||
+          !nonempty(assignment.ticket_id))
+    )
+      throw new ModelFailure('invalid')
+    if (Object.hasOwn(context, 'history')) {
+      if (!Array.isArray(context.history)) throw new ModelFailure('invalid')
+      user.history = context.history.filter((entry: unknown) => {
+        if (!record(entry)) return true
+        const key = Object.hasOwn(entry, 'nativeRead')
+          ? 'nativeRead'
+          : Object.hasOwn(entry, 'nativeWeb')
+            ? 'nativeWeb'
             : undefined
-      if (
-        !call ||
-        output === undefined ||
-        (web && Buffer.byteLength(output) > maxFeedbackBytes)
-      )
-        throw new ModelFailure('invalid')
-      ids.add(call.callId)
-      pairs.push({ ...call, output })
-      return false
-    })
+        if (!key) return true
+        pairs.push(historyPair(historyScope, entry, key))
+        return false
+      })
+    }
   }
   const id = model.toLowerCase()
   const gpt5Reasoning =

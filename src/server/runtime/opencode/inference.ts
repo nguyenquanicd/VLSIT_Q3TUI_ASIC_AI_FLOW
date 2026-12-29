@@ -589,7 +589,9 @@ export function inference(transport: Transport, gateway?: string) {
     const step =
       ((input.promptKind === 'ordinary-step' &&
         (input.nativeRead === true || input.nativeWeb === true)) ||
-        (input.promptKind === 'repair-step' && input.nativeWeb === true)) &&
+        ((input.promptKind === 'repair-step' ||
+          input.promptKind === 'ticket-step') &&
+          input.nativeWeb === true)) &&
       config.provider === 'openai' &&
       config.base_url === undefined &&
       selected.capabilities.tools === true
