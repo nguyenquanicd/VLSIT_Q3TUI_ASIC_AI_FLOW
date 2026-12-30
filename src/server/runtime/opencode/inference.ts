@@ -3,7 +3,7 @@ import type { Plugin } from '@opencode/plugin'
 import type { OpenCode } from '@opencode/sdk'
 import type { ConnectionConfig } from '../../../api/settings'
 import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
-import type { Credential } from './agent-credentials'
+import { type Credential, placeholder } from './agent-credentials'
 import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
 import { allowsReasoning, reasoningIds } from './reasoning'
@@ -19,6 +19,7 @@ import {
 } from './step-tools'
 import {
   isResponsesTerminal,
+  type ResponsesRoute,
   responsesEnvelope,
   responsesOptions,
   type StepWire,
@@ -32,6 +33,7 @@ type Attempt = {
   user: string
   system?: string
   step?: StepWire
+  stepLogin?: ChatGPTLogin
   envelope?: ReturnType<typeof responsesEnvelope>
   maxTokens?: number
   sent: boolean
@@ -44,6 +46,32 @@ type Attempt = {
   nativeUsage?: { counts: ReportedCounts; terminal: boolean }
 }
 type Transport = (request: Request) => Promise<Response>
+
+type ChatGPTLogin = {
+  id: string
+  method: string
+  account: string | undefined
+}
+
+function chatGPTLogin(
+  credential: Credential | undefined,
+): ChatGPTLogin | undefined {
+  // The worker's ChatGPT source exposes the resolved login identity. Never
+  // estimate it from the bearer token or fall back to an API credential.
+  if (
+    credential &&
+    'id' in credential &&
+    typeof credential.id === 'string' &&
+    credential.id &&
+    'methodID' in credential &&
+    typeof credential.methodID === 'string'
+  )
+    return {
+      id: credential.id,
+      method: credential.methodID,
+      account: credential.accountId,
+    }
+}
 
 function splitPrompt(
   input: ModelInput,
@@ -453,7 +481,7 @@ export function inference(transport: Transport, gateway?: string) {
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
         if (attempt.step) {
           stepContext(event, attempt.step)
-          attempt.maxTokens = responsesOptions(event)
+          attempt.maxTokens = responsesOptions(event, attempt.step)
           return
         }
         event.system =
@@ -489,25 +517,40 @@ export function inference(transport: Transport, gateway?: string) {
         )
           return
         const request = event.request
-        const body = await request.clone().json()
-        if (
-          attempt.sent ||
-          attempt.input.signal.aborted ||
-          !(attempt.step
-            ? event.model.id === attempt.input.modelId &&
-              stepRequest(event, body, attempt.step, attempt.maxTokens)
-            : allowedRequest(body, attempt))
-        )
-          return
+        const sdkBody = await request.clone().json()
+        if (attempt.sent || attempt.input.signal.aborted) return
+        const body = attempt.step
+          ? event.model.id === attempt.input.modelId &&
+            stepRequest(event, sdkBody, attempt.step, attempt.maxTokens)
+          : allowedRequest(sdkBody, attempt) && sdkBody
+        if (!body) return
         attempt.sent = true
         try {
+          const credential = await attempt.credential?.()
+          if (attempt.step && attempt.step.route !== 'api-key') {
+            const account = request.headers.get('chatgpt-account-id')
+            if (
+              !credential ||
+              credential.host !== new URL(request.url).hostname ||
+              !attempt.stepLogin ||
+              !isDeepStrictEqual(chatGPTLogin(credential), attempt.stepLogin) ||
+              account !== (attempt.stepLogin.account ?? null) ||
+              request.headers.get('authorization') !== `Bearer ${placeholder}`
+            ) {
+              attempt.failure = new ModelFailure('invalid')
+              return
+            }
+            if (attempt.step.route === 'codex')
+              request.headers.delete('x-codex-beta-features')
+          }
+          attempt.input.signal.throwIfAborted()
           const response = await transport(
             providerRequest(
               request,
               body,
               attempt.config,
               attempt.input,
-              await attempt.credential?.(),
+              credential,
             ),
           )
           if (!response.ok)
@@ -577,18 +620,50 @@ export function inference(transport: Transport, gateway?: string) {
       (!allowsReasoning(config) || !reasoningIds(selected).includes(variant))
     )
       throw new ModelFailure('invalid')
-    const step =
-      hasStepToolOptIn(input) &&
-      config.provider === 'openai' &&
-      config.base_url === undefined &&
-      selected.capabilities.tools === true
-        ? stepWire(
-            prompt,
-            selected.modelID,
-            input,
-            selected.variants?.find(({ id }) => id === variant)?.settings,
+    let route: ResponsesRoute | undefined
+    let stepLogin: ChatGPTLogin | undefined
+    if (hasStepToolOptIn(input) && selected.capabilities.tools === true) {
+      if (config.provider === 'openai' && config.base_url === undefined)
+        route = 'api-key'
+      if (config.provider === 'chatgpt' && credential) {
+        const active = (await host.credential.list()).find(
+          (c) => c.active && c.integrationID === providerID,
+        )?.value
+        if (active?.type === 'oauth') {
+          const account = active.metadata?.accountID
+          if (
+            active.methodID === 'chatgpt-token-sharing' &&
+            account === undefined
           )
-        : undefined
+            route = 'token-sharing'
+          if (
+            (active.methodID === 'chatgpt-browser' ||
+              active.methodID === 'chatgpt-headless') &&
+            typeof account === 'string' &&
+            account.trim()
+          )
+            route = 'codex'
+          if (route) {
+            stepLogin = chatGPTLogin(await credential())
+            if (
+              !stepLogin ||
+              stepLogin.method !== active.methodID ||
+              stepLogin.account !== account
+            )
+              throw new ModelFailure('invalid')
+          }
+        }
+      }
+    }
+    const step = route
+      ? stepWire(
+          prompt,
+          selected.modelID,
+          input,
+          selected.variants?.find(({ id }) => id === variant)?.settings,
+          route,
+        )
+      : undefined
     const price = selected.cost.find((c) => !c.tier)
     const rates =
       config.models?.[modelId]?.pricing ??
@@ -627,6 +702,7 @@ export function inference(transport: Transport, gateway?: string) {
       input,
       ...wirePrompt,
       step,
+      stepLogin,
       envelope: step ? responsesEnvelope(step) : undefined,
       config,
       credential,

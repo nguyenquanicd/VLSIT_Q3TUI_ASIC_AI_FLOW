@@ -33,6 +33,35 @@ export function isResponsesTerminal(type: unknown) {
   )
 }
 
+// Do not treat frames the SDK decoder may ignore (e.g. hosted search progress)
+// as part of a proven OAuth exchange.
+const oauthResponsesEvents = new Set<unknown>([
+  'response.created',
+  'response.queued',
+  'response.in_progress',
+  'response.completed',
+  'response.incomplete',
+  'response.failed',
+  'error',
+  'response.output_item.added',
+  'response.output_item.done',
+  'response.function_call_arguments.delta',
+  'response.function_call_arguments.done',
+  'response.content_part.added',
+  'response.content_part.done',
+  'response.output_text.delta',
+  'response.output_text.done',
+  'response.output_text.annotation.added',
+  'response.refusal.delta',
+  'response.refusal.done',
+  'response.reasoning_summary_part.added',
+  'response.reasoning_summary_part.done',
+  'response.reasoning_summary_text.delta',
+  'response.reasoning_summary_text.done',
+  'response.reasoning_text.delta',
+  'response.reasoning_text.done',
+])
+
 // The SDK's typed event is the source of the call. This independent check can
 // only reject it: the decoder may ignore unknown or terminal-only items.
 export function responsesEnvelope(step: StepWire) {
@@ -69,6 +98,8 @@ export function responsesEnvelope(step: StepWire) {
       if (!record(frame) || !uniqueJsonKeys(raw)) valid = false
       if (!record(frame)) return
       const { type } = frame
+      if (step.route !== 'api-key' && !oauthResponsesEvents.has(type))
+        valid = false
       // An unsuccessful terminal cannot be followed or overridden by a
       // successful one. The raw check also sees trailing errors the SDK may
       // ignore after accepting the first completion in this chunk.
@@ -217,6 +248,7 @@ export function stepWire(
   model: string,
   options: Pick<ModelInput, 'promptKind' | 'nativeRead' | 'nativeWeb'>,
   variant?: Record<string, unknown>,
+  route: ResponsesRoute = 'api-key',
 ) {
   const step = selectStepTools(prompt, options)
   if (!step) return undefined
@@ -238,14 +270,22 @@ export function stepWire(
           ...(summary !== undefined && { summary }),
         }
       : undefined
-  return { ...step, model, reasoning }
+  return { ...step, model, reasoning, route }
 }
+
+export type ResponsesRoute = 'api-key' | 'token-sharing' | 'codex'
+
+const responsesURL = {
+  'api-key': 'https://api.openai.com/v1/responses',
+  'token-sharing': 'https://api.openai.com/v1/responses',
+  codex: 'https://chatgpt.com/backend-api/codex/responses',
+} as const
 
 export type StepWire = NonNullable<ReturnType<typeof stepWire>>
 
-export function responsesOptions(event: Context) {
+export function responsesOptions(event: Context, step: StepWire) {
   event.options = {
-    maxTokens: event.options.maxTokens,
+    ...(step.route === 'api-key' && { maxTokens: event.options.maxTokens }),
     parallelToolCalls: false,
     store: false,
     include: [],
@@ -262,11 +302,11 @@ export function stepRequest(
   const { request } = event
   if (
     request.method !== 'POST' ||
-    request.url !== 'https://api.openai.com/v1/responses' ||
+    request.url !== responsesURL[step.route] ||
     event.model.providerID !== 'openai' ||
     !record(body)
   )
-    return false
+    return undefined
   const sdkInput = [
     { type: 'message', role: 'developer', content: step.system },
     {
@@ -288,11 +328,13 @@ export function stepRequest(
   const cacheKey = event.sessionID
     .replace(/^ses_(?=[0-9a-f]{64}$)/, '')
     .slice(0, 64)
-  return isDeepStrictEqual(body, {
+  const expected = {
     model: step.model,
     input: sdkInput,
     stream: true,
-    ...(maxTokens === undefined ? {} : { max_output_tokens: maxTokens }),
+    ...(step.route !== 'api-key' || maxTokens === undefined
+      ? {}
+      : { max_output_tokens: maxTokens }),
     store: false,
     parallel_tool_calls: false,
     ...(body.prompt_cache_key === undefined
@@ -307,5 +349,11 @@ export function stepRequest(
         strict: false,
       })),
     ...(body.tool_choice === undefined ? {} : { tool_choice: 'auto' }),
-  })
+  }
+  if (!isDeepStrictEqual(body, expected)) return undefined
+  // Codex expects top-level instructions. Move only the exact developer
+  // message checked above; never forward SDK-supplied instructions.
+  return step.route === 'codex'
+    ? { ...expected, instructions: step.system, input: sdkInput.slice(1) }
+    : body
 }

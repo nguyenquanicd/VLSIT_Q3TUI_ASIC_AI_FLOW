@@ -24,8 +24,105 @@ import {
   selectStepTools,
   typedCall,
 } from '../../src/server/runtime/opencode/step-tools'
+import {
+  stepRequest,
+  stepWire,
+} from '../../src/server/runtime/opencode/step-wire'
 
 if (!process.env.Q3_OFFLINE_MODEL) {
+  test('Responses endpoints and exceptions are specific to the selected STEP route', () => {
+    const user = {
+      kind: 'invocation',
+      assignment: {},
+      access: { read: ['rtl'] },
+    }
+    const system = 'Trusted stage prompt'
+    const prompt = JSON.stringify({
+      ...user,
+      assignment: { system_prompt: system },
+    })
+    const model = 'gpt-6-sol'
+    const options = { promptKind: 'ordinary-step', nativeRead: true } as const
+    const api = stepWire(prompt, model, options)
+    const sharing = stepWire(prompt, model, options, undefined, 'token-sharing')
+    const codex = stepWire(prompt, model, options, undefined, 'codex')
+    if (!api || !sharing || !codex) throw new Error('Expected a native wire')
+    const openai = 'https://api.openai.com/v1/responses'
+    const legacy = 'https://chatgpt.com/backend-api/codex/responses'
+    const event = (url: string, method = 'POST', providerID = 'openai') =>
+      ({
+        request: new Request(url, { method }),
+        model: { id: model, providerID },
+        sessionID: 'ses_fixture',
+      }) as Parameters<typeof stepRequest>[0]
+    const data = {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: JSON.stringify(user) }],
+    }
+    const payload = {
+      model,
+      input: [{ type: 'message', role: 'developer', content: system }, data],
+      stream: true,
+      store: false,
+      parallel_tool_calls: false,
+      tools: [
+        {
+          type: 'function',
+          name: 'q3_read_artifact',
+          description:
+            'Read a concrete artifact path authorized for this assignment.',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+            additionalProperties: false,
+          },
+          strict: false,
+        },
+      ],
+    }
+    const capped = { ...payload, max_output_tokens: 1024 }
+    expect(stepRequest(event(openai), capped, api, 1024)).toEqual(capped)
+    expect(stepRequest(event(openai), payload, api, 1024)).toBeUndefined()
+    expect(stepRequest(event(legacy), capped, api, 1024)).toBeUndefined()
+    expect(stepRequest(event(openai), payload, sharing, undefined)).toEqual(
+      payload,
+    )
+    expect(
+      stepRequest(event(openai), capped, sharing, undefined),
+    ).toBeUndefined()
+    expect(
+      stepRequest(event(legacy), payload, sharing, undefined),
+    ).toBeUndefined()
+    expect(
+      stepRequest(event(openai), payload, codex, undefined),
+    ).toBeUndefined()
+    expect(stepRequest(event(legacy), payload, codex, undefined)).toEqual({
+      ...payload,
+      instructions: system,
+      input: [data],
+    })
+    for (const target of [
+      event(`${legacy}?ignored=false`),
+      event('https://chatgpt.com/v1/responses'),
+      event(legacy, 'GET'),
+      event(legacy, 'POST', 'other'),
+    ])
+      expect(stepRequest(target, payload, codex, undefined)).toBeUndefined()
+    for (const drift of [
+      { ...payload, instructions: system },
+      { ...payload, store: true },
+      { ...payload, previous_response_id: 'resp_other' },
+      { ...payload, context_management: [] },
+      { ...payload, input: [data] },
+      { ...payload, tools: [{ type: 'web_search' }] },
+    ])
+      expect(
+        stepRequest(event(legacy), drift, codex, undefined),
+      ).toBeUndefined()
+  })
+
   test('shared STEP contract builds web-only repair and ticket proposals without executing effects', () => {
     const pair = {
       nativeWeb: { callId: 'prior', kind: 'search', query: 'RTL timing' },

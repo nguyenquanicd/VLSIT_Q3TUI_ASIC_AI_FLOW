@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- STEP can now request artifact reads and web tools through supported
+  ChatGPT subscription models without a separate OpenAI API key. This
+  covers token sharing and legacy browser or device sign-in with a linked
+  account. The same STEP permissions apply. Assistant behavior is unchanged.
 - On Linux, set `internet_access: true` in `STEP.md` to let eligible STEP
   models search the web and fetch public HTTPS pages during tasks, ticket
   discussions and repairs. Access defaults to `false`. Search sends the
@@ -26,7 +30,7 @@
   must fit within 4 KiB. Tasks still need their own permission to open files. Use
   separate STEP instances when tasks must not share knowledge.
 - Ordinary STEP tasks with read grants can use a native artifact read on
-  tool-capable models through the standard OpenAI Responses endpoint.
+  tool-capable OpenAI Responses and supported ChatGPT subscription models.
   Q3 Studio checks the task's permissions before reading the file and
   accounts for each follow-up request separately.
 - STEP model tasks now wait for your decision after 32 turns that need

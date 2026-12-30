@@ -173,8 +173,8 @@ skills, file data, evidence and authorized ticket feedback stay in the user
 message. Checkpoints and injected model senders still see the complete logical
 prompt.
 
-On first-party OpenAI Responses, an ordinary STEP request with the internal
-native-read opt-in, a tool-capable model and nonempty read grants exposes
+On a supported first-party Responses route, an ordinary STEP request with the
+internal native-read opt-in, a tool-capable model and nonempty read grants exposes
 `q3_read_artifact`. The same adapter can independently accept an internal
 native-web opt-in to expose `q3_web_search(query)` and `q3_web_fetch(url)`.
 The web definitions accept exactly one string argument each. They are local,
@@ -196,8 +196,10 @@ The Linux daemon can enable native web only through the dispatch gates below.
 The SDK encodes only the trusted `assignment.system_prompt` as a `developer`
 message for an invocation or repair, including when it is empty. For an opted-in
 ticket reply or parent investigation it encodes only the top-level
-Q3-generated `instructions` in that role. The SDK worker returns the
-typed ID and arguments of one unexecuted native call. It does not read files,
+Q3-generated `instructions` in that role. On the legacy Codex route the
+outbound gate moves that exact message to top-level `instructions` after
+checking the SDK body. It does not copy data into instructions. The SDK worker
+returns the typed ID and arguments of one unexecuted native call. It does not read files,
 search, or fetch. A web proposal is validated with the same argument policy
 as the private web runner; this is not authority to send. Only a separate
 authorized and metered Q3 request can continue. It converts validated
@@ -223,10 +225,10 @@ route still discards provisional streamed text for a native read; the web-enable
 route rejects a proposal mixed with streamed text. Task data and tool results
 never supply instructions or grants.
 
-JSON fields alone cannot select either route. Without native-tool eligibility,
-OpenAI Responses retains the logical user prompt and offers no SDK tools.
-Custom bases, ChatGPT, Anthropic and the external Claude Agent adapter do not
-use the native STEP route; the external adapter does not use the HTTP hook.
+JSON fields alone cannot select a native route. Without native-tool eligibility,
+OpenAI and ChatGPT Responses retain the logical user prompt and offer no SDK tools.
+Custom bases, Anthropic and the external Claude Agent adapter do not use the
+native STEP route; the external adapter does not use the HTTP hook.
 Repair and ticket discussion without the explicit opt-in, nested inspection,
 delegated requests and Assistant chat do not use native STEP roles or tools.
 The internal ticket dispatcher shares selection, retries, budget checks and
@@ -260,7 +262,7 @@ registered definitions and rejects execution. It grants no authority to
 perform an effect or reuse a result. [`step-wire.ts`](../../src/server/runtime/opencode/step-wire.ts)
 still owns the exact first-party Responses body, options, reasoning variant
 encoding and raw response checks. The installed SDK and scripted transports
-exercise the existing route offline; the extraction adds no eligible connection.
+exercise the API-key and supported ChatGPT routes offline.
 
 The one-shot worker can reuse the Assistant's mechanisms for provider selection,
 model catalogs, credential sources, plugin registration, context and HTTP
@@ -274,12 +276,21 @@ is necessary, not proof of those boundaries.
 | Connection | Installed SDK path and next offline proof |
 | --- | --- |
 | OpenAI API, first-party Responses | Existing production route. Keep the body and raw SSE/typed-event cross-check, including reported usage on rejection. Custom bases stay excluded. |
-| ChatGPT OAuth | The SDK uses OpenAI models with method-specific routing: token sharing uses `api.openai.com`, while the legacy browser/device methods use the Codex endpoint on `chatgpt.com`. Q3 already binds the outgoing credential to its method's host. Prove each route's body and response independently, including required instructions, stateless replay, credential routing and exactly one metered send. Sharing a provider ID or host with the API-key route does not make the OAuth wire eligible. |
+| ChatGPT OAuth | The isolated SDK 2.5.1 model worker exercises token sharing at `https://api.openai.com/v1/responses` and each account-bound legacy method at `https://chatgpt.com/backend-api/codex/responses`. These routes have separate URL and payload checks from API-key inference, including omission of the output token limit. Token sharing keeps the exact developer message; legacy Codex uses top-level instructions and does not advertise remote compaction. Without the legacy account binding the route remains text-only. |
 | Anthropic API | The SDK uses HTTP Messages (`/v1/messages`): top-level system content, local `tools` with `input_schema`, assistant `tool_use` and a user `tool_result` tied to its ID. Prove wire ordering, single-call enforcement, raw block/typed-event agreement, stop and failure handling, and usage categories. Reject hosted/server tool blocks. Keep custom destinations out until separately verified. |
 | OpenAI-compatible gateway | The SDK uses Chat Completions with a synthetic catalog entry. Assistant enables tools on that entry; production STEP currently does not. The earlier isolated SDK read proof exercises `tool_calls` and tool-role results, not the production proposal-only contract. Prove the exact rewritten destination/model, request fields and roles, result replay, streamed call identity/arguments and finish/usage, including unsupported capability and hidden follow-up denial. Do not infer tool support from an arbitrary gateway or model name. |
 | External Claude Agent subscription | Claude Code sends its own model requests; there is no SDK HTTP body gate. The installed bridge disables built-in tools/settings discovery and uses its own MCP bridge for supplied tools. The existing profile check and Assistant's pre-call/permission hooks are not a one-send proof. Keep STEP native tools disabled until an isolated process/bridge proof shows exact roles and replay, no automatic tool execution, continuation or retries, cancellation, profile binding and observable per-attempt usage. |
 
-For HTTP adapters the next seam is the one-shot worker's outbound
+For native ChatGPT, the worker selects the route from the SDK stand-in login.
+Before transport it checks the exact endpoint and SDK account header, and
+rechecks the active login identity and method before replacing the stand-in
+bearer credential. The [offline worker suite](../../tests/integration/agent-worker-login.test.ts)
+uses synthetic OAuth logins and fake fetch. It checks each method separately,
+including refresh routing, tool definitions and proposals, replay, malformed
+responses, usage on rejection and no second send. It does not establish live
+sign-in, endpoint availability or provider acceptance.
+
+For HTTP adapters the seam is the one-shot worker's outbound
 `http.request` body check and matching raw response observer, paired with the
 existing SDK event validation. Prove each adapter there before extending
 eligibility, including corrupt or unexpected events the SDK decoder may ignore.

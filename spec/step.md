@@ -40,8 +40,10 @@ including ticket and repair work. It does not govern model-provider connections
 or the network access of [trusted commands](#task-access). Q3 Studio captures
 the resolved value with the step. The Linux project daemon can offer native
 web tools for authorized built-in LLM tasks, repairs, assigned STEP discussion
-replies and parent investigations using a supported first-party OpenAI Responses
-model with tool support. Other platforms stay offline for STEP web operations.
+replies and parent investigations using a tool-capable model on a supported
+first-party OpenAI API or ChatGPT subscription Responses route. The supported
+ChatGPT routes are token sharing and account-bound legacy browser or device
+sign-in. Other platforms stay offline for STEP web operations.
 The declaration alone does not grant access, and the tools are not offered to
 the Assistant, nested inspection tasks or answer classification. An agent with
 eligible findings from prior offline work requires user approval before it can

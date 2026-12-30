@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-30. Tracked checkpoint: `dcbca77` (Linux STEP web integration).
+Updated 2026-12-30. Tracked checkpoint: `3f06897` (shared STEP tool contract).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -97,9 +97,10 @@ at `fc9642f`. Independent QC accepted [STEP ticket web continuations](verificati
 at `83f4143` and [combined project server checks](verification/reviews/S10.md#combined-project-server-checks)
 at `694f52a`. QC accepted [project server search](verification/reviews/S10.md#project-server-search)
 at `09c40d7` with simulated DNS and HTTPS and [Linux daemon integration](verification/reviews/S10.md#linux-daemon-integration)
-at `dcbca77` with an intercepted startup. Next: separate the shared STEP
-tool contract from provider-specific checks, then verify additional SDK
-adapters offline. Keep Assistant behavior unchanged. No live provider
+at `dcbca77` with an intercepted startup. QC accepted the
+[shared SDK tool contract](verification/reviews/S10.md#shared-sdk-tool-contract)
+at `3f06897`. Next: verify ChatGPT subscription routes separately before
+enabling STEP proposals. Keep Assistant behavior unchanged. No live provider
 trial or installation is part of these checks.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
