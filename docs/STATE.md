@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-29. Tracked checkpoint: `83f4143` (STEP ticket web continuations).
+Updated 2026-12-30. Tracked checkpoint: `694f52a` (offline project server integration).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -94,8 +94,9 @@ were verified offline at `1bf617a`. Independent QC accepted
 [STEP ticket model dispatch](verification/reviews/S10.md#step-ticket-model-dispatch)
 at `21b1a0b` and [ticket web checkpoints](verification/reviews/S10.md#ticket-web-checkpoints)
 at `fc9642f`. Independent QC accepted [STEP ticket web continuations](verification/reviews/S10.md#step-ticket-web-continuations)
-at `83f4143`. Next: exercise ordinary STEP tasks, ticket discussions and
-repairs through the local project server with injected network operations.
+at `83f4143` and [combined project server checks](verification/reviews/S10.md#combined-project-server-checks)
+at `694f52a`. Next: verify keyless search failover and outbound data
+through the project server using simulated DNS and HTTPS operations.
 Production web access remains disabled.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

@@ -47,8 +47,9 @@ current file contents, grant access or authorize publication.
 | S10-G19 | S10-G18 | DEV_BE | STEP ticket model dispatch | Recheck authority, selection and budget on every attempt. Preserve usage on rejection and return validated web proposals without executing them. | Delivered at `21b1a0b` |
 | S10-G20 | S10-G19 | DEV_BE | Ticket web checkpoints | Save proposals on the active STEP discussion job. Rebuild ordered web history only from terminal receipts matching the current assignment, prompt and phase. | Delivered at `fc9642f` |
 | S10-G21 | S10-G20 | DEV_BE | STEP ticket web continuations | Recheck authority for replies and parent investigations before sending, reusing results or publishing. Verify recovery with injected network operations and keep nested inspections isolated. | Delivered at `83f4143` |
-| S10-G22 | S10-G21 | DEV_BE | Project server integration | Exercise ordinary STEP tasks, ticket discussions and repairs through the local server with injected network operations only. Check consent, result isolation, receipts and usage. | In progress |
-| S10-G | S10-G22 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G22 | S10-G21 | DEV_BE | Project server integration | Exercise ordinary STEP tasks, ticket discussions and repairs through the local server with injected network operations only. Check consent, result isolation, receipts and usage. | Delivered at `694f52a` |
+| S10-G23 | S10-G22 | DEV_BE | Project server search | Verify exact keyless requests, HTTP 429 failover, receipts and model usage through the local project server without public network calls. | In progress |
+| S10-G | S10-G23 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
 
 ## First review
 

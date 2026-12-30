@@ -35,11 +35,13 @@ import {
 import * as agentModule from '../../src/server/runtime/opencode/agent'
 import { connectionKey } from '../../src/server/runtime/opencode/hosts'
 import { modelSender } from '../../src/server/runtime/opencode/model'
+import type { SearchProvider } from '../../src/server/runtime/opencode/step-search-wire'
 import * as subscriptions from '../../src/server/runtime/opencode/subscription-worker'
 import { discoverProject } from '../../src/server/workspace/project'
 import { settings } from '../../src/server/workspace/settings'
 import { q3, replyingAgent } from '../fixtures/agent'
 import { restoreUserHome } from '../fixtures/home'
+import { expectedOutbound, providerReply } from '../fixtures/step-search-worker'
 import { flow, setup, until } from './runtime-fixture'
 
 const linux = test.skipIf(process.platform !== 'linux')
@@ -1028,6 +1030,250 @@ linux(
   },
   45000,
 )
+
+for (const firstStatus of [429, 503]) {
+  const failover = firstStatus === 429
+  linux(
+    `project server STEP search ${failover ? 'switches providers once after 429' : 'returns bounded feedback without fallback after 503'}`,
+    async () => {
+      const query = '  µm-scale clock skew under thermal gradients?  '
+      const nativeWeb = {
+        kind: 'search' as const,
+        callId: 'call_search',
+        query,
+      }
+      const privateContext = 'Private fixture context: unreleased timing notes.'
+      const report = failover
+        ? '# Public timing reference\n'
+        : '# No reference\n'
+      const output = {
+        ...reply,
+        text: report,
+        tokens: { input: 25, output: 5 },
+      }
+      const turns: Parameters<ModelSend>[0][] = []
+      const send: ModelSend = async (input) => {
+        turns.push(input)
+        if (turns.length === 1) return { ...reply, text: '', nativeWeb }
+        if (turns.length === 2) return output
+        throw Error('Unexpected model dispatch.')
+      }
+
+      const publicIP = '93.184.216.34'
+      const dns: string[] = []
+      const providers: SearchProvider[] = []
+      const posts: unknown[] = []
+      const bodies = {
+        tavily: await providerReply('tavily').text(),
+        tinyfish: await providerReply('tinyfish').text(),
+      }
+      const transport: StepWebTransportDependencies = {
+        async resolve(host) {
+          dns.push(host)
+          return [publicIP]
+        },
+        send(options, receive) {
+          return Object.assign(new EventEmitter(), {
+            end(body?: string) {
+              const provider =
+                options.path === '/search' ? 'tavily' : 'tinyfish'
+              const statusCode = posts.length === 0 ? firstStatus : 200
+              providers.push(provider)
+              const {
+                protocol,
+                hostname,
+                port,
+                servername,
+                method,
+                path,
+                headers,
+              } = options
+              posts.push({
+                protocol,
+                hostname,
+                port,
+                servername,
+                method,
+                path,
+                headers,
+                body,
+              })
+              const text =
+                statusCode === 200
+                  ? bodies[provider]
+                  : 'Synthetic provider diagnostics. '.repeat(1024)
+              receive(
+                Object.assign(Readable.from([Buffer.from(text)]), {
+                  statusCode,
+                  rawHeaders: ['content-type', 'application/json'],
+                  complete: true,
+                }) as unknown as IncomingMessage,
+              )
+            },
+            destroy() {},
+          }) as unknown as ClientRequest
+        },
+      }
+      const t = await setup(
+        '/bin/true',
+        '    cwd: .\n',
+        step
+          .replace('gate: manual', 'gate: manual\ninternet_access: true')
+          .replace('Generate the report.', privateContext),
+        false,
+        '',
+        send,
+        transport,
+      )
+      try {
+        const home = join(t.root, 'user')
+        mkdirSync(home, { recursive: true })
+        writeFileSync(
+          join(home, 'config.yaml'),
+          'llm: {connections: {team: {provider: openai, models: {vendor/model: {}}}}}',
+        )
+        const executionId = await t.start()
+        const current = () => t.state.executions.get(executionId)
+        await until(() => current().state.execution.status !== 'running')
+        expect(current().state.execution.status).toBe('waiting')
+        const [run] = current().runs
+        if (!run) throw Error('Missing search fixture run.')
+        const [invocation] = t.state.tools.invocations(run.id)
+        if (!invocation) throw Error('Missing search fixture invocation.')
+        expect(
+          await t.c.execution.getStepWebAccess({
+            executionId,
+            stepId: run.stepId,
+          }),
+        ).toMatchObject({ status: 'allowed' })
+        expect(readFileSync(join(run.worktree, 'report.md'), 'utf8')).toBe(
+          report,
+        )
+
+        const [first] = providers
+        if (!first) throw Error('Missing keyless search POST.')
+        const other = first === 'tavily' ? 'tinyfish' : 'tavily'
+        const expectedProviders: SearchProvider[] = failover
+          ? [first, other]
+          : [first]
+        expect(providers).toEqual(expectedProviders)
+        const expected = expectedProviders.map((provider) => {
+          const outbound = expectedOutbound(provider, query)
+          const url = new URL(outbound.url)
+          return {
+            protocol: url.protocol,
+            hostname: publicIP,
+            port: 443,
+            servername: url.hostname,
+            method: outbound.method,
+            path: url.pathname,
+            headers: {
+              ...outbound.headers,
+              Host: url.host,
+              'Content-Length': Buffer.byteLength(outbound.body),
+              Connection: 'close',
+            },
+            body: outbound.body,
+          }
+        })
+        expect(dns).toEqual(expected.map(({ servername }) => servername))
+        // Exact header and body equality excludes credentials and model context.
+        expect(posts).toStrictEqual(expected)
+
+        const result = JSON.stringify({
+          provider: other,
+          results: [
+            {
+              title: 'Setup time',
+              excerpt: 'Stable input before the clock edge.',
+              url: `https://${other}.example.invalid/setup`,
+            },
+          ],
+        })
+        const error = 'invalid_response'
+        expect(
+          turns.map(({ nativeWeb, promptKind }) => [nativeWeb, promptKind]),
+        ).toEqual([
+          [true, 'ordinary-step'],
+          [true, 'ordinary-step'],
+        ])
+        expect(turns[0]?.prompt).toContain(privateContext)
+        expect(JSON.parse(turns[1]?.prompt ?? '{}').history).toEqual([
+          { nativeWeb, feedback: failover ? { result } : { error } },
+        ])
+
+        using db = new Database(
+          join(t.root, '.q3studio', 'state', 'project.sqlite'),
+          { readonly: true },
+        )
+        const bindings = db
+          .query<StepWebBinding, []>(
+            `SELECT invocation_id AS invocationId, request_id AS requestId,
+              step_run_id AS stepRunId, call_id AS callId, kind,
+              argument_digest AS argumentDigest, scope_digest AS scopeDigest
+             FROM step_web_intents`,
+          )
+          .all()
+        expect(bindings).toHaveLength(1)
+        const [binding] = bindings
+        if (!binding) throw Error('Missing search journal binding.')
+        expect(binding).toMatchObject({
+          invocationId: invocation.id,
+          stepRunId: run.id,
+          callId: nativeWeb.callId,
+          kind: 'search',
+        })
+        expect(
+          db
+            .query(
+              'SELECT ordinal, route, outcome FROM step_web_attempts ORDER BY ordinal',
+            )
+            .all(),
+        ).toEqual(
+          failover
+            ? [
+                { ordinal: 1, route: first, outcome: 'rate_limited' },
+                { ordinal: 2, route: other, outcome: 'succeeded' },
+              ]
+            : [{ ordinal: 1, route: first, outcome: 'failed' }],
+        )
+        expect(t.state.stepWeb.existing(binding)).toEqual({
+          status: 'terminal',
+          attempts: expectedProviders.length,
+          feedback: failover
+            ? { kind: 'result', text: result }
+            : { kind: 'error', code: error },
+        })
+
+        const calls = t.state.usage.calls()
+        expect(calls).toHaveLength(2)
+        expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(2)
+        for (const call of calls) {
+          expect(call).toMatchObject({
+            owner: 'step',
+            executionId,
+            stepRunId: run.id,
+            taskInvocationId: invocation.id,
+            connectionId: 'team',
+            modelId: 'vendor/model',
+            cost: { kind: 'reported', charge: reply.charge },
+          })
+        }
+        expect(
+          calls.find(({ requestId }) => requestId === binding.requestId)
+            ?.tokens,
+        ).toEqual(reply.tokens)
+        expect(
+          calls.find(({ requestId }) => requestId !== binding.requestId)
+            ?.tokens,
+        ).toEqual(output.tokens)
+      } finally {
+        await t.close()
+      }
+    },
+    20000,
+  )
+}
 
 linux(
   'STEP web consent distinguishes fresh and offline findings and persists only explicit decisions',
