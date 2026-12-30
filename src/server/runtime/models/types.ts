@@ -40,7 +40,13 @@ export type ModelSend = (input: ModelInput) => Promise<ModelReply>
 
 export class ModelFailure extends Error {
   constructor(
-    readonly kind: 'retry' | 'quota' | 'auth' | 'invalid' | 'interrupted',
+    readonly kind:
+      | 'retry'
+      | 'quota'
+      | 'auth'
+      | 'invalid'
+      | 'interrupted'
+      | 'unsupported_tools',
     readonly retryAt?: string,
     readonly usage?: Partial<ModelReply>,
   ) {

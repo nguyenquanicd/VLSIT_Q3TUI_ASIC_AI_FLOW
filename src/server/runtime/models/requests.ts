@@ -116,6 +116,12 @@ export function modelHold(
       'reconnect',
       `Reconnect ${connectionId} to continue.`,
     )
+  if (error.kind === 'unsupported_tools')
+    return held(
+      checkpoint,
+      'select_model',
+      `Select a model that supports tool calling for ${connectionId}.`,
+    )
   if (error.kind === 'invalid')
     return held(
       checkpoint,

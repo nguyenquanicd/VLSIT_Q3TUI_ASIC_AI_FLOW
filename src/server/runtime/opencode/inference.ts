@@ -19,10 +19,20 @@ import {
   observeAnthropicCounts,
 } from './step-anthropic'
 import {
+  boundGatewayResponse,
+  type GatewayStep,
+  gatewayEnvelope,
+  gatewayErrorDetails,
+  gatewayOptions,
+  gatewayRequest,
+  gatewayStep,
+} from './step-gateway'
+import {
   allowsStepCall,
   callReply,
   hasStepToolOptIn,
   invocationJson,
+  record,
   registerStepTools,
   splitAssignment,
   stepContext,
@@ -43,11 +53,12 @@ type Attempt = {
   input: ModelInput
   user: string
   system?: string
-  step?: StepWire | AnthropicStep
+  step?: StepWire | AnthropicStep | GatewayStep
   stepLogin?: ChatGPTLogin
   envelope?:
     | ReturnType<typeof responsesEnvelope>
     | ReturnType<typeof anthropicEnvelope>
+    | ReturnType<typeof gatewayEnvelope>
   maxTokens?: number
   sent: boolean
   failure?: ModelFailure
@@ -237,6 +248,59 @@ function observeResponsesCounts(
   }
 }
 
+function observeGatewayCounts(
+  counts: ReportedCounts,
+  usage: Record<string, unknown>,
+) {
+  // Use the SDK's inclusive totals and compatibility aliases in both the SSE
+  // and the HTTP rejection paths.
+  const { prompt_tokens: input, completion_tokens: completion } = usage
+  const prompt = record(usage.prompt_tokens_details)
+    ? usage.prompt_tokens_details
+    : undefined
+  const completionDetails = record(usage.completion_tokens_details)
+    ? usage.completion_tokens_details
+    : undefined
+  const reasoning =
+    completionDetails?.reasoning_tokens ?? usage.reasoning_tokens
+  const output =
+    count(input) &&
+    count(completion) &&
+    count(reasoning) &&
+    usage.total_tokens === input + completion + reasoning
+      ? completion + reasoning
+      : completion
+  observeResponsesCounts(counts, {
+    input_tokens: input,
+    output_tokens: output,
+    input_tokens_details: {
+      cached_tokens:
+        prompt?.cached_tokens ??
+        usage.prompt_cache_hit_tokens ??
+        usage.cached_tokens ??
+        usage.cache_read_input_tokens,
+      cache_write_tokens:
+        prompt?.cache_write_tokens ?? usage.cache_created_input_tokens,
+    },
+    output_tokens_details: { reasoning_tokens: reasoning },
+  })
+}
+
+function reportedCharge(usage: Record<string, unknown>) {
+  const cost = record(usage.cost) ? usage.cost : undefined
+  const charge = record(usage.charge) ? usage.charge : undefined
+  const amount = cost?.amount ?? usage.cost ?? charge?.amount
+  const currency = cost?.currency ?? usage.currency ?? charge?.currency
+  if (
+    typeof amount === 'number' &&
+    Number.isFinite(amount) &&
+    amount >= 0 &&
+    typeof currency === 'string' &&
+    /^[A-Z]{3}$/.test(currency)
+  )
+    return { amount, currency }
+}
+
 function responsesTokens(counts: ReportedCounts): ModelReply['tokens'] {
   const { input, output, cacheRead = 0, cacheWrite = 0, reasoning = 0 } = counts
   const tokens: ModelReply['tokens'] = {}
@@ -262,9 +326,12 @@ export function observeUsage(
   response: Response,
   attempt: Pick<Attempt, 'charge' | 'reported' | 'nativeUsage'>,
   observeFrame?: (frame: unknown, raw: string, event?: string) => void,
-  anthropic = false,
+  protocol: 'responses' | 'anthropic' | 'gateway' = 'responses',
 ) {
   if (!response.body) return response
+  const anthropic = protocol === 'anthropic'
+  const compatible = protocol === 'gateway'
+  let gatewayFinished = false
   const decoder = new TextDecoder()
   if (observeFrame)
     attempt.nativeUsage = { counts: {}, terminal: false, anthropic }
@@ -279,6 +346,11 @@ export function observeUsage(
   let eventName: string | undefined
 
   function observeData(raw: string) {
+    if (compatible && raw.trim() === '[DONE]') {
+      observeFrame?.(undefined, raw, eventName)
+      if (nativeUsage) nativeUsage.terminal = true
+      return
+    }
     if (
       (!observeFrame && !raw.includes('"usage"')) ||
       (!anthropic && raw.trim() === '[DONE]')
@@ -290,7 +362,19 @@ export function observeUsage(
       // Subsequent delivered frames still participate in envelope validation,
       // but cannot alter any of the metering that the first terminal fixed.
       if (nativeUsage?.terminal) return
-      if (
+      if (nativeUsage && compatible) {
+        if (!record(frame) || !Array.isArray(frame.choices)) return
+        // The standard usage-only chunk may follow the first finish. Do
+        // not count duplicate choices/finishes or anything past [DONE].
+        const first = frame.choices[0]
+        if (gatewayFinished) {
+          if (frame.choices.length !== 0 || !record(frame.usage)) return
+          nativeUsage.terminal = true
+        } else if (record(first) && typeof first.finish_reason === 'string') {
+          gatewayFinished = true
+          if (record(frame.usage)) nativeUsage.terminal = true
+        }
+      } else if (
         nativeUsage &&
         (anthropic
           ? isAnthropicTerminal(frame)
@@ -299,25 +383,19 @@ export function observeUsage(
         nativeUsage.terminal = true
       const usage = anthropic
         ? anthropicUsage(frame)
-        : (frame.response?.usage ?? frame.message?.usage ?? frame.usage)
-      if (!usage) return
-      const amount = usage.cost?.amount ?? usage.cost ?? usage.charge?.amount
-      const currency =
-        usage.cost?.currency ?? usage.currency ?? usage.charge?.currency
-      if (
-        typeof amount === 'number' &&
-        Number.isFinite(amount) &&
-        amount >= 0 &&
-        typeof currency === 'string' &&
-        /^[A-Z]{3}$/.test(currency)
-      )
-        attempt.charge = { amount, currency }
+        : compatible
+          ? frame.usage
+          : (frame.response?.usage ?? frame.message?.usage ?? frame.usage)
+      if (!record(usage)) return
+      const charge = reportedCharge(usage)
+      if (charge) attempt.charge = charge
       const input = usage.input_tokens ?? usage.prompt_tokens
       const output = usage.output_tokens ?? usage.completion_tokens
       if (count(input)) attempt.reported.input = true
       if (count(output)) attempt.reported.output = true
       if (nativeUsage) {
         if (anthropic) observeAnthropicCounts(nativeUsage.counts, usage)
+        else if (compatible) observeGatewayCounts(nativeUsage.counts, usage)
         else observeResponsesCounts(nativeUsage.counts, usage)
       }
     } catch {
@@ -350,7 +428,10 @@ export function observeUsage(
       dataLength += field.length + 1
       if (dataLength > maxEventSize) oversized()
       else data.push(field)
-    } else if (anthropic && (line.startsWith('event:') || line === 'event')) {
+    } else if (
+      (anthropic || compatible) &&
+      (line.startsWith('event:') || line === 'event')
+    ) {
       if (eventName !== undefined) {
         // Reject ambiguous framing without discarding bounded data: its
         // first terminal still fixes the reported usage.
@@ -513,9 +594,14 @@ export function inference(transport: Transport, gateway?: string) {
             encoding: 'none',
           }
         })
-        if (gateway) gatewayProvider(editor, gateway, false)
+        // This registers a wire format, not a provider capability verdict.
+        if (gateway) gatewayProvider(editor, gateway, true)
       })
-      await ctx.tool.transform((editor) => registerStepTools(editor, !gateway))
+      await ctx.tool.transform((editor) => registerStepTools(editor, true))
+      if (gateway)
+        await ctx.tool.hook('execute.before', () => {
+          throw new ModelFailure('invalid')
+        })
       await ctx.session.hook('title', (event) => {
         event.result = 'Q3'
       })
@@ -530,7 +616,10 @@ export function inference(transport: Transport, gateway?: string) {
             attempt.maxTokens = anthropicContext(event, attempt.step)
           else {
             stepContext(event, attempt.step)
-            attempt.maxTokens = responsesOptions(event, attempt.step)
+            attempt.maxTokens =
+              attempt.step.route === 'gateway'
+                ? gatewayOptions(event, attempt.step)
+                : responsesOptions(event, attempt.step)
           }
           return
         }
@@ -570,16 +659,43 @@ export function inference(transport: Transport, gateway?: string) {
         const sdkBody = await request.clone().json()
         if (attempt.sent || attempt.input.signal.aborted) return
         const { step } = attempt
-        const body = step
-          ? event.model.id === attempt.input.modelId &&
-            (step.route === 'anthropic'
-              ? anthropicRequest(event, sdkBody, step, attempt.maxTokens)
-              : stepRequest(event, sdkBody, step, attempt.maxTokens))
-          : allowedRequest(sdkBody, attempt) && sdkBody
+        const body =
+          step?.route === 'gateway'
+            ? gateway &&
+              gatewayRequest(
+                event,
+                sdkBody,
+                step,
+                gatewayModel,
+                gateway,
+                attempt.maxTokens,
+              )
+            : step
+              ? event.model.id === attempt.input.modelId &&
+                (step.route === 'anthropic'
+                  ? anthropicRequest(event, sdkBody, step, attempt.maxTokens)
+                  : stepRequest(event, sdkBody, step, attempt.maxTokens))
+              : allowedRequest(sdkBody, attempt) && sdkBody
         if (!body) return
         attempt.sent = true
         try {
           const credential = await attempt.credential?.()
+          if (step?.route === 'gateway') {
+            if (!credential?.token) {
+              attempt.failure = new ModelFailure('auth')
+              return
+            }
+            if (
+              credential.host !== undefined ||
+              credential.accountId !== undefined ||
+              request.headers.get('authorization') !==
+                `Bearer ${placeholder}` ||
+              request.headers.has('chatgpt-account-id')
+            ) {
+              attempt.failure = new ModelFailure('invalid')
+              return
+            }
+          }
           if (
             step &&
             (step.route === 'codex' || step.route === 'token-sharing')
@@ -609,18 +725,60 @@ export function inference(transport: Transport, gateway?: string) {
               credential,
             ),
           )
-          if (!response.ok)
+          if (!response.ok) {
             attempt.failure = await rejection(response, attempt.subscription)
-          event.response = response.ok
-            ? observeUsage(
+            if (step?.route === 'gateway') {
+              const details = await gatewayErrorDetails(
                 response,
-                attempt,
-                attempt.envelope?.observe,
-                step?.route === 'anthropic',
+                attempt.input.signal,
               )
-            : response
-        } catch {
-          attempt.failure = new ModelFailure('interrupted')
+              if (details?.unsupportedTools)
+                attempt.failure = new ModelFailure('unsupported_tools')
+              if (details?.usage) {
+                const counts: ReportedCounts = {}
+                observeGatewayCounts(counts, details.usage)
+                attempt.nativeUsage = {
+                  counts,
+                  terminal: true,
+                  anthropic: false,
+                }
+                attempt.charge = reportedCharge(details.usage)
+              }
+              // The bounded diagnostic body is consumed; it is never sent
+              // back into the SDK or copied to the project.
+              event.response = new Response(null, { status: response.status })
+              return
+            }
+          }
+          if (response.ok && step?.route === 'gateway') {
+            // The SDK may stop pulling at [DONE] or on a decoding error.
+            // Validate the entire bounded response before exposing its bytes,
+            // including the trailing usage frame and any later corruption.
+            const bounded = boundGatewayResponse(response, attempt.input.signal)
+            const observed = observeUsage(
+              bounded,
+              attempt,
+              attempt.envelope?.observe,
+              'gateway',
+            )
+            event.response = new Response(await observed.arrayBuffer(), {
+              headers: observed.headers,
+              status: observed.status,
+            })
+          } else
+            event.response = response.ok
+              ? observeUsage(
+                  response,
+                  attempt,
+                  attempt.envelope?.observe,
+                  step?.route === 'anthropic' ? 'anthropic' : 'responses',
+                )
+              : response
+        } catch (error) {
+          attempt.failure =
+            step?.route === 'gateway' && error instanceof ModelFailure
+              ? error
+              : new ModelFailure('interrupted')
         }
       })
     },
@@ -719,14 +877,17 @@ export function inference(transport: Transport, gateway?: string) {
     const variantSettings = selected.variants?.find(
       ({ id }) => id === variant,
     )?.settings
-    const step = route
-      ? stepWire(prompt, selected.modelID, input, variantSettings, route)
-      : config.provider === 'anthropic' &&
-          config.base_url === undefined &&
-          selected.capabilities.tools === true &&
-          selected.id === selected.modelID
-        ? anthropicStep(input, selected.modelID, variantSettings)
-        : undefined
+    const step =
+      config.provider === 'openai-compatible'
+        ? gatewayStep(prompt, input)
+        : route
+          ? stepWire(prompt, selected.modelID, input, variantSettings, route)
+          : config.provider === 'anthropic' &&
+              config.base_url === undefined &&
+              selected.capabilities.tools === true &&
+              selected.id === selected.modelID
+            ? anthropicStep(input, selected.modelID, variantSettings)
+            : undefined
     const price = selected.cost.find((c) => !c.tier)
     const rates =
       config.models?.[modelId]?.pricing ??
@@ -769,7 +930,9 @@ export function inference(transport: Transport, gateway?: string) {
       envelope:
         step?.route === 'anthropic'
           ? anthropicEnvelope(step)
-          : step && responsesEnvelope(step),
+          : step?.route === 'gateway'
+            ? gatewayEnvelope(step)
+            : step && responsesEnvelope(step),
       config,
       credential,
       sent: false,

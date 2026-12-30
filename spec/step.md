@@ -41,9 +41,14 @@ or the network access of [trusted commands](#task-access). Q3 Studio captures
 the resolved value with the step. The Linux project daemon can offer native
 web tools for authorized built-in LLM tasks, repairs, assigned STEP discussion
 replies and parent investigations using a tool-capable model on a supported
-first-party route. These are OpenAI API Responses, ChatGPT subscription
+first-party route or a configured OpenAI-compatible Chat Completions gateway.
+The first-party routes are OpenAI API Responses, ChatGPT subscription
 Responses (token sharing and account-bound legacy browser or device sign-in),
 and Anthropic API Messages for `claude-sonnet-4-6` without a custom base URL.
+On a compatible gateway, Q3 Studio offers the granted tools without probing
+for support. If the gateway reports that tool calling is unsupported, Q3 Studio
+asks the user to select a model that supports tool calling. It does not retry
+that request automatically or fall back to text or another model.
 Other platforms stay offline for STEP web operations.
 The declaration alone does not grant access, and the tools are not offered to
 the Assistant, nested inspection tasks or answer classification. An agent with

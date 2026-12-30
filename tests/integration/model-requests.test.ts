@@ -869,6 +869,43 @@ test('three retries share a request and record each dispatch, then require expli
   expect(ctx.state.usage.calls()[0]?.requestId).toBe(result.held.requestId)
 })
 
+test.each([
+  ['unsupported_tools', 'Select a model that supports tool calling for team.'],
+  ['invalid', 'Select a usable model for team.'],
+] as const)(
+  '%s holds for selection without retrying or losing usage',
+  async (kind, reason) => {
+    let sent = 0
+    const tokens = { input: 11, output: 0 }
+    const charge = { amount: 0.05, currency: 'USD' }
+    const send: ModelSend = async () => {
+      sent++
+      throw new ModelFailure(kind, new Date().toISOString(), { tokens, charge })
+    }
+    const result = await request(send)
+    if (!('held' in result)) throw new Error('Expected a model selection hold.')
+    expect(result.held).toMatchObject({
+      action: 'select_model',
+      connectionId: 'team',
+      model: 'team/org/model',
+      reason,
+    })
+    expect(result.held.retryAt).toBeUndefined()
+    expect(ctx.state.models.get('inv')?.retries).toBe(0)
+    reopen()
+    expect(await request(send)).toEqual(result)
+    expect(sent).toBe(1)
+    const calls = ctx.state.usage.calls()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({
+      owner: 'step',
+      requestId: result.held.requestId,
+      tokens,
+      cost: { kind: 'reported', charge },
+    })
+  },
+)
+
 test('STEP selection changes leave a pending attempt and its retry delay pinned', async () => {
   const { state, run } = ctx
   const select = (model: string, variant: string | null) =>

@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- STEP offers authorized tools to OpenAI-compatible models without extra
+  configuration. If the gateway rejects tool calling, the request fails
+  instead of being sent again without tools.
 - STEP can request artifact reads and web tools with Claude Sonnet 4.6
   (`claude-sonnet-4-6`) through the direct Anthropic API. This does not
-  enable STEP tools for Claude subscriptions or custom API endpoints.
+  enable STEP tools for Claude subscriptions or custom Anthropic endpoints.
 - STEP can now request artifact reads and web tools through supported
   ChatGPT subscription models without a separate OpenAI API key. This
   covers token sharing and legacy browser or device sign-in with a linked

@@ -164,7 +164,7 @@ Delegated decisions and STEP requests outside the native STEP route carry no
 SDK tools. A returned tool call fails the request before the SDK can execute it
 or follow up. The offline transport checks this.
 
-For ordinary STEP invocations on the OpenAI-compatible Chat Completions
+For tool-less ordinary STEP invocations on the OpenAI-compatible Chat Completions
 adapter, the server marks the request internally. The SDK sends the stage's
 `assignment.system_prompt` as the sole system message and the remaining
 assignment JSON as one user message. The outbound check requires those exact
@@ -227,9 +227,9 @@ never supply instructions or grants.
 
 JSON fields alone cannot select a native route. Without native-tool eligibility,
 OpenAI and ChatGPT Responses and Anthropic Messages retain the logical user
-prompt and offer no SDK tools. Custom bases and the external Claude Agent
-adapter do not use the native STEP route; the external adapter does not use
-the HTTP hook.
+prompt and offer no SDK tools. Custom bases for the first-party API adapters
+and the external Claude Agent adapter do not use those native STEP routes;
+the external adapter does not use the HTTP hook.
 Repair and ticket discussion without the explicit opt-in, nested inspection,
 delegated requests and Assistant chat do not use native STEP roles or tools.
 The internal ticket dispatcher shares selection, retries, budget checks and
@@ -279,7 +279,7 @@ is necessary, not proof of those boundaries.
 | OpenAI API, first-party Responses | Existing production route. Keep the body and raw SSE/typed-event cross-check, including reported usage on rejection. Custom bases stay excluded. |
 | ChatGPT OAuth | The isolated SDK 2.5.1 model worker exercises token sharing at `https://api.openai.com/v1/responses` and each account-bound legacy method at `https://chatgpt.com/backend-api/codex/responses`. These routes have separate URL and payload checks from API-key inference, including omission of the output token limit. Token sharing keeps the exact developer message; legacy Codex uses top-level instructions and does not advertise remote compaction. Without the legacy account binding the route remains text-only. |
 | Anthropic API | SDK 2.5.1 uses `POST https://api.anthropic.com/v1/messages?beta=true`. The native route is limited to tool-capable `claude-sonnet-4-6` on a first-party API-key connection without a custom base. Other models and destinations remain text-only. |
-| OpenAI-compatible gateway | The SDK uses Chat Completions with a synthetic catalog entry. Assistant enables tools on that entry; production STEP currently does not. The earlier isolated SDK read proof exercises `tool_calls` and tool-role results, not the production proposal-only contract. Prove the exact rewritten destination/model, request fields and roles, result replay, streamed call identity/arguments and finish/usage, including unsupported capability and hidden follow-up denial. Do not infer tool support from an arbitrary gateway or model name. |
+| OpenAI-compatible gateway | Uses the shared STEP proposal contract over Chat Completions on the selected connection, without additional settings. The worker offers only the tools selected by the trusted STEP gates, without trying to detect live tool capability. The synthetic SDK catalog flag is not evidence that any gateway or model accepts tools. Assistant and tool-less requests keep their own behavior. |
 | External Claude Agent subscription | Claude Code sends its own model requests; there is no SDK HTTP body gate. The installed bridge disables built-in tools/settings discovery and uses its own MCP bridge for supplied tools. The existing profile check and Assistant's pre-call/permission hooks are not a one-send proof. Keep STEP native tools disabled until an isolated process/bridge proof shows exact roles and replay, no automatic tool execution, continuation or retries, cancellation, profile binding and observable per-attempt usage. |
 
 For native ChatGPT, the worker selects the route from the SDK stand-in login.
@@ -310,6 +310,33 @@ reads and cache writes as separate categories. Usage updates retain reported
 zeros and cannot override the first terminal's counts. These checks do not
 establish live provider acceptance, including reasoning with replayed tool
 results.
+
+The [compatible gateway adapter](../../src/server/runtime/opencode/step-gateway.ts)
+checks the complete SDK request and the configured endpoint before replacing
+the synthetic model ID and stand-in login with the exact model ID and API
+key for that connection. It preserves the SDK's output token limit when
+present and the connection's `stream_usage` setting. The trusted
+prefix goes in the sole `system` message. Assignment and ticket data stay in
+the `user` message, and checked history replays as ordered assistant
+`tool_calls` and `tool` messages. Ordinary requests may offer artifact reads
+and web proposals; repairs and STEP ticket requests may offer web proposals
+only. The adapter denies SDK tool execution before handlers run and permits
+no second physical send, SDK retry or continuation. An explicit unsupported-tool
+diagnosis in an HTTP 400 or 422 response holds for selection of a model that
+supports tool calling. The fixed reason does not contain provider text. This
+hold does not retry or fall back to a text-only request or another model.
+Unrecognized rejections retain their ordinary error handling.
+
+The adapter cross-checks the SDK's typed proposal against the raw call ID,
+index, name, argument fragments, `finish_reason` and `[DONE]`. It rejects
+multiple, mixed, malformed or hosted output, including extra data after
+`[DONE]`, and preserves reported usage and charges on rejection. Call IDs longer
+than 40 characters are rejected because this SDK adapter truncates them during
+history encoding. The offline model suite checks `stream_usage` on and off,
+including unrequested reported charges, reported zero and missing usage. It
+intercepts the production inference entry point with synthetic credentials.
+It does not establish acceptance by a real gateway or model, or exercise live
+or packaged project dispatch on that wire.
 
 For HTTP adapters the seam is the one-shot worker's outbound
 `http.request` body check and matching raw response observer, paired with the
