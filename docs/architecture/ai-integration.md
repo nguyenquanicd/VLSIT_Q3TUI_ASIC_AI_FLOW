@@ -280,7 +280,7 @@ is necessary, not proof of those boundaries.
 | ChatGPT OAuth | The isolated SDK 2.5.1 model worker exercises token sharing at `https://api.openai.com/v1/responses` and each account-bound legacy method at `https://chatgpt.com/backend-api/codex/responses`. These routes have separate URL and payload checks from API-key inference, including omission of the output token limit. Token sharing keeps the exact developer message; legacy Codex uses top-level instructions and does not advertise remote compaction. Without the legacy account binding the route remains text-only. |
 | Anthropic API | SDK 2.5.1 uses `POST https://api.anthropic.com/v1/messages?beta=true`. The native route is limited to tool-capable `claude-sonnet-4-6` on a first-party API-key connection without a custom base. Other models and destinations remain text-only. |
 | OpenAI-compatible gateway | Uses the shared STEP proposal contract over Chat Completions on the selected connection, without additional settings. The worker offers only the tools selected by the trusted STEP gates, without trying to detect live tool capability. The synthetic SDK catalog flag is not evidence that any gateway or model accepts tools. Assistant and tool-less requests keep their own behavior. |
-| External Claude Agent subscription | Claude Code sends its own model requests; there is no SDK HTTP body gate. The installed bridge disables built-in tools/settings discovery and uses its own MCP bridge for supplied tools. The existing profile check and Assistant's pre-call/permission hooks are not a one-send proof. Keep STEP native tools disabled until an isolated process/bridge proof shows exact roles and replay, no automatic tool execution, continuation or retries, cancellation, profile binding and observable per-attempt usage. |
+| External Claude Agent subscription | Keep existing text inference only. The installed bridge flattens structured STEP context, can continue after a denied tool, and does not expose a gate or accounting for each physical model send. See [External Claude Agent](#external-claude-agent). |
 
 For native ChatGPT, the worker selects the route from the SDK stand-in login.
 Before transport it checks the exact endpoint and SDK account header, and
@@ -342,8 +342,7 @@ For HTTP adapters the seam is the one-shot worker's outbound
 `http.request` body check and matching raw response observer, paired with the
 existing SDK event validation. Prove each adapter there before extending
 eligibility, including corrupt or unexpected events the SDK decoder may ignore.
-For Claude Agent the seam is the external process and MCP bridge, not an HTTP
-adapter. These are proof targets, not live provider support claims.
+These are proof targets, not live provider support claims.
 
 Native STEP calls are local function **proposals**, not hosted web search.
 Hosted tools can run on the provider side of a model call without Q3 seeing a
@@ -351,6 +350,58 @@ pre-send effect to authorize. Do not expose them, the Assistant's search tool
 or the SDK's built-in search/fetch through the STEP model adapter. The private
 STEP search worker below is a separate, Q3-gated effect path, not a capability
 of the selected model connection.
+
+### External Claude Agent
+
+Keep Claude subscription STEP inference text-only and leave Assistant unchanged.
+The [Linux bridge fixture](../../tests/integration/agent-worker-login.test.ts)
+uses the installed OpenCode SDK 2.5.1 and Anthropic Agent SDK with a scripted
+Claude CLI executable, a private home and a synthetic isolated profile. It
+observes CLI arguments, JSON lines and SDK events. It does not run real Claude
+Code, sign in, install anything or send provider requests.
+
+- **Current text route.** The production model worker sends the original JSON as
+  one CLI user message, with no MCP server even when STEP opts into native tools.
+  It passes the private profile to the child and rejects a changed synthetic
+  account before another prompt. An in-flight abort reaches the fake CLI as an
+  interrupt and the worker returns `interrupted`. This verifies local path and
+  identity checks and cancellation signaling, not the account used by a physical
+  send, remote cancellation or charges.
+- **Trusted instructions and replay.** A test-only SDK session applies the
+  shared STEP projection. At the CLI boundary, the trusted instruction is a
+  `<system-update>` text block inside a user message, not part of the CLI's
+  initialized system prompt. Checked assistant calls and tool results become
+  tagged text in a conversation checkpoint in that same user message. Their IDs
+  and order remain visible but the roles do not. Untrusted assignment and result
+  text can contain look-alike tags. The installed primary adapter builds the CLI
+  system prompt from its preset and bridge-specific options, not the shared STEP
+  message projection; changing that prompt alone would not fix structured replay.
+- **Registration and denial.** The candidate advertises only the selected
+  artifact-read schema through the SDK MCP server. The launch requests no
+  built-in tools or settings sources, strict MCP config and `dontAsk` with the
+  OpenCode MCP namespace allowed. The fake CLI's unbound MCP call is rejected,
+  but the bridge's `PreToolUse` callback for the correlated call acknowledges it
+  without denying it. The Q3 `execute.before` hook throws before the handler.
+  Despite the denial, the SDK requests another context and starts a second CLI
+  exchange before the Q3 caller submits any follow-up. The fixture terminates
+  that second exchange with text. Neither exchange hits `http.request` or the SDK
+  retry hook. This is SDK continuation, not evidence of a physical CLI retry.
+  The flags and callbacks do not establish OS isolation or rule out hosted tools.
+- **Limits and accounting.** The bridge launches a normal persistent CLI session
+  without a max-turn or budget argument. The installed source implements parked
+  MCP calls and CLI session resume and does not set a CLI `maxTurns` for this
+  path. An SDK no-retry hook is not a limit on requests made inside Claude Code.
+  In the text fixture, a single CLI exchange emits two synthetic assistant
+  messages; Q3 receives the last message's input/cache counts, summed output
+  counts and no CLI result cost. Those are logical exchange counters. A process,
+  user message, assistant message or CLI turn count is not a physical send count.
+
+Do not activate native STEP tools on this route. A future bridge would have to
+preserve separately typed instructions and stateless call/result history, give
+Q3 control before every physical send and before any tool effect, and expose
+usage and account binding for each actual attempt, including cancellation and
+failure. Neither a local MCP denial nor a CLI turn-limit flag can replace that
+boundary. The first-party Anthropic Messages route remains separate.
 
 ## Isolated STEP web transport
 

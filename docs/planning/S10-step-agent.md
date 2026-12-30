@@ -54,8 +54,9 @@ current file contents, grant access or authorize publication.
 | S10-H1 | S10-G24 | DEV_BE | Shared SDK tool contract | Separate STEP grants, trusted instructions, history and proposals from Responses-specific checks. Test the contract without broadening provider eligibility or changing Assistant behavior. | Delivered at `3f06897` |
 | S10-H2a | S10-H1 | DEV_BE | ChatGPT subscription | Verify authentication routes, exact requests, tool proposals, ordered history and usage with isolated SDK workers. Enable only proven routes. | Delivered at `63df8a3` |
 | S10-H2b | S10-H1 | DEV_BE | Anthropic API | Verify first-party Messages requests, proposal-only tools, history, stream integrity and usage categories with the installed SDK offline. | Delivered at `171a1e7` |
-| S10-H2c | S10-H1 | DEV_BE | Compatible gateway | Offer authorized STEP tools over Chat Completions without extra settings. Keep requests without tools unchanged. Report unsupported tools without automatic fallback or retry. | In progress |
-| S10-H2 | S10-H2a, S10-H2b, S10-H2c | DEV_BE | Claude subscription | Assess the external agent separately. Enable only verified tool paths. Preserve existing text inference and reject unsupported effects. | Planned |
+| S10-H2c | S10-H1 | DEV_BE | Compatible gateway | Offer authorized STEP tools over Chat Completions without extra settings. Keep requests without tools unchanged. Report unsupported tools without automatic fallback or retry. | Delivered at `7c3dfc6` |
+| S10-H2d | S10-H1 | DEV_BE | Claude subscription | Use a simulated CLI to assess tool authority, replay and per-attempt usage through the external agent. Keep production behavior unchanged during assessment. | In progress |
+| S10-H2 | S10-H2a, S10-H2b, S10-H2c, S10-H2d | DEV_BE | SDK adapters | Enable only verified tool paths. Preserve existing text inference and document unsupported effects. | In progress |
 | S10-H3 | S10-H2 | DEV_BE | Switching and recovery | Verify that switching connections or models preserves STEP identity and knowledge, isolates current permissions and charges each physical attempt to its actual selection. | Planned |
 
 ## Multi-provider boundaries
