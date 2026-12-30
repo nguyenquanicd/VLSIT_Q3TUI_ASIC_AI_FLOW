@@ -226,9 +226,10 @@ route rejects a proposal mixed with streamed text. Task data and tool results
 never supply instructions or grants.
 
 JSON fields alone cannot select a native route. Without native-tool eligibility,
-OpenAI and ChatGPT Responses retain the logical user prompt and offer no SDK tools.
-Custom bases, Anthropic and the external Claude Agent adapter do not use the
-native STEP route; the external adapter does not use the HTTP hook.
+OpenAI and ChatGPT Responses and Anthropic Messages retain the logical user
+prompt and offer no SDK tools. Custom bases and the external Claude Agent
+adapter do not use the native STEP route; the external adapter does not use
+the HTTP hook.
 Repair and ticket discussion without the explicit opt-in, nested inspection,
 delegated requests and Assistant chat do not use native STEP roles or tools.
 The internal ticket dispatcher shares selection, retries, budget checks and
@@ -277,7 +278,7 @@ is necessary, not proof of those boundaries.
 | --- | --- |
 | OpenAI API, first-party Responses | Existing production route. Keep the body and raw SSE/typed-event cross-check, including reported usage on rejection. Custom bases stay excluded. |
 | ChatGPT OAuth | The isolated SDK 2.5.1 model worker exercises token sharing at `https://api.openai.com/v1/responses` and each account-bound legacy method at `https://chatgpt.com/backend-api/codex/responses`. These routes have separate URL and payload checks from API-key inference, including omission of the output token limit. Token sharing keeps the exact developer message; legacy Codex uses top-level instructions and does not advertise remote compaction. Without the legacy account binding the route remains text-only. |
-| Anthropic API | The SDK uses HTTP Messages (`/v1/messages`): top-level system content, local `tools` with `input_schema`, assistant `tool_use` and a user `tool_result` tied to its ID. Prove wire ordering, single-call enforcement, raw block/typed-event agreement, stop and failure handling, and usage categories. Reject hosted/server tool blocks. Keep custom destinations out until separately verified. |
+| Anthropic API | SDK 2.5.1 uses `POST https://api.anthropic.com/v1/messages?beta=true`. The native route is limited to tool-capable `claude-sonnet-4-6` on a first-party API-key connection without a custom base. Other models and destinations remain text-only. |
 | OpenAI-compatible gateway | The SDK uses Chat Completions with a synthetic catalog entry. Assistant enables tools on that entry; production STEP currently does not. The earlier isolated SDK read proof exercises `tool_calls` and tool-role results, not the production proposal-only contract. Prove the exact rewritten destination/model, request fields and roles, result replay, streamed call identity/arguments and finish/usage, including unsupported capability and hidden follow-up denial. Do not infer tool support from an arbitrary gateway or model name. |
 | External Claude Agent subscription | Claude Code sends its own model requests; there is no SDK HTTP body gate. The installed bridge disables built-in tools/settings discovery and uses its own MCP bridge for supplied tools. The existing profile check and Assistant's pre-call/permission hooks are not a one-send proof. Keep STEP native tools disabled until an isolated process/bridge proof shows exact roles and replay, no automatic tool execution, continuation or retries, cancellation, profile binding and observable per-attempt usage. |
 
@@ -289,6 +290,26 @@ uses synthetic OAuth logins and fake fetch. It checks each method separately,
 including refresh routing, tool definitions and proposals, replay, malformed
 responses, usage on rejection and no second send. It does not establish live
 sign-in, endpoint availability or provider acceptance.
+
+[`step-anthropic.ts`](../../src/server/runtime/opencode/step-anthropic.ts)
+checks the complete Anthropic Messages body before sending it. Only the trusted
+stage or discussion instructions go in top-level `system`. The adapter
+validates local `tools` with `input_schema`, the selected adaptive reasoning
+settings, SDK cache markers and ordered assistant `tool_use` and user `tool_result`
+pairs with unchanged IDs. Ordinary STEP can propose a read, search or fetch
+when opted in; repairs and ticket discussions can propose search or fetch only.
+The worker disables parallel tool use and requires a single closed tool block
+to agree with the SDK's unexecuted typed proposal. Mixed text and tool blocks,
+hosted blocks and unsupported stopping sequences are rejected. Q3 does not
+replay provider thinking or use SDK execution or continuation.
+
+The isolated [model worker tests](../../tests/integration/opencode-model.test.ts)
+use a synthetic API key and fake HTTP. They check reported usage on both
+accepted and rejected responses, treating Anthropic non-cached input, cache
+reads and cache writes as separate categories. Usage updates retain reported
+zeros and cannot override the first terminal's counts. These checks do not
+establish live provider acceptance, including reasoning with replayed tool
+results.
 
 For HTTP adapters the seam is the one-shot worker's outbound
 `http.request` body check and matching raw response observer, paired with the

@@ -8,6 +8,17 @@ import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
 import { allowsReasoning, reasoningIds } from './reasoning'
 import {
+  type AnthropicStep,
+  anthropicContext,
+  anthropicEnvelope,
+  anthropicRequest,
+  anthropicStep,
+  anthropicTokens,
+  anthropicUsage,
+  isAnthropicTerminal,
+  observeAnthropicCounts,
+} from './step-anthropic'
+import {
   allowsStepCall,
   callReply,
   hasStepToolOptIn,
@@ -32,9 +43,11 @@ type Attempt = {
   input: ModelInput
   user: string
   system?: string
-  step?: StepWire
+  step?: StepWire | AnthropicStep
   stepLogin?: ChatGPTLogin
-  envelope?: ReturnType<typeof responsesEnvelope>
+  envelope?:
+    | ReturnType<typeof responsesEnvelope>
+    | ReturnType<typeof anthropicEnvelope>
   maxTokens?: number
   sent: boolean
   failure?: ModelFailure
@@ -43,7 +56,11 @@ type Attempt = {
   credential?: () => Promise<Credential | undefined>
   charge?: ModelReply['charge']
   reported: { input: boolean; output: boolean }
-  nativeUsage?: { counts: ReportedCounts; terminal: boolean }
+  nativeUsage?: {
+    counts: ReportedCounts
+    terminal: boolean
+    anthropic: boolean
+  }
 }
 type Transport = (request: Request) => Promise<Response>
 
@@ -244,11 +261,13 @@ function responsesTokens(counts: ReportedCounts): ModelReply['tokens'] {
 export function observeUsage(
   response: Response,
   attempt: Pick<Attempt, 'charge' | 'reported' | 'nativeUsage'>,
-  observeFrame?: (frame: unknown, raw: string) => void,
+  observeFrame?: (frame: unknown, raw: string, event?: string) => void,
+  anthropic = false,
 ) {
   if (!response.body) return response
   const decoder = new TextDecoder()
-  if (observeFrame) attempt.nativeUsage = { counts: {}, terminal: false }
+  if (observeFrame)
+    attempt.nativeUsage = { counts: {}, terminal: false, anthropic }
   const nativeUsage = observeFrame ? attempt.nativeUsage : undefined
   const maxEventSize = 1048576
   let pending = ''
@@ -257,19 +276,30 @@ export function observeUsage(
   let oversizedEvent = false
   let data: string[] = []
   let dataLength = 0
+  let eventName: string | undefined
 
   function observeData(raw: string) {
-    if ((!observeFrame && !raw.includes('"usage"')) || raw.trim() === '[DONE]')
+    if (
+      (!observeFrame && !raw.includes('"usage"')) ||
+      (!anthropic && raw.trim() === '[DONE]')
+    )
       return
     try {
       const frame = JSON.parse(raw)
-      observeFrame?.(frame, raw)
+      observeFrame?.(frame, raw, eventName)
       // Subsequent delivered frames still participate in envelope validation,
       // but cannot alter any of the metering that the first terminal fixed.
       if (nativeUsage?.terminal) return
-      if (nativeUsage && isResponsesTerminal(frame.type))
+      if (
+        nativeUsage &&
+        (anthropic
+          ? isAnthropicTerminal(frame)
+          : isResponsesTerminal(frame.type))
+      )
         nativeUsage.terminal = true
-      const usage = frame.response?.usage ?? frame.message?.usage ?? frame.usage
+      const usage = anthropic
+        ? anthropicUsage(frame)
+        : (frame.response?.usage ?? frame.message?.usage ?? frame.usage)
       if (!usage) return
       const amount = usage.cost?.amount ?? usage.cost ?? usage.charge?.amount
       const currency =
@@ -286,7 +316,10 @@ export function observeUsage(
       const output = usage.output_tokens ?? usage.completion_tokens
       if (count(input)) attempt.reported.input = true
       if (count(output)) attempt.reported.output = true
-      if (nativeUsage) observeResponsesCounts(nativeUsage.counts, usage)
+      if (nativeUsage) {
+        if (anthropic) observeAnthropicCounts(nativeUsage.counts, usage)
+        else observeResponsesCounts(nativeUsage.counts, usage)
+      }
     } catch {
       // The SDK decodes the stream independently. A malformed event must not
       // disappear from the native response cross-check.
@@ -307,6 +340,7 @@ export function observeUsage(
       data = []
       dataLength = 0
       oversizedEvent = false
+      eventName = undefined
     } else if (
       !oversizedEvent &&
       (line.startsWith('data:') || line === 'data')
@@ -316,6 +350,12 @@ export function observeUsage(
       dataLength += field.length + 1
       if (dataLength > maxEventSize) oversized()
       else data.push(field)
+    } else if (anthropic && (line.startsWith('event:') || line === 'event')) {
+      if (eventName !== undefined) {
+        // Reject ambiguous framing without discarding bounded data: its
+        // first terminal still fixes the reported usage.
+        observeFrame?.(undefined, '')
+      } else eventName = line.slice(line.startsWith('event: ') ? 7 : 6)
     }
   }
 
@@ -368,6 +408,12 @@ export function observeUsage(
     headers: response.headers,
     status: response.status,
   })
+}
+
+function nativeTokens(usage: NonNullable<Attempt['nativeUsage']>) {
+  return usage.anthropic
+    ? anthropicTokens(usage.counts)
+    : responsesTokens(usage.counts)
 }
 
 export function providerRequest(
@@ -480,8 +526,12 @@ export function inference(transport: Transport, gateway?: string) {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
         if (attempt.step) {
-          stepContext(event, attempt.step)
-          attempt.maxTokens = responsesOptions(event, attempt.step)
+          if (attempt.step.route === 'anthropic')
+            attempt.maxTokens = anthropicContext(event, attempt.step)
+          else {
+            stepContext(event, attempt.step)
+            attempt.maxTokens = responsesOptions(event, attempt.step)
+          }
           return
         }
         event.system =
@@ -519,15 +569,21 @@ export function inference(transport: Transport, gateway?: string) {
         const request = event.request
         const sdkBody = await request.clone().json()
         if (attempt.sent || attempt.input.signal.aborted) return
-        const body = attempt.step
+        const { step } = attempt
+        const body = step
           ? event.model.id === attempt.input.modelId &&
-            stepRequest(event, sdkBody, attempt.step, attempt.maxTokens)
+            (step.route === 'anthropic'
+              ? anthropicRequest(event, sdkBody, step, attempt.maxTokens)
+              : stepRequest(event, sdkBody, step, attempt.maxTokens))
           : allowedRequest(sdkBody, attempt) && sdkBody
         if (!body) return
         attempt.sent = true
         try {
           const credential = await attempt.credential?.()
-          if (attempt.step && attempt.step.route !== 'api-key') {
+          if (
+            step &&
+            (step.route === 'codex' || step.route === 'token-sharing')
+          ) {
             const account = request.headers.get('chatgpt-account-id')
             if (
               !credential ||
@@ -540,7 +596,7 @@ export function inference(transport: Transport, gateway?: string) {
               attempt.failure = new ModelFailure('invalid')
               return
             }
-            if (attempt.step.route === 'codex')
+            if (step.route === 'codex')
               request.headers.delete('x-codex-beta-features')
           }
           attempt.input.signal.throwIfAborted()
@@ -556,7 +612,12 @@ export function inference(transport: Transport, gateway?: string) {
           if (!response.ok)
             attempt.failure = await rejection(response, attempt.subscription)
           event.response = response.ok
-            ? observeUsage(response, attempt, attempt.envelope?.observe)
+            ? observeUsage(
+                response,
+                attempt,
+                attempt.envelope?.observe,
+                step?.route === 'anthropic',
+              )
             : response
         } catch {
           attempt.failure = new ModelFailure('interrupted')
@@ -655,15 +716,17 @@ export function inference(transport: Transport, gateway?: string) {
         }
       }
     }
+    const variantSettings = selected.variants?.find(
+      ({ id }) => id === variant,
+    )?.settings
     const step = route
-      ? stepWire(
-          prompt,
-          selected.modelID,
-          input,
-          selected.variants?.find(({ id }) => id === variant)?.settings,
-          route,
-        )
-      : undefined
+      ? stepWire(prompt, selected.modelID, input, variantSettings, route)
+      : config.provider === 'anthropic' &&
+          config.base_url === undefined &&
+          selected.capabilities.tools === true &&
+          selected.id === selected.modelID
+        ? anthropicStep(input, selected.modelID, variantSettings)
+        : undefined
     const price = selected.cost.find((c) => !c.tier)
     const rates =
       config.models?.[modelId]?.pricing ??
@@ -703,7 +766,10 @@ export function inference(transport: Transport, gateway?: string) {
       ...wirePrompt,
       step,
       stepLogin,
-      envelope: step ? responsesEnvelope(step) : undefined,
+      envelope:
+        step?.route === 'anthropic'
+          ? anthropicEnvelope(step)
+          : step && responsesEnvelope(step),
       config,
       credential,
       sent: false,
@@ -774,8 +840,7 @@ export function inference(transport: Transport, gateway?: string) {
           // The native observer preserves reported counts by category, even on
           // errors where SDK counters may include untrusted trailing events or
           // default a missing value to zero.
-          if (attempt.nativeUsage)
-            tokens = responsesTokens(attempt.nativeUsage.counts)
+          if (attempt.nativeUsage) tokens = nativeTokens(attempt.nativeUsage)
           else if (t)
             tokens = {
               ...(attempt.reported.input ||
@@ -870,7 +935,7 @@ export function inference(transport: Transport, gateway?: string) {
         : (attempt.failure?.kind ?? (text ? 'interrupted' : 'invalid'))
       throw new ModelFailure(kind, attempt.failure?.retryAt, {
         tokens: attempt.nativeUsage
-          ? responsesTokens(attempt.nativeUsage.counts)
+          ? nativeTokens(attempt.nativeUsage)
           : tokens,
         charge: attempt.charge,
         rates,

@@ -350,6 +350,7 @@ models:
       src/server/application/step-model-requests.ts,
       src/server/application/step-web-requests.ts,
       src/server/runtime/opencode/inference.ts,
+      src/server/runtime/opencode/step-anthropic.ts,
       src/server/runtime/opencode/step-native.ts,
       src/server/runtime/opencode/step-tools.ts,
       src/server/runtime/opencode/step-wire.ts,

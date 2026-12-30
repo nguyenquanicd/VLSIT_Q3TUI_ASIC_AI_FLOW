@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- STEP can request artifact reads and web tools with Claude Sonnet 4.6
+  (`claude-sonnet-4-6`) through the direct Anthropic API. This does not
+  enable STEP tools for Claude subscriptions or custom API endpoints.
 - STEP can now request artifact reads and web tools through supported
   ChatGPT subscription models without a separate OpenAI API key. This
   covers token sharing and legacy browser or device sign-in with a linked
@@ -29,8 +32,8 @@
   the newest copy of an identical response from the same task. Each response
   must fit within 4 KiB. Tasks still need their own permission to open files. Use
   separate STEP instances when tasks must not share knowledge.
-- Ordinary STEP tasks with read grants can use a native artifact read on
-  tool-capable OpenAI Responses and supported ChatGPT subscription models.
+- Ordinary STEP tasks with read grants can request artifact contents on
+  supported OpenAI, ChatGPT subscription and Anthropic API models.
   Q3 Studio checks the task's permissions before reading the file and
   accounts for each follow-up request separately.
 - STEP model tasks now wait for your decision after 32 turns that need

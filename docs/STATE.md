@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-30. Tracked checkpoint: `3f06897` (shared STEP tool contract).
+Updated 2026-12-30. Tracked checkpoint: `63df8a3` (ChatGPT STEP proposals).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -99,8 +99,9 @@ at `694f52a`. QC accepted [project server search](verification/reviews/S10.md#pr
 at `09c40d7` with simulated DNS and HTTPS and [Linux daemon integration](verification/reviews/S10.md#linux-daemon-integration)
 at `dcbca77` with an intercepted startup. QC accepted the
 [shared SDK tool contract](verification/reviews/S10.md#shared-sdk-tool-contract)
-at `3f06897`. Next: verify ChatGPT subscription routes separately before
-enabling STEP proposals. Keep Assistant behavior unchanged. No live provider
+at `3f06897` and [ChatGPT subscription routes](verification/reviews/S10.md#chatgpt-subscription-routes)
+at `63df8a3`. Next: verify first-party Anthropic API tool proposals separately
+from Claude subscription. Keep Assistant behavior unchanged. No live provider
 trial or installation is part of these checks.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
