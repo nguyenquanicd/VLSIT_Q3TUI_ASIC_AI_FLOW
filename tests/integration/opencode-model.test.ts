@@ -19,8 +19,128 @@ import {
   providerRequest,
   rejection,
 } from '../../src/server/runtime/opencode/inference'
+import {
+  callReply,
+  selectStepTools,
+  typedCall,
+} from '../../src/server/runtime/opencode/step-tools'
 
 if (!process.env.Q3_OFFLINE_MODEL) {
+  test('shared STEP contract builds web-only repair and ticket proposals without executing effects', () => {
+    const pair = {
+      nativeWeb: { callId: 'prior', kind: 'search', query: 'RTL timing' },
+      feedback: { result: 'untrusted result' },
+    }
+    const repair = {
+      kind: 'ticket',
+      assignment: { system_prompt: 'repair rules', ticket_id: 'issue' },
+      access: { read: ['timing'] },
+      history: [pair],
+    }
+    const ticket = {
+      instructions: 'discussion rules',
+      step_session_id: 'session',
+      discussion: {
+        actor: 'Timing',
+        replyTo: 'message',
+        ticket: { id: 'issue', instructions: 'ticket data' },
+      },
+      history: [pair],
+      web_history: [pair],
+    }
+    const phases = [
+      ['repair-step', repair, 'repair rules', []],
+      ['ticket-step', ticket, 'discussion rules', [pair]],
+    ] as const
+    for (const [promptKind, context, system, history] of phases) {
+      const prompt = JSON.stringify(context)
+      const options = { promptKind, nativeWeb: true } as const
+      expect(selectStepTools(prompt, {})).toBeUndefined()
+      expect(selectStepTools(prompt, { promptKind })).toBeUndefined()
+      expect(() =>
+        selectStepTools(prompt, { ...options, nativeRead: true }),
+      ).toThrow(ModelFailure)
+      const step = selectStepTools(prompt, options)
+      if (!step) throw new Error('Expected a native STEP context')
+      expect(step.system).toBe(system)
+      expect(step.tools).toEqual(['q3_web_search', 'q3_web_fetch'])
+      expect(step.pairs).toEqual([
+        {
+          name: 'q3_web_search',
+          callId: 'prior',
+          input: { query: 'RTL timing' },
+          output: 'untrusted result',
+        },
+      ])
+      const user = JSON.parse(step.user)
+      expect(user.history).toEqual(history)
+      expect(user).not.toHaveProperty('web_history')
+      expect(user).not.toHaveProperty('instructions')
+      if (promptKind === 'repair-step') {
+        expect(user.assignment).toEqual({ ticket_id: 'issue' })
+      } else {
+        expect(user.discussion).toEqual(ticket.discussion)
+      }
+      const url = 'https://docs.example.invalid/rtl'
+      const fetchInput = { url }
+      const raw = JSON.stringify(fetchInput)
+      const proposal = typedCall(step, 'q3_web_fetch', 'next', fetchInput, raw)
+      if (!proposal) throw new Error('Expected an inert fetch proposal')
+      expect(callReply(proposal)).toEqual({
+        nativeWeb: { kind: 'fetch', callId: 'next', url },
+      })
+      expect([...step.ids]).toEqual(['prior'])
+      const rejected = [
+        ['q3_web_fetch', 'prior', fetchInput, raw],
+        ['q3_web_fetch', 'bad.id', fetchInput, raw],
+        [
+          'q3_web_fetch',
+          'next',
+          fetchInput,
+          `{"url":"overridden","u\\u0072l":"${url}"}`,
+        ],
+        [
+          'q3_web_fetch',
+          'next',
+          fetchInput,
+          '{"url":"https://other.example.invalid/"}',
+        ],
+        [
+          'q3_web_fetch',
+          'next',
+          { url: 'http://docs.example.invalid/' },
+          '{"url":"http://docs.example.invalid/"}',
+        ],
+        [
+          'q3_read_artifact',
+          'next',
+          { path: 'timing.txt' },
+          '{"path":"timing.txt"}',
+        ],
+        ['websearch', 'next', { query: 'timing' }, '{"query":"timing"}'],
+      ] as const
+      for (const [name, id, input, args] of rejected)
+        expect(typedCall(step, name, id, input, args)).toBeUndefined()
+
+      const read = {
+        nativeRead: { callId: 'read', path: 'timing.txt' },
+        feedback: { result: 'artifact' },
+      }
+      const field = promptKind === 'ticket-step' ? 'web_history' : 'history'
+      for (const entries of [
+        [pair, pair],
+        [pair, read],
+      ]) {
+        expect(() =>
+          selectStepTools(
+            JSON.stringify({ ...context, [field]: entries }),
+            options,
+          ),
+        ).toThrow(ModelFailure)
+      }
+    }
+  })
+
   test.skipIf(process.platform !== 'linux')(
     'Claude status probes are bounded, reject other credential kinds and pin identity',
     async () => {

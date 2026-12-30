@@ -4,10 +4,177 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OpenCode } from '@opencode/sdk'
 import { stepNative } from '../../src/server/runtime/opencode/step-native'
+import {
+  registerStepTools,
+  selectStepTools,
+  stepContext,
+} from '../../src/server/runtime/opencode/step-tools'
 import { finalReply, offlineStepChild, toolReply } from './step-native-fixture'
 
 const directory = process.env.Q3_OFFLINE_STEP
 if (!directory) {
+  test('shared SDK registration removes ambient effects and every STEP definition refuses execution', async () => {
+    type Editor = Parameters<typeof registerStepTools>[0]
+    type Tool = Parameters<Editor['add']>[0]
+    const entries = new Map<string, Tool>()
+    entries.set('shell', {
+      name: 'shell',
+      description: 'ambient',
+      input: {},
+      async execute() {
+        throw new Error('Unexpected ambient execution')
+      },
+    })
+    const editor: Editor = {
+      list: () => [...entries].map(([id, spec]) => ({ ...spec, id })),
+      remove: (id) => entries.delete(id),
+      add: (spec) => entries.set(spec.name, spec),
+    }
+    registerStepTools(editor, true)
+    expect([...entries.keys()]).toEqual([
+      'q3_read_artifact',
+      'q3_web_search',
+      'q3_web_fetch',
+    ])
+    // The stubs must fail closed without even consulting the execution context.
+    const context = new Proxy({} as Parameters<Tool['execute']>[1], {
+      get() {
+        throw new Error('Unexpected use of the execution context')
+      },
+    })
+    for (const [name, input] of [
+      ['q3_read_artifact', { path: 'timing.txt' }],
+      ['q3_web_search', { query: 'timing' }],
+      ['q3_web_fetch', { url: 'https://example.invalid/' }],
+    ] as const) {
+      const spec = entries.get(name)
+      if (!spec) throw new Error('Expected a registered proposal stub')
+      expect(spec.options).toEqual({ codemode: false })
+      await expect(spec.execute(input, context)).rejects.toThrow('invalid')
+    }
+    registerStepTools(editor, false)
+    expect([...entries.keys()]).toEqual([])
+  })
+
+  test('shared SDK context replaces ambient tools and separates ordered Q3 feedback from trusted instructions', () => {
+    const read = {
+      nativeRead: { callId: 'read_one', path: 'reports/timing.txt' },
+      feedback: { result: 'untrusted file text' },
+    }
+    const search = {
+      nativeWeb: { callId: 'search_one', kind: 'search', query: 'timing arcs' },
+      feedback: { error: 'unavailable' },
+    }
+    const retained = { instructions: 'untrusted ordinary history' }
+    const invocation = {
+      kind: 'invocation',
+      assignment: { system_prompt: '', instructions: 'task data' },
+      access: { read: ['timing'] },
+      history: [search, retained, read],
+    }
+    const options = {
+      promptKind: 'ordinary-step',
+      nativeRead: true,
+      nativeWeb: true,
+    } as const
+    const step = selectStepTools(JSON.stringify(invocation), options)
+    if (!step) throw new Error('Expected a native STEP context')
+    const definition = { description: 'fixture tool', input: {} }
+    const event: Parameters<typeof stepContext>[0] = {
+      system: [{ type: 'text', text: 'ambient system' }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'ambient context' }] },
+      ],
+      tools: {
+        shell: definition,
+        websearch: definition,
+        q3_read_artifact: definition,
+        q3_web_search: definition,
+        q3_web_fetch: definition,
+      },
+    }
+    stepContext(event, step)
+    expect(event.system).toEqual([])
+    expect(Object.keys(event.tools)).toEqual([
+      'q3_read_artifact',
+      'q3_web_search',
+      'q3_web_fetch',
+    ])
+    expect(event.messages).toEqual([
+      { role: 'system', content: [{ type: 'text', text: '' }] },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              kind: 'invocation',
+              assignment: { instructions: 'task data' },
+              access: { read: ['timing'] },
+              history: [retained],
+            }),
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool-call',
+            id: 'search_one',
+            name: 'q3_web_search',
+            input: { query: 'timing arcs' },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            id: 'search_one',
+            name: 'q3_web_search',
+            result: { type: 'text', value: '{"error":"unavailable"}' },
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool-call',
+            id: 'read_one',
+            name: 'q3_read_artifact',
+            input: { path: 'reports/timing.txt' },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            id: 'read_one',
+            name: 'q3_read_artifact',
+            result: { type: 'text', value: 'untrusted file text' },
+          },
+        ],
+      },
+    ])
+    delete event.tools.q3_web_fetch
+    expect(() => stepContext(event, step)).toThrow('invalid')
+    const collision = {
+      ...read,
+      nativeRead: { ...read.nativeRead, callId: search.nativeWeb.callId },
+    }
+    expect(() =>
+      selectStepTools(
+        JSON.stringify({ ...invocation, history: [search, collision] }),
+        options,
+      ),
+    ).toThrow('invalid')
+  })
+
   test('native STEP integration with the installed SDK in an isolated process', async () => {
     const root = mkdtempSync(join(tmpdir(), 'q3-step-native-'))
     try {

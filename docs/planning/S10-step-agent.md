@@ -49,8 +49,20 @@ current file contents, grant access or authorize publication.
 | S10-G21 | S10-G20 | DEV_BE | STEP ticket web continuations | Recheck authority for replies and parent investigations before sending, reusing results or publishing. Verify recovery with injected network operations and keep nested inspections isolated. | Delivered at `83f4143` |
 | S10-G22 | S10-G21 | DEV_BE | Project server integration | Exercise ordinary STEP tasks, ticket discussions and repairs through the local server with injected network operations only. Check consent, result isolation, receipts and usage. | Delivered at `694f52a` |
 | S10-G23 | S10-G22 | DEV_BE | Project server search | Verify exact keyless requests, HTTP 429 failover, receipts and model usage through the local project server without public network calls. | Delivered at `09c40d7` |
-| S10-G24 | S10-G23 | DEV_BE | Linux daemon integration | Supply the guarded DNS and HTTPS dependencies at project startup only. Verify composition offline without changing the default, permissions or client contract. | In progress |
-| S10-G | S10-G24 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Planned |
+| S10-G24 | S10-G23 | DEV_BE | Linux daemon integration | Supply the guarded DNS and HTTPS dependencies at project startup only. Verify composition offline without changing the default, permissions or client contract. | Delivered at `dcbca77` |
+| S10-G | S10-G24 | DEV_BE, DEV_UI | Web tools | Block web by default. Confirm once before enabling web with previously offline memory. Enforce public destinations including redirects and treat responses as data. | Linux composition verified offline; live behavior unverified |
+| S10-H1 | S10-G24 | DEV_BE | Shared SDK tool contract | Separate STEP grants, trusted instructions, history and proposals from Responses-specific checks. Test the contract without broadening provider eligibility or changing Assistant behavior. | In progress |
+| S10-H2 | S10-H1 | DEV_BE | Additional SDK adapters | Exercise ChatGPT subscription, Anthropic API, compatible gateways and Claude subscription separately. Enable only verified tool paths. Preserve existing text inference and reject unsupported effects. | Planned |
+| S10-H3 | S10-H2 | DEV_BE | Switching and recovery | Verify that switching connections or models preserves STEP identity and knowledge, isolates current permissions and charges each physical attempt to its actual selection. | Planned |
+
+## Multi-provider boundaries
+
+Reuse the SDK mechanisms used by Assistant, not its agent session, shell,
+permissions or tool list. Q3 owns the assignment, authorization, execution,
+checkpoints and accounting. A model can propose an action but cannot execute
+it or dispatch another turn independently. A provider's ability to call a
+function does not grant permission to use hosted search. Keep search routing
+and disclosure separate from model selection. Do not add workflow fields.
 
 ## First review
 

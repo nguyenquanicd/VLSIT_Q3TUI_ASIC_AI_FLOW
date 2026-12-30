@@ -8,18 +8,22 @@ import { verifyClaudeProfile } from './claude-profile'
 import { connectionProblem, integrationId } from './hosts'
 import { allowsReasoning, reasoningIds } from './reasoning'
 import {
+  allowsStepCall,
   callReply,
+  hasStepToolOptIn,
   invocationJson,
-  isResponsesTerminal,
-  responsesEnvelope,
-  type StepWire,
+  registerStepTools,
   splitAssignment,
   stepContext,
-  stepRequest,
-  stepTools,
-  stepWire,
   typedCall,
-  validCallId,
+} from './step-tools'
+import {
+  isResponsesTerminal,
+  responsesEnvelope,
+  responsesOptions,
+  type StepWire,
+  stepRequest,
+  stepWire,
 } from './step-wire'
 import { subscriptionModels } from './subscriptions'
 
@@ -437,21 +441,7 @@ export function inference(transport: Transport, gateway?: string) {
         })
         if (gateway) gatewayProvider(editor, gateway, false)
       })
-      await ctx.tool.transform((editor) => {
-        for (const tool of editor.list()) editor.remove(tool.id)
-        if (!gateway)
-          for (const { name, description, parameters } of stepTools)
-            editor.add({
-              name,
-              description,
-              input: parameters,
-              options: { codemode: false },
-              async execute() {
-                // Registration supplies definitions, never effects or feedback.
-                throw new ModelFailure('invalid')
-              },
-            })
-      })
+      await ctx.tool.transform((editor) => registerStepTools(editor, !gateway))
       await ctx.session.hook('title', (event) => {
         event.result = 'Q3'
       })
@@ -462,7 +452,8 @@ export function inference(transport: Transport, gateway?: string) {
         const attempt = attempts.get(event.sessionID)
         if (!attempt || attempt.sent) throw new ModelFailure('invalid')
         if (attempt.step) {
-          attempt.maxTokens = stepContext(event, attempt.step)
+          stepContext(event, attempt.step)
+          attempt.maxTokens = responsesOptions(event)
           return
         }
         event.system =
@@ -587,11 +578,7 @@ export function inference(transport: Transport, gateway?: string) {
     )
       throw new ModelFailure('invalid')
     const step =
-      ((input.promptKind === 'ordinary-step' &&
-        (input.nativeRead === true || input.nativeWeb === true)) ||
-        ((input.promptKind === 'repair-step' ||
-          input.promptKind === 'ticket-step') &&
-          input.nativeWeb === true)) &&
+      hasStepToolOptIn(input) &&
       config.provider === 'openai' &&
       config.base_url === undefined &&
       selected.capabilities.tools === true
@@ -688,12 +675,7 @@ export function inference(transport: Transport, gateway?: string) {
         } else if (event.type === 'session.tool.input.started') {
           if (!step) break
           const { id, name } = event.data
-          if (
-            callId !== undefined ||
-            !step.tools.some((tool) => tool === name) ||
-            !validCallId(id) ||
-            step.ids.has(id)
-          )
+          if (callId !== undefined || !allowsStepCall(step, name, id))
             invalidCall = true
           callId = id
           callName = name

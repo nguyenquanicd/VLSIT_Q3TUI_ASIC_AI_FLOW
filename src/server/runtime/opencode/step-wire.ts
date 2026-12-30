@@ -1,168 +1,27 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { Plugin } from '@opencode/plugin'
-import { resolveStepWebProposal } from '../models/step-web-policy'
-import { ModelFailure, type ModelInput, type ModelReply } from '../models/types'
-
-const readTool = 'q3_read_artifact'
-const searchTool = 'q3_web_search'
-const fetchTool = 'q3_web_fetch'
-type ToolName = typeof readTool | typeof searchTool | typeof fetchTool
-type Call =
-  | { name: typeof readTool; callId: string; input: { path: string } }
-  | { name: typeof searchTool; callId: string; input: { query: string } }
-  | { name: typeof fetchTool; callId: string; input: { url: string } }
-type Pair = Call & { output: string }
-const argumentKeys = {
-  [readTool]: 'path',
-  [searchTool]: 'query',
-  [fetchTool]: 'url',
-} as const
-const descriptions = {
-  [readTool]: 'Read a concrete artifact path authorized for this assignment.',
-  [searchTool]: 'Propose a search query for public technical research.',
-  [fetchTool]: 'Propose a public HTTPS URL to fetch as untrusted text.',
-}
-export const stepTools = ([readTool, searchTool, fetchTool] as const).map(
-  (name) => {
-    const key = argumentKeys[name]
-    return {
-      name,
-      description: descriptions[name],
-      parameters: {
-        type: 'object',
-        properties: { [key]: { type: 'string' } },
-        required: [key],
-        additionalProperties: false,
-      },
-    }
-  },
-)
-const maxFeedbackBytes = 256 * 1024
-// Allow JSON escapes without lifting the decoded G13 query and URL bounds.
-const maxArgumentsBytes = 50 * 1024
+import type { ModelInput } from '../models/types'
+import {
+  checkedCall,
+  maxArgumentsBytes,
+  parseArguments,
+  record,
+  type StepCall,
+  type StepToolName,
+  selectStepTools,
+  stepTools,
+  uniqueJsonKeys,
+  validCallId,
+} from './step-tools'
 
 declare const hook: Plugin.Context['session']['hook']
 type Context = Parameters<Parameters<typeof hook<'context'>>[1]>[0]
 type Http = Parameters<Parameters<typeof hook<'http.request'>>[1]>[0]
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function exact(value: Record<string, unknown>, keys: string[]) {
-  return (
-    Object.keys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(value, key))
-  )
-}
-
 function assistantTextPart(value: unknown) {
   return (
     record(value) && (value.type === 'output_text' || value.type === 'refusal')
   )
-}
-
-export function validCallId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
-}
-
-function validPath(path: unknown): path is string {
-  return (
-    typeof path === 'string' &&
-    path.trim() !== '' &&
-    !Array.from(path).some((char) => {
-      const code = char.charCodeAt(0)
-      return code < 32 || code === 127
-    }) &&
-    Buffer.byteLength(path) <= 1024
-  )
-}
-
-// The caller has already parsed JSON successfully. Track keys in each object,
-// including escaped spellings of the same key that JSON.parse would overwrite.
-function uniqueJsonKeys(raw: string) {
-  const objects: Set<string>[] = []
-  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/gs)) {
-    if (token === '{') objects.push(new Set())
-    else if (token === '}') objects.pop()
-    else if (token.endsWith(':')) {
-      const key = JSON.parse(token.slice(0, -1))
-      const keys = objects.at(-1)
-      if (!keys || keys.has(key)) return false
-      keys.add(key)
-    }
-  }
-  return true
-}
-
-function checkedCall(
-  step: Pick<StepWire, 'tools' | 'ids'>,
-  name: unknown,
-  callId: unknown,
-  input: unknown,
-): Call | undefined {
-  if (
-    !step.tools.some((tool) => tool === name) ||
-    !validCallId(callId) ||
-    step.ids.has(callId) ||
-    !record(input)
-  )
-    return
-  if (name === readTool && exact(input, ['path']) && validPath(input.path))
-    return { name, callId, input: { path: input.path } }
-  try {
-    if (name === searchTool && exact(input, ['query'])) {
-      const proposal = resolveStepWebProposal({ kind: 'search', ...input })
-      if (proposal.kind === 'search')
-        return { name, callId, input: { query: proposal.query } }
-    }
-    if (name === fetchTool && exact(input, ['url'])) {
-      const proposal = resolveStepWebProposal({ kind: 'fetch', ...input })
-      if (proposal.kind === 'fetch')
-        return { name, callId, input: { url: proposal.url } }
-    }
-  } catch {
-    // Don't include provider- or history-controlled values in diagnostics.
-  }
-}
-
-function parseArguments(name: unknown, raw: unknown): unknown {
-  if (
-    typeof raw === 'string' &&
-    Buffer.byteLength(raw) <= (name === readTool ? 8192 : maxArgumentsBytes)
-  ) {
-    try {
-      const parsed: unknown = JSON.parse(raw)
-      if (uniqueJsonKeys(raw)) return parsed
-    } catch {
-      // An invalid argument can never become a proposal.
-    }
-  }
-}
-
-export function typedCall(
-  step: StepWire,
-  name: unknown,
-  id: unknown,
-  input: unknown,
-  raw: string | undefined,
-) {
-  if (isDeepStrictEqual(parseArguments(name, raw), input))
-    return checkedCall(step, name, id, input)
-}
-
-export function callReply(
-  call: Call,
-): Pick<ModelReply, 'nativeRead' | 'nativeWeb'> {
-  const { name, callId, input } = call
-  switch (name) {
-    case readTool:
-      return { nativeRead: { callId, ...input } }
-    case searchTool:
-      return { nativeWeb: { callId, kind: 'search', ...input } }
-    case fetchTool:
-      return { nativeWeb: { callId, kind: 'fetch', ...input } }
-  }
 }
 
 export function isResponsesTerminal(type: unknown) {
@@ -179,10 +38,10 @@ export function isResponsesTerminal(type: unknown) {
 export function responsesEnvelope(step: StepWire) {
   let valid = true
   let complete = false
-  let terminal: Call | undefined
+  let terminal: StepCall | undefined
   let terminalRaw: string | undefined
   let streamed:
-    | { id: string; callId: string; name: ToolName; index: number }
+    | { id: string; callId: string; name: StepToolName; index: number }
     | undefined
   let itemDone: string | undefined
   let argumentsDone: string | undefined
@@ -338,7 +197,7 @@ export function responsesEnvelope(step: StepWire) {
         if (!terminal) valid = false
       }
     },
-    accepts(call: Call | undefined, raw?: string) {
+    accepts(call: StepCall | undefined, raw?: string) {
       return (
         valid &&
         complete &&
@@ -353,196 +212,14 @@ export function responsesEnvelope(step: StepWire) {
   }
 }
 
-function promptJson(prompt: string) {
-  let context: unknown
-  try {
-    context = JSON.parse(prompt)
-  } catch {
-    throw new ModelFailure('invalid')
-  }
-  if (!record(context)) throw new ModelFailure('invalid')
-  return context
-}
-
-export function invocationJson(prompt: string) {
-  const context = promptJson(prompt)
-  if (context.kind !== 'invocation') throw new ModelFailure('invalid')
-  return context
-}
-
-export function splitAssignment(context: Record<string, unknown>) {
-  const assignment = context.assignment
-  if (
-    !record(assignment) ||
-    !Object.hasOwn(assignment, 'system_prompt') ||
-    typeof assignment.system_prompt !== 'string'
-  )
-    throw new ModelFailure('invalid')
-  const { system_prompt: system, ...task } = assignment
-  const user: Record<string, unknown> & { assignment: typeof task } = {
-    ...context,
-    assignment: task,
-  }
-  return { system, user }
-}
-
-function nonempty(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim()
-}
-
-// These are the discussion dispatcher shapes, not WorkContext assignments
-// for an invocation. Only the internal discriminator selects this split.
-function splitTicket(context: Record<string, unknown>) {
-  const { instructions, web_history: _webHistory, ...user } = context
-  const { discussion, assignment, inspection } = user
-  if (
-    !nonempty(instructions) ||
-    !nonempty(user.step_session_id) ||
-    !record(discussion) ||
-    !nonempty(discussion.actor) ||
-    discussion.actor === 'Assistant' ||
-    discussion.actor === 'User' ||
-    !nonempty(discussion.replyTo) ||
-    Object.hasOwn(discussion, 'application') ||
-    (Object.hasOwn(user, 'history') && !Array.isArray(user.history))
-  )
-    throw new ModelFailure('invalid')
-
-  if (user.kind === 'ticket') {
-    if (
-      user.step !== discussion.actor ||
-      !record(discussion.investigation) ||
-      Object.hasOwn(discussion, 'ticket') ||
-      !record(assignment) ||
-      assignment.recipient !== discussion.actor ||
-      !nonempty(assignment.ticket_id) ||
-      ['invocation_id', 'task_id', 'run_entry', 'system_prompt'].some((key) =>
-        Object.hasOwn(assignment, key),
-      ) ||
-      (Object.hasOwn(user, 'inspection') &&
-        (!record(inspection) ||
-          !exact(inspection, ['invocation', 'result']) ||
-          !nonempty(inspection.invocation) ||
-          typeof inspection.result !== 'string'))
-    )
-      throw new ModelFailure('invalid')
-  } else if (
-    Object.hasOwn(user, 'kind') ||
-    Object.hasOwn(user, 'assignment') ||
-    Object.hasOwn(user, 'inspection') ||
-    Object.hasOwn(discussion, 'investigation') ||
-    !record(discussion.ticket) ||
-    !nonempty(discussion.ticket.id)
-  )
-    throw new ModelFailure('invalid')
-  return { system: instructions, user }
-}
-
-function historyPair(
-  step: Pick<StepWire, 'tools' | 'ids'> & { web: boolean },
-  entry: Record<string, unknown>,
-  key: 'nativeRead' | 'nativeWeb',
-): Pair {
-  const { feedback, [key]: prior } = entry
-  if (!exact(entry, [key, 'feedback']) || !record(prior) || !record(feedback))
-    throw new ModelFailure('invalid')
-  const name =
-    key === 'nativeRead' && exact(prior, ['callId', 'path'])
-      ? readTool
-      : key === 'nativeWeb' &&
-          prior.kind === 'search' &&
-          exact(prior, ['callId', 'kind', 'query'])
-        ? searchTool
-        : key === 'nativeWeb' &&
-            prior.kind === 'fetch' &&
-            exact(prior, ['callId', 'kind', 'url'])
-          ? fetchTool
-          : undefined
-  if (!name) throw new ModelFailure('invalid')
-  const arg = argumentKeys[name]
-  const call = checkedCall(step, name, prior.callId, { [arg]: prior[arg] })
-  const output =
-    exact(feedback, ['result']) && typeof feedback.result === 'string'
-      ? feedback.result
-      : exact(feedback, ['error']) && typeof feedback.error === 'string'
-        ? JSON.stringify(feedback)
-        : undefined
-  if (
-    !call ||
-    output === undefined ||
-    (step.web && Buffer.byteLength(output) > maxFeedbackBytes)
-  )
-    throw new ModelFailure('invalid')
-  step.ids.add(call.callId)
-  return { ...call, output }
-}
-
 export function stepWire(
   prompt: string,
   model: string,
   options: Pick<ModelInput, 'promptKind' | 'nativeRead' | 'nativeWeb'>,
   variant?: Record<string, unknown>,
 ) {
-  const repair = options.promptKind === 'repair-step'
-  const ticket = options.promptKind === 'ticket-step'
-  const web = options.nativeWeb === true
-  if ((repair || ticket) && (!web || options.nativeRead === true))
-    throw new ModelFailure('invalid')
-  const context = repair || ticket ? promptJson(prompt) : invocationJson(prompt)
-  const access = context.access
-  const canRead =
-    !repair &&
-    !ticket &&
-    options.nativeRead === true &&
-    record(access) &&
-    Array.isArray(access.read) &&
-    access.read.length > 0 &&
-    access.read.every((grant) => typeof grant === 'string' && grant.trim())
-  const tools: ToolName[] = []
-  if (canRead) tools.push(readTool)
-  if (web) tools.push(searchTool, fetchTool)
-  if (!tools.length) return undefined
-  if (web && !uniqueJsonKeys(prompt)) throw new ModelFailure('invalid')
-  const pairs: Pair[] = []
-  const ids = new Set<string>()
-  const historyScope = { tools, ids, web }
-  const { system, user } = ticket
-    ? splitTicket(context)
-    : splitAssignment(context)
-  if (ticket) {
-    if (Object.hasOwn(context, 'web_history')) {
-      if (!Array.isArray(context.web_history)) throw new ModelFailure('invalid')
-      for (const entry of context.web_history) {
-        if (!record(entry)) throw new ModelFailure('invalid')
-        pairs.push(historyPair(historyScope, entry, 'nativeWeb'))
-      }
-    }
-  } else {
-    const { assignment } = user
-    if (
-      !record(assignment) ||
-      (context.kind === 'invocation'
-        ? Object.hasOwn(assignment, 'ticket_id')
-        : !repair ||
-          context.kind !== 'ticket' ||
-          !nonempty(assignment.ticket_id))
-    )
-      throw new ModelFailure('invalid')
-    if (Object.hasOwn(context, 'history')) {
-      if (!Array.isArray(context.history)) throw new ModelFailure('invalid')
-      user.history = context.history.filter((entry: unknown) => {
-        if (!record(entry)) return true
-        const key = Object.hasOwn(entry, 'nativeRead')
-          ? 'nativeRead'
-          : Object.hasOwn(entry, 'nativeWeb')
-            ? 'nativeWeb'
-            : undefined
-        if (!key) return true
-        pairs.push(historyPair(historyScope, entry, key))
-        return false
-      })
-    }
-  }
+  const step = selectStepTools(prompt, options)
+  if (!step) return undefined
   const id = model.toLowerCase()
   const gpt5Reasoning =
     id.includes('gpt-5') &&
@@ -561,57 +238,12 @@ export function stepWire(
           ...(summary !== undefined && { summary }),
         }
       : undefined
-  return {
-    system,
-    user: JSON.stringify(user),
-    pairs,
-    ids,
-    model,
-    reasoning,
-    tools,
-    web,
-  }
+  return { ...step, model, reasoning }
 }
 
 export type StepWire = NonNullable<ReturnType<typeof stepWire>>
 
-export function stepContext(event: Context, step: StepWire) {
-  const tools: Context['tools'] = {}
-  for (const name of step.tools) {
-    const tool = event.tools[name]
-    if (!tool) throw new ModelFailure('invalid')
-    tools[name] = tool
-  }
-  event.system = []
-  event.messages = [
-    { role: 'system', content: [{ type: 'text', text: step.system }] },
-    { role: 'user', content: [{ type: 'text', text: step.user }] },
-    ...step.pairs.flatMap<Context['messages'][number]>((pair) => [
-      {
-        role: 'assistant',
-        content: [
-          {
-            type: 'tool-call',
-            id: pair.callId,
-            name: pair.name,
-            input: pair.input,
-          },
-        ],
-      },
-      {
-        role: 'tool',
-        content: [
-          {
-            type: 'tool-result',
-            id: pair.callId,
-            name: pair.name,
-            result: { type: 'text', value: pair.output },
-          },
-        ],
-      },
-    ]),
-  ]
-  event.tools = tools
+export function responsesOptions(event: Context) {
   event.options = {
     maxTokens: event.options.maxTokens,
     parallelToolCalls: false,

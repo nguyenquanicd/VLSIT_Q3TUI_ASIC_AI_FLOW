@@ -248,6 +248,51 @@ tools and Q3 operations as typed tools. The server decides every permission,
 runs the operations, and meters each model call before it is sent. Provider and
 subscription behavior still need live verification.
 
+### Shared STEP proposal contract and adapter seams
+
+[`step-tools.ts`](../../src/server/runtime/opencode/step-tools.ts) selects
+proposal definitions using the internal request kind and opt-ins, separates
+trusted instructions from user data, and projects checked history into ordered
+SDK assistant-call and tool-result messages. It validates the SDK's typed
+proposal against the selected tools, the raw arguments and the prior call IDs.
+Registration removes the SDK's ambient tools, disables Code Mode for the
+registered definitions and rejects execution. It grants no authority to
+perform an effect or reuse a result. [`step-wire.ts`](../../src/server/runtime/opencode/step-wire.ts)
+still owns the exact first-party Responses body, options, reasoning variant
+encoding and raw response checks. The installed SDK and scripted transports
+exercise the existing route offline; the extraction adds no eligible connection.
+
+The one-shot worker can reuse the Assistant's mechanisms for provider selection,
+model catalogs, credential sources, plugin registration, context and HTTP
+hooks. It must not reuse Assistant's session history, permissions, effect
+executor, compaction or multi-turn loop. Keep one Q3-authorized physical model
+send per attempt, with no SDK retry or follow-up outside the worker's gates.
+A validated proposal comes back to Q3 for checkpointing, reauthorization and
+effects before a new, separately budgeted dispatch. Tool support in a catalog
+is necessary, not proof of those boundaries.
+
+| Connection | Installed SDK path and next offline proof |
+| --- | --- |
+| OpenAI API, first-party Responses | Existing production route. Keep the body and raw SSE/typed-event cross-check, including reported usage on rejection. Custom bases stay excluded. |
+| ChatGPT OAuth | The SDK uses OpenAI models with method-specific routing: token sharing uses `api.openai.com`, while the legacy browser/device methods use the Codex endpoint on `chatgpt.com`. Q3 already binds the outgoing credential to its method's host. Prove each route's body and response independently, including required instructions, stateless replay, credential routing and exactly one metered send. Sharing a provider ID or host with the API-key route does not make the OAuth wire eligible. |
+| Anthropic API | The SDK uses HTTP Messages (`/v1/messages`): top-level system content, local `tools` with `input_schema`, assistant `tool_use` and a user `tool_result` tied to its ID. Prove wire ordering, single-call enforcement, raw block/typed-event agreement, stop and failure handling, and usage categories. Reject hosted/server tool blocks. Keep custom destinations out until separately verified. |
+| OpenAI-compatible gateway | The SDK uses Chat Completions with a synthetic catalog entry. Assistant enables tools on that entry; production STEP currently does not. The earlier isolated SDK read proof exercises `tool_calls` and tool-role results, not the production proposal-only contract. Prove the exact rewritten destination/model, request fields and roles, result replay, streamed call identity/arguments and finish/usage, including unsupported capability and hidden follow-up denial. Do not infer tool support from an arbitrary gateway or model name. |
+| External Claude Agent subscription | Claude Code sends its own model requests; there is no SDK HTTP body gate. The installed bridge disables built-in tools/settings discovery and uses its own MCP bridge for supplied tools. The existing profile check and Assistant's pre-call/permission hooks are not a one-send proof. Keep STEP native tools disabled until an isolated process/bridge proof shows exact roles and replay, no automatic tool execution, continuation or retries, cancellation, profile binding and observable per-attempt usage. |
+
+For HTTP adapters the next seam is the one-shot worker's outbound
+`http.request` body check and matching raw response observer, paired with the
+existing SDK event validation. Prove each adapter there before extending
+eligibility, including corrupt or unexpected events the SDK decoder may ignore.
+For Claude Agent the seam is the external process and MCP bridge, not an HTTP
+adapter. These are proof targets, not live provider support claims.
+
+Native STEP calls are local function **proposals**, not hosted web search.
+Hosted tools can run on the provider side of a model call without Q3 seeing a
+pre-send effect to authorize. Do not expose them, the Assistant's search tool
+or the SDK's built-in search/fetch through the STEP model adapter. The private
+STEP search worker below is a separate, Q3-gated effect path, not a capability
+of the selected model connection.
+
 ## Isolated STEP web transport
 
 The [STEP web declaration](../../spec/step.md#agent-web-access-declaration)
