@@ -804,6 +804,158 @@ async function start(
 }
 
 linux(
+  'manual STEP approval publishes a reviewed native-read response to main',
+  async () => {
+    const marker = `sample-${randomUUID()}`
+    const nativeRead = { callId: 'call_sample', path: 'sample.txt' }
+    const turns: Parameters<ModelSend>[0][] = []
+    const t = await start(
+      async (input) => {
+        turns.push(input)
+        expect(input.promptKind).toBe('ordinary-step')
+        expect(input.nativeWeb).toBeUndefined()
+        if (turns.length === 1) {
+          expect(input.nativeRead).toBe(true)
+          expect(input.prompt).not.toContain(marker)
+          return { ...reply, text: '', nativeRead }
+        }
+        expect(turns).toHaveLength(2)
+        expect(JSON.parse(input.prompt).history).toEqual([
+          { nativeRead, feedback: { result: marker } },
+        ])
+        return { ...reply, text: marker }
+      },
+      step,
+      '',
+      false,
+      '',
+      false,
+      async ({ c, root, git }) => {
+        git('config', '--local', 'user.name', 'Trial')
+        git('config', '--local', 'user.email', 'trial@example.invalid')
+        writeFileSync(join(root, 'sample.txt'), marker)
+        git('add', 'sample.txt')
+        git('commit', '-qm', 'Add trial sample')
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'step', id: 'trial' },
+          content: `---
+schema_version: 1
+version: "1.0.0"
+description: Inspect the trial sample
+model: team/vendor/model
+gate: manual
+inputs: [sample]
+outputs:
+  result: {paths: [result.txt]}
+tasks:
+  - inspect:
+      type: llm
+      output_format: text
+      read: [sample]
+      write: [{result: {from: response}}]
+pass: [{kind: exists, artifact: result}]
+---
+<!-- inspect -->
+Read sample.txt and return its exact contents.
+<!-- /inspect -->
+`,
+        })
+        await c.workflow.createDefinition({
+          key: { ...flow, kind: 'stage', id: 'trial' },
+          content: `---
+schema_version: 1
+version: "1.0.0"
+description: Trial stage
+steps: [trial]
+---
+<!-- SYSTEM PROMPT -->
+Follow the task instructions.
+<!-- /SYSTEM PROMPT -->
+`,
+        })
+        const key = { ...flow, kind: 'flow' } as const
+        const doc = await c.workflow.getDefinition(key)
+        await c.workflow.saveDefinition({
+          key,
+          revision: doc.revision,
+          content: `---
+schema_version: 1
+version: "1.0.0"
+description: Manual approval trial
+stages: [trial]
+sources:
+  sample: {paths: [sample.txt]}
+---
+`,
+        })
+      },
+    )
+    try {
+      const { c, git, id, root, run } = t
+      const base = git('rev-parse', 'main').toString().trim()
+      await t.settled()
+      expect(turns).toHaveLength(2)
+      expect(await c.execution.getStepRun(run.id)).toMatchObject({
+        stepId: 'trial.trial',
+        status: 'waiting',
+      })
+      expect(existsSync(join(root, 'result.txt'))).toBe(false)
+      const result = await c.review.getResult({ stepRunId: run.id })
+      expect(result).toMatchObject({
+        gate: 'manual',
+        approval: null,
+        canApprove: true,
+        review: { total: 0, remaining: 0 },
+        blockingTickets: [],
+      })
+      expect(await c.review.getChecks(result.ref)).toMatchObject([
+        { check: { kind: 'exists', artifact: 'result' }, status: 'passed' },
+      ])
+      expect(result.outputs).toHaveLength(1)
+      const [output] = result.outputs
+      if (!output) throw Error('Missing trial output.')
+      expect(
+        await c.artifacts.getOutputView({
+          ...output,
+          stepRunId: run.id,
+        }),
+      ).toMatchObject({
+        kind: 'document',
+        file: { path: 'result.txt', binary: false },
+      })
+      expect(
+        await c.artifacts.getFileContent({
+          ...output,
+          path: 'result.txt',
+        }),
+      ).toEqual({ encoding: 'utf8', content: marker })
+      await expect(
+        c.review.approve({ ...result.ref, revision: base }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect((await c.review.getResult(result.ref)).approval).toBeNull()
+      expect(git('rev-parse', 'main').toString().trim()).toBe(base)
+
+      const approval = await c.review.approve(result.ref)
+      expect(approval).toMatchObject({ actor: 'user', result: result.ref })
+      expect((await c.review.getResult(result.ref)).approval).toEqual(approval)
+      expect((await c.execution.getState(id)).execution.status).toBe(
+        'completed',
+      )
+      expect((await c.execution.getStepRun(run.id)).status).toBe('completed')
+      expect(git('rev-parse', 'main^').toString().trim()).toBe(base)
+      expect(git('show', 'main:result.txt').toString()).toBe(marker)
+      expect(readFileSync(join(root, 'result.txt'), 'utf8')).toBe(marker)
+      expect(git('diff', '--name-only', base, 'main').toString()).toBe(
+        'result.txt\n',
+      )
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'project server isolates ordinary, reply and built-in repair STEP web effects across consent and reopen',
   async () => {
     const web = webFixture()

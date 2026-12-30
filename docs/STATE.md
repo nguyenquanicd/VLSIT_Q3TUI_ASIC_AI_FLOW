@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-30. Tracked checkpoint: `2dac2a5` (STEP provider switching).
+Updated 2026-12-30. Tracked checkpoint: `c09710f` (SDK-first STEP proposals).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -105,10 +105,12 @@ at `171a1e7` for Claude Sonnet 4.6 and [compatible gateway proposals](verificati
 at `7c3dfc6`. QC accepted the [Claude subscription assessment](verification/reviews/S10.md#claude-subscription-bridge)
 at `6b89fea`. That route remains text-only for STEP. QC accepted
 [provider switching and recovery](verification/reviews/S10.md#provider-switching-and-recovery)
-at `2dac2a5`. A [live ChatGPT trial](verification/reviews/S10.md#chatgpt-step-response-metadata)
-then exposed a rejected `response.metadata` event. Next: remove duplicate
-tool proposal decoding from provider adapters, correct the ChatGPT diagnostic,
-verify offline and repeat the isolated trial.
+at `2dac2a5`. QC accepted [SDK-first proposals and ChatGPT recovery](verification/reviews/S10.md#chatgpt-step-response-metadata)
+at `c09710f`. Live ChatGPT read the sample and returned the correct output.
+The trial sandbox lacked the library needed by Git's line-buffering helper.
+[Manual approval](verification/reviews/S10.md#manual-step-approval) completed
+offline after restoring the library. Next: verify the regression test and
+sandbox preflight guidance. No publication rule changed.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,

@@ -74,6 +74,13 @@ execution to exercise both sides without depending on tool timing.
 For Linux Git versions that buffer the `prepare` acknowledgement from
 `git update-ref --stdin` on a pipe (as observed with Git 2.30.2), GNU
 coreutils `stdbuf` must be on `PATH` for the `stdbuf -oL` fallback.
+In a sandbox, run `stdbuf -oL git --version` **inside the same environment**
+before starting the trial. The executable alone is insufficient. Make its
+matching `libstdbuf.so` available read-only at the distribution's expected
+location and check for loader warnings. If the probe fails, fix the test
+environment before spending provider quota. See the
+[manual STEP approval trial](reviews/S10.md#manual-step-approval).
+
 Q3 tries Git directly first. If the exact acknowledgement is missing at the
 bounded deadline, Q3 aborts that transaction and retries with the same
 expected ref value only after the first process exits cleanly. Q3 never
