@@ -125,6 +125,13 @@ normal execution state, connection, and budget checks before dispatching the rec
 For a blocker that requires reauthentication, **Reconnect** opens the affected connection in
 [Settings](tui.md#settings-workbench).
 
+If a native ChatGPT STEP response is rejected because its format is invalid
+after a successful HTTP response, hold the affected request with a format
+diagnostic and **Retry**. Do not automatically retry, recommend another
+model or report a connection-wide fault for that rejection. Retain usage
+reported by the attempt without exposing provider response data in the
+diagnostic.
+
 ### Retrying after a quota reset
 
 When a connection reports exhausted quota and a future reset time, persist that time with the

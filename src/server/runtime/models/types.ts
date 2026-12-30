@@ -45,6 +45,7 @@ export class ModelFailure extends Error {
       | 'quota'
       | 'auth'
       | 'invalid'
+      | 'protocol'
       | 'interrupted'
       | 'unsupported_tools',
     readonly retryAt?: string,

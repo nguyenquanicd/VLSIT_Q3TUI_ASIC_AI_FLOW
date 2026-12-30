@@ -29,16 +29,84 @@ import {
   gatewayStep,
 } from '../../src/server/runtime/opencode/step-gateway'
 import {
+  acceptStepResponse,
   callReply,
+  type SdkStepCall,
+  type StepEnvelope,
   selectStepTools,
   typedCall,
 } from '../../src/server/runtime/opencode/step-tools'
 import {
+  responsesEnvelope,
   stepRequest,
   stepWire,
 } from '../../src/server/runtime/opencode/step-wire'
 
+function agrees(
+  step: Parameters<typeof acceptStepResponse>[0],
+  envelope: StepEnvelope,
+  call?: Omit<SdkStepCall, 'raw'>,
+  raw?: string,
+) {
+  return (
+    acceptStepResponse(step, envelope.evidence(), call && { ...call, raw }) !==
+    undefined
+  )
+}
+
 if (!process.env.Q3_OFFLINE_MODEL) {
+  test('Responses wire confirms but cannot supply a proposal from streamed output', () => {
+    const step = stepWire(
+      JSON.stringify({
+        kind: 'invocation',
+        assignment: { system_prompt: 'Fixture stage.' },
+        access: { read: ['rtl'] },
+      }),
+      'gpt-6-sol',
+      { promptKind: 'ordinary-step', nativeRead: true },
+    )
+    if (!step) throw new Error('Expected a Responses STEP context.')
+    const envelope = responsesEnvelope(step)
+    const call = {
+      name: 'q3_read_artifact',
+      callId: 'call_fixture',
+      input: { path: 'rtl/top.v' },
+    }
+    const raw = JSON.stringify(call.input)
+    const item = {
+      type: 'function_call',
+      id: 'fc_fixture',
+      call_id: call.callId,
+      name: call.name,
+      status: 'completed',
+      arguments: raw,
+    }
+    for (const frame of [
+      {
+        type: 'response.output_item.added',
+        item: { ...item, arguments: '' },
+        output_index: 0,
+      },
+      { type: 'response.output_item.done', item, output_index: 0 },
+    ])
+      envelope.observe(frame, JSON.stringify(frame))
+    expect(agrees(step, envelope, call, raw)).toBe(false)
+    const completion = {
+      type: 'response.completed',
+      response: { status: 'completed', output: [item] },
+    }
+    envelope.observe(completion, JSON.stringify(completion))
+    expect(agrees(step, envelope, call, raw)).toBe(true)
+    expect(agrees(step, envelope)).toBe(false)
+    expect(agrees(step, envelope, call, ` ${raw}`)).toBe(false)
+    expect(agrees(step, envelope, { ...call, callId: 'foreign' }, raw)).toBe(
+      false,
+    )
+    expect(
+      agrees(step, envelope, { ...call, input: { path: 'rtl/other.v' } }, raw),
+    ).toBe(false)
+  })
+
   test('Responses endpoints and exceptions are specific to the selected STEP route', () => {
     const user = {
       kind: 'invocation',
@@ -1406,17 +1474,15 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       callId: 'toolu_next',
       input: { path: 'rtl/top.v' },
     } as const
-    expect(envelope.accepts(call, '{"path":"rtl/top.v"}')).toBe(true)
-    expect(envelope.accepts(undefined)).toBe(false)
-    expect(envelope.accepts(call, '{ "path":"rtl/top.v" }')).toBe(false)
+    const raw = '{"path":"rtl/top.v"}'
+    expect(agrees(step, envelope, call, raw)).toBe(true)
+    expect(agrees(step, envelope)).toBe(false)
+    expect(agrees(step, envelope, call, '{ "path":"rtl/top.v" }')).toBe(false)
+    expect(agrees(step, envelope, { ...call, callId: 'foreign' }, raw)).toBe(
+      false,
+    )
     expect(
-      envelope.accepts({ ...call, callId: 'foreign' }, '{"path":"rtl/top.v"}'),
-    ).toBe(false)
-    expect(
-      envelope.accepts(
-        { ...call, input: { path: 'rtl/other.v' } },
-        '{"path":"rtl/top.v"}',
-      ),
+      agrees(step, envelope, { ...call, input: { path: 'rtl/other.v' } }, raw),
     ).toBe(false)
   })
   test('Anthropic Messages rejects malformed, mixed, multiple and hosted blocks without another send', async () => {
@@ -3554,7 +3620,7 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       nativeRead: true,
     })
     if (!step) throw new Error('Missing proof scope.')
-    const envelope = gatewayEnvelope(step)
+    const envelope = gatewayEnvelope()
     for (const frame of gatewayCall())
       envelope.observe(frame, JSON.stringify(frame))
     const call = {
@@ -3562,20 +3628,18 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
       callId: 'call_0',
       input: { path: artifactPath },
     } as const
-    expect(envelope.accepts(call, gatewayRead.args)).toBe(false)
+    const raw = gatewayRead.args
+    expect(agrees(step, envelope, call, raw)).toBe(false)
     envelope.observe(undefined, '[DONE]')
-    expect(envelope.accepts(undefined)).toBe(false)
-    expect(envelope.accepts(call, ` ${gatewayRead.args}`)).toBe(false)
+    expect(agrees(step, envelope)).toBe(false)
+    expect(agrees(step, envelope, call, ` ${raw}`)).toBe(false)
+    expect(agrees(step, envelope, { ...call, callId: 'call_wrong' }, raw)).toBe(
+      false,
+    )
     expect(
-      envelope.accepts({ ...call, callId: 'call_wrong' }, gatewayRead.args),
+      agrees(step, envelope, { ...call, input: { path: 'wrong.txt' } }, raw),
     ).toBe(false)
-    expect(
-      envelope.accepts(
-        { ...call, input: { path: 'wrong.txt' } },
-        gatewayRead.args,
-      ),
-    ).toBe(false)
-    expect(envelope.accepts(call, gatewayRead.args)).toBe(true)
+    expect(agrees(step, envelope, call, raw)).toBe(true)
   })
 
   test.each([

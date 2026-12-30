@@ -634,8 +634,10 @@ process.exit(0)
       file,
       `import { appendFileSync } from 'node:fs'
 import { run${name}Worker } from ${module(path)}
-const sse = (frames) => new Response(frames.map((f) => 'event: ' + f.type + '\\ndata: ' + JSON.stringify(f) + '\\n\\n').join(''), { headers: { 'content-type': 'text/event-stream' } })
-function reply(item, { before = [], terminal = item, extra = [] } = {}) {
+const sse = (frames) => new Response(frames.map((f) => typeof f === 'string' ? f : 'event: ' + f.type + '\\ndata: ' + JSON.stringify(f) + '\\n\\n').join(''), { headers: { 'content-type': 'text/event-stream' } })
+const responseMetadata = { type: 'response.metadata', sequence_number: 5, fixture_data: { summary: 'SECRET-RESPONSE' } }
+const message = { type: 'message', id: 'msg', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }
+function reply(item, { before = [], after = [], terminal = item, extra = [], complete = true } = {}) {
   const response = { id: 'resp', model: 'm' }
   const call = item.type === 'function_call'
   const custom = item.type === 'custom_tool_call'
@@ -650,7 +652,8 @@ function reply(item, { before = [], terminal = item, extra = [] } = {}) {
       : custom ? [] : [{ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: item.content[0].text }]),
     { type: 'response.output_item.done', output_index: 0, item },
     ...before,
-    { type: 'response.completed', response: { ...response, status: 'completed', output: [terminal, ...extra], usage: { input_tokens: 7, output_tokens: 3 } } },
+    ...(complete ? [{ type: 'response.completed', response: { ...response, status: 'completed', output: [terminal, ...extra], usage: { input_tokens: 7, output_tokens: 3 } } }] : []),
+    ...after,
   ])
 }
 globalThis.fetch = async (input, init) => {
@@ -666,16 +669,51 @@ globalThis.fetch = async (input, init) => {
     const makeCall = (call_id, name, args) => ({ type: 'function_call', id: 'fc_fixture', call_id, name, status: 'completed', arguments: JSON.stringify(args) })
     const search = makeCall('call_search', 'q3_web_search', { query: 'timing closure' })
     if (body.includes('FIXTURE-STEP-HTTP-ERROR')) return new Response('', { status: 503 })
+    if (body.includes('FIXTURE-STEP-HTTP-QUOTA'))
+      return Response.json({ error: { type: 'usage_limit_reached' } }, { status: 429 })
+    if (body.includes('FIXTURE-STEP-HTTP-AUTH')) return new Response('', { status: 401 })
     if (body.includes('FIXTURE-STEP-MALFORMED'))
       return reply({ ...search, arguments: '{"query":"timing closure","query":"SECRET-RESPONSE"}' })
     if (body.includes('FIXTURE-STEP-MIXED'))
       return reply(search, { extra: [{ type: 'message', id: 'msg_extra', role: 'assistant', content: [{ type: 'output_text', text: 'SECRET-RESPONSE' }] }] })
     if (body.includes('FIXTURE-STEP-MISMATCH'))
-      return reply(search, { terminal: { ...search, call_id: 'call_other' } })
+      return reply(search, { before: [responseMetadata], terminal: { ...search, call_id: 'call_other' } })
     if (body.includes('FIXTURE-STEP-HOSTED'))
-      return reply(search, { before: [{ type: 'response.web_search_call.in_progress', item_id: 'hosted', output_index: 1 }] })
+      return reply(search, { before: [responseMetadata, { type: 'response.web_search_call.in_progress', item_id: 'hosted', output_index: 1 }] })
+    if (body.includes('FIXTURE-STEP-UNKNOWN'))
+      return reply(search, { before: [{ ...responseMetadata, type: 'response.other_metadata' }] })
+    if (body.includes('FIXTURE-STEP-TRAILING'))
+      return reply(search, { after: [responseMetadata] })
+    if (body.includes('FIXTURE-STEP-DUPLICATE-KEY'))
+      return reply(search, { before: ['data: {"type":"response.metadata","sequence_number":5,"fixture_data":{"x":1,"x":2}}\\n\\n'] })
+    if (body.includes('FIXTURE-STEP-BAD-SEQUENCE'))
+      return reply(search, { before: [{ ...responseMetadata, sequence_number: '5' }] })
+    if (body.includes('FIXTURE-STEP-OVERSIZE'))
+      return reply(search, { before: [{ ...responseMetadata, fixture_data: 'é'.repeat(524288) }] })
+    if (body.includes('FIXTURE-STEP-NO-TERMINAL'))
+      return reply(message, { complete: false, before: [{ ...responseMetadata, status: 'completed', response: { status: 'completed', output: [message], usage: { input_tokens: 999 } } }] })
+    if (body.includes('FIXTURE-STEP-BODY-ERROR')) {
+      const partial = await sse([
+        { type: 'response.in_progress', response: { id: 'resp', status: 'in_progress', output: [], usage: { input_tokens: 6, output_tokens: 2, cost: 0.04, currency: 'USD' } } },
+        { type: 'response.output_item.added', output_index: 0, item: { ...message, content: [] } },
+        { type: 'response.output_text.delta', item_id: message.id, output_index: 0, content_index: 0, delta: 'SECRET-RESPONSE' },
+      ]).arrayBuffer()
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(partial)) },
+        async pull(controller) {
+          await Bun.sleep(25)
+          controller.error(new Error('SECRET-RESPONSE'))
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } })
+    }
     if (body.includes('FIXTURE-STEP-READ'))
-      return reply(makeCall('call_read', 'q3_read_artifact', { path: 'report.txt' }))
+      return reply(makeCall('call_read', 'q3_read_artifact', { path: 'report.txt' }), { before: [responseMetadata] })
+    if (body.includes('FIXTURE-STEP-FINAL'))
+      return reply(message, { before: [{ ...responseMetadata,
+        item: search,
+        text: 'SECRET-RESPONSE',
+        usage: { input_tokens: 999, output_tokens: 999, cost: 123, currency: 'USD' },
+      }] })
     if (body.includes('FIXTURE-STEP-FETCH'))
       return reply(makeCall('call_fetch', 'q3_web_fetch', { url: 'https://example.org/timing' }))
     if (body.includes('FIXTURE-STEP-SEARCH'))
@@ -687,7 +725,7 @@ globalThis.fetch = async (input, init) => {
     return reply({ type: 'function_call', id: 'fc', call_id: 'call', name: 'shell', status: 'completed', arguments: JSON.stringify({ command: 'printf x > started.txt; sleep 6; echo alpha', description: 'Wait' }) })
   if (body.includes('SEARCH') && !body.includes('function_call_output'))
     return reply({ type: 'function_call', id: 'fc', call_id: 'call', name: 'websearch', status: 'completed', arguments: JSON.stringify({ query: 'timing closure' }) })
-  return reply({ type: 'message', id: 'msg', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] })
+  return reply(message)
 }
 run${name}Worker()
 `,
@@ -940,6 +978,7 @@ for (const method of Object.keys(signIns) as (keyof typeof signIns)[]) {
           ],
           tools: definitions,
         })
+        expect(result.charge).toBeUndefined()
         expect(JSON.stringify(result)).not.toMatch(
           /SECRET-|q3-runtime-placeholder/,
         )
@@ -992,7 +1031,7 @@ for (const method of Object.keys(signIns) as (keyof typeof signIns)[]) {
 
       const finishUser = {
         ...searchUser,
-        assignment: { ...assignment, prompt: 'Summarize.' },
+        assignment: { ...assignment, prompt: 'FIXTURE-STEP-FINAL: Summarize.' },
       }
       await send(
         finishUser,
@@ -1114,26 +1153,59 @@ for (const method of Object.keys(signIns) as (keyof typeof signIns)[]) {
         'MIXED',
         'MISMATCH',
         'HOSTED',
+        'UNKNOWN',
+        'TRAILING',
+        'DUPLICATE-KEY',
+        'BAD-SEQUENCE',
+        'OVERSIZE',
         'READ',
       ]) {
         const before = t.sent().length
         const error = await t
           .step(JSON.stringify(payload(marker)), options)
           .catch((error: unknown) => error)
-        expect(error).toMatchObject({ kind: 'invalid', usage: nativeUsage })
+        expect(error).toMatchObject({ kind: 'protocol', usage: nativeUsage })
         expect(JSON.stringify(error)).not.toMatch(
           /SECRET-|q3-runtime-placeholder/,
         )
         expect(t.sent()).toHaveLength(before + 1)
       }
+      const interrupted = t.sent().length
+      const bodyError = await t
+        .step(JSON.stringify(payload('BODY-ERROR')), options)
+        .catch((error: unknown) => error)
+      expect(bodyError).toMatchObject({
+        kind: 'interrupted',
+        usage: {
+          subscription: true,
+          tokens: { input: 6, output: 2 },
+          charge: { amount: 0.04, currency: 'USD' },
+        },
+      })
+      expect(JSON.stringify(bodyError)).not.toContain('SECRET-RESPONSE')
+      expect(t.sent()).toHaveLength(interrupted + 1)
       const before = t.sent().length
       await expect(
-        t.step(JSON.stringify(payload('HTTP-ERROR')), options),
+        t.step(JSON.stringify(payload('NO-TERMINAL')), options),
       ).rejects.toMatchObject({
-        kind: 'retry',
+        kind: 'protocol',
         usage: { subscription: true, tokens: {} },
       })
       expect(t.sent()).toHaveLength(before + 1)
+      const httpFailures = [
+        ['HTTP-ERROR', 'retry'],
+        ['HTTP-AUTH', 'auth'],
+        ['HTTP-QUOTA', 'quota'],
+      ] as const
+      for (const [i, [marker, kind]] of httpFailures.entries()) {
+        await expect(
+          t.step(JSON.stringify(payload(marker)), options),
+        ).rejects.toMatchObject({
+          kind,
+          usage: { subscription: true, tokens: {} },
+        })
+        expect(t.sent()).toHaveLength(before + 2 + i)
+      }
       await expect(
         t.step(JSON.stringify(payload('SEARCH')), {
           ...options,
@@ -1153,7 +1225,7 @@ for (const method of Object.keys(signIns) as (keyof typeof signIns)[]) {
           nativeRead: true,
         }),
       ).rejects.toMatchObject({ kind: 'invalid' })
-      expect(t.sent()).toHaveLength(before + 1)
+      expect(t.sent()).toHaveLength(before + 4)
       expect(chunks).toEqual([])
       expect(t.requests().filter((r) => r.method === 'POST')).toEqual(t.sent())
       expect(t.loginRows('session_v2')).toBe(0)

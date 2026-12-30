@@ -57,7 +57,8 @@ current file contents, grant access or authorize publication.
 | S10-H2c | S10-H1 | DEV_BE | Compatible gateway | Offer authorized STEP tools over Chat Completions without extra settings. Keep requests without tools unchanged. Report unsupported tools without automatic fallback or retry. | Delivered at `7c3dfc6` |
 | S10-H2d | S10-H1 | DEV_BE | Claude subscription | Use a simulated CLI to assess tool authority, replay and per-attempt usage through the external agent. Keep production behavior unchanged during assessment. | Assessment delivered at `6b89fea`; text-only |
 | S10-H2 | S10-H2a, S10-H2b, S10-H2c, S10-H2d | DEV_BE | SDK adapters | Enable only verified tool paths. Preserve existing text inference and document unsupported effects. | Offline assessment complete; Claude subscription tools blocked |
-| S10-H3 | S10-H2 | DEV_BE | Switching and recovery | Verify that switching connections or models preserves STEP identity and knowledge, isolates current permissions and charges each physical attempt to its actual selection. | In progress |
+| S10-H3 | S10-H2 | DEV_BE | Switching and recovery | Verify that switching connections or models preserves STEP identity and knowledge, isolates current permissions and charges each physical attempt to its actual selection. | Delivered at `2dac2a5` |
+| S10-I1 | S10-H3 | DEV_BE, LEAD | SDK-first STEP proposals | Use the SDK proposal once across providers. Retain checks for evidence lost in decoding, accept inert ChatGPT metadata and distinguish invalid streams from unavailable connections. Verify recovery before repeating the isolated live read. | In progress |
 
 ## Multi-provider boundaries
 

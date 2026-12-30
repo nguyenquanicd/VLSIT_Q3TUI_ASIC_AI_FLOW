@@ -2,16 +2,14 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Plugin } from '@opencode/plugin'
 import type { ModelInput } from '../models/types'
 import {
-  checkedCall,
   maxArgumentsBytes,
-  parseArguments,
   record,
-  type StepCall,
-  type StepToolName,
+  type StepEnvelope,
   selectStepTools,
   stepTools,
   uniqueJsonKeys,
   validCallId,
+  type WireCall,
 } from './step-tools'
 
 declare const hook: Plugin.Context['session']['hook']
@@ -35,6 +33,8 @@ export function isResponsesTerminal(type: unknown) {
 
 // Do not treat frames the SDK decoder may ignore (e.g. hosted search progress)
 // as part of a proven OAuth exchange.
+const oauthMetadataEvent = 'response.metadata'
+export const maxEventSize = 1048576
 const oauthResponsesEvents = new Set<unknown>([
   'response.created',
   'response.queued',
@@ -60,17 +60,17 @@ const oauthResponsesEvents = new Set<unknown>([
   'response.reasoning_summary_text.done',
   'response.reasoning_text.delta',
   'response.reasoning_text.done',
+  oauthMetadataEvent,
 ])
 
 // The SDK's typed event is the source of the call. This independent check can
 // only reject it: the decoder may ignore unknown or terminal-only items.
-export function responsesEnvelope(step: StepWire) {
+export function responsesEnvelope(step: StepWire): StepEnvelope {
   let valid = true
   let complete = false
-  let terminal: StepCall | undefined
-  let terminalRaw: string | undefined
+  let terminal: WireCall | undefined
   let streamed:
-    | { id: string; callId: string; name: StepToolName; index: number }
+    | { id: string; callId: string; name: string; index: number }
     | undefined
   let itemDone: string | undefined
   let argumentsDone: string | undefined
@@ -79,27 +79,43 @@ export function responsesEnvelope(step: StepWire) {
   let streamedText = false
   function item(value: unknown, index: unknown) {
     if (!record(value)) return
-    const name = step.tools.find((tool) => tool === value.name)
     if (
       value.type === 'function_call' &&
-      name &&
-      validCallId(value.call_id) &&
-      !step.ids.has(value.call_id) &&
+      typeof value.name === 'string' &&
+      typeof value.call_id === 'string' &&
       validCallId(value.id) &&
       typeof index === 'number' &&
       Number.isSafeInteger(index) &&
       index >= 0 &&
       !Object.hasOwn(value, 'namespace')
     )
-      return { id: value.id, callId: value.call_id, name, index }
+      return { id: value.id, callId: value.call_id, name: value.name, index }
   }
   return {
     observe(frame: unknown, raw: string) {
-      if (!record(frame) || !uniqueJsonKeys(raw)) valid = false
-      if (!record(frame)) return
-      const { type } = frame
-      if (step.route !== 'api-key' && !oauthResponsesEvents.has(type))
+      const oauth = step.route !== 'api-key'
+      if (!record(frame) || !uniqueJsonKeys(raw)) {
         valid = false
+        // Ambiguous OAuth frames must not meter, even if JSON.parse selected
+        // a terminal or usage field over a duplicate.
+        if (oauth) return false
+        if (!record(frame)) return
+      }
+      const { type } = frame
+      if (oauth && type === oauthMetadataEvent) {
+        const sequence = frame.sequence_number
+        if (
+          complete ||
+          typeof sequence !== 'number' ||
+          !Number.isSafeInteger(sequence) ||
+          sequence < 0 ||
+          Buffer.byteLength(raw) > maxEventSize
+        )
+          valid = false
+        // Do not inspect the opaque payload or let it meter or fix usage.
+        return false
+      }
+      if (oauth && !oauthResponsesEvents.has(type)) valid = false
       // An unsuccessful terminal cannot be followed or overridden by a
       // successful one. The raw check also sees trailing errors the SDK may
       // ignore after accepting the first completion in this chunk.
@@ -218,27 +234,24 @@ export function responsesEnvelope(step: StepWire) {
           valid = false
           continue
         }
-        terminalRaw = output.arguments
-        terminal = checkedCall(
-          step,
-          identity.name,
-          identity.callId,
-          parseArguments(identity.name, terminalRaw),
-        )
-        if (!terminal) valid = false
+        terminal = {
+          name: identity.name,
+          callId: identity.callId,
+          raw: output.arguments,
+        }
       }
     },
-    accepts(call: StepCall | undefined, raw?: string) {
-      return (
-        valid &&
-        complete &&
+    evidence() {
+      if (
+        !valid ||
+        !complete ||
         // Preserve read-only provisional preambles, but never a completed
         // message. On the web-enabled wire, any text conflicts with a call.
-        (!terminal || (!completedMessage && (!step.web || !streamedText))) &&
-        (!streamed || call !== undefined) &&
-        terminalRaw === raw &&
-        isDeepStrictEqual(terminal, call)
+        (terminal && (completedMessage || (step.web && streamedText))) ||
+        (streamed && !terminal)
       )
+        return
+      return terminal ?? 'text'
     },
   }
 }

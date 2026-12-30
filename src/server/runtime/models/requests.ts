@@ -128,6 +128,12 @@ export function modelHold(
       'select_model',
       `Select a usable model for ${connectionId}.`,
     )
+  if (error.kind === 'protocol')
+    return held(
+      checkpoint,
+      'retry',
+      'The ChatGPT response did not match the expected format. Retry to continue.',
+    )
   const quota = error.kind === 'quota'
   const reason = quota
     ? 'Subscription quota exhausted.'

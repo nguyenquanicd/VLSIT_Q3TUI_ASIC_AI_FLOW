@@ -28,18 +28,20 @@ import {
   gatewayStep,
 } from './step-gateway'
 import {
-  allowsStepCall,
+  acceptStepResponse,
   callReply,
   hasStepToolOptIn,
   invocationJson,
   record,
   registerStepTools,
+  type SdkStepCall,
+  type StepEnvelope,
   splitAssignment,
   stepContext,
-  typedCall,
 } from './step-tools'
 import {
   isResponsesTerminal,
+  maxEventSize,
   type ResponsesRoute,
   responsesEnvelope,
   responsesOptions,
@@ -55,12 +57,11 @@ type Attempt = {
   system?: string
   step?: StepWire | AnthropicStep | GatewayStep
   stepLogin?: ChatGPTLogin
-  envelope?:
-    | ReturnType<typeof responsesEnvelope>
-    | ReturnType<typeof anthropicEnvelope>
-    | ReturnType<typeof gatewayEnvelope>
+  envelope?: StepEnvelope
   maxTokens?: number
   sent: boolean
+  chatGPTResponse?: boolean
+  chatGPTReadFailed?: boolean
   failure?: ModelFailure
   subscription: boolean
   config: ConnectionConfig
@@ -322,11 +323,51 @@ function responsesTokens(counts: ReportedCounts): ModelReply['tokens'] {
   return tokens
 }
 
+// Observe only upstream reads, not a clean EOF, downstream SDK cancellation
+// or an error raised while decoding the returned bytes.
+function observeReadFailure(
+  body: ReadableStream<Uint8Array>,
+  failed: () => void,
+) {
+  const reader = body.getReader()
+  let cancelled = false
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let chunk: Awaited<ReturnType<typeof reader.read>>
+        try {
+          chunk = await reader.read()
+        } catch (error) {
+          if (cancelled) return
+          failed()
+          reader.releaseLock()
+          throw error
+        }
+        if (cancelled) return
+        if (chunk.done) {
+          reader.releaseLock()
+          controller.close()
+        } else controller.enqueue(chunk.value)
+      },
+      async cancel(reason) {
+        cancelled = true
+        try {
+          await reader.cancel(reason)
+        } finally {
+          reader.releaseLock()
+        }
+      },
+    },
+    { highWaterMark: 0 },
+  )
+}
+
 export function observeUsage(
   response: Response,
   attempt: Pick<Attempt, 'charge' | 'reported' | 'nativeUsage'>,
-  observeFrame?: (frame: unknown, raw: string, event?: string) => void,
+  observeFrame?: StepEnvelope['observe'],
   protocol: 'responses' | 'anthropic' | 'gateway' = 'responses',
+  onReadFailure?: () => void,
 ) {
   if (!response.body) return response
   const anthropic = protocol === 'anthropic'
@@ -336,7 +377,6 @@ export function observeUsage(
   if (observeFrame)
     attempt.nativeUsage = { counts: {}, terminal: false, anthropic }
   const nativeUsage = observeFrame ? attempt.nativeUsage : undefined
-  const maxEventSize = 1048576
   let pending = ''
   let skipLF = false
   let oversizedLine = false
@@ -358,7 +398,8 @@ export function observeUsage(
       return
     try {
       const frame = JSON.parse(raw)
-      observeFrame?.(frame, raw, eventName)
+      // The raw OAuth observer excludes inert or ambiguous frames from metering.
+      if (observeFrame?.(frame, raw, eventName) === false) return
       // Subsequent delivered frames still participate in envelope validation,
       // but cannot alter any of the metering that the first terminal fixed.
       if (nativeUsage?.terminal) return
@@ -470,7 +511,10 @@ export function observeUsage(
     linePart(text.slice(cursor), false)
   }
 
-  const stream = response.body.pipeThrough(
+  const body = onReadFailure
+    ? observeReadFailure(response.body, onReadFailure)
+    : response.body
+  const stream = body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         // Check every complete frame in the delivered bytes before the SDK can
@@ -725,6 +769,9 @@ export function inference(transport: Transport, gateway?: string) {
               credential,
             ),
           )
+          attempt.chatGPTResponse =
+            response.ok &&
+            (step?.route === 'codex' || step?.route === 'token-sharing')
           if (!response.ok) {
             attempt.failure = await rejection(response, attempt.subscription)
             if (step?.route === 'gateway') {
@@ -772,6 +819,11 @@ export function inference(transport: Transport, gateway?: string) {
                   attempt,
                   attempt.envelope?.observe,
                   step?.route === 'anthropic' ? 'anthropic' : 'responses',
+                  attempt.chatGPTResponse
+                    ? () => {
+                        attempt.chatGPTReadFailed = true
+                      }
+                    : undefined,
                 )
               : response
         } catch (error) {
@@ -931,7 +983,7 @@ export function inference(transport: Transport, gateway?: string) {
         step?.route === 'anthropic'
           ? anthropicEnvelope(step)
           : step?.route === 'gateway'
-            ? gatewayEnvelope(step)
+            ? gatewayEnvelope()
             : step && responsesEnvelope(step),
       config,
       credential,
@@ -963,8 +1015,10 @@ export function inference(transport: Transport, gateway?: string) {
     let callId: string | undefined
     let callName: string | undefined
     let rawInput: string | undefined
-    let call: ReturnType<typeof typedCall>
+    let sdkCall: SdkStepCall | undefined
     let invalidCall = false
+    const responseFailure = () =>
+      new ModelFailure(attempt.chatGPTResponse ? 'protocol' : 'invalid')
     try {
       for await (const event of events) {
         if (event.type === 'server.connected') {
@@ -980,8 +1034,7 @@ export function inference(transport: Transport, gateway?: string) {
         } else if (event.type === 'session.tool.input.started') {
           if (!step) break
           const { id, name } = event.data
-          if (callId !== undefined || !allowsStepCall(step, name, id))
-            invalidCall = true
+          if (callId !== undefined) invalidCall = true
           callId = id
           callName = name
         } else if (event.type === 'session.tool.input.ended') {
@@ -990,10 +1043,8 @@ export function inference(transport: Transport, gateway?: string) {
           rawInput = event.data.text
         } else if (event.type === 'session.tool.called') {
           const { id, input, executed } = event.data
-          const proposal =
-            step && typedCall(step, callName, id, input, rawInput)
-          if (id !== callId || executed || !proposal || call) invalidCall = true
-          else call = proposal
+          if (!step || id !== callId || executed || sdkCall) invalidCall = true
+          else sdkCall = { name: callName, callId: id, input, raw: rawInput }
         } else if (
           event.type === 'session.step.ended' ||
           event.type === 'session.step.failed'
@@ -1022,39 +1073,38 @@ export function inference(transport: Transport, gateway?: string) {
             }
           if (event.type === 'session.step.failed') {
             if ((invalidCall || callId !== undefined) && !attempt.failure)
-              attempt.failure = new ModelFailure('invalid')
+              attempt.failure = responseFailure()
             break
           }
-          if (
-            step &&
-            (invalidCall ||
-              callId !== undefined ||
-              event.data.finish === 'tool-calls')
-          ) {
-            if (
-              !invalidCall &&
-              attempt.sent &&
-              call &&
-              (!step.web || !text) &&
-              attempt.envelope?.accepts(call, rawInput) &&
-              event.data.finish === 'tool-calls'
-            ) {
-              signal.throwIfAborted()
-              return {
-                text: '',
-                ...callReply(call),
-                tokens,
-                rates,
-                subscription,
-                charge: attempt.charge,
+          if (step) {
+            const reply = !invalidCall
+              ? acceptStepResponse(step, attempt.envelope?.evidence(), sdkCall)
+              : undefined
+            if (callId !== undefined || event.data.finish === 'tool-calls') {
+              if (
+                attempt.sent &&
+                reply &&
+                reply !== 'text' &&
+                (!step.web || !text) &&
+                event.data.finish === 'tool-calls'
+              ) {
+                signal.throwIfAborted()
+                return {
+                  text: '',
+                  ...callReply(reply),
+                  tokens,
+                  rates,
+                  subscription,
+                  charge: attempt.charge,
+                }
               }
+              attempt.failure = responseFailure()
+              break
             }
-            attempt.failure = new ModelFailure('invalid')
-            break
-          }
-          if (step && !attempt.envelope?.accepts(undefined)) {
-            attempt.failure = new ModelFailure('invalid')
-            break
+            if (reply !== 'text') {
+              attempt.failure = responseFailure()
+              break
+            }
           }
           finished = event.data.finish === 'stop'
         } else if (
@@ -1070,7 +1120,11 @@ export function inference(transport: Transport, gateway?: string) {
         } else {
           if (event.type === 'session.execution.interrupted')
             attempt.failure = new ModelFailure('interrupted')
-          if (event.type === 'session.execution.failed' && !attempt.failure) {
+          if (
+            event.type === 'session.execution.failed' &&
+            !attempt.failure &&
+            !attempt.chatGPTResponse
+          ) {
             const error = event.data.error
             if (
               error.status === 401 ||
@@ -1093,9 +1147,15 @@ export function inference(transport: Transport, gateway?: string) {
       }
       throw new ModelFailure('invalid')
     } catch {
-      const kind = signal.aborted
-        ? 'interrupted'
-        : (attempt.failure?.kind ?? (text ? 'interrupted' : 'invalid'))
+      const kind =
+        signal.aborted || attempt.chatGPTReadFailed
+          ? 'interrupted'
+          : (attempt.failure?.kind ??
+            (attempt.chatGPTResponse
+              ? 'protocol'
+              : text
+                ? 'interrupted'
+                : 'invalid'))
       throw new ModelFailure(kind, attempt.failure?.retryAt, {
         tokens: attempt.nativeUsage
           ? nativeTokens(attempt.nativeUsage)

@@ -2,14 +2,13 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Plugin } from '@opencode/plugin'
 import { ModelFailure } from '../models/types'
 import {
-  allowsStepCall,
   maxArgumentsBytes,
   record,
-  type StepCall,
+  type StepEnvelope,
   selectStepTools,
   stepTools,
-  typedCall,
   uniqueJsonKeys,
+  type WireCall,
 } from './step-tools'
 
 const unsupportedToolCodes = new Set<unknown>([
@@ -185,13 +184,13 @@ function keys(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).every((key) => allowed.includes(key))
 }
 
-export function gatewayEnvelope(step: GatewayStep) {
+export function gatewayEnvelope(): StepEnvelope {
   let valid = true
   let done = false
   let finish: unknown
   let hasText = false
   let sawUsageTail = false
-  let streamed: { id: string; name: unknown; arguments: string } | undefined
+  let streamed: WireCall | undefined
 
   function observe(frame: unknown, raw: string, event?: string) {
     if (done || event !== undefined) return false
@@ -264,20 +263,21 @@ export function gatewayEnvelope(step: GatewayStep) {
         // 40 characters. Reject an ID we cannot send back unchanged.
         if (
           piece.type !== 'function' ||
-          !allowsStepCall(step, name, piece.id) ||
+          typeof name !== 'string' ||
+          typeof piece.id !== 'string' ||
           piece.id.length > 40
         )
           return false
-        streamed = { id: piece.id, name, arguments: '' }
+        streamed = { callId: piece.id, name, raw: '' }
       } else if (
         (piece.type != null && piece.type !== 'function') ||
-        (piece.id != null && piece.id !== streamed.id) ||
+        (piece.id != null && piece.id !== streamed.callId) ||
         (name != null && name !== streamed.name)
       )
         return false
-      const combined = streamed.arguments + fragment
+      const combined = streamed.raw + fragment
       if (Buffer.byteLength(combined) > maxArgumentsBytes) return false
-      streamed.arguments = combined
+      streamed.raw = combined
     }
     return (
       choice.finish_reason === null ||
@@ -287,22 +287,13 @@ export function gatewayEnvelope(step: GatewayStep) {
   }
 
   return {
-    observe(frame: unknown, raw: string, event?: string) {
+    observe(frame: unknown, raw: string, event?: string): undefined {
       if (!observe(frame, raw, event)) valid = false
     },
-    accepts(call: StepCall | undefined, raw?: string) {
-      if (!valid || !done) return false
-      if (!call) return !streamed && finish === 'stop'
-      return (
-        !hasText &&
-        finish === 'tool_calls' &&
-        streamed !== undefined &&
-        raw === streamed.arguments &&
-        isDeepStrictEqual(
-          typedCall(step, streamed.name, streamed.id, call.input, raw),
-          call,
-        )
-      )
+    evidence() {
+      if (!valid || !done) return
+      if (finish === 'stop' && !streamed) return 'text'
+      if (finish === 'tool_calls' && !hasText) return streamed
     },
   }
 }

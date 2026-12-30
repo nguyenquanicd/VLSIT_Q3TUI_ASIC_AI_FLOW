@@ -182,6 +182,29 @@ function reopen(invocationId = 'inv') {
   ctx.signal = controller.signal
 }
 
+function captureModelDocuments({ state, record, step }: ModelContext) {
+  const stage = {
+    id: 'stage',
+    definition: { ...record.flow.key, kind: 'stage' as const },
+    displayName: 'Stage',
+    parameters: {},
+    steps: [step],
+  }
+  record.flow.stages = [stage]
+  record.documents = [stage.definition, step.definition].map((key) => ({
+    key,
+    displayName: key.id,
+    readOnly: false,
+    path: 'fixture.md',
+    revision: 'base',
+    content:
+      key.kind === 'stage'
+        ? '<!-- SYSTEM PROMPT -->\nReview reset behavior.\n<!-- /SYSTEM PROMPT -->'
+        : '<!-- write -->\nCheck reset.\n<!-- /write -->',
+  }))
+  state.executions.save(record)
+}
+
 function ticketRequest(
   send: ModelSend,
   options: Parameters<ReturnType<typeof ticketStepDispatch>>[5],
@@ -529,26 +552,7 @@ test.each([
   'first repair hold preserves its historical scope across reopen (%s)',
   async (mode) => {
     const { state, record, step } = ctx
-    const stage = {
-      id: 'stage',
-      definition: { ...record.flow.key, kind: 'stage' as const },
-      displayName: 'Stage',
-      parameters: {},
-      steps: [step],
-    }
-    record.flow.stages = [stage]
-    record.documents = [stage.definition, step.definition].map((key) => ({
-      key,
-      displayName: key.id,
-      readOnly: false,
-      path: 'fixture.md',
-      revision: 'base',
-      content:
-        key.kind === 'stage'
-          ? '<!-- SYSTEM PROMPT -->\nReview reset behavior.\n<!-- /SYSTEM PROMPT -->'
-          : '<!-- write -->\nCheck reset.\n<!-- /write -->',
-    }))
-    state.executions.save(record)
+    captureModelDocuments(ctx)
     const rationale = 'Keep reset sequencing deterministic.'
     const source = { ...ctx.invocation, id: 'prior' }
     expect(
@@ -905,6 +909,106 @@ test.each([
     })
   },
 )
+
+test('a ChatGPT protocol rejection persists as a manual retry and bills each attempt once', async () => {
+  captureModelDocuments(ctx)
+  const reason =
+    'The ChatGPT response did not match the expected format. Retry to continue.'
+  const tokens = { input: 11, output: 0 }
+  const charge = { amount: 0.05, currency: 'USD' }
+  let sent = 0
+  const send: ModelSend = async (input) => {
+    expect(input).toMatchObject({ connectionId: 'team', modelId: 'org/model' })
+    if (++sent > 1) return reply
+    throw new ModelFailure('protocol', new Date().toISOString(), {
+      tokens,
+      charge,
+      subscription: true,
+    })
+  }
+  const dispatch = () => dispatchModel(ctx, send, () => {})
+  expect(await dispatch()).toEqual({ status: 'waiting', reason })
+  const checkpoint = ctx.state.models.get('inv')
+  if (!checkpoint) throw new Error('Expected a saved checkpoint.')
+  const { requestId } = checkpoint
+  const hold = {
+    requestId,
+    action: 'retry' as const,
+    connectionId: 'team',
+    model: 'team/org/model',
+    reason,
+  }
+  expect(checkpoint.held).toEqual(hold)
+  expect(checkpoint.retries).toBe(0)
+  expect(checkpoint.text).toBeUndefined()
+  expect(ctx.state.usage.getQuota('team').status).toBe('unknown')
+  expect(ctx.state.executions.get('exec').activities).toEqual([])
+  expect(sent).toBe(1)
+
+  reopen()
+  expect(ctx.invocation.heldRequest).toEqual(hold)
+  expect(await dispatch()).toEqual({ status: 'waiting', reason })
+  expect(sent).toBe(1)
+  const rejected = ctx.state.usage.calls()
+  expect(rejected).toHaveLength(1)
+  const [first] = rejected
+  if (!first) throw new Error('Expected a billed rejection.')
+  expect(first).toMatchObject({
+    owner: 'step',
+    requestId,
+    connectionId: 'team',
+    modelId: 'org/model',
+    tokens,
+    cost: { kind: 'reported', charge },
+  })
+
+  expect(ctx.state.models.retry(requestId)).toBe('inv')
+  expect(() => ctx.state.models.retry(requestId)).toThrow()
+  expect(await dispatch()).toMatchObject({ status: 'completed' })
+  expect(sent).toBe(2)
+  const calls = ctx.state.usage.calls()
+  expect(calls).toHaveLength(2)
+  expect(calls).toContainEqual(first)
+  expect(calls.find(({ id }) => id !== first.id)).toMatchObject({
+    requestId,
+    connectionId: 'team',
+    modelId: 'org/model',
+    tokens: reply.tokens,
+  })
+})
+
+test('a body interruption preserves partial usage and continues the active request automatically', async () => {
+  const tokens = { input: 6, output: 2 }
+  const charge = { amount: 0.04, currency: 'USD' }
+  let sent = 0
+  let requestId: string | undefined
+  const result = await request(async (input) => {
+    expect(input).toMatchObject({
+      connectionId: 'team',
+      modelId: 'org/model',
+      prompt: 'fixture',
+    })
+    const checkpoint = ctx.state.models.get('inv')
+    if (++sent === 1) {
+      requestId = checkpoint?.requestId
+      throw new ModelFailure('interrupted', undefined, { tokens, charge })
+    }
+    expect(checkpoint).toMatchObject({ requestId, retries: 1 })
+    expect(checkpoint?.text).toBeUndefined()
+    expect(ctx.state.usage.getQuota('team').status).toBe('unknown')
+    return reply
+  })
+  expect(result).toEqual({ text: 'done' })
+  expect(sent).toBe(2)
+  if (!requestId) throw new Error('Expected a persisted request ID.')
+  const calls = ctx.state.usage.calls()
+  expect(calls).toHaveLength(2)
+  expect(calls.map((call) => call.requestId)).toEqual([requestId, requestId])
+  expect(calls).toContainEqual(
+    expect.objectContaining({ tokens, cost: { kind: 'reported', charge } }),
+  )
+  expect(ctx.state.executions.get('exec').activities).toHaveLength(1)
+})
 
 test('STEP selection changes leave a pending attempt and its retry delay pinned', async () => {
   const { state, run } = ctx

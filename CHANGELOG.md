@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- ChatGPT STEP requests now tolerate informational `response.metadata`
+  events. A rejected response stream prompts a manual retry rather than
+  incorrectly reporting that the connection is unavailable.
+
 - STEP offers authorized tools to OpenAI-compatible models without extra
   configuration. If the gateway rejects tool calling, the request fails
   instead of being sent again without tools.

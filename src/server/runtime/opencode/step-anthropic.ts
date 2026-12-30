@@ -2,15 +2,14 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Plugin } from '@opencode/plugin'
 import type { ModelInput, ModelReply } from '../models/types'
 import {
-  checkedCall,
   maxArgumentsBytes,
-  parseArguments,
   record,
-  type StepCall,
+  type StepEnvelope,
   selectStepTools,
   stepContext,
   stepTools,
   uniqueJsonKeys,
+  type WireCall,
 } from './step-tools'
 
 declare const hook: Plugin.Context['session']['hook']
@@ -192,15 +191,14 @@ function onlyKeys(value: Record<string, unknown>, keys: string[]) {
 // The installed decoder tolerates some unknown events and implicitly closes
 // open blocks at the message stop. Independently validate the delivered wire;
 // this observer can reject an SDK proposal, never manufacture one.
-export function anthropicEnvelope(step: AnthropicStep) {
+export function anthropicEnvelope(step: AnthropicStep): StepEnvelope {
   let valid = true
   let phase: 'start' | 'blocks' | 'delta' | 'stop' | 'done' = 'start'
   let index = 0
   let block: 'text' | 'thinking' | 'redacted_thinking' | 'tool_use' | undefined
   let signed = false
   let text = false
-  let tool: { id: string; name: string; raw: string } | undefined
-  let proposal: StepCall | undefined
+  let tool: WireCall | undefined
   const reasoning = record(step.thinking) && step.thinking.type === 'adaptive'
 
   function check(frame: unknown, raw: string, event?: string): boolean {
@@ -252,7 +250,7 @@ export function anthropicEnvelope(step: AnthropicStep) {
       phase = 'stop'
       return delta.stop_reason === 'end_turn'
         ? tool === undefined
-        : delta.stop_reason === 'tool_use' && !!proposal && !text
+        : delta.stop_reason === 'tool_use' && !!tool && !text
     }
     if (phase !== 'blocks') return false
     if (frame.index !== index) return false
@@ -283,17 +281,16 @@ export function anthropicEnvelope(step: AnthropicStep) {
                 typeof part.data === 'string')
           )
         case 'tool_use': {
-          const name = step.tools.find((name) => name === part.name)
           if (
             tool ||
-            !name ||
+            typeof part.name !== 'string' ||
             typeof part.id !== 'string' ||
             !onlyKeys(part, ['type', 'id', 'name', 'input']) ||
             !isDeepStrictEqual(part.input, {})
           )
             return false
           block = part.type
-          tool = { id: part.id, name, raw: '' }
+          tool = { callId: part.id, name: part.name, raw: '' }
           return true
         }
         default:
@@ -340,13 +337,6 @@ export function anthropicEnvelope(step: AnthropicStep) {
       return true
     }
     if (type === 'content_block_stop' && block) {
-      if (block === 'tool_use' && tool)
-        proposal = checkedCall(
-          step,
-          tool.name,
-          tool.id,
-          parseArguments(tool.name, tool.raw),
-        )
       if (block === 'thinking' && !signed) return false
       block = undefined
       index += 1
@@ -356,16 +346,11 @@ export function anthropicEnvelope(step: AnthropicStep) {
   }
 
   return {
-    observe(frame: unknown, raw: string, event?: string) {
+    observe(frame: unknown, raw: string, event?: string): undefined {
       if (valid) valid = check(frame, raw, event)
     },
-    accepts(call: StepCall | undefined, raw?: string) {
-      return (
-        valid &&
-        phase === 'done' &&
-        tool?.raw === raw &&
-        isDeepStrictEqual(proposal, call)
-      )
+    evidence() {
+      if (valid && phase === 'done') return tool ?? 'text'
     },
   }
 }

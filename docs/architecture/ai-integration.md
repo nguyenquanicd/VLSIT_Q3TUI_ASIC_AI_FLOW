@@ -256,10 +256,14 @@ subscription behavior still need live verification.
 [`step-tools.ts`](../../src/server/runtime/opencode/step-tools.ts) selects
 proposal definitions using the internal request kind and opt-ins, separates
 trusted instructions from user data, and projects checked history into ordered
-SDK assistant-call and tool-result messages. It validates the SDK's typed
-proposal against the selected tools, the raw arguments and the prior call IDs.
-Registration removes the SDK's ambient tools, disables Code Mode for the
-registered definitions and rejects execution. It grants no authority to
+SDK assistant-call and tool-result messages. The SDK's `session.tool.called`
+event is the only source of a proposal. One shared check compares its name,
+ID and input bytes with the raw wire evidence, decodes the argument string
+once to compare it with the typed input, and checks the selected tools,
+allowed arguments and prior call IDs. The Responses, Messages and compatible
+gateway observers return only wire evidence, not parsed arguments or a
+second proposal. Registration removes the SDK's ambient tools, disables
+Code Mode for the registered definitions and rejects execution. It grants no authority to
 perform an effect or reuse a result. [`step-wire.ts`](../../src/server/runtime/opencode/step-wire.ts)
 still owns the exact first-party Responses body, options, reasoning variant
 encoding and raw response checks. The installed SDK and scripted transports
@@ -310,6 +314,18 @@ including refresh routing, tool definitions and proposals, replay, malformed
 responses, usage on rejection and no second send. It does not establish live
 sign-in, endpoint availability or provider acceptance.
 
+On the native ChatGPT OAuth wire only, accept `response.metadata` before
+completion as inert. It must be a bounded JSON object with unique keys
+and a nonnegative integer sequence number. Its opaque fields do not
+contribute to usage or charges, output, proposals or completion. The SDK
+and raw response must still agree; unknown and hosted events remain rejected.
+A native ChatGPT protocol rejection after successful HTTP preserves reported
+usage and returns a fixed diagnostic through the existing manual Retry
+hold, without scheduling, reconnecting or changing selection. HTTP auth,
+quota and rate-limit rejections retain their own handling. An upstream
+response body read error is an interruption even after successful HTTP;
+a clean end without a required terminal event is a protocol rejection.
+
 [`step-anthropic.ts`](../../src/server/runtime/opencode/step-anthropic.ts)
 checks the complete Anthropic Messages body before sending it. Only the trusted
 stage or discussion instructions go in top-level `system`. The adapter
@@ -357,11 +373,17 @@ intercepts the production inference entry point with synthetic credentials.
 It does not establish acceptance by a real gateway or model, or exercise live
 or packaged project dispatch on that wire.
 
-For HTTP adapters the seam is the one-shot worker's outbound
-`http.request` body check and matching raw response observer, paired with the
-existing SDK event validation. Prove each adapter there before extending
-eligibility, including corrupt or unexpected events the SDK decoder may ignore.
-These are proof targets, not live provider support claims.
+For HTTP adapters the seam is the one-shot worker's outbound `http.request`
+body check and the shared agreement check at the SDK step boundary. Raw
+observers retain only checks for evidence the installed SDK may lose:
+duplicate keys, unsupported or hosted output, contradictory or implicitly
+closed tool blocks, terminal ordering, trailing delivered data and reported
+metering. The gateway observer reads a bounded body through `[DONE]` and the
+trailing data because the SDK may stop pulling early. Unlike Assistant's
+persistent SDK agent loop, STEP does not run SDK tools or let the SDK start
+its own follow-up. The project runtime checkpoints and authorizes each
+effect and subsequent send. Offline adapter tests do not establish live
+provider support.
 
 Native STEP calls are local function **proposals**, not hosted web search.
 Hosted tools can run on the provider side of a model call without Q3 seeing a

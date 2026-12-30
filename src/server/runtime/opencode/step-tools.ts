@@ -17,6 +17,19 @@ type CallScope = {
   tools: readonly StepToolName[]
   ids: ReadonlySet<string>
 }
+export type WireCall = { name: string; callId: string; raw: string }
+type WireResult = WireCall | 'text' | undefined
+export type StepEnvelope = {
+  // A false result also excludes the frame from metering.
+  observe(frame: unknown, raw: string, event?: string): false | undefined
+  evidence(): WireResult
+}
+export type SdkStepCall = {
+  name: string | undefined
+  callId: string
+  input: unknown
+  raw: string | undefined
+}
 const argumentKeys = {
   [readTool]: 'path',
   [searchTool]: 'query',
@@ -67,7 +80,7 @@ export function validCallId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 }
 
-export function allowsStepCall(
+function allowsStepCall(
   step: CallScope,
   name: unknown,
   id: unknown,
@@ -108,7 +121,7 @@ export function uniqueJsonKeys(raw: string) {
   return true
 }
 
-export function checkedCall(
+function checkedCall(
   step: CallScope,
   name: unknown,
   callId: unknown,
@@ -133,7 +146,7 @@ export function checkedCall(
   }
 }
 
-export function parseArguments(name: unknown, raw: unknown): unknown {
+function parseArguments(name: unknown, raw: unknown): unknown {
   if (
     typeof raw === 'string' &&
     Buffer.byteLength(raw) <= (name === readTool ? 8192 : maxArgumentsBytes)
@@ -156,6 +169,24 @@ export function typedCall(
 ) {
   if (isDeepStrictEqual(parseArguments(name, raw), input))
     return checkedCall(step, name, id, input)
+}
+
+// Wire observers only veto: the only candidate comes from session.tool.called.
+// Compare exact evidence before decoding the SDK's raw arguments once.
+export function acceptStepResponse(
+  step: CallScope,
+  wire: WireResult,
+  sdk: SdkStepCall | undefined,
+): StepCall | 'text' | undefined {
+  if (!sdk) return wire === 'text' ? 'text' : undefined
+  if (
+    wire &&
+    wire !== 'text' &&
+    sdk.name === wire.name &&
+    sdk.callId === wire.callId &&
+    sdk.raw === wire.raw
+  )
+    return typedCall(step, sdk.name, sdk.callId, sdk.input, sdk.raw)
 }
 
 export function callReply(

@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-30. Tracked checkpoint: `6b89fea` (Claude subscription assessment).
+Updated 2026-12-30. Tracked checkpoint: `2dac2a5` (STEP provider switching).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -103,9 +103,12 @@ at `3f06897` and [ChatGPT subscription routes](verification/reviews/S10.md#chatg
 at `63df8a3`. QC accepted [Anthropic API proposals](verification/reviews/S10.md#anthropic-api-proposals)
 at `171a1e7` for Claude Sonnet 4.6 and [compatible gateway proposals](verification/reviews/S10.md#compatible-gateway-proposals)
 at `7c3dfc6`. QC accepted the [Claude subscription assessment](verification/reviews/S10.md#claude-subscription-bridge)
-at `6b89fea`. That route remains text-only for STEP. Next: verify continuity,
-permissions and usage when switching providers. Keep Assistant unchanged. No live provider
-trial or installation is part of these checks.
+at `6b89fea`. That route remains text-only for STEP. QC accepted
+[provider switching and recovery](verification/reviews/S10.md#provider-switching-and-recovery)
+at `2dac2a5`. A [live ChatGPT trial](verification/reviews/S10.md#chatgpt-step-response-metadata)
+then exposed a rejected `response.metadata` event. Next: remove duplicate
+tool proposal decoding from provider adapters, correct the ChatGPT diagnostic,
+verify offline and repeat the isolated trial.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)
 records Assistant and STEP inference, blocker reports in `ask` and `full`,
