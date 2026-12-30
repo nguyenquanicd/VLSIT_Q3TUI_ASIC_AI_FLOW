@@ -1,6 +1,6 @@
 # Q3 Studio project state
 
-Updated 2026-12-30. Tracked checkpoint: `7c3dfc6` (compatible gateway STEP proposals).
+Updated 2026-12-30. Tracked checkpoint: `6b89fea` (Claude subscription assessment).
 Earlier product baseline: `4d4edf8` (S06-G5a).
 
 ## Resume here
@@ -102,8 +102,9 @@ at `dcbca77` with an intercepted startup. QC accepted the
 at `3f06897` and [ChatGPT subscription routes](verification/reviews/S10.md#chatgpt-subscription-routes)
 at `63df8a3`. QC accepted [Anthropic API proposals](verification/reviews/S10.md#anthropic-api-proposals)
 at `171a1e7` for Claude Sonnet 4.6 and [compatible gateway proposals](verification/reviews/S10.md#compatible-gateway-proposals)
-at `7c3dfc6`. Next: assess the external Claude subscription bridge with
-a simulated CLI. Keep Assistant unchanged. No live provider
+at `7c3dfc6`. QC accepted the [Claude subscription assessment](verification/reviews/S10.md#claude-subscription-bridge)
+at `6b89fea`. That route remains text-only for STEP. Next: verify continuity,
+permissions and usage when switching providers. Keep Assistant unchanged. No live provider
 trial or installation is part of these checks.
 
 The [packaged Linux ChatGPT trial](verification/reviews/S06.md#packaged-linux-chatgpt-trial)

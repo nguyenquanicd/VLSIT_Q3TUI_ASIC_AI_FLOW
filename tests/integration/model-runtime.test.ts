@@ -153,6 +153,8 @@ for (const valid of [true, false]) {
     async () => {
       const nativeRead = { callId: 'call_recovery', path: 'evidence.txt' }
       const evidence = 'Reviewed fixture evidence.\n'
+      const priorBytes = 'EARLIER_ASSIGNMENT_ONLY'
+      const finding = 'Keep the independent reset check.'
       const history = [{ nativeRead, feedback: { result: evidence } }]
       const original = '{"count":0}\n'
       const response = { count: valid ? 1 : 'one' }
@@ -161,8 +163,15 @@ for (const valid of [true, false]) {
         turns.push(input)
         switch (turns.length) {
           case 1:
-            return { ...reply, text: '', nativeRead }
+            return {
+              ...reply,
+              text: finding,
+              tokens: { input: 9, output: 5 },
+              charge: { amount: 0.5, currency: 'USD' },
+            }
           case 2:
+            return { ...reply, text: '', nativeRead }
+          case 3:
             return new Promise((_, reject) => {
               const interrupt = () =>
                 reject(
@@ -177,7 +186,7 @@ for (const valid of [true, false]) {
                   once: true,
                 })
             })
-          case 3:
+          case 4:
             return {
               ...reply,
               text: JSON.stringify({ next: 'accept', response }),
@@ -188,7 +197,7 @@ for (const valid of [true, false]) {
         }
       }
       const t = await setup(
-        `/bin/sh -c 'case "$1" in prepare) printf "Reviewed fixture evidence.\\n" >> evidence.txt;; *) printf "%s\\n" "$1" >> branch.txt;; esac' fixture {action}`,
+        `/bin/sh -c 'case "$1" in prepare) printf "Reviewed fixture evidence.\\n" >> evidence.txt; printf "%s\\n" "${priorBytes}" >> private.txt;; *) printf "%s\\n" "$1" >> branch.txt;; esac' fixture {action}`,
         '    cwd: .\n',
         `---
 schema_version: 1
@@ -198,10 +207,12 @@ gate: manual
 model: team/vendor/model
 outputs:
   evidence: {paths: [evidence.txt]}
+  private: {paths: [private.txt]}
   report: {paths: [report.json]}
   branch: {paths: [branch.txt]}
 tasks:
-  - prepare: {type: tool, tool: lint, write: [evidence], with: {action: prepare}}
+  - prepare: {type: tool, tool: lint, write: [evidence, private], with: {action: prepare}}
+  - inspect: {type: llm, read: [private], output_format: text}
   - route:
       type: llm
       read: [evidence]
@@ -212,11 +223,15 @@ tasks:
   - accept: {type: tool, tool: lint, write: [branch], with: {action: accept}}
 run:
   - prepare
+  - inspect
   - route: {next: [reject, accept]}
   - reject: {next: accept}
   - accept
 pass: [{kind: exists, artifact: report}]
 ---
+<!-- inspect -->
+Record a finding with the private artifact in scope.
+<!-- /inspect -->
 <!-- route -->
 Read the evidence, report a count, and select the next task.
 <!-- /route -->
@@ -325,19 +340,19 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
             const { executionId } = await client.execution.execute({
               previewId: preview.id,
             })
-            await until(() => turns.length === 2)
+            await until(() => turns.length === 3)
             const [run] = state.executions.get(executionId).runs
             if (!run) throw Error('Missing native recovery step run.')
             const route = state.tools
               .invocations(run.id)
               .find(({ taskId }) => taskId === 'route')
             if (!route) throw Error('Missing native recovery invocation.')
-            expect(turns[0]?.nativeRead).toBe(true)
-            expect(turns[0]?.prompt).not.toContain(evidence.trim())
-            expect(JSON.parse(turns[1]?.prompt ?? '{}').history).toEqual(
-              history,
-            )
-            await client.execution.pause(executionId)
+            const prior = JSON.parse(turns[0]?.prompt ?? '{}')
+            expect(prior.access.read).toEqual(['private'])
+            expect(turns[1]?.nativeRead).toBe(true)
+            expect(turns[1]?.prompt).not.toContain(evidence.trim())
+            const continuation = JSON.parse(turns[2]?.prompt ?? '{}')
+            expect(continuation.history).toEqual(history)
             if (valid) {
               const target = { executionId, stepId: run.stepId }
               expect(run.stepId).toBe('design review.lint pass')
@@ -402,12 +417,14 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
               expect(await client.assistant.getSession()).toEqual(chat)
               expect(
                 (await client.execution.getState(executionId)).execution.status,
-              ).toBe('paused')
-              expect(turns).toHaveLength(2)
+              ).toBe('running')
+              expect(turns).toHaveLength(3)
+              expect(turns[2]?.signal.aborted).toBe(false)
             }
+            await client.execution.pause(executionId)
             const savedHistory = state.models.history(route.id)
             expect(savedHistory).toMatchObject(history)
-            expect(state.usage.executionCalls(executionId)).toHaveLength(2)
+            expect(state.usage.executionCalls(executionId)).toHaveLength(3)
             return { executionId, run, invocationId: route.id, savedHistory }
           })
 
@@ -415,7 +432,7 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
           expect(
             (await client.execution.getState(executionId)).execution.status,
           ).toBe('paused')
-          expect(turns).toHaveLength(2)
+          expect(turns).toHaveLength(3)
           expect(state.models.history(invocationId)).toEqual(savedHistory)
           const target = { executionId, stepId: run.stepId }
           if (valid) {
@@ -437,8 +454,8 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
                   reason: 'Model response does not match the output schema.',
                 },
           )
-          expect(turns).toHaveLength(3)
-          expect(turns[2]).toMatchObject(
+          expect(turns).toHaveLength(4)
+          expect(turns[3]).toMatchObject(
             valid
               ? {
                   connectionId: 'alternate',
@@ -447,30 +464,76 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
                 }
               : { connectionId: 'team', modelId: 'vendor/model' },
           )
-          expect(turns[2]?.nativeRead).toBe(true)
-          expect(turns[2]?.prompt).toBe(turns[1]?.prompt)
+          expect(turns[3]?.nativeRead).toBe(true)
+          expect(turns[3]?.prompt).toBe(turns[2]?.prompt)
+          const prior = JSON.parse(turns[0]?.prompt ?? '{}')
+          const resumedPrompt = JSON.parse(turns[3]?.prompt ?? '{}')
+          expect(prior.step_session_id).toEqual(expect.any(String))
+          expect(resumedPrompt).toMatchObject({
+            step_session_id: prior.step_session_id,
+            step: run.stepId,
+            flow_execution_id: executionId,
+            assignment: { step_run_id: run.id, invocation_id: invocationId },
+            access: { read: ['evidence'] },
+            historical_findings: {
+              items: [
+                {
+                  step_session_id: prior.step_session_id,
+                  invocation_id: prior.assignment.invocation_id,
+                  task_id: 'inspect',
+                  response: finding,
+                },
+              ],
+            },
+          })
+          expect(turns[3]?.prompt).not.toContain('private.txt')
+          expect(turns[3]?.prompt).not.toContain(priorBytes)
           expect(state.models.history(invocationId)).toEqual(savedHistory)
           const calls = state.usage.executionCalls(executionId).reverse()
-          expect(calls).toHaveLength(3)
-          expect(new Set(calls.map(({ id }) => id)).size).toBe(3)
-          const [initial, interrupted, resumed] = calls
+          expect(calls).toHaveLength(4)
+          expect(new Set(calls.map(({ id }) => id)).size).toBe(4)
+          const [previous, initial, interrupted, resumed] = calls
+          expect(previous?.requestId).not.toBe(initial?.requestId)
           expect(initial?.requestId).not.toBe(resumed?.requestId)
           expect(interrupted?.requestId).toBe(resumed?.requestId)
-          expect(interrupted?.connectionId).toBe('team')
-          expect(resumed?.connectionId).toBe(valid ? 'alternate' : 'team')
-          expect(calls).toMatchObject(
-            [1, 2, 3].map((amount) => ({
-              executionId,
-              stepRunId: run.id,
-              taskInvocationId: invocationId,
-              cost: { kind: 'reported', charge: { amount, currency: 'USD' } },
+          expect(
+            calls.map(({ connectionId, modelId, tokens }) => [
+              connectionId,
+              modelId,
+              tokens,
+            ]),
+          ).toEqual([
+            ['team', 'vendor/model', { input: 9, output: 5 }],
+            ['team', 'vendor/model', reply.tokens],
+            ['team', 'vendor/model', { input: 11 }],
+            valid
+              ? ['alternate', 'vendor/selected', reply.tokens]
+              : ['team', 'vendor/model', reply.tokens],
+          ])
+          expect(calls.map(({ cost }) => cost)).toEqual(
+            [0.5, 1, 2, 3].map((amount) => ({
+              kind: 'reported',
+              charge: { amount, currency: 'USD' },
             })),
           )
-          expect(interrupted?.tokens).toEqual({ input: 11 })
+          expect(calls).toMatchObject(
+            [
+              prior.assignment.invocation_id,
+              invocationId,
+              invocationId,
+              invocationId,
+            ].map((taskInvocationId) => ({
+              executionId,
+              stepRunId: run.id,
+              taskInvocationId,
+            })),
+          )
 
           const invocations = state.tools.invocations(run.id)
           expect(invocations.map(({ taskId }) => taskId).sort()).toEqual(
-            valid ? ['accept', 'prepare', 'route'] : ['prepare', 'route'],
+            valid
+              ? ['accept', 'inspect', 'prepare', 'route']
+              : ['inspect', 'prepare', 'route'],
           )
           expect(
             invocations.find(({ id }) => id === invocationId)?.status,
@@ -480,6 +543,9 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
           )
           expect(readFileSync(join(run.worktree, 'evidence.txt'), 'utf8')).toBe(
             evidence,
+          )
+          expect(readFileSync(join(run.worktree, 'private.txt'), 'utf8')).toBe(
+            `${priorBytes}\n`,
           )
           expect(
             readFileSync(join(run.worktree, 'untouched.txt'), 'utf8'),
@@ -510,7 +576,7 @@ ${kind === 'stage' ? '<!-- SYSTEM PROMPT -->\nFollow the task instructions.\n<!-
               capturedModel: 'team/vendor/model',
               selection: null,
             })
-            expect(turns).toHaveLength(3)
+            expect(turns).toHaveLength(4)
           } else expect(existsSync(branch)).toBe(false)
         })
       } finally {

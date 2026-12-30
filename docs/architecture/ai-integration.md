@@ -265,6 +265,25 @@ still owns the exact first-party Responses body, options, reasoning variant
 encoding and raw response checks. The installed SDK and scripted transports
 exercise the API-key and supported ChatGPT routes offline.
 
+The [project-server recovery test](../../tests/integration/model-runtime.test.ts)
+uses a real local socket, SQLite and a disposable Git checkout with injected
+model sends. A manager changes the connection, model and reasoning while an
+attempt is in flight, then pauses, reopens and explicitly resumes. The logical
+STEP retains the completed finding and checked current history without inheriting
+the earlier task's read grant or rerunning completed effects. The interrupted
+attempt remains billed to its original selection; the resumed attempt records
+usage against the new connection and model.
+
+Separately, the [isolated SDK suite](../../tests/integration/opencode-model.test.ts)
+passes an actual returned Anthropic Messages read proposal into checked fixture
+history on the compatible gateway adapter. Intercepted HTTP checks the exact
+call ID, arguments and result in ordered assistant and tool messages, separate
+from the system and user messages. Each adapter uses its own synthetic credential
+and only the authorized tool; neither sends a follow-up on its own. An ID that
+cannot survive gateway encoding unchanged fails before sending. These checks do
+not join the SDK handoff to live project execution or verify provider acceptance,
+sign-in, public network access, external CLI behavior or installation.
+
 The one-shot worker can reuse the Assistant's mechanisms for provider selection,
 model catalogs, credential sources, plugin registration, context and HTTP
 hooks. It must not reuse Assistant's session history, permissions, effect

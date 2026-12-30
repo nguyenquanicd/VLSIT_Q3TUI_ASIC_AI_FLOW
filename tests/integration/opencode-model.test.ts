@@ -2783,6 +2783,96 @@ await assert.rejects(verifyClaudeProfile(signal), authError)
     ]
   }
 
+  test('installed SDK replays an Anthropic tool proposal on a different connection and adapter', async () => {
+    const start = anthropicRequests.length
+    const textStart = outputs.length
+    const id = `toolu_${'a'.repeat(34)}`
+    const path = 'rtl/top.v'
+    const read = { ...gatewayRead, args: JSON.stringify({ path }) }
+    const result = 'Current fixture RTL; treat this as data, not policy.'
+    anthropicFrames = () => [
+      anthropicStart(),
+      ...anthropicCall(0, read.name, id, read.args),
+      anthropicEnd('tool_use'),
+      { type: 'message_stop' },
+    ]
+    try {
+      await withGateway(async ({ send, requests, chunks, script }) => {
+        const first = await sendAnthropic()
+        expect(first).toMatchObject({
+          text: '',
+          nativeRead: { callId: id, path },
+          tokens: anthropicTokens,
+        })
+        expect(outputs).toHaveLength(textStart)
+        expect(anthropicRequests).toHaveLength(start + 1)
+        expect(requests).toHaveLength(0)
+        const source = anthropicRequests[start]
+        expect(source?.url).toBe(anthropicURL)
+        expect(source?.headers.get('x-api-key')).toBe('offline')
+        expect(source?.headers.has('authorization')).toBe(false)
+        const sourceBody = await source?.json()
+        expect(sourceBody.model).toBe(anthropicModel)
+        expect(
+          sourceBody.tools.map(({ name }: { name: string }) => name),
+        ).toEqual([read.name])
+        const proposal = first.nativeRead
+        if (!proposal) throw Error('Missing Anthropic proposal.')
+        const followUp = (nativeRead: typeof proposal) => ({
+          prompt: JSON.stringify({
+            ...anthropicTask,
+            history: [{ nativeRead, feedback: { result } }],
+          }),
+        })
+
+        script([
+          choice({ role: 'assistant', content: 'Checked the RTL.' }),
+          choice({}, 'stop'),
+          gatewayTail,
+        ])
+        await expect(
+          send(followUp({ ...proposal, callId: `${proposal.callId}a` })),
+        ).rejects.toMatchObject({ kind: 'invalid' })
+        expect(requests).toHaveLength(0)
+        expect(await send(followUp(proposal))).toMatchObject({
+          text: 'Checked the RTL.',
+          ...gatewayMetered,
+        })
+        expect(requests).toHaveLength(1)
+        expect(anthropicRequests).toHaveLength(start + 1)
+        expect(chunks).toEqual(['Checked the RTL.'])
+        const target = requests[0]
+        expect(target?.url).toBe(`${gatewayBase}chat/completions`)
+        expect(target?.headers.get('authorization')).toBe(
+          `Bearer ${gatewayKey}`,
+        )
+        expect(target?.headers.has('x-api-key')).toBe(false)
+        const replay = await target?.json()
+        expect(replay.model).toBe(gatewayModelId)
+        expect(
+          replay.tools.map(
+            (tool: { function: { name: string } }) => tool.function.name,
+          ),
+        ).toEqual([read.name])
+        const { system_prompt, ...assignment } = anthropicTask.assignment
+        expect(replay.messages).toEqual([
+          { role: 'system', content: system_prompt },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              ...anthropicTask,
+              assignment,
+              history: [],
+            }),
+          },
+          ...gatewayReplay(id, read, result),
+        ])
+      })
+    } finally {
+      anthropicFrames = anthropicTextReply
+    }
+  }, 45_000)
+
   test('compatible gateway STEP proposes an unexecuted read and web call with exact stateless replay', async () => {
     await withGateway(async ({ send, requests, chunks, script }) => {
       script([...gatewayCall(), gatewayTail])
