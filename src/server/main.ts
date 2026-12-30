@@ -1,3 +1,5 @@
+import type { StepWebTransportDependencies } from './runtime/models/step-web-effects'
+
 async function main(root: string) {
   const { lstat, unlink } = await import('node:fs/promises')
   const { projectEndpoint } = await import('../cli/launcher')
@@ -39,6 +41,12 @@ async function main(root: string) {
       await unlink(socket)
     }
   }
+  let stepWebTransport: StepWebTransportDependencies | undefined
+  if (process.platform === 'linux') {
+    const { resolveHost } = await import('./runtime/models/step-web')
+    const { request } = await import('node:https')
+    stepWebTransport = { resolve: resolveHost, send: request }
+  }
   const state = ProjectState.open(root)
   let stopping = false
   function stop() {
@@ -46,7 +54,16 @@ async function main(root: string) {
     stopping = true
     void server.stop(true).finally(() => state.close())
   }
-  const server = serveProject(socket, project, state, stop)
+  const server = serveProject(
+    socket,
+    project,
+    state,
+    stop,
+    undefined,
+    undefined,
+    undefined,
+    stepWebTransport,
+  )
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
 }

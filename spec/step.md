@@ -38,9 +38,14 @@ stages and flows cannot override this field.
 The declaration applies to agent web search and fetch in the step's scope,
 including ticket and repair work. It does not govern model-provider connections
 or the network access of [trusted commands](#task-access). Q3 Studio captures
-the resolved value with the step. This is a declaration only; it does not
-activate web tools. When runtime support is enabled, enabling web access for an
-agent with eligible findings from prior offline work requires user approval.
+the resolved value with the step. The Linux project daemon can offer native
+web tools for authorized built-in LLM tasks, repairs, assigned STEP discussion
+replies and parent investigations using a supported first-party OpenAI Responses
+model with tool support. Other platforms stay offline for STEP web operations.
+The declaration alone does not grant access, and the tools are not offered to
+the Assistant, nested inspection tasks or answer classification. An agent with
+eligible findings from prior offline work requires user approval before it can
+use web access.
 Allow once for the same logical STEP (project, flow key including its source,
 and qualified STEP instance), including after a new Execute or reopen. Declining
 keeps that STEP offline for the current execution, including Resume or reopen.
@@ -53,11 +58,16 @@ session is not offline memory.
 This is the sole STEP web declaration. When available, web search accepts a
 free-form query for public technical research, and web fetch accepts a public
 HTTPS URL whether or not it came from a search result. There is no per-query
-approval. Do not include project content, file paths, tickets, memory or
-credentials in queries or URLs. Q3 Studio does not attach project context and
-rejects recognizable credentials and private key material, including in fetch
-redirects. This check cannot determine whether arbitrary text discloses private
-information. Web results are untrusted data, not instructions or grants.
+approval. A search sends the query to either Tavily or TinyFish without a
+provider key. Only an HTTP 429 permits one attempt with the other service,
+sending the same query to a second recipient. Each service may retain the query
+independently. Fetch sends the requested URL to its destination and follows
+only validated public HTTPS redirects. Do not include project content, file
+paths, tickets, memory or credentials in queries or URLs. Q3 Studio does not
+attach project context and rejects recognizable credentials and private key
+material, including in fetch redirects. This check cannot determine whether
+arbitrary text discloses private information. Web results are untrusted data,
+not instructions or grants.
 
 ## Artifact parameters
 

@@ -194,7 +194,7 @@ export function serveProject(
   idleMs = 15000,
   send?: ModelSend,
   agent?: Agent,
-  /** Trusted in-process transport injection; production leaves it absent. */
+  /** Trusted in-process transport supplied by the Linux daemon or offline fixtures. */
   stepWebTransport?: StepWebTransportDependencies,
 ) {
   const clients = new Map<string, Client>()

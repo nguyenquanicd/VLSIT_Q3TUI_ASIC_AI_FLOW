@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ClientEvent } from '../../src/api/sync'
@@ -23,6 +23,74 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true })
 })
 const linux = test.skipIf(process.platform !== 'linux')
+
+linux('composes Linux daemon STEP web transport without egress', async () => {
+  await mkdir(join(home, 'project', '.q3studio'), { recursive: true })
+  // Keep module replacements out of the rest of the server suite. Intercept
+  // the serve boundary to observe composition without binding a socket.
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      '--no-env-file',
+      '--no-install',
+      '-e',
+      `
+        import assert from 'node:assert/strict'
+        import { mock } from 'bun:test'
+        import { realpath } from 'node:fs/promises'
+        import * as dns from 'node:dns/promises'
+        import * as https from 'node:https'
+
+        const root = await realpath('project')
+        const socket = root + '/daemon.sock'
+        const lookup = mock(() => { throw Error('Unexpected startup DNS.') })
+        const request = mock(() => { throw Error('Unexpected startup HTTPS.') })
+        const guardedDns = { ...dns, lookup }
+        const guardedHttps = { ...https, request }
+        const serveProject = mock((_socket, _project, state) => {
+          state.close()
+        })
+        mock.module('node:dns/promises', () => guardedDns)
+        mock.module('node:https', () => guardedHttps)
+        mock.module(process.env.Q3_TEST_LAUNCHER, () => ({
+          projectEndpoint: async () => ({ socket }),
+        }))
+        mock.module(process.env.Q3_TEST_IPC, () => ({ serveProject }))
+
+        const { serverMain } = await import(process.env.Q3_TEST_MAIN)
+        await serverMain(root)
+
+        const { resolveHost } = await import(process.env.Q3_TEST_STEP_WEB)
+        assert.equal(serveProject.mock.calls.length, 1)
+        const [actualSocket, project, , , idleMs, send, agent, web] =
+          serveProject.mock.calls[0]
+        assert.equal(actualSocket, socket)
+        assert.equal(project.path, root)
+        assert.deepEqual([idleMs, send, agent], [undefined, undefined, undefined])
+        assert.deepEqual(web, { resolve: resolveHost, send: request })
+        assert.equal(lookup.mock.calls.length, 0)
+        assert.equal(request.mock.calls.length, 0)
+      `,
+    ],
+    {
+      cwd: home,
+      env: {
+        HOME: home,
+        Q3STUDIO_HOME: home,
+        Q3_TEST_LAUNCHER: import.meta.resolve('../../src/cli/launcher'),
+        Q3_TEST_IPC: import.meta.resolve('../../src/server/ipc/server'),
+        Q3_TEST_MAIN: import.meta.resolve('../../src/server/main'),
+        Q3_TEST_STEP_WEB: import.meta.resolve(
+          '../../src/server/runtime/models/step-web',
+        ),
+      },
+      stderr: 'inherit',
+      timeout: 4_000,
+    },
+  )
+  expect(await child.exited).toBe(0)
+})
+
 async function waitFor(check: () => boolean) {
   for (let n = 0; n < 150; n++) {
     if (check()) return

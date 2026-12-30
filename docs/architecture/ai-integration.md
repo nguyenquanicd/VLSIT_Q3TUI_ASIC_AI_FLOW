@@ -191,7 +191,7 @@ the native-web opt-in. It accepts assigned STEP discussion replies and parent
 investigations, including after inspection, but not answer classification or
 the nested inspection task. It checks the STEP session, discussion actor and
 reply target, and the ticket ID in the corresponding reply or parent shape.
-No production dispatch enables native web.
+The Linux daemon can enable native web only through the dispatch gates below.
 
 The SDK encodes only the trusted `assignment.system_prompt` as a `developer`
 message for an invocation or repair, including when it is empty. For an opted-in
@@ -251,16 +251,22 @@ subscription behavior still need live verification.
 ## Isolated STEP web transport
 
 The [STEP web declaration](../../spec/step.md#agent-web-access-declaration)
-does not activate tools. Do not use the SDK's built-in fetch for STEP access:
-its permission check does not establish which address the socket connects to.
+does not activate tools on its own. Do not use the SDK's built-in fetch for
+STEP access: its permission check does not establish which address the socket
+connects to.
 The isolated server transport is not used by the Assistant. The project
 server accepts optional trusted in-process DNS and send dependencies and
 passes them only to built-in STEP model dispatch (ordinary tasks and repairs)
 and STEP discussion dispatch (assigned replies and parent investigations).
-There is no IPC, client or settings surface for supplying these dependencies,
-and no production caller supplies them. Each path still enforces the captured
-declaration, consent for offline memory and the outbound checks below.
-A public destination is not authorization to send project data.
+Only the Linux project daemon supplies the production resolver (`resolveHost`)
+and `node:https` request function. Startup loads their references without
+invoking them; worker entry points do not do this composition. Other platforms
+and direct `serveProject` calls without explicit injection stay offline for
+STEP web operations. There is no IPC, client, settings or environment switch
+for supplying these dependencies. Each dispatch path still enforces the
+captured declaration, current assignment, consent for offline memory and the
+outbound checks below. A public destination is not authorization to send project
+data.
 
 The internal consent gate re-reads the captured execution definition. Only an
 explicit `true` can proceed to consent checks. Project SQLite schema 21 stores
@@ -272,11 +278,12 @@ It does not expose finding contents, grant tools, or schedule work.
 
 Detect offline memory from validated ordinary findings in the existing bounded
 candidate window, not from session existence. Findings without a web-eligibility
-marker include pre-upgrade findings, even when web was declared: web was not
-active. At admission, mark findings from web-eligible work so they do not create
-a confirmation requirement for a fresh agent's next task. This records gate
-eligibility, not use of a web tool or permanent approval. The marker is bound
-to the stored finding and is not part of the projected model context.
+marker include findings from before the Linux daemon supported web access, even
+when web was declared. At admission, mark findings from web-eligible work so
+they do not create a confirmation requirement for a fresh agent's next task.
+This records gate eligibility, not use of a web tool or permanent approval.
+The marker is bound to the stored finding and is not part of the projected
+model context.
 
 The isolated policy accepts exactly `{ "query": "…" }` for search and
 `{ "url": "…" }` for fetch. Search validates nonempty text up to 4 KiB without
@@ -292,7 +299,9 @@ never send project content, file paths, tickets, memory or credentials. Do not
 attach project context or prompt history to either operation. There is no
 per-query approval. Credential screening is heuristic: it can reject some
 benign text and cannot detect every secret or determine whether free text
-reveals private project details. The policy does not activate tools.
+reveals private project details. A search service sees the exact query; HTTP
+429 failover may disclose it to the other service, and either may retain it.
+A fetch destination sees the requested URL. The policy does not activate tools.
 
 The transport takes an HTTPS URL, sends GET on port 443 with fixed headers
 and no body, credentials, cookies or proxy, and authorizes each redirect from
@@ -402,12 +411,12 @@ provider quota or terms, production grants, or durable accounting.
 ### Pinned keyless POST transport and worker relay
 
 A separate server transport implements the adapter's injection contract.
-The private worker host requires trusted transport injection and is not
-called by model dispatch. Before DNS the pinned transport checks the exact
-Tavily or TinyFish request, rechecks the G2 query policy, and rebuilds the
-endpoint, headers and JSON body. It uses the same public-address pin and TLS
-origin checks as GET. POST sends only the keyless protocol and HTTP framing
-headers, with no proxy, credentials, redirects or reusable connection.
+The private worker host requires trusted transport injection and is called only
+by the gated STEP web effect runner. Before DNS the pinned transport checks
+the exact Tavily or TinyFish request, rechecks the G2 query policy, and rebuilds
+the endpoint, headers and JSON body. It uses the same public-address pin and
+TLS origin checks as GET. POST sends only the keyless protocol and HTTP
+framing headers, with no proxy, credentials, redirects or reusable connection.
 
 The transport closes each attempt after reading at most 128 KiB of identity
 UTF-8 JSON. A 429 returns status only, without waiting for its body; all
@@ -495,9 +504,8 @@ The ordinary built-in invocation enables native web proposals only when its
 internal context explicitly carries trusted DNS and send dependencies, the
 managed checkout and assignment are current, and the consent gate returns
 allowed. This is independent of artifact reads. Missing dependencies, pending
-confirmation and an offline decision leave the flag off. The production
-server does not inject those dependencies. Nested inspection and Assistant
-requests do not opt in.
+confirmation and an offline decision leave the flag off. Nested inspection
+and Assistant requests do not opt in.
 
 The server meters the model reply and saves one validated proposal before
 starting any effect. Bind it to the exact outbound prompt, ordered lineage,
@@ -540,8 +548,8 @@ Bind the exact repair scope and rendered prompt to a separate journal digest;
 an ordinary invocation cannot reuse a repair receipt or vice versa. Verify
 the repair projection again after DNS, before each send, and before supplying
 or replaying feedback. Recovery reuses only matching terminal receipts and
-never re-sends a completed effect. The offline dispatch suite exercises these paths with
-injected operations only; production access remains disabled.
+never re-sends a completed effect. The offline dispatch suite exercises these
+paths with injected operations only; it does not exercise live access.
 
 ### STEP ticket web checkpoints
 
@@ -608,3 +616,8 @@ investigation and repair continuations, including consent across reopen,
 receipt and model-usage isolation, and the exclusion of Assistant replies
 and child inspections. This is offline server coverage, not a check of public
 DNS, live network access, packaged behavior or provider integration.
+
+The [daemon composition test](../../tests/integration/server.test.ts) checks
+that Linux startup passes the expected resolver and HTTPS request function to
+the server without calling either. It intercepts the server boundary and does
+not verify public DNS, live requests, packaged behavior or provider availability.

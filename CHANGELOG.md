@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+- On Linux, set `internet_access: true` in `STEP.md` to let eligible STEP
+  models search the web and fetch public HTTPS pages during tasks, ticket
+  discussions and repairs. Access defaults to `false`. Search sends the
+  query to Tavily or TinyFish without an API key. Only an HTTP 429 response
+  allows one retry with the other service. Keep private data out of queries
+  and URLs: there is no confirmation before each request.
 - **Step Inspect → Overview** shows Internet permission for STEPs that request
   web access. When a STEP has prior offline findings, the manager can approve
   access for that STEP across executions or keep it offline for this execution,
-  including Resume. Recording a decision does not enable web tools or start work.
+  including Resume. Recording a decision does not start or resume work.
 - In **Step Inspect → Overview**, the manager can change a STEP's connection,
   model and reasoning level for the current execution or restore the workflow
   default. Changes apply to the next eligible request without interrupting a
@@ -29,8 +35,6 @@
 - Ordinary STEP model tasks now receive a list of readable files and can
   request their contents as needed. For OpenAI-compatible Chat Completions
   gateways, stage instructions are sent separately as a system message.
-- Added the optional `internet_access` boolean to `STEP.md`. It defaults
-  to `false`. The workflow captures this setting but does not yet enable web tools.
 
 - Widened the gaps between parallel branches in Flow Manager diagrams
   and separated return and feedback lines from forward paths where possible.
