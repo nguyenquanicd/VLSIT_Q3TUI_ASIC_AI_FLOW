@@ -23,6 +23,7 @@ import { createOperations } from '../application/operations'
 import type { Agent } from '../assistant/agent'
 import { ownsSlot } from '../engine/scheduler'
 import type { ProjectState } from '../persistence/project-state'
+import type { StepWebTransportDependencies } from '../runtime/models/step-web-effects'
 import type { ModelSend } from '../runtime/models/types'
 import { summary } from '../runtime/usage'
 
@@ -193,6 +194,8 @@ export function serveProject(
   idleMs = 15000,
   send?: ModelSend,
   agent?: Agent,
+  /** Trusted in-process transport injection; production leaves it absent. */
+  stepWebTransport?: StepWebTransportDependencies,
 ) {
   const clients = new Map<string, Client>()
   let active: ReturnType<typeof createOperations> | undefined
@@ -219,6 +222,7 @@ export function serveProject(
         }
       },
       agent,
+      stepWebTransport,
     )
     return active
   }

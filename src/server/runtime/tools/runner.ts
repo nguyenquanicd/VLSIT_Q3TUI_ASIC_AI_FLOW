@@ -32,6 +32,7 @@ import {
   repairDeclaration,
   repairPlan,
 } from '../models/repair-plan'
+import type { StepWebTransportDependencies } from '../models/step-web-effects'
 import type { ModelSend } from '../models/types'
 import { toolArgv, workingDirectory } from './command'
 import { bindings, environments } from './environment'
@@ -88,6 +89,7 @@ export function tools(
   notify: (callId?: string) => void,
   send: ModelSend,
   modelEvent: (questionPosted?: boolean) => void,
+  stepWeb?: StepWebTransportDependencies,
 ) {
   const store = state.tools
   const env = environments(store)
@@ -397,6 +399,7 @@ export function tools(
               declaration: current,
               invocation,
               signal: taskSignal,
+              stepWeb,
             },
             send,
             modelEvent,

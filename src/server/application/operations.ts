@@ -59,6 +59,7 @@ import { verifyTicketEdit } from '../engine/repair-run'
 import { ownsSlot, scheduler } from '../engine/scheduler'
 import { validateSelection } from '../engine/selective-plan'
 import type { ProjectState } from '../persistence/project-state'
+import type { StepWebTransportDependencies } from '../runtime/models/step-web-effects'
 import type { ModelSend } from '../runtime/models/types'
 import { agentRuntime } from '../runtime/opencode/agent'
 import { connections } from '../runtime/opencode/connections'
@@ -349,6 +350,7 @@ export function createOperations(
   emit: (event: AssistantEvent) => void = () => {},
   /** Replaces the SDK agent of the Assistant chat in tests. */
   injected?: Agent,
+  stepWebTransport?: StepWebTransportDependencies,
 ) {
   const home = resolve(
     process.env.Q3STUDIO_HOME || join(homedir(), '.q3studio'),
@@ -422,10 +424,18 @@ export function createOperations(
       group.scan()
       delegated?.scan()
     },
+    stepWebTransport,
   )
   const group = discussion(
     state,
-    discussionModel(state, config, accounting, sender, notify),
+    discussionModel(
+      state,
+      config,
+      accounting,
+      sender,
+      notify,
+      stepWebTransport,
+    ),
     () => {
       engine.answersChanged()
       notify(['tickets', 'usage', 'execution'])

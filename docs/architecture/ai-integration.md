@@ -237,7 +237,8 @@ before returning the result. It returns text or one validated, unexecuted web
 proposal. Proposals cannot contain final or streamed text, request a native read,
 or reuse an ID from `web_history`. Rejected or cancelled replies retain reported
 usage. Text-only dispatch rejects unsolicited native calls. The ticket dispatcher
-has no production caller and does not write discussion checkpoints.
+does not write discussion checkpoints; the authorized STEP discussion runner
+owns them.
 The roles and wire checks are exercised with the installed SDK and scripted
 offline transports, not with live providers.
 
@@ -252,11 +253,14 @@ subscription behavior still need live verification.
 The [STEP web declaration](../../spec/step.md#agent-web-access-declaration)
 does not activate tools. Do not use the SDK's built-in fetch for STEP access:
 its permission check does not establish which address the socket connects to.
-The isolated server transport is not used by the Assistant. Only an explicitly
-injected internal ordinary STEP dispatch can connect proposals to the effect
-runner. It enforces the captured declaration, consent for offline memory and
-the outbound checks below. A public destination is not authorization to send
-project data.
+The isolated server transport is not used by the Assistant. The project
+server accepts optional trusted in-process DNS and send dependencies and
+passes them only to built-in STEP model dispatch (ordinary tasks and repairs)
+and STEP discussion dispatch (assigned replies and parent investigations).
+There is no IPC, client or settings surface for supplying these dependencies,
+and no production caller supplies them. Each path still enforces the captured
+declaration, consent for offline memory and the outbound checks below.
+A public destination is not authorization to send project data.
 
 The internal consent gate re-reads the captured execution definition. Only an
 explicit `true` can proceed to consent checks. Project SQLite schema 21 stores
@@ -596,3 +600,11 @@ checkpoint cannot fall back to a non-web reply. The [discussion tests](../../tes
 use temporary SQLite, managed Git fixtures, scripted model replies and
 injected network operations. They do not establish production activation or
 live access.
+
+The [project-server suite](../../tests/integration/model-runtime.test.ts)
+drives the local socket with isolated SQLite and Git, scripted model replies
+and injected DNS and send operations. It exercises ordinary, reply, parent
+investigation and repair continuations, including consent across reopen,
+receipt and model-usage isolation, and the exclusion of Assistant replies
+and child inspections. This is offline server coverage, not a check of public
+DNS, live network access, packaged behavior or provider integration.

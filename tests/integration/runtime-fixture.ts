@@ -7,6 +7,7 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { workflow } from '../../src/server/definitions/workflow'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import type { StepWebTransportDependencies } from '../../src/server/runtime/models/step-web-effects'
 import type { ModelSend } from '../../src/server/runtime/models/types'
 import { initializeProject } from '../../src/server/workspace/project'
 import { restoreUserHome } from '../fixtures/home'
@@ -19,6 +20,7 @@ export async function setup(
   consumer: boolean | string = false,
   consumerArgs = '',
   send?: ModelSend,
+  stepWeb?: StepWebTransportDependencies,
 ) {
   const root = mkdtempSync(join(tmpdir(), 'q3-tool-flow-'))
   const home = join(root, 'user')
@@ -83,7 +85,16 @@ export async function setup(
   await store.selectFlow(flow)
   const state = ProjectState.open(root)
   const socket = join(root, 'test.sock')
-  const server = serveProject(socket, project, state, () => {}, 15000, send)
+  const server = serveProject(
+    socket,
+    project,
+    state,
+    () => {},
+    15000,
+    send,
+    undefined,
+    stepWeb,
+  )
   const c = await connectProject(socket)
   const observer = await connectProject(socket)
   async function trust() {

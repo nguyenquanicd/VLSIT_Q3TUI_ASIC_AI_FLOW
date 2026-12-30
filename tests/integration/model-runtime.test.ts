@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { expect, spyOn, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import {
   existsSync,
   mkdirSync,
@@ -8,7 +9,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import type { ClientRequest, IncomingMessage } from 'node:http'
 import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
 import type {
   ConnectionConfig,
   ConnectionInfo,
@@ -19,10 +22,12 @@ import { connectProject } from '../../src/api/transport/project-client'
 import { recoverIntegration } from '../../src/server/artifacts/service'
 import { serveProject } from '../../src/server/ipc/server'
 import { ProjectState } from '../../src/server/persistence/project-state'
+import type { StepWebBinding } from '../../src/server/persistence/step-web-store'
 import {
   decideStepWebAccess,
   stepWebAccess,
 } from '../../src/server/runtime/models/step-web-consent'
+import type { StepWebTransportDependencies } from '../../src/server/runtime/models/step-web-effects'
 import {
   ModelFailure,
   type ModelSend,
@@ -68,6 +73,76 @@ const reply = {
   text: '# Report\n',
   tokens: { input: 20, output: 3 },
   charge: { amount: 1, currency: 'USD' },
+}
+
+function webFixture() {
+  const dns: string[] = []
+  const sends: string[] = []
+  const result = (name: string) => `Fixture public reference: ${name}.`
+  const call = (name: string) => ({
+    kind: 'fetch' as const,
+    callId: `call_${name}`,
+    url: `https://reference.example.com/${name}`,
+  })
+  const transport: StepWebTransportDependencies = {
+    async resolve(host) {
+      dns.push(host)
+      return ['93.184.216.34']
+    },
+    send(options, receive) {
+      return Object.assign(new EventEmitter(), {
+        end() {
+          expect(options.hostname).toBe('93.184.216.34')
+          const name = String(options.path).slice(1)
+          sends.push(name)
+          receive(
+            Object.assign(Readable.from([Buffer.from(result(name))]), {
+              statusCode: 200,
+              rawHeaders: ['content-type', 'text/plain'],
+              complete: true,
+            }) as unknown as IncomingMessage,
+          )
+        },
+        destroy() {},
+      }) as unknown as ClientRequest
+    },
+  }
+  return {
+    dns,
+    sends,
+    transport,
+    result,
+    propose: (name: string) => ({ ...reply, text: '', nativeWeb: call(name) }),
+    history: (name: string) => [
+      { nativeWeb: call(name), feedback: { result: result(name) } },
+    ],
+    receipts(root: string, state: ProjectState, names: string[]) {
+      using db = new Database(
+        join(root, '.q3studio', 'state', 'project.sqlite'),
+        { readonly: true },
+      )
+      const bindings = db
+        .query<StepWebBinding, []>(
+          `SELECT invocation_id AS invocationId, request_id AS requestId,
+            step_run_id AS stepRunId, call_id AS callId, kind,
+            argument_digest AS argumentDigest, scope_digest AS scopeDigest
+           FROM step_web_intents ORDER BY call_id`,
+        )
+        .all()
+      expect(bindings.map(({ callId }) => callId)).toEqual(
+        names.toSorted().map((name) => call(name).callId),
+      )
+      return bindings.map((binding) => {
+        const name = binding.callId.slice('call_'.length)
+        expect(state.stepWeb.existing(binding)).toEqual({
+          status: 'terminal',
+          attempts: 1,
+          feedback: { kind: 'result', text: result(name) },
+        })
+        return binding
+      })
+    },
+  }
 }
 
 for (const valid of [true, false]) {
@@ -661,6 +736,300 @@ async function start(
 }
 
 linux(
+  'project server isolates ordinary, reply and built-in repair STEP web effects across consent and reopen',
+  async () => {
+    const web = webFixture()
+    const turns: Parameters<ModelSend>[0][] = []
+    const repaired = '# Revised fixture report\n'
+    const discussed = 'Reviewed the report with public reference material.'
+    const send: ModelSend = async (input) => {
+      turns.push(input)
+      const prompt = JSON.parse(input.prompt)
+      expect(input.nativeRead).toBeUndefined()
+      if (prompt.discussion?.actor === 'Assistant') {
+        expect(input.nativeWeb).toBeUndefined()
+        expect(prompt).not.toHaveProperty('web_history')
+        return {
+          ...reply,
+          text: '{"content":"Assistant reply stays offline."}',
+        }
+      }
+      const lane =
+        input.promptKind === 'repair-step'
+          ? 'repair'
+          : prompt.discussion
+            ? 'reply'
+            : 'ordinary'
+      const history = prompt.discussion ? prompt.web_history : prompt.history
+      if (input.nativeWeb !== true) {
+        expect(history ?? []).toEqual([])
+        return prompt.discussion
+          ? { ...reply, text: '{"content":"STEP reply stays offline."}' }
+          : reply
+      }
+      if (!history?.length) return web.propose(lane)
+      expect(history).toEqual(web.history(lane))
+      for (const other of ['ordinary', 'reply', 'repair'])
+        if (other !== lane)
+          expect(input.prompt).not.toContain(web.result(other))
+      return {
+        ...reply,
+        text:
+          lane === 'repair'
+            ? repaired
+            : lane === 'reply'
+              ? JSON.stringify({ content: discussed })
+              : reply.text,
+      }
+    }
+    const t = await start(send)
+    const stepId = t.run.stepId
+    const target = (executionId: string) => ({ executionId, stepId })
+    type Client = typeof t.c
+    async function waiting(state: ProjectState, executionId: string) {
+      const [run] = state.executions.get(executionId).runs
+      if (!run) throw Error('Missing web fixture run.')
+      await until(() => state.executions.run(run.id).status === 'waiting')
+      return run
+    }
+    async function execute(c: Client, state: ProjectState) {
+      const preview = await c.execution.preview({ flow, force: true })
+      const { executionId } = await c.execution.execute({
+        previewId: preview.id,
+      })
+      const run = await waiting(state, executionId)
+      return { executionId, run }
+    }
+    async function withServer(
+      phase: string,
+      check: (c: Client, state: ProjectState) => Promise<void>,
+    ) {
+      const project = await discoverProject(t.root)
+      const state = ProjectState.open(t.root)
+      const socket = join(t.root, `${phase}.sock`)
+      const server = serveProject(
+        socket,
+        project,
+        state,
+        () => {},
+        15000,
+        send,
+        undefined,
+        web.transport,
+      )
+      let c: Client | undefined
+      try {
+        c = await connectProject(socket)
+        await check(c, state)
+      } finally {
+        await c?.close()
+        await server.stop(true)
+        state.close()
+      }
+    }
+    async function approve(
+      c: Client,
+      state: ProjectState,
+      runId: string,
+      id: string,
+    ) {
+      await c.review.approve(
+        (await c.review.getResult({ stepRunId: runId })).ref,
+      )
+      await until(
+        () => state.executions.get(id).state.execution.status === 'completed',
+      )
+    }
+    async function discuss(
+      c: Client,
+      state: ProjectState,
+      context: { stepRunId: string; workId: string; revision: string },
+      expected: string,
+      withAssistant = false,
+    ) {
+      const ticket = await c.tickets.createFeedback({
+        context,
+        target: { kind: 'step' },
+        intent: 'discuss',
+        content: 'Discuss the fixture result.',
+      })
+      for (const [participant, content] of [
+        [{ type: 'step', stepId } as const, expected] as const,
+        ...(withAssistant
+          ? [[{ type: 'assistant' }, 'Assistant reply stays offline.'] as const]
+          : []),
+      ]) {
+        const sent = await c.tickets.sendMessage({
+          ticketId: ticket.id,
+          content: 'Please review.',
+          mentions: [{ participant }],
+        })
+        await until(() =>
+          state.tickets
+            .get(ticket.id)
+            .messages.some((m) => m.replyTo === sent.id),
+        )
+        const transcript = await c.tickets.listMessages({ ticketId: ticket.id })
+        expect(
+          transcript.items.filter((m) => m.replyTo === sent.id),
+        ).toMatchObject([{ sender: participant, content }])
+        for (const name of ['ordinary', 'reply', 'repair'])
+          expect(JSON.stringify(transcript)).not.toContain(web.result(name))
+      }
+      expect((await c.tickets.getTicket(ticket.id)).discussionTurns).toBe(
+        withAssistant ? 2 : 1,
+      )
+    }
+    const context = ({ id, workId, revision }: typeof t.run) => ({
+      stepRunId: id,
+      workId,
+      revision,
+    })
+    try {
+      await waiting(t.state, t.id)
+      await approve(t.c, t.state, t.run.id, t.id)
+      const key = { ...flow, kind: 'step' } as const
+      const { revision } = await t.c.workflow.getDefinition(key)
+      await t.c.workflow.saveDefinition({
+        key,
+        revision,
+        content: step.replace(
+          'gate: manual',
+          'gate: manual\ninternet_access: true',
+        ),
+      })
+      await t.c.project.endSession({ sessionId: t.c.project.session.id })
+
+      await withServer('consent', async (c, state) => {
+        const denied = await execute(c, state)
+        const deniedTarget = target(denied.executionId)
+        expect(await c.execution.getStepWebAccess(deniedTarget)).toMatchObject({
+          status: 'confirmation-required',
+        })
+        await c.execution.decideStepWebAccess({
+          ...deniedTarget,
+          decision: 'offline',
+        })
+        expect(await c.execution.getStepWebAccess(deniedTarget)).toMatchObject({
+          status: 'offline',
+        })
+        await discuss(
+          c,
+          state,
+          context(denied.run),
+          'STEP reply stays offline.',
+        )
+        await approve(c, state, denied.run.id, denied.executionId)
+        const next = await execute(c, state)
+        const nextTarget = target(next.executionId)
+        expect(await c.execution.getStepWebAccess(nextTarget)).toMatchObject({
+          status: 'confirmation-required',
+        })
+        await c.execution.decideStepWebAccess({
+          ...nextTarget,
+          decision: 'allow',
+        })
+        expect(turns.map(({ nativeWeb }) => nativeWeb)).toEqual(
+          Array(4).fill(undefined),
+        )
+        expect(web.dns).toEqual([])
+        expect(web.sends).toEqual([])
+        web.receipts(t.root, state, [])
+        await approve(c, state, next.run.id, next.executionId)
+      })
+
+      await withServer('allowed', async (c, state) => {
+        const { executionId, run } = await execute(c, state)
+        expect(
+          await c.execution.getStepWebAccess(target(executionId)),
+        ).toMatchObject({
+          status: 'allowed',
+        })
+        expect(
+          state.executions.get(executionId).flow.stages[0]?.steps[0]
+            ?.internetAccess,
+        ).toBe(true)
+        expect(readFileSync(join(run.worktree, 'report.md'), 'utf8')).toBe(
+          reply.text,
+        )
+        await discuss(c, state, context(run), discussed, true)
+        const ticket = await c.tickets.createFeedback({
+          context: context(run),
+          target: { kind: 'step' },
+          intent: 'request_changes',
+          content: 'Revise the fixture report.',
+        })
+        await c.tickets.decideFeedback({
+          ticketId: ticket.id,
+          context: context(run),
+          outcome: 'repair',
+          reason: 'Authorize the revised report.',
+        })
+        const preview = await c.review.previewRepair(ticket.id)
+        const repair = await c.review.confirmRepair({ previewId: preview.id })
+        await until(
+          () => state.tickets.get(ticket.id).ticket.repairRounds === 1,
+        )
+        const repairRun = state.executions.run(repair.stepRunId)
+        expect(
+          readFileSync(join(repairRun.worktree, 'report.md'), 'utf8'),
+        ).toBe(repaired)
+        const result = await c.review.getResult({ stepRunId: repair.stepRunId })
+        expect(await c.review.getChecks(result.ref)).toMatchObject([
+          { status: 'passed' },
+        ])
+        expect(
+          (await c.tickets.getResolution(ticket.id))?.verification?.outcome,
+        ).toBe('passed')
+        expect(
+          turns
+            .slice(4)
+            .map(({ nativeWeb, promptKind }) => [nativeWeb, promptKind]),
+        ).toEqual([
+          [true, 'ordinary-step'],
+          [true, 'ordinary-step'],
+          [true, 'ticket-step'],
+          [true, 'ticket-step'],
+          [undefined, undefined],
+          [true, 'repair-step'],
+          [true, 'repair-step'],
+        ])
+        const names = ['ordinary', 'reply', 'repair']
+        expect(web.sends).toEqual(names)
+        expect(web.dns).toEqual(names.map(() => 'reference.example.com'))
+        const calls = state.usage.executionCalls(executionId)
+        expect(calls).toHaveLength(6)
+        expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(6)
+        for (const call of calls)
+          expect(call.cost).toEqual({ kind: 'reported', charge: reply.charge })
+        for (const binding of web.receipts(t.root, state, names)) {
+          const proposal = calls.find(
+            ({ requestId }) => requestId === binding.requestId,
+          )
+          if (proposal?.owner !== 'step') throw Error('Missing proposal usage.')
+          expect(proposal.stepRunId).toBe(binding.stepRunId)
+          const related = calls.filter(
+            (call) =>
+              call.owner === 'step' &&
+              call.taskInvocationId === proposal.taskInvocationId,
+          )
+          expect(related).toHaveLength(2)
+          if (binding.callId === 'call_reply')
+            expect(proposal.taskInvocationId).toMatch(/^discussion:web-/)
+          else expect(proposal.taskInvocationId).toBe(binding.invocationId)
+        }
+        expect(
+          state.usage.calls().filter(({ owner }) => owner === 'assistant'),
+        ).toHaveLength(1)
+      })
+    } finally {
+      await t.close()
+    }
+  },
+  45000,
+)
+
+linux(
   'STEP web consent distinguishes fresh and offline findings and persists only explicit decisions',
   async () => {
     const turns: Parameters<ModelSend>[0][] = []
@@ -817,6 +1186,7 @@ linux(
           expect(access(disabled)).toBe('offline')
           await approve(disabled)
         }
+        webFixture().receipts(t.root, reopened, [])
       } finally {
         reopened.close()
       }
@@ -9163,6 +9533,7 @@ sources:
 type InspectionCase =
   | 'ordinary'
   | 'nested'
+  | 'web'
   | 'unknown'
   | 'writable'
   | 'script'
@@ -9187,6 +9558,10 @@ const inspectionCases: [string, InspectionCase][] = [
   [
     'STEP investigation child restores the waiting ordinary invocation without history leaks',
     'nested',
+  ],
+  [
+    'project server isolates STEP web history across parent and child investigation phases',
+    'web',
   ],
   ['STEP investigation holds resume only the pending child phase', 'hold'],
   [
@@ -9230,6 +9605,8 @@ linux.each(inspectionCases)(
     const ticketTitle = 'Review RTL from the reporter checkout'
     const nested = mode !== 'ordinary'
     const withMemory = mode === 'nested'
+    const web = mode === 'web' ? webFixture() : undefined
+    const continuations: string[] = []
     const rationale = 'The previous reset design favored predictable startup.'
     const held = mode === 'hold' || mode === 'drift'
     const holdReturn = mode === 'hold-return' || mode === 'json-hold'
@@ -9282,7 +9659,16 @@ linux.each(inspectionCases)(
       step,
       false,
       '',
-      async ({ prompt, signal, connectionId, modelId, variant }) => {
+      async ({
+        prompt,
+        signal,
+        connectionId,
+        modelId,
+        variant,
+        nativeRead,
+        nativeWeb,
+        promptKind,
+      }) => {
         const context = JSON.parse(prompt)
         if (context.step === 'dv.dv') {
           if (reported) return reply
@@ -9314,6 +9700,13 @@ linux.each(inspectionCases)(
         if (context.kind === 'ticket') {
           ticketModels.push([connectionId, modelId, variant ?? 'Default'])
           if (context.assignment.task_id === 'inspect') {
+            if (web) {
+              expect(nativeWeb).toBeUndefined()
+              expect(nativeRead).toBeUndefined()
+              expect(promptKind).toBeUndefined()
+              expect(context).not.toHaveProperty('web_history')
+              expect(prompt).not.toContain(web.result('parent'))
+            }
             children.push(prompt)
             if (mode === 'interrupt') {
               signal.addEventListener(
@@ -9342,9 +9735,32 @@ linux.each(inspectionCases)(
                           : childFinding,
             }
           }
+          if (web) {
+            expect(nativeWeb).toBe(true)
+            expect(promptKind).toBe('ticket-step')
+            const phase = context.inspection ? 'resumed' : 'parent'
+            if (context.web_history) {
+              expect(context.web_history).toEqual(web.history(phase))
+              expect(prompt).not.toContain(
+                web.result(phase === 'parent' ? 'resumed' : 'parent'),
+              )
+              continuations.push(phase)
+              return {
+                ...reply,
+                text: JSON.stringify(
+                  context.inspection
+                    ? { content: `${summary}\n${finding}\n${childDerived}` }
+                    : { tool: 'run_task', invocation: 'inspect' },
+                ),
+              }
+            }
+            expect(prompt).not.toContain(web.result('parent'))
+            expect(prompt).not.toContain(web.result('resumed'))
+          }
           if (context.inspection) {
             resumed.push(prompt)
             await finishParent.promise
+            if (web) return web.propose('resumed')
             return {
               ...reply,
               text:
@@ -9358,6 +9774,7 @@ linux.each(inspectionCases)(
           wide.push(prompt)
           if (wide.length !== 1) throw Error('Unexpected ticket redispatch.')
           await finishPass.promise
+          if (web) return web.propose('parent')
           return {
             ...reply,
             text: nested
@@ -9386,6 +9803,7 @@ linux.each(inspectionCases)(
         narrow.push(prompt)
         return { ...reply, text }
       },
+      web?.transport,
     )
     const resultsSaved: string[] = []
     const persist = t.state.tickets.put.bind(t.state.tickets)
@@ -9477,6 +9895,11 @@ ${nested ? '  uncited: {paths: [uncited.txt]}\n' : ''}---
           .replace('outputs:', `inputs: [${inputs}]\noutputs:`)
           .replace('      write:', `      read: [${read}]\n      write:`)
         if (nested && id === 'chip') {
+          if (web)
+            content = content.replace(
+              'gate: manual',
+              'gate: manual\ninternet_access: true',
+            )
           if (jsonChild)
             writeFileSync(
               join(dirname(doc.path), 'inspection.json'),
@@ -9635,6 +10058,7 @@ pass:`,
       if (held) await releaseBudget(0)
       if (
         mode === 'nested' ||
+        web ||
         mode === 'hold' ||
         mode === 'hold-return' ||
         mode === 'interrupt' ||
@@ -9704,7 +10128,11 @@ pass:`,
       }
       if (holdReturn) await releaseBudget(1)
       const completedChild =
-        mode === 'nested' || mode === 'hold' || holdReturn || mode === 'json'
+        mode === 'nested' ||
+        !!web ||
+        mode === 'hold' ||
+        holdReturn ||
+        mode === 'json'
       if (completedChild || mode === 'recursive') {
         await until(() => resumed.length === 1)
         if (withMemory)
@@ -9822,13 +10250,33 @@ pass:`,
             call.stepRunId === reporter.id &&
             call.taskInvocationId.startsWith('discussion:'),
         )
-        expect(calls).toHaveLength(3)
-        expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(3)
+        const count = web ? 5 : 3
+        expect(calls).toHaveLength(count)
+        expect(new Set(calls.map(({ requestId }) => requestId)).size).toBe(
+          count,
+        )
         expect(calls).toContainEqual(
           expect.objectContaining({
             taskInvocationId: `discussion:${JSON.parse(children[0] ?? '{}').assignment.invocation_id}`,
           }),
         )
+        if (web) {
+          const names = ['parent', 'resumed']
+          expect(continuations).toEqual(names)
+          expect(web.sends).toEqual(names)
+          expect(web.dns).toEqual(names.map(() => 'reference.example.com'))
+          for (const binding of web.receipts(root, state, names)) {
+            expect(transcript).not.toContain(
+              web.result(binding.callId.slice('call_'.length)),
+            )
+            expect(calls).toContainEqual(
+              expect.objectContaining({
+                requestId: binding.requestId,
+                stepRunId: binding.stepRunId,
+              }),
+            )
+          }
+        }
       }
       await c.tickets.submitAnswer({
         questions: [
