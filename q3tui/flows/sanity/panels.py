@@ -1,4 +1,4 @@
-"""TUI panels of the Sanity flow's lanes (`lint`, `cdc`, `rdc`; docs/spec/sanity-flow.md), from the overview to the detail:
+"""TUI panels of the Sanity flow's lanes (`lint`, `cdc`, `rdc`, `gca`; docs/spec/sanity-flow.md), from the overview to the detail:
 
   Summary  the lane's result at a glance (found / waived / cannot be waived / waiting for you / open after the waivers), then the violations by
            kind; the highlighted row's detail on the right (the task `summary` writes the same as reports/<role>_summary.md)
@@ -73,6 +73,8 @@ def _summary_rows(role: str):
             return []
         c = summary.counts(report, plan, check)
         ok = Text("pass", style="green") if not c["open"] and c["ok"] else Text("fail" if not c["ok"] else "open", style="red" if not c["ok"] else "yellow")
+        if c["not_run"]:
+            return [("result", "Result", "NOT RUN", Text("not run", style="yellow")), ("why", "Why", c["not_run"], Text(""))]
         out = [("result", "Result", summary.verdict(c).split(" — ")[0], ok),
                ("found", "Found", f"{c['found']} violation(s), {c['infos']} info", Text("")),
                ("waived", "Waived", f"{c['waived']} ({c['waived'] - c['waived_by_you']} by the AI, {c['waived_by_you']} by you)", Text("")),
@@ -285,5 +287,5 @@ def _builder(kind: str):
     return build
 
 
-for _kind in ("sanity.sdc", "sanity.lint", "sanity.cdc", "sanity.rdc"):
+for _kind in ("sanity.sdc", "sanity.lint", "sanity.cdc", "sanity.rdc", "sanity.gca"):
     register_panel(_kind, _builder(_kind))

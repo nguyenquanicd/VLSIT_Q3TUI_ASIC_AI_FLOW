@@ -98,7 +98,9 @@ async def analyze(step, ctx: StepContext) -> tuple[dict, bool]:
 
 
 def verdict(r: dict) -> str:
-    text = f"{r['role'].upper()}: {r['waived']}/{r['total']} waived, {r['open']} open"
+    if r.get("not_run"):
+        return f"{r['role'].upper()}: NOT RUN ({r['not_run']})"
+    text = f"{r['role'].upper()}: {r['waived']}/{r['total']} waived, {r['open']} open" + (f", {r['warnings']} warning(s) left" if r.get("warnings") else "")
     if not r.get("verified"):
         return text + (" (not run with the waivers yet: something is not waived)" if r["open"] else "")
     if r["ok"]:
@@ -134,7 +136,9 @@ def _with_waivers(step, engine, report: dict, plan: dict, base: dict, tcl: str, 
     ids: dict[tuple, list[str]] = {}
     for v in report["violations"]:
         ids.setdefault(sig(v), []).append(v["id"])
-    out = {**base, "verified": True, "runtime_s": round(time.monotonic() - t0, 1), "open": len(left), "expected_open": sum(want.values()),
+    blocking = {sig(v) for v in [*report["violations"], *left] if step.blocks(v)}
+    out = {**base, "verified": True, "runtime_s": round(time.monotonic() - t0, 1), "open": sum(n for s, n in got.items() if s in blocking),
+           "expected_open": sum(n for s, n in want.items() if s in blocking),
            "not_expressed": skipped,
            "still_open_but_waived": sorted(i for s, n in (got - want).items() for i in ids.get(s, [])[:n]),
            "waived_but_not_applied": sorted(i for s, n in (want - got).items() for i in ids.get(s, [])[:n])}
@@ -148,12 +152,16 @@ async def check(step, ctx: StepContext, report: dict, plan: dict) -> dict:
     violations, items = report.get("violations", []), plan.get("items", [])
     waived = sum(i["action"] == "waive" for i in items)
     total = len(violations)
+    decided = {i["id"]: i["action"] for i in items}
+    left = [v for v in violations if decided.get(v["id"]) != "waive"]
+    # (a warning of a lane that only blocks on errors is reviewed, not open, unless the review found a real RTL bug behind it)
+    n_open = sum(step.blocks(v) or decided.get(v["id"]) == "fix_rtl" for v in left)
     base = {"role": role, "waivers": project.rel(step.waive_script(engine)), "rtl": report.get("rtl", ""), "script": report.get("script", ""),
-            "runtime_s": 0, "total": total, "waived": waived, "open": total - waived, "expected_open": total - waived, "verified": False,
+            "runtime_s": 0, "total": total, "waived": waived, "open": n_open, "expected_open": n_open, "warnings": len(left) - n_open, "verified": False,
             "not_expressed": [], "still_open_but_waived": [], "waived_but_not_applied": [], "ok": True}
     if not total:  # (a clean analysis: nothing to waive, nothing may be left)
         out = {**base, "verified": True}
-    elif waived < total:  # (something is not waived: it goes to handoff or waits for you; no run until every violation is waived)
+    elif n_open or not waived:  # (something is not waived: it goes to handoff or waits for you; no run until every violation is waived)
         out = base
         ctx.emit("log", message=verdict(out))
     else:

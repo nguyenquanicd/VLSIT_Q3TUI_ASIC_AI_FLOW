@@ -81,7 +81,7 @@ async def run_flow(step, ctx, name: str, stop: str | None = None) -> str:
     from q3tui.flows.ppa.tasks.ask_user.task import is_auto
 
     engine = ctx.engine
-    ctx.emit("log", message=f"PPA: running the {name} flow{f' up to {stop}' if stop else ''}…")
+    ctx.emit("log", message=f"{step.title}: running the {name} flow{f' up to {stop}' if stop else ''}…")
     engine.save()
     try:
         other = step.other(ctx, name)

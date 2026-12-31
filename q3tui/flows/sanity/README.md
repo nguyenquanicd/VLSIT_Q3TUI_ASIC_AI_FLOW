@@ -1,4 +1,4 @@
-# Sanity flow (LINT, CDC, RDC)
+# Sanity flow (LINT, CDC, RDC, GCA)
 
 Runs Synopsys VC Static on the RTL of a project (lint) and on the RTL with the **shared SDC** (CDC, RDC). Every lane is the same five tasks:
 set up the environment, run the tool, settle every violation (a waiver with its evidence, a fix to hand off, or a question for you — your own
@@ -24,6 +24,7 @@ To use a given install, set the role's `cmd` (full path) and `env` (`VC_STATIC_H
 | `lint` | the lint lane (`check_lint`, role `vc_lint`, `options.goal` default `lint_rtl`): no SDC; **human gate** |
 | `sdc` | the shared SDC: `constraints/sdc/sdc.json` → `constraints/sdc/*.tcl` (same step as the FPGA / ASIC flows). A hand-written `constraints/sdc/sdc.tcl` without `sdc.json` is used as is |
 | `cdc`, `rdc` | the CDC and RDC lanes (`check_cdc`, `check_rdc`); **human gate** each |
+| `gca` | the constraints themselves (Galaxy Constraint Analyzer, role `gca`) on the netlist of the `asic` flow; **human gate**. Only errors keep it open; NOT RUN without a netlist |
 
 | Task (every lane) | What it does | LLM |
 |---|---|---|
@@ -35,7 +36,7 @@ To use a given install, set the role's `cmd` (full path) and `env` (`VC_STATIC_H
 
 ## The violation table
 
-`reports/<lint|cdc|rdc>_report.md` (to read) and `.csv` (spreadsheet). Columns: **No., Name, Severity, Description, Waived, Comment**.
+`reports/<lint|cdc|rdc|gca>_report.md` (to read) and `.csv` (spreadsheet). Columns: **No., Name, Severity, Description, Waived, Comment**.
 The Comment gives the evidence for a waiver (`designer:` when it is yours), or says what happens to the violation.
 Start from `reports/<lane>_summary.md` (overview → by kind → open issues). In the TUI: the lane's **Summary** and **Waivers** tabs.
 
@@ -56,7 +57,7 @@ In the **Waivers** tab: `w` waive (you give the reason: it is the waiver's comme
 | `ask` | something cannot be verified | **you**: a question with suggested answers |
 
 - Knowledge: `cdc/md/knowledge.md` (K1–K5), `lint/md/knowledge.md` (L1–L5). Add your own rules in the project:
-  `config/sanity/<lint|cdc|rdc>_knowledge.md`.
+  `config/sanity/<lint|cdc|rdc|gca>_knowledge.md`.
 - A decision stays while the RTL, SDC and knowledge are unchanged. Only new violations and the ones waiting for an answer go to the LLM again.
 - Violations are identified across runs by what they are (tag + objects), not by the tool's per-run number.
 - A waiver the tool cannot express (the report names no objects) becomes a question, never an assumption.
@@ -68,7 +69,7 @@ In the **Waivers** tab: `w` waive (you give the reason: it is the waiver's comme
 - An SDC request is applied by `sanity_handoff` only when it is plain constraint commands and the SDC comes from `sdc.json` (added to `constraints/sdc/extra.tcl`); otherwise it stays yours. Answer the question: "I will update the SDC" (change `constraints/sdc/sdc.json`, the SDC tab, then run again) or
   "No SDC change: decide again".
 
-## Settings (`pipeline.step_options.<lint|cdc|rdc>.…` in `q3tui.yaml`, or the Settings dialog)
+## Settings (`pipeline.step_options.<lint|cdc|rdc|gca>.…` in `q3tui.yaml`, or the Settings dialog)
 
 | Option | Meaning |
 |---|---|
@@ -94,7 +95,7 @@ Each clock of `sdc.json` is put in its own asynchronous group by the script unle
 ```
 FLOW.md  TASKS.md  addon.py  panels.py  flow, tasks, actions (sanity_mark, sanity_handoff) + settings, TUI tabs
 tasks/<task>/task.py (+ prompt.md)      env_setup, run_sanity, add_waiver, handoff, summary: shared by every lane
-lint/ cdc/ rdc/ sdc/                    one folder per step: step.py, md/skill.md (+ md/knowledge.md)
+lint/ cdc/ rdc/ gca/ sdc/               one folder per step: step.py, md/skill.md (+ md/knowledge.md)
 lib/                                    lane (the step the lanes share), base, vcstatic (report reader), script, setup, waivers, table, memory
 ```
 

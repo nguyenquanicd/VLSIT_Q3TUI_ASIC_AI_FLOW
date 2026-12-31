@@ -5,19 +5,20 @@ q3tui/flows/sanity/              workflow: FLOW.md, addon.py, panels.py, lib/ (s
   tasks/                         tasks of the whole workflow: any step takes the ones it needs
     env_setup/                   task: task.py (TASK = (name, description), code) + prompt.md (a task that calls the LLM)
     run_sanity/  add_waiver/  handoff/  summary/
-  lint/  cdc/  rdc/              step (lane): md/skill.md (front matter, the lane's reviewer prompt), md/knowledge.md, step.py
+  lint/  cdc/  rdc/  gca/        step (lane): md/skill.md (front matter, the lane's reviewer prompt), md/knowledge.md, step.py
   sdc/                           step: the SDC shared with the FPGA / ASIC flows (CDC and RDC read it)
 ```
 
-- A step is a lane: `lint`, `cdc`, `rdc`. The tasks are in `tasks/` and belong to no single step. A lane's `step.py` declares `tasks = (...)`;
+- A step is a lane: `lint`, `cdc`, `rdc`, `gca`. The tasks are in `tasks/` and belong to no single step. A lane's `step.py` declares `tasks = (...)`;
   the run order and the loops back are in `lib/lane.py` (`LaneStep.run`).
-- The three lanes use the same 5 tasks and differ only in the **environment** and in **how the tool is run**:
+- The four lanes use the same 5 tasks and differ only in the **environment** and in **how the tool is run**:
 
-  | Lane | Tool role | VC Static command | Environment |
+  | Lane | Tool role | Tool command | Environment |
   |---|---|---|---|
   | `lint` | `vc_lint` | `check_lint`, goal `options.goal` | the script only: no SDC, no setup decided by the AI |
   | `cdc` | `cdc` | `check_cdc` | the shared SDC + `schemas/sanity_setup.json` |
   | `rdc` | `rdc` | `check_rdc` | like `cdc` (reuses the setup of `cdc` when RTL / SDC / spec did not change) |
+  | `gca` | `gca` | GCA (`pt_shell -constraints`): `analyze_design` | the shared SDC + the netlist of the `asic` flow, made from the RTL as it is; no setup decided by the AI. No netlist: the lane asks whether to run `asic`, and is NOT RUN until then |
 
 - Each task records what it did in the run (`StepTasks.task` → `schemas/sanity_tasks.json`: done / skipped / waiting / handed / failed);
   the TUI shows it in the lane's **Tasks** tab.

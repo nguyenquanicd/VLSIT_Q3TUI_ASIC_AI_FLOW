@@ -8,7 +8,7 @@ from pathlib import Path
 from q3tui.core.project import sha256_json
 from q3tui.flows.fpga.lib.base import FpgaStep
 
-ROLES = ("lint", "cdc", "rdc")  # the lanes (a step each)
+ROLES = ("lint", "cdc", "rdc", "gca")  # the lanes (a step each)
 TASKS_JSON = "sanity_tasks.json"  # schemas/: {step: {task: {status, note}}}: what the tasks of each lane did in its last run
 
 
@@ -27,7 +27,7 @@ def check_json(role: str) -> str:
 class SanityStep(FpgaStep):
     """Base of the Sanity flow's steps (the RTL / SDC / artifact helpers are the FPGA flow's: the same files)."""
 
-    role = ""  # "lint" | "cdc" | "rdc": the lane (its files: schemas/<role>_*.json, reports/<role>_*)
+    role = ""  # "lint" | "cdc" | "rdc" | "gca": the lane (its files: schemas/<role>_*.json, reports/<role>_*)
 
     def workdir(self, engine) -> Path:
         d = engine.project.state_dir / "sanity" / self.name

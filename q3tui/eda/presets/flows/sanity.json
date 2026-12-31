@@ -42,6 +42,19 @@
         "warning": []
       },
       "description": "static reset domain crossing analysis (VC Static: check_rdc, report_rdc)"
+    },
+    "gca": {
+      "cmd": "pt_shell -constraints -f {script}",
+      "modules": [],
+      "timeout_s": 3600,
+      "parse": {
+        "error": [
+          "^Error:",
+          "^Warning: No .* objects matched"
+        ],
+        "warning": []
+      },
+      "description": "constraint checks on the synthesized netlist (Galaxy Constraint Analyzer, in PrimeTime: analyze_design; license GalaxyConstraint)"
     }
   }
 }

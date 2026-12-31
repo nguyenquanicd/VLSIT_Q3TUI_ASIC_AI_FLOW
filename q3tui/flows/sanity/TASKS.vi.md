@@ -5,19 +5,20 @@ q3tui/flows/sanity/              workflow: FLOW.md, addon.py, panels.py, lib/ (d
   tasks/                         task của cả workflow: step nào cần task nào thì lấy task đó
     env_setup/                   task: task.py (TASK = (tên, mô tả), code) + prompt.md (task gọi LLM)
     run_sanity/  add_waiver/  handoff/  summary/
-  lint/  cdc/  rdc/              step (lane): md/skill.md (front matter, prompt reviewer của lane), md/knowledge.md, step.py
+  lint/  cdc/  rdc/  gca/        step (lane): md/skill.md (front matter, prompt reviewer của lane), md/knowledge.md, step.py
   sdc/                           step: SDC dùng chung với flow FPGA / ASIC (CDC và RDC đọc nó)
 ```
 
-- Step là lane: `lint`, `cdc`, `rdc`. Task nằm ở `tasks/`, không thuộc riêng step nào. `step.py` của lane khai báo `tasks = (...)`;
+- Step là lane: `lint`, `cdc`, `rdc`, `gca`. Task nằm ở `tasks/`, không thuộc riêng step nào. `step.py` của lane khai báo `tasks = (...)`;
   thứ tự chạy và các vòng quay lui nằm ở `lib/lane.py` (`LaneStep.run`).
-- Ba lane dùng cùng 5 task, chỉ khác **môi trường** và **cách chạy tool**:
+- Bốn lane dùng cùng 5 task, chỉ khác **môi trường** và **cách chạy tool**:
 
-  | Lane | Tool role | Lệnh VC Static | Môi trường |
+  | Lane | Tool role | Lệnh của tool | Môi trường |
   |---|---|---|---|
   | `lint` | `vc_lint` | `check_lint`, goal `options.goal` | chỉ có script: không SDC, không setup do AI quyết |
   | `cdc` | `cdc` | `check_cdc` | SDC dùng chung + `schemas/sanity_setup.json` |
   | `rdc` | `rdc` | `check_rdc` | như `cdc` (dùng lại setup của `cdc` khi RTL / SDC / spec không đổi) |
+  | `gca` | `gca` | GCA (`pt_shell -constraints`): `analyze_design` | SDC dùng chung + netlist của flow `asic`, tạo từ đúng RTL hiện tại; không setup do AI quyết. Chưa có netlist: lane hỏi có chạy `asic` không, và là NOT RUN cho tới lúc đó |
 
 - Mỗi task ghi lại việc nó làm trong lần chạy (`StepTasks.task` → `schemas/sanity_tasks.json`: done / skipped / waiting / handed / failed);
   TUI hiện ở tab **Tasks** của lane.

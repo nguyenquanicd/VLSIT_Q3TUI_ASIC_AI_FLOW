@@ -89,3 +89,69 @@ def text(role: str, top: str, root: Path, filelist: Path, work: Path, sdc: Path,
     return SETUP.format(role=role, work=work, filelist=filelist, top=top, sdc=sdc, groups=group_lines(sdcj), blackbox=blackbox_lines(blackbox),
                         resets=resets if resets is not None else reset_lines(list(sdcj.get("resets") or [])), setup=setup, extra=(extra.rstrip() + "\n") if extra.strip() else "",
                         config=CONFIG.get(role, ""), waive=f"source {waive}\n" if waive else "", reports=REPORTS[role].format(work=work))
+
+
+# -- GCA (pt_shell -constraints): the constraints on the synthesized netlist ------------------------------------------------------------------
+# Its own text report cuts long lists, so the script writes every violation itself, in the format lib/vcstatic.py reads. A waiver is built from the
+# violation's own objects (create_waiver takes collections, not names). Any error ends the run: pt_shell would wait at its prompt.
+GCA = r"""# GCA run of {top} (Q3TUI): the SDC checked on the asic flow's netlist; netlist {sha}
+proc q3_names {{x}} {{
+  if {{![string match "_sel*" $x]}} {{ return $x }}
+  set out {{}}
+  foreach_in_collection o $x {{ lappend out [get_object_name $o] }}
+  return [join $out " "]
+}}
+proc q3_params {{rule}} {{ return [join [get_attribute -quiet [get_rules $rule] parameters]] }}
+proc q3_waive {{name rule message comment}} {{
+  foreach_in_collection v [get_rule_violations -quiet -of_objects [get_rules $rule]] {{
+    if {{[string trim [regsub -all {{\s+}} [get_attribute $v message] " "]] ne $message}} {{ continue }}
+    set cmd [list create_waiver -name $name -rule $rule -comment $comment]
+    foreach p [q3_params $rule] {{ lappend cmd -condition [list $p [get_violation_info -parameter $p $v]] }}
+    eval $cmd
+    return
+  }}
+}}
+proc q3_report {{file}} {{
+  set f [open $file w]
+  foreach_in_collection r [get_rules *] {{
+    set text ""
+    set n 0
+    foreach_in_collection v [get_rule_violations -quiet -of_objects $r] {{
+      if {{[get_attribute $v is_waived] eq "true"}} {{ continue }}
+      set rule [get_attribute $v rule]
+      incr n
+      append text "  Tag : $rule\n  Description : [string trim [regsub -all {{\s+}} [get_attribute $v message] " "]]\n  Violation : $rule:$n\n"
+      foreach p [q3_params $rule] {{
+        catch {{ append text "  $p : [regsub -all {{\s+}} [q3_names [get_violation_info -parameter $p $v]] " "]\n" }}
+      }}
+    }}
+    if {{$n}} {{ puts $f "  $rule  ($n [get_attribute $r severity]s/0 waived)\n$text" }}
+  }}
+  close $f
+}}
+if {{[catch {{
+  cd {work}
+  set_app_var link_path [list "*" {libs}]
+  set_app_var link_create_black_boxes false
+  read_verilog {netlist}
+  current_design {top}
+  if {{![link_design]}} {{ error "the netlist does not link with its libraries" }}
+  source {sdc}
+{extra}  analyze_design
+{waive}  q3_report {work}/gca_violations.rpt
+}} q3_error]}} {{
+  puts "Error: the GCA run stopped at: [string range [regsub -all {{\s+}} $errorInfo " "] 0 400]"
+  exit 1
+}}
+exit
+"""
+
+
+def tcl_word(s: str) -> str:
+    """`s` as one Tcl word, whatever is in it."""
+    return '"' + re.sub(r'([\\"$\[\]{}])', r"\\\1", " ".join(s.split())) + '"'
+
+
+def gca_text(top: str, netlist: Path, sha: str, libs: list[str], sdc: Path, work: Path, extra: str = "", waive: Path | None = None) -> str:
+    return GCA.format(top=top, sha=sha[:12], work=work, libs=" ".join(tcl_word(x) for x in libs), netlist=netlist, sdc=sdc,
+                      extra=(extra.rstrip() + "\n") if extra.strip() else "", waive=f"source {waive}\n" if waive else "")

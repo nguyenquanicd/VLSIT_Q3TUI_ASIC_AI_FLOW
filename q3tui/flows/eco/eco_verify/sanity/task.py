@@ -12,13 +12,13 @@ TASK = ("sanity", "the Sanity flow run: nothing open; fixes hand back to eco_rtl
 
 async def run(step, ctx: StepContext, yes: bool) -> tuple[bool, str]:
     """(passed, what happened)."""
-    from q3tui.core.loop import measure
+    from q3tui.core.loop import measure, not_run
     outcome = await other(ctx, "sanity", yes)
     if outcome not in ("complete", "gate"):
         return False, f"analysis ended '{outcome}'"
     n_open, total = measure(ctx.project)
     if n_open == 0:
-        return True, f"nothing open ({total} found, all waived or fixed)"
+        return True, f"nothing open ({total} found, all waived or fixed){not_run(ctx.project)}"
     # (the review's fix_rtl / spec decisions: handed to this flow's eco_rtl / eco_spec while the project-mode ECO is on)
     from q3tui import flows
     from q3tui.core.ops import Ops
@@ -30,7 +30,7 @@ async def run(step, ctx: StepContext, yes: bool) -> tuple[bool, str]:
         msg = f"nothing handed off ({exc})"
     finally:
         pull_requests(ctx)
-    return False, f"{n_open} of {total} open; {msg}"
+    return False, f"{n_open} of {total} open; {msg}{not_run(ctx.project)}"
 
 
 def settle(step, ctx: StepContext, results: dict[str, dict], failed: str | None) -> None:

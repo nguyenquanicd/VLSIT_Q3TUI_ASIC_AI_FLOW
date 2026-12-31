@@ -1,14 +1,15 @@
-# The Sanity flow (`sanity`) — LINT, CDC and RDC, each lane as five shared tasks
+# The Sanity flow (`sanity`) — LINT, CDC, RDC and GCA, each lane as five shared tasks
 
 A built-in folder flow (`q3tui/flows/sanity/`, `pipeline.flow: sanity` or `q3tui --flow sanity`) that takes the RTL the rtl flow produced
 (`src/rtl/`, read only) and the SDC the FPGA and ASIC flows share (`constraints/sdc/`), runs static lint, clock-domain and reset-domain crossing
 analysis with Synopsys VC Static, and settles every violation: a waiver with its evidence, or what removes it (an RTL fix, a spec decision, an SDC
 request), or a question for you. Built as **workflow → step → task**, like the ECO flow (`flows/sanity/TASKS.md`): the steps are the lanes, the
 tasks are the flow's (`flows/sanity/tasks/<task>/task.py`, `prompt.md` when the task has a prompt of its own), and a lane lists the tasks it
-uses (`Step.tasks`). The spec and rtl flows are untouched. GCA is not in this flow (no tool for it yet: it would be a fourth lane with its own role).
+uses (`Step.tasks`). The spec and rtl flows are untouched.
 
 ```
 lint [gate: human] ─► sdc ─► cdc [gate: human] ─► rdc [gate: human]
+                         └─► gca [gate: human]   (needs the asic flow's netlist)
 
 in each lane:   env_setup ─► run_sanity ─┬─ tool error ───────────────► env_setup (bounded: options.max_rounds)
                                          ├─ violations ────────────────► add_waiver ─┬─ every violation waived ─► run_sanity (with the waivers)
@@ -18,7 +19,7 @@ in each lane:   env_setup ─► run_sanity ─┬─ tool error ─────
 | Step | Kind | Tool role | Its environment |
 |---|---|---|---|
 | `lint` | `sanity.lint` | `vc_lint` (`check_lint`, goal `options.goal`, default `lint_rtl`) | the script only: no SDC, no AI-decided setup |
-| `sdc` | `sanity.sdc` | — | the SDC both flows share (below): what `cdc` and `rdc` read |
+| `sdc` | `sanity.sdc` | — | the SDC both flows share (below): what `cdc`, `rdc` and `gca` read |
 | `cdc` / `rdc` | `sanity.cdc` / `sanity.rdc` | `cdc` / `rdc` (`check_cdc` / `check_rdc`) | the shared SDC and the setup (`schemas/sanity_setup.json`, below "The setup"), shared by both |
 
 | Task | Does | Writes |
@@ -155,9 +156,31 @@ ends in a failure, at `--max-cost` dollars spent by the loop, or after `--max-ro
 in `.q3tui/loop/best_rtl/`; `--restore-best` puts it back (what it replaces is backed up; the restored files count as your own edits). The table printed at the end shows the
 open and found counts and the cost of each round.
 
+## The constraint lane (`gca`)
+
+Synopsys Galaxy Constraint Analyzer (`pt_shell -constraints`, role `gca`, license GalaxyConstraint) checks the SDC itself: clocks, exceptions, I/O delays,
+loads, driving cells, case analysis. It reads a mapped netlist, not RTL.
+
+- **Netlist:** `schemas/asic_synth.json` names it with its libraries. It is used only when the synthesis passed and read the RTL as it is now (`rtl_sha`); an SDC
+  edit does not need a new one.
+- **Without one:** the lane asks whether to run the `asic` flow (up to `asic_synth`) inside this step. Until you say yes, or when the tool is not installed, the
+  lane is **NOT RUN**: `gca_check.json` has `not_run`, every report says so, and it is never counted as clean. The other lanes go on, the decisions of the last
+  real run are kept, and the fix loop compares only the lanes both rounds ran.
+- **Errors block, warnings do not** (`Step.blocks`): `open` counts errors that are neither fixed nor waived; warnings left as they are count in `warnings`. A warning the review
+  decides is an RTL bug (`fix_rtl`: GCA reports a register clocked by a data signal as a warning) is open like an error. For the
+  other warnings the review would fix (`spec`, `sdc`), the lane asks: hand them off (sent at once), or keep the result as it is. Without an answer, and in an
+  unattended run, they are not sent. What was handed to the spec is decided again when the spec changes (every lane): a value it states now becomes an `sdc` request.
+- **Report and waivers:** the script writes every violation itself (`lib/script.py` `GCA`), in the format `lib/vcstatic.py` reads. A waiver finds its violation by
+  rule and message, and is created from that violation's own objects (`create_waiver` takes collections, not names).
+- **Hand-off:** as in the other lanes: `sdc` to `extra.tcl`, `spec` and `fix_rtl` to their steps. The reviewer may not choose a number (load, driving cell, delay):
+  the spec or the SDC states it, or it asks; the `spec` request forbids the spec step to fill one in. The `sdc` step takes the output load and the input
+  transition from the spec when it states one value for all ports ("output load of <n> pF", "input transition of <n> ns"; `sdcmod.env_from_spec`); the spec
+  template asks for both, so a new design does not start with an error per port. Values that differ per port come through the review's `sdc` requests. `extra.tcl` only adds commands; a constraint to remove or change stays yours.
+- **Tool role:** a project set up before this lane has no `gca` role; the lane then uses its `sta` / `eco_sta` role when that is `pt_shell`.
+
 ## Tools
 
-Roles `vc_lint`, `cdc` and `rdc` (`config/tools.json`; `vc_lint` and not `lint`: the rtl flow's `lint` role is another tool; the template (`presets/flows/sanity.json`) runs `vc_static_shell` from PATH; a given install is the role's `cmd` (full path) and `env` (`VC_STATIC_HOME`): docs/user_guide.md#setting-up-the-eda-tools-for-your-site. Do not load a VCS module for these roles when its own `vc_static_shell` needs libraries your machine lacks, or overrides `VC_STATIC_HOME`), used only when the
+Roles `vc_lint`, `cdc`, `rdc` and `gca` (`config/tools.json`; `vc_lint` and not `lint`: the rtl flow's `lint` role is another tool; the template (`presets/flows/sanity.json`) runs `vc_static_shell` from PATH; a given install is the role's `cmd` (full path) and `env` (`VC_STATIC_HOME`): docs/user_guide.md#setting-up-the-eda-tools-for-your-site. Do not load a VCS module for these roles when its own `vc_static_shell` needs libraries your machine lacks, or overrides `VC_STATIC_HOME`), used only when the
 project defines no such role. `build/sanity/<role>_setup.tcl` (after the examples of `doc/vcst/examples/CDC`, `RDC`):
 
 ```tcl
