@@ -14,6 +14,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from q3tui.flows.sanity.lib import script
+
 ACTIONS = ("waive", "fix_rtl", "spec", "sdc", "ask")
 OPEN_ASKING = ("sdc", "ask")  # the decisions that wait for you
 MARKS = ("waive", "no_waive")  # your own mark on a violation (the Waivers tab, `sanity_mark`): it wins over the review's decision
@@ -65,6 +67,8 @@ def _comment(d: dict) -> str:
 def waive_command(v: dict, d: dict, role: str) -> str | None:
     """The `waive_cdc` / `waive_rdc` of one violation the review waived; None when the report does not say which objects it is about."""
     f = v.get("fields") or {}
+    if role == "gca":  # (lib/script.py: the violation is found by its rule and message, the waiver names its objects)
+        return f"q3_waive W_{d['id']} {v['tag']} {script.tcl_word(v['message'])} {script.tcl_word(_comment(d))}" if v.get("message") else None
     if role == "lint":
         # shortcut: a lint violation is named by its tag, file and line (waive_lint -filter, checked on VC Static X-2025.06): two violations of one
         # tag on one line are waived together — the run with the waivers then reports the mismatch; name the object field too when that happens.
@@ -92,7 +96,7 @@ def waive_command(v: dict, d: dict, role: str) -> str | None:
 def _pieces(v: dict, role: str) -> list[str] | None:
     """What a waiver names, in pieces (RDC: the message split at the spaces, the spaces kept; CDC: from, to); None: never grouped."""
     f = v.get("fields") or {}
-    if role in ("rdc", "lint"):  # (lint: grouped for one decision; waived one by one — group_command)
+    if role in ("rdc", "lint", "gca"):  # (lint: grouped for one decision; waived one by one — group_command)
         return re.split(r"(\s+)", v["message"]) if v.get("message") else None
     if v["tag"].startswith("CDC_COHERENCY") or not (f.get("SrcObject") and f.get("DestObject")):
         return None
@@ -176,7 +180,7 @@ def _matches(globs: list[str], v: dict, role: str) -> bool:
 def group_command(members: list[dict], d: dict, role: str, report: list[dict]) -> str | None:
     """The one `waive_*` of a waived group; None when its glob would also match a violation outside the group (it would waive more
     than the review decided) or no glob names it: the members are then waived one by one."""
-    globs = group_globs(members, role) if role != "lint" else None  # (lint: no glob waiver; each member by its file and line)
+    globs = group_globs(members, role) if role not in ("lint", "gca") else None  # (no glob waiver: each member by itself)
     if not globs:
         return None
     ids = {v["id"] for v in members}
@@ -232,5 +236,9 @@ def handoff_text(role: str, d: dict, v: dict, log: str = "") -> tuple[str, str]:
     if d["action"] == "fix_rtl":
         return "rtl", (f"[rtl:{d['module']}] {what} — {d['change']}. Evidence: {d['reason']} "
                        "Keep the behaviour, the ports and every requirement tag unchanged; lint stays clean.")
+    if role == "gca":  # (a constraint number is the owner's: the spec step would otherwise fill in a default of its own)
+        what += (" The value is the user's to give: unless the intent or a reference document states it, write no number into the spec, not even as an "
+                 "assumption; write it as TBD and ask for it in one blocking question. Once known, state it as \"output load of <n> pF\" or "
+                 "\"input transition of <n> ns\": the sdc step reads it from there.")
     return "spec", (f"{what} — the spec must say: {d['change']}. Context: {d['reason']} Change only the requirements this affects (the RTL is updated "
                     "from those requirements module by module: do not reword or restructure the rest of the spec).")

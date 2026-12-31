@@ -116,7 +116,7 @@ class FlowMapScreen(Dialog[str | None]):
                     with self._g("Sanity", "sanity", classes="col"):
                         yield Box(stage("CDC", "Spec, RTL") + "  → waivers")
                         yield Box(stage("RDC", "Spec, RTL") + "  → waivers")
-                        yield Box(stage("GCA", "Spec, RTL") + "  → waivers (not yet)")
+                        yield Box(stage("GCA", "SDC, ASIC netlist") + "  → waivers")
                 yield Static("▼", classes="arrow")
                 with self._g("Convergence gate", None):
                     yield Box("same RTL tag, all lanes pass")

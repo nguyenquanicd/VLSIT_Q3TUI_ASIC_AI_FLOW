@@ -122,7 +122,7 @@ def register_sdc(api) -> None:
         return "\n".join(f"{k} | {n} | {v}" for k, n, v in sdcmod.rows(cfg)) if cfg else "no constraints/sdc/sdc.json yet: run the sdc step"
 
     @api.action("sdc_set", "Change one SDC setting by its key from sdc_show (clock.i_clk.freq_mhz, clock.i_clk.period_ns, "
-                "io.input_pct, io.output_pct, resets, env.load_pf, …); the Tcl files are regenerated at once. Empty value clears an "
+                "io.input_pct, io.output_pct, resets, env.load_pf, env.input_transition_ns, …); the Tcl files are regenerated at once. Empty value clears an "
                 "optional one.", {"key": "a key from sdc_show", "value": "the new value"})
     def sdc_set(ops, key: str, value: str) -> str:
         return _edit(ops, lambda cfg: sdcmod.apply_edit(cfg, key, value))

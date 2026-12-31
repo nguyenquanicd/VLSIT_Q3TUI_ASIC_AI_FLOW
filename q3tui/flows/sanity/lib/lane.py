@@ -1,4 +1,4 @@
-"""A lane of the Sanity flow (steps `lint`, `cdc`, `rdc`): one step, its work in the flow's shared tasks (`flows/sanity/tasks/`, TASKS.md):
+"""A lane of the Sanity flow (steps `lint`, `cdc`, `rdc`, `gca`): one step, its work in the flow's shared tasks (`flows/sanity/tasks/`, TASKS.md):
 
   env_setup   the analysis environment fits the design, else it is decided again; the run script        (tasks/env_setup)
   run_sanity  the tool; a tool error goes back to env_setup; with every violation waived: again, checked (tasks/run_sanity)
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from q3tui.core.project import read_json, sha256_json, write_json
+from q3tui.core.project import read_json, sha256_file, sha256_json, write_json
 from q3tui.flows.sanity.lib import script, setup as setupmod, waivers
 from q3tui.flows.sanity.lib.base import TASKS_JSON, SanityStep, check_json, report_json, waivers_json
 from q3tui.pipeline.base import StepContext, StepFailed
@@ -41,7 +41,7 @@ def answer_of(answers: dict[str, str], item: dict) -> str:
 
 
 class LaneStep(StepTasks, SanityStep):
-    tool_role = ""  # the tools.json role that runs the lane's tool (cdc, rdc, vc_lint)
+    tool_role = ""  # the tools.json role that runs the lane's tool (cdc, rdc, vc_lint, gca)
     uses_sdc = True  # the lane reads the shared SDC (constraints/sdc/)
     uses_setup = True  # the lane's environment is the AI-decided setup (schemas/sanity_setup.json, shared by the lanes that use it)
     system = ""  # the waiver review's system prompt (the step's md/skill.md)
@@ -113,6 +113,9 @@ class LaneStep(StepTasks, SanityStep):
         """The environment the lanes share (schemas/sanity_setup.json), when this lane uses it and it was decided."""
         return self.read(engine, setupmod.SETUP_JSON, None) if self.uses_setup else None
 
+    def spec_hash(self, engine) -> str:
+        return sha256_json([sha256_file(p) for p in engine.project.spec_documents() if p.is_file()])[:12]
+
     def knowledge_hash(self, engine) -> str:
         return sha256_json(waivers.knowledge(self.knowledge_file(), engine.project.config_dir, self.role))[:12]
 
@@ -179,6 +182,10 @@ class LaneStep(StepTasks, SanityStep):
 
     # -- after the gate -----------------------------------------------------------------------------------------------------------------------
 
+    def held(self, engine) -> set[str]:
+        """Ids of decisions that are not handed off unless you say so (gca: the warnings' fixes)."""
+        return set()
+
     def pending_handoff(self, engine) -> list[dict]:
         from q3tui.flows.sanity.tasks.handoff import task as handoff
 
@@ -196,6 +203,14 @@ class LaneStep(StepTasks, SanityStep):
                           f"back and run {engine.flow.name} again. No keeps them proposed (hand off later with sanity_handoff).",
                 "action": "sanity_handoff", "switch": owner}
 
+    def blocks(self, violation: dict) -> bool:
+        """Whether the violation keeps the lane open until it is fixed or waived."""
+        return True
+
+    async def not_ready(self, ctx: StepContext) -> dict | None:
+        """Why the lane cannot run and may be left out ({"why", …}: recorded as NOT RUN, never as clean); None: it runs."""
+        return None
+
     # -- run: the tasks in order ---------------------------------------------------------------------------------------------------------------
 
     async def run(self, ctx: StepContext) -> None:
@@ -205,6 +220,17 @@ class LaneStep(StepTasks, SanityStep):
         from q3tui.flows.sanity.tasks.run_sanity import task as run_sanity
         from q3tui.flows.sanity.tasks.summary import task as summary
 
+        if skip := await self.not_ready(ctx):
+            self.task(ctx, "env_setup", f"{self.role.upper()} is not run: {skip['why']}", "waiting" if skip.get("needs") else "skipped")
+            ctx.emit("warning", message=f"{self.role.upper()} NOT RUN: {skip['why']}")
+            report = {"top": self.top(ctx.engine), "status": "not_run", "violations": [], **skip}
+            old = self.plan(ctx.engine)  # (the decisions so far are kept aside: the next real run starts from them)
+            plan = {**old, "role": self.role, "items": [], "previous": old.get("items") or old.get("previous", [])}
+            check = {"role": self.role, "not_run": skip["why"], "total": 0, "waived": 0, "open": 0, "verified": False, "ok": True}
+            for name, data in ((report_json, report), (waivers_json, plan), (check_json, check)):
+                self.write(ctx.engine, name(self.role), data)
+            summary.run(self, ctx, report, plan, check)
+            return
         errors: list[str] | None = None
         limit = self.round_limit(ctx)
         for n in range(limit + 1):  # (run_sanity ↔ env_setup: a tool error is the environment's to fix, bounded)

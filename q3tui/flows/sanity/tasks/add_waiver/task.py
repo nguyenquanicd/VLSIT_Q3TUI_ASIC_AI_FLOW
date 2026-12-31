@@ -65,8 +65,9 @@ def _prompt(step, engine, groups: list[list[dict]], answers: dict[str, str], mar
         p = prev_by_sig.get(sig)
         if p:  # the same violation was decided before the RTL / SDC changed: the decision is the starting point, not a blank page
             lines.append(f"  Your earlier decision for it: {p['action']}"
-                         + (f" ({p.get('rule')})" if p.get("rule") else "") + f" — {(p.get('reason') or '')[:260]}. The RTL or SDC changed since: "
-                         "check the evidence again and keep the decision if it still holds; change it only for a reason you can cite.")
+                         + (f" ({p.get('rule')})" if p.get("rule") else "") + f" — {(p.get('reason') or '')[:260]}. The RTL, the SDC or the spec changed since: "
+                         + ("it was handed to the spec, so read what the spec states now (a value the SDC lacks: `sdc`); " if p.get("handed_off") and p["action"] == "spec" else "")
+                         + "check the evidence again and keep the decision if it still holds; change it only for a reason you can cite.")
     lines += ["", waivers.knowledge(step.knowledge_file(), project.config_dir, role)]
     return "\n".join(lines)
 
@@ -154,8 +155,11 @@ async def run(step, ctx: StepContext, report: dict) -> tuple[dict, bool]:
     engine, project, role = ctx.engine, ctx.project, step.role
     violations = report.get("violations", [])
     prev = step.plan(engine)
+    prev = {**prev, "items": prev.get("items") or prev.get("previous", [])}  # (previous: the lane was not run last time)
     answers, marks = step.answers(engine), step.marks(engine)
     rtl, sdc, kn = step.rtl_hash(engine), step.sdc_hash(engine) if step.uses_sdc else "", step.knowledge_hash(engine)
+    spec = step.spec_hash(engine)
+    respec = prev.get("spec") != spec  # (what was handed to the spec is decided again once the spec changed: it may state the answer now)
     same = prev.get("rtl") == rtl and prev.get("sdc") == sdc and prev.get("knowledge") == kn and not ctx.regenerate
     prev_by_sig = {i["sig"]: i for i in prev.get("items", [])}
     kept: dict[str, dict] = {}
@@ -167,7 +171,7 @@ async def run(step, ctx: StepContext, report: dict) -> tuple[dict, bool]:
         mark, why = _marked(marks, sig)
         if mark == "waive":
             decided[v["id"]] = _yours(step, v, why, answers, marks)
-        elif (p and same and (p.get("mark") or "") == mark and (p.get("mark_reason") or "") == why
+        elif (p and same and not (respec and p["action"] == "spec" and p.get("handed_off")) and (p.get("mark") or "") == mark and (p.get("mark_reason") or "") == why
                 and (p["action"] not in waivers.OPEN_ASKING or p.get("answer") == answer_of(answers, p))):
             kept[v["id"]] = _item(step, v, p, answers, marks)
         else:
@@ -186,7 +190,7 @@ async def run(step, ctx: StepContext, report: dict) -> tuple[dict, bool]:
             it["handed_off"] = (old or {}).get("handed_off") if old and old["action"] == it["action"] and old.get("change") == it.get("change") else None
             decided[it["id"]] = it
     items = [kept.get(v["id"]) or decided[v["id"]] for v in violations]
-    plan = {"role": role, "top": report.get("top"), "rtl": rtl, "sdc": sdc, "knowledge": kn, "items": items}
+    plan = {"role": role, "top": report.get("top"), "rtl": rtl, "sdc": sdc, "spec": spec, "knowledge": kn, "items": items}
     unchanged = not todo and prev.get("items") == items and bool(prev)
     write_json(step.artifact(engine, waivers_json(role)), plan)
     n_waive = sum(i["action"] == "waive" for i in items)

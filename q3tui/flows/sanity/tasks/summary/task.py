@@ -22,7 +22,8 @@ def counts(report: dict, plan: dict, check: dict) -> dict:
             "sdc": sum(i["action"] == "sdc" for i in items),
             "asking": sum(i["action"] in waivers.OPEN_ASKING and not i.get("answer") and not i.get("handed_off") and not i.get("mark") for i in items),
             "handed_off": sum(bool(i.get("handed_off")) for i in items),
-            "open": check.get("open", len(items) - len(waived)), "verified": bool(check.get("verified")), "ok": bool(check.get("ok", True))}
+            "open": check.get("open", len(items) - len(waived)), "verified": bool(check.get("verified")), "ok": bool(check.get("ok", True)),
+            "not_run": check.get("not_run", ""), "warnings": check.get("warnings", 0)}
 
 
 def by_tag(report: dict, plan: dict) -> list[tuple[str, str, int, int]]:
@@ -37,8 +38,12 @@ def by_tag(report: dict, plan: dict) -> list[tuple[str, str, int, int]]:
 
 
 def verdict(c: dict) -> str:
+    if c["not_run"]:
+        return f"NOT RUN — {c['not_run']}"
     if not c["found"]:
         return "CLEAN — the tool reports no violation"
+    if not c["open"] and c["warnings"] and c["ok"]:
+        return f"NO ERROR OPEN — {c['warnings']} of {c['found']} violation(s) are warnings left as they are"
     if not c["open"] and c["verified"] and c["ok"]:
         return f"CLEAN — all {c['found']} violation(s) waived, and the tool ran again with the waivers: nothing left"
     if not c["ok"]:

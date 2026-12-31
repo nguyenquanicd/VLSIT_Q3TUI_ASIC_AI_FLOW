@@ -19,10 +19,11 @@ TASK = ("handoff", "what cannot be waived, to the flow that owns it (rtl / spec;
                    "report and log and your words. The gate asks you first; `sanity_handoff` sends")
 
 
-def pending(step, engine) -> list[dict]:
-    """The decisions that can be handed off and were not yet (a group's member goes with its group)."""
+def pending(step, engine, held: bool = False) -> list[dict]:
+    """The decisions that can be handed off and were not yet (a group's member goes with its group); `held`: with those that wait for your word."""
+    skip = set() if held else step.held(engine)
     has_json = sdcmod.load(engine.project) is not None  # (a hand-written SDC has no sdc.json to add to: its requests stay yours)
-    return [i for i in step.items(engine) if not i.get("handed_off") and not i.get("group")
+    return [i for i in step.items(engine) if not i.get("handed_off") and not i.get("group") and i["id"] not in skip
             and (i["action"] in ("fix_rtl", "spec") or (has_json and i["action"] == "sdc" and sdcmod.extra_lines(i.get("sdc_request", "")) is not None))]
 
 
@@ -67,13 +68,14 @@ def send(ops, ids: str) -> str:
             continue
         by_id = {v["id"]: v for v in report.get("violations", [])}
         by_sig = {i["sig"]: i for i in plan.get("items", [])}
+        held = step.held(ops.engine)
         log = f"report {ops.project.rel(step.table_files(ops.engine)[0])} {{id}}" + (f", tool log {report['log']}" if report.get("log") else "")
         for d in plan.get("items", []):
             tag, plain = f"{step.role}:{d['id']}".upper(), d["id"].upper()
             if d.get("group"):  # (a member decided as its group: sent once, with the group's first violation; it shares its hand-off)
                 d["handed_off"] = d.get("handed_off") or (by_sig.get(d["group"]) or {}).get("handed_off")
                 continue
-            if d.get("handed_off") or (wanted and not ({tag, plain} & wanted)):
+            if d.get("handed_off") or (wanted and not ({tag, plain} & wanted)) or (not wanted and d["id"] in held):
                 continue
             if d["action"] == "sdc":  # a constraint the review found missing: applied to the SDC here (only plain SDC commands; else it stays yours)
                 lines = sdcmod.extra_lines(d.get("sdc_request", ""))

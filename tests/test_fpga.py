@@ -369,7 +369,7 @@ async def test_sdc_view_has_three_columns(proj):
         assert str(row[8]) == "–"  # (the ASIC flow has not run: no hint)
         assert [r[0] for r in sections["io"].rows(app)] == ["io.input_pct", "io.output_pct", "io.clock", "io.exclude"]
         assert [r[0] for r in sections["exceptions"].rows(app)] == ["resets"] and str(sections["exceptions"].rows(app)[0][2]) == "i_rst_n"
-        assert [r[0] for r in sections["env"].rows(app)] == ["env.driving_cell", "env.load_pf", "env.max_fanout", "env.max_transition_ns"]
+        assert [r[0] for r in sections["env"].rows(app)] == ["env.driving_cell", "env.input_transition_ns", "env.load_pf", "env.max_fanout", "env.max_transition_ns"]
         assert sections["groups"].rows(app) == []
         assert items.row_count == 1 and ed.spec.id == "clocks"  # column 2 shows the highlighted section's items
 

@@ -569,13 +569,13 @@ def questions(c: Ctx, show_all: bool) -> None:
         console.print("[dim]no open questions[/dim]")
     for q in qs:
         flag = " [red](blocking)[/red]" if q["blocking"] else ""
-        console.print(f"[bold]{q['id']}[/bold] [dim]{q['step']}[/dim]{flag} {q['question']}")
+        console.print(f"[bold]{q['id']}[/bold] [dim]{q['step']}[/dim]{flag} {escape(q['question'])}")
         if q["status"] == "default":
-            console.print(f"    [cyan]→ default accepted: {q['answer']}[/cyan]")
+            console.print(f"    [cyan]→ default accepted: {escape(q['answer'])}[/cyan]")
         elif q.get("answer"):
-            console.print(f"    [green]→ {q['answer']}[/green]")
+            console.print(f"    [green]→ {escape(q['answer'])}[/green]")
         elif q.get("default_assumption"):
-            console.print(f"    [dim]assumed: {q['default_assumption']}[/dim]")
+            console.print(f"    [dim]assumed: {escape(q['default_assumption'])}[/dim]")
 
 
 @main.command()

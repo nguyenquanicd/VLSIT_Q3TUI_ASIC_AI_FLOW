@@ -253,7 +253,10 @@ sections:
       ratio, latency/uncertainty/transition, clock group/mode, constraint source) plus PVT/RC corners, analysis views, modes
       and case-analysis assumptions. 17.1.2 Interface timing budgets, a table (interface/port group, direction, reference
       clock, external min/max delay, input transition/output load, IP timing budget, mode, constraint source) plus max
-      transition/capacitance/fanout and driving-cell assumptions. 17.1.3 Timing exception inventory, a table (EXC-001, SDC
+      transition/capacitance/fanout and driving-cell assumptions. Every design needs an external output load and an input
+      transition: when all ports share them, state each once as "output load of <n> pF" and "input transition of <n> ns" (the
+      SDC step reads them from these words); when neither the intent nor a document gives them, write TBD and ask for both in
+      one question, never a number of your own. 17.1.3 Timing exception inventory, a table (EXC-001, SDC
       command, from, through, to, value and setup/hold/min/max meaning, mode, technical rationale) for every false path,
       multicycle path (with its hold relationship and enabling protocol), set_max_delay/set_min_delay, clock group and case
       analysis, with exact endpoints and no broad wildcards; an exception is never used to silence a failing synchronous

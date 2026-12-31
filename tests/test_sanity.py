@@ -161,10 +161,10 @@ def _decide(i):
 def test_flow_loads():
     flow = flows.load_flow("sanity", Path.cwd())
     assert flows.validate(flow) == []
-    assert [s.id for s in flow.steps] == ["lint", "sdc", "cdc", "rdc"]  # (the lanes are the steps; sdc: the SDC CDC / RDC read)
-    assert flow.gates == {"lint": "human", "cdc": "human", "rdc": "human"}
+    assert [s.id for s in flow.steps] == ["lint", "sdc", "cdc", "rdc", "gca"]  # (the lanes are the steps; sdc: the SDC CDC / RDC read)
+    assert flow.gates == {"lint": "human", "cdc": "human", "rdc": "human", "gca": "human"}
     assert {"sanity_handoff", "sanity_mark", "sdc_set", "sdc_show"} <= set(flow.actions)
-    assert {"vc_lint", "cdc", "rdc"} <= set(T.roles_needed(flow))
+    assert {"vc_lint", "cdc", "rdc", "gca"} <= set(T.roles_needed(flow))
     assert "sanity" in flows.list_flows()
 
 
@@ -174,7 +174,7 @@ def test_every_lane_uses_the_flows_shared_tasks():
 
     flow = flows.load_flow("sanity", Path.cwd())
     names = ["env_setup", "run_sanity", "add_waiver", "handoff", "summary"]
-    for lane in ("lint", "cdc", "rdc"):
+    for lane in ("lint", "cdc", "rdc", "gca"):
         step = make_step(next(s.kind for s in flow.steps if s.id == lane))
         assert [n for n, _ in step.tasks] == names and step.role == lane
     for n in names:
@@ -402,7 +402,7 @@ async def test_with_every_violation_waived_the_tool_runs_again_with_the_waivers(
     _tools(proj.root, cdc=TWO, rdc=[])
     eng = Engine(Project.open(proj.root))
     await eng.run(yes=True)
-    assert {v.name: v.status for v in eng.status()} == {s: "done" for s in ("lint", "sdc", "cdc", "rdc")}
+    assert {v.name: v.status for v in eng.status()} == {s: "done" for s in ("lint", "sdc", "cdc", "rdc", "gca")}
     assert _runs(proj.root) == ["lint", "cdc", "cdc+waivers", "rdc"]
     chk = json.loads((proj.schemas_dir / "cdc_check.json").read_text())
     assert chk["total"] == 2 and chk["waived"] == 2 and chk["open"] == 0 and chk["expected_open"] == 0 and chk["ok"] is True and chk["verified"] is True
@@ -493,7 +493,7 @@ async def test_a_clean_analysis_needs_no_llm(proj, monkeypatch):
     _tools(proj.root, cdc=[], rdc=[])
     eng = Engine(Project.open(proj.root))
     await eng.run(yes=True)
-    assert fake.stages == [] and {v.name: v.status for v in eng.status()} == {s: "done" for s in ("lint", "sdc", "cdc", "rdc")}
+    assert fake.stages == [] and {v.name: v.status for v in eng.status()} == {s: "done" for s in ("lint", "sdc", "cdc", "rdc", "gca")}
     assert json.loads((proj.schemas_dir / "cdc_check.json").read_text())["ok"] is True
     assert "**CLEAN — the tool reports no violation**" in (proj.root / "reports" / "lint_summary.md").read_text()
 
@@ -1075,3 +1075,203 @@ async def test_a_project_without_the_vc_lint_role_runs_lint_with_its_cdc_role(pr
     eng = Engine(Project.open(proj.root))
     await eng.run(yes=True, stop="lint")
     assert {v.name: v.status for v in eng.status()}["lint"] == "done" and _runs(proj.root) == ["lint"]
+
+
+# -- gca: the constraints on the asic flow's netlist ----------------------------------------------------------------------------------------
+
+GCA = [("CAP_0001", "error", "port 'o_q[1]' has no load"), ("CAP_0001", "error", "port 'o_q[0]' has no load"), ("DRV_0001", "warning", "port 'i_d' has no driving cell")]
+FAKE_PT = r"""
+import json, re, sys
+from pathlib import Path
+root, text = Path(%r), Path(sys.argv[1]).read_text()
+if (root / "bad_sdc").exists():
+    print("Error: unknown command 'set_lod'")
+    sys.exit(1)
+(root / "gca_runs.log").open("a").write("waivers\n" if "\nsource " in text.split("analyze_design")[1] else "run\n")
+m = re.search(r"^source (\S+)$", text.split("analyze_design")[1], re.M)
+waived = Path(m.group(1)).read_text().replace("\\", "") if m else ""
+left = [v for v in json.loads((root / "gca.json").read_text()) if f'{v[0]} "{v[2]}"' not in waived]
+out = "".join(f"  {t}  (1 {sev}s/0 waived)\n  Tag : {t}\n  Description : {msg}\n  Violation : {t}:1\n  port : x\n\n" for t, sev, msg in left)
+Path(re.search(r"q3_report (/\S+)", text).group(1)).write_text(out)
+"""
+
+
+def _gca_role(proj, cmd: str) -> None:
+    import yaml
+
+    f = proj.root / "q3tui.yaml"
+    data = yaml.safe_load(f.read_text())
+    data["tools"]["roles"]["gca"] = {"cmd": cmd, "parse": {"error": ["^Error:"], "warning": []}}
+    f.write_text(yaml.safe_dump(data))
+
+
+def _gca(proj, netlist: bool = True):
+    """The fake GCA as the project's `gca` role, and the asic flow's result for the RTL as it is."""
+    from q3tui.flows.fpga.lib import hints
+
+    fake = proj.root / "fake_pt.py"
+    fake.write_text(FAKE_PT % str(proj.root))
+    (proj.root / "gca.json").write_text(json.dumps(GCA))
+    _gca_role(proj, f"{sys.executable} {fake} {{script}}")
+    if netlist:
+        (proj.root / "net.v").write_text("module blk(); endmodule\n")
+        proj.schemas_dir.mkdir(exist_ok=True)
+        (proj.schemas_dir / "asic_synth.json").write_text(json.dumps(
+            {"status": "pass", "top": "blk", "netlist": "net.v", "library": ["lib.db"], "macro_libraries": [], "rtl_sha": hints.rtl_sha(proj)}))
+
+
+async def _lane(proj):
+    eng = Engine(Project.open(proj.root), flow=flows.load_flow("sanity", proj.root))
+    await eng.run_step(eng.step("gca"))
+    read = lambda n: json.loads((proj.schemas_dir / f"gca_{n}.json").read_text())  # noqa: E731
+    return eng, eng.step("gca"), read("report"), read("check")
+
+
+async def test_gca_errors_hold_the_lane_open_warnings_do_not(proj, monkeypatch):
+    from q3tui.core.loop import measure
+
+    _gca(proj)
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(
+        action="spec", reason="no load in the spec", change="the load of o_q") if i in ("V1", "V2") else dict(action="ask", reason="r", question="q?", options=["a", "b"])))
+    eng, step, report, check = await _lane(proj)
+    assert len(report["violations"]) == 3 and check["open"] == 2 and check["warnings"] == 1 and measure(proj)[0] == 2
+    assert [i["action"] for i in step.pending_handoff(eng)] == ["spec"]  # (the two loads are one group: one request)
+    assert "2 of 3" in (proj.reports_dir / "gca_summary.md").read_text()
+    d, v = step.pending_handoff(eng)[0], report["violations"][0]
+    assert "write no number" in waivers.handoff_text("gca", d, v)[1] and "write no number" not in waivers.handoff_text("cdc", d, v)[1]
+
+
+async def test_gca_runs_again_with_the_waivers_when_no_error_is_left(proj, monkeypatch):
+    _gca(proj)
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(action="waive", reason='net.v:1 not used [x] {y} $z "q"') if i in ("V1", "V2") else dict(
+        action="ask", reason="r", question="q?", options=["a", "b"])))
+    _eng, _step, _report, check = await _lane(proj)
+    assert check["verified"] and check["ok"] and check["open"] == 0 and check["warnings"] == 1
+    assert (proj.root / "gca_runs.log").read_text().split() == ["run", "waivers"]
+    assert "NO ERROR OPEN" in (proj.reports_dir / "gca_summary.md").read_text()
+
+
+async def test_gca_without_a_netlist_is_not_run_never_clean_and_asks(proj):
+    _gca(proj, netlist=False)
+    eng, step, report, check = await _lane(proj)
+    assert report["status"] == "not_run" and check["not_run"] and "NOT RUN" in (proj.reports_dir / "gca_summary.md").read_text()
+    assert not (proj.root / "gca_runs.log").exists() and eng.state.steps["gca"].status == "done"
+    (q,) = step.question_list(eng)
+    assert not q["blocking"] and step.open_questions(eng) == 1
+    assert step.answer(eng, q["id"], q["options"][1]["label"]) and step.open_questions(eng) == 0
+    # (yes: the asic flow runs inside the step, up to its synthesis; what it does not deliver stops the lane)
+    ran = []
+
+    async def run_flow(step, ctx, name, stop=None):
+        ran.append((name, stop))
+        if len(ran) > 1:
+            _gca(proj)
+            (proj.root / "gca.json").write_text("[]")
+        return "gate: asic_port" if len(ran) == 1 else "complete"
+
+    from q3tui.flows.ppa.tasks.handoff import task as handoff
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(handoff, "run_flow", run_flow)
+        step.answer(eng, q["id"], q["options"][0]["label"])
+        with pytest.raises(Exception, match="asic flow waits for your review"):
+            await _lane(proj)
+        _eng, _step, report, check = await _lane(proj)
+    assert ran == [("asic", "asic_synth")] * 2 and report["status"] == "clean" and check["verified"]
+
+
+async def test_gca_is_not_run_on_a_netlist_of_another_rtl_or_without_the_tool(proj):
+    _gca(proj)
+    f = proj.root / "src" / "rtl" / "blk.sv"
+    f.write_text(f.read_text() + "// changed\n")
+    (proj.schemas_dir / "gca_waivers.json").write_text(json.dumps({"rtl": "x", "items": [{"sig": "s", "action": "spec"}]}))
+    _eng, step, report, _check = await _lane(proj)
+    assert report["needs"] == "netlist"
+    assert (await _lane(proj))[1].plan(_eng)["previous"] == [{"sig": "s", "action": "spec"}]  # (the decisions so far are not lost)
+    _gca_role(proj, "no_such_tool {script}")
+    eng, step, report, _check = await _lane(proj)
+    assert report["status"] == "not_run" and "needs" not in report and step.question_list(eng) == []
+
+
+async def test_an_sdc_the_tool_rejects_fails_the_gca_lane_with_its_message(proj):
+    _gca(proj)
+    (proj.root / "bad_sdc").touch()
+    with pytest.raises(Exception, match="unknown command 'set_lod'"):
+        await _lane(proj)
+
+
+def test_a_lane_that_stopped_running_is_no_improvement_for_the_fix_loop(proj):
+    from q3tui.core.loop import _better, lanes_open, not_run
+
+    (proj.schemas_dir / "cdc_check.json").write_text(json.dumps({"open": 2}))
+    (proj.schemas_dir / "gca_check.json").write_text(json.dumps({"open": 0, "not_run": "no netlist"}))
+    now = lanes_open(proj)
+    assert now == {"cdc": 2, "gca": None} and "gca" in not_run(proj)
+    assert not _better(now, {"cdc": 2, "gca": 35}) and _better(now, {"cdc": 3, "gca": 35})
+
+
+def test_the_sdc_takes_the_load_and_transition_the_spec_states():
+    from q3tui.flows.fpga.lib import sdc
+
+    text = "All outputs drive an output load of 20 fF. Inputs have an input transition of 0.1 ns.\nmax transition 0.5 ns"
+    assert sdc.env_from_spec(text) == {"load_pf": 0.02, "input_transition_ns": 0.1}
+    assert sdc.env_from_spec("output load of 0.02 pF\noutput load of 0.05 pF\ninput transition: TBD ns; load the counter in 5 ns") == {}
+    cfg = sdc.SdcConfig()
+    assert len(sdc.take_env(cfg, text)) == 2 and sdc.take_env(cfg, text) == []
+    assert "set_load 0.02 [all_outputs]" in sdc._env_tcl(cfg) and "set_input_transition 0.1 [all_inputs]" in sdc._env_tcl(cfg)
+    sdc.take_env(cfg, "output load of 0.03 pF")
+    assert cfg.env.load_pf == 0.03  # (it follows the spec)
+    cfg.env.load_pf = 0.5  # (yours)
+    assert sdc.take_env(cfg, "output load of 0.04 pF") == [] and cfg.env.load_pf == 0.5
+
+
+def test_extra_sdc_lines_of_another_tool_or_of_ports_that_are_gone():
+    from q3tui.flows.fpga.lib import sdc
+
+    assert sdc.extra_lines("set_max_delay 10 -datapath_only -from [get_cells a] -to [get_cells b]") is None
+    cfg = sdc.SdcConfig(clocks=[sdc.Clock(name="clk", port="clk", period_ns=10)], extra_tcl=[
+        "set_input_delay -clock [get_clocks clk] 3 [get_ports {i_a i_b[*] i_c[3]}]", "set_input_delay -clock [get_clocks old] 3 [get_ports i_gone]",
+        "set_max_delay 10 -datapath_only -from [get_cells a]"])
+    found = sdc.extra_problems(cfg, [{"name": n, "dir": "input"} for n in ("clk", "i_a", "i_b", "i_c")])
+    assert len(found) == 2 and found[0].startswith("i_gone, old not in the design") and "Vivado" in found[1]
+
+
+async def test_a_gca_warning_that_is_an_rtl_bug_is_open(proj, monkeypatch):
+    _gca(proj)
+    (proj.root / "gca.json").write_text(json.dumps([("DES_0001", "warning", "Register 'r_a' has a clock pin with no clock")]))
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(action="fix_rtl", module="blk", reason="blk.sv:3 clocked by data", change="use i_clk_a")))
+    eng, step, _report, check = await _lane(proj)
+    assert check["open"] == 1 and check["warnings"] == 0 and len(step.pending_handoff(eng)) == 1
+
+
+@pytest.mark.parametrize("choice, sent", [("Hand off the warnings", True), ("Keep the result as it is", False)])
+async def test_gca_asks_before_it_hands_off_what_is_only_a_warning(proj, monkeypatch, choice, sent):
+    _gca(proj)
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(action="spec", reason="not in the spec", change=f"the value for {i}")))
+    eng, step, _report, _check = await _lane(proj)
+    (q,) = step.question_list(eng)
+    assert [o["label"] for o in q["options"]] == ["Hand off the warnings", "Keep the result as it is"] and not q["blocking"]
+    assert [i["id"] for i in step.pending_handoff(eng)] == ["V1"]  # (the errors: V1 with its group)
+    Ops(eng).run_action("sanity_handoff")  # (without an answer only the errors go)
+    queue = lambda: " ".join(Engine(Project.open(proj.root), flow=flows.load_flow("rtl", proj.root)).state.feedback.get("spec", []))  # noqa: E731
+    assert "CAP_0001" in queue() and "DRV_0001" not in queue()
+    Ops(eng).answer(q["id"], choice)
+    assert ("DRV_0001" in queue()) == sent and step.open_questions(eng) == 0 and step.pending_handoff(eng) == []
+
+
+async def test_a_gca_request_the_spec_answered_becomes_an_sdc_request(proj, monkeypatch):
+    _gca(proj)
+    (proj.root / "gca.json").write_text(json.dumps([("EXD_0001", "warning", "Input/inout port 'i_a' has no input delay specified.")]))
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(action="spec", reason="TBD", change="state the input delay")))
+    eng, step, _report, _check = await _lane(proj)
+    first = step.question_list(eng)[0]["id"]
+    Ops(eng).answer(first, "Hand off the warnings")
+    line = "set_input_delay -max 3 [get_ports i_a]"
+    monkeypatch.setattr("q3tui.llm.runtime.run_stage", ReviewLLM(lambda i: dict(action="sdc", reason="spec 17", sdc_request=line)))
+    eng, step, _report, _check = await _lane(proj)
+    assert step.items(eng)[0]["action"] == "spec"  # (the spec did not change: the decision stands, nothing is asked)
+    (proj.root / "spec" / "spec.md").write_text("input delay 3 ns\n")
+    eng, step, _report, _check = await _lane(proj)
+    assert step.items(eng)[0]["action"] == "sdc"
+    (q,) = step.question_list(eng)  # (another fix: asked again, once)
+    assert q["id"] != first and line in q["question"]

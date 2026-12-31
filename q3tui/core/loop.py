@@ -49,6 +49,24 @@ def measure(project: Project) -> tuple[int, int]:
     return open_n, total
 
 
+def lanes_open(project: Project) -> dict[str, int | None]:
+    """{lane: violations open}; None: the lane was not run (GCA without a netlist), which is not 0."""
+    checks = {f.name.removesuffix("_check.json"): read_json(f, {}) or {} for f in sorted(project.schemas_dir.glob("*_check.json"))}
+    return {lane: None if c.get("not_run") else int(c.get("open", 0) or 0) for lane, c in checks.items()}
+
+
+def not_run(project: Project) -> str:
+    """" · NOT RUN: gca" when a lane was left out, else ""."""
+    left = [lane for lane, n in lanes_open(project).items() if n is None]
+    return f" · NOT RUN: {', '.join(left)}" if left else ""
+
+
+def _better(now: dict, best: dict) -> bool:
+    """Fewer open violations over the lanes both rounds ran: a lane that stopped running is no improvement."""
+    both = [lane for lane, n in now.items() if n is not None and best.get(lane) is not None]
+    return sum(now[lane] for lane in both) < sum(best[lane] for lane in both)
+
+
 def best_dir(project: Project) -> Path:
     return project.state_dir / "loop" / "best_rtl"
 
@@ -101,11 +119,11 @@ async def fix_loop(project: Project, bus, analysis_flow: str, owner: str | None 
         result.stopped = f"analysis flow ended '{outcome}'"
         return result
     n_open, n_total = measure(project)
-    rnd = Round(0, n_open, n_total, spent() - last_cost, "first analysis")
+    rnd = Round(0, n_open, n_total, spent() - last_cost, "first analysis" + not_run(project))
     result.rounds.append(rnd)
     result.best, result.best_dir = 0, _keep_best(project, rnd)
     last_cost = spent()
-    best_open = n_open
+    best_open, best_lanes = n_open, lanes_open(project)
     for number in range(1, limit + 1):
         if best_open == 0:
             result.stopped = "clean"
@@ -133,10 +151,11 @@ async def fix_loop(project: Project, bus, analysis_flow: str, owner: str | None 
             result.stopped = f"analysis flow ended '{outcome}'"
             return result
         n_open, n_total = measure(project)
-        rnd = Round(number, n_open, n_total, spent() - last_cost, msg)
+        rnd = Round(number, n_open, n_total, spent() - last_cost, msg + not_run(project))
         result.rounds.append(rnd)
         last_cost = spent()
-        if n_open < best_open:
+        if _better(lanes_open(project), best_lanes):
+            best_lanes = lanes_open(project)
             best_open, result.best, result.best_dir = n_open, number, _keep_best(project, rnd)
         else:
             result.stopped = "no improvement"

@@ -60,9 +60,11 @@ class PathException(BaseModel):
 
 class Env(BaseModel):
     driving_cell: str | None = None
+    input_transition_ns: float | None = None  # (used without a driving cell)
     load_pf: float | None = None
     max_fanout: int | None = None
     max_transition_ns: float | None = None
+    from_spec: dict[str, float] = Field(default_factory=dict)  # the values taken from the spec: they follow it until you set your own
 
 
 class SdcConfig(BaseModel):
@@ -153,6 +155,47 @@ def default_config(ports: list[dict], spec_text: str = "", period_ns: float | No
     clocks = [Clock(name=n, port=n, period_ns=period) for n in ins if CLOCK_NAME.search(n)]
     resets = [n for n in ins if _RESET_NAME_RE.search(n) and n not in {c.port for c in clocks}]
     return SdcConfig(clocks=clocks, io=IOBudget(clock=clocks[0].name if clocks else ""), resets=resets)
+
+
+_ENV_SPEC = {"load_pf": re.compile(r"\bload\b[^.;|\n]{0,160}?(?<![\w.])(\d+(?:\.\d+)?)\s*(pF|fF)\b", re.I),
+             "input_transition_ns": re.compile(r"\binput transition\b[^.;|\n]{0,160}?(?<![\w.])(\d+(?:\.\d+)?)\s*(ns|ps)\b", re.I)}
+
+
+def env_from_spec(text: str) -> dict[str, float]:
+    """The output load (pF) and the input transition (ns) the spec states; one it states with different values is left out (the ports differ)."""
+    out = {}
+    for key, pattern in _ENV_SPEC.items():
+        found = {round(float(n) / (1000 if unit.lower() in ("ff", "ps") else 1), 6) for n, unit in pattern.findall(text)}
+        if len(found) == 1:
+            out[key] = found.pop()
+    return out
+
+
+def take_env(cfg: SdcConfig, text: str) -> list[str]:
+    """Take the environment values the spec states, where you set none; returns what changed."""
+    env, new = cfg.env, env_from_spec(text)
+    changed = []
+    for key in _ENV_SPEC:
+        mine = getattr(env, key)
+        if key in new and mine != new[key] and (mine is None or env.from_spec.get(key) == mine):
+            setattr(env, key, new[key])
+            env.from_spec[key] = new[key]
+            changed.append(f"{key} = {new[key]:g}")
+    return changed
+
+
+def extra_problems(cfg: SdcConfig, ports: list[dict]) -> list[str]:
+    """The lines of extra_tcl that name a port or clock that is not there (the RTL's names changed since), or another tool's option."""
+    known = {"get_ports": {p["name"] for p in ports}, "get_clocks": {c.name for c in cfg.clocks}}
+    out = []
+    for ln in cfg.extra_tcl:
+        gone = [n for kind, names in known.items() for grp in re.findall(kind + r"\s+(?:\{([^}]*)\}|([^\]\s{]+))", ln) for n in "".join(grp).split()
+                if not n.startswith("-") and "*" not in n.split("[")[0] and n.split("[")[0] not in names]
+        if gone:
+            out.append(f"{', '.join(sorted(set(gone)))} not in the design: {ln}")
+        elif "-datapath_only" in ln:
+            out.append(f"-datapath_only is Vivado's, Design Compiler and PrimeTime stop on it: {ln}")
+    return out
 
 
 def port_problems(cfg: SdcConfig, ports: list[dict]) -> list[str]:
@@ -275,6 +318,8 @@ def _env_tcl(cfg: SdcConfig) -> str:
     out = [HEADER, "# Operating environment (ASIC tools; the FPGA tools do not have these commands).\n"]
     if e.driving_cell:
         out.append(f"set_driving_cell -lib_cell {e.driving_cell} [all_inputs]\n")
+    elif e.input_transition_ns is not None:
+        out.append(f"set_input_transition {_num(e.input_transition_ns)} [all_inputs]\n")
     if e.load_pf is not None:
         out.append(f"set_load {_num(e.load_pf)} [all_outputs]\n")
     if e.max_fanout is not None:
@@ -303,6 +348,8 @@ def extra_lines(text: str) -> list[str] | None:
     if not lines:
         return None
     for ln in lines:
+        if "-datapath_only" in ln:  # (Vivado's own option: Design Compiler and PrimeTime stop on it)
+            return None
         if ln.split()[0] not in EXTRA_COMMANDS or ln.count("[") != ln.count("]") or ln.count("{") != ln.count("}") or ";" in ln.split("#")[0]:
             return None
     return lines
@@ -357,7 +404,7 @@ def write(project, cfg: SdcConfig, ports: list[dict]) -> list[Path]:
 # -- editing (the TUI's SDC tab, the assistant, Ops) --------------------------------------------------------------------
 
 _CLOCK_FIELDS = {"period_ns": float, "freq_mhz": float, "uncertainty_ns": float, "duty_pct": float, "port": str, "asic_freq_mhz": float}
-_ENV_FIELDS = {"driving_cell": str, "load_pf": float, "max_fanout": int, "max_transition_ns": float}
+_ENV_FIELDS = {"driving_cell": str, "input_transition_ns": float, "load_pf": float, "max_fanout": int, "max_transition_ns": float}
 
 
 def rows(cfg: SdcConfig) -> list[tuple[str, str, str]]:
