@@ -160,13 +160,17 @@ def default_config(ports: list[dict], spec_text: str = "", period_ns: float | No
 _ENV_SPEC = {"load_pf": re.compile(r"\bload\b[^.;|\n]{0,160}?(?<![\w.])(\d+(?:\.\d+)?)\s*(pF|fF)\b", re.I),
              "input_transition_ns": re.compile(r"\binput transition\b[^.;|\n]{0,160}?(?<![\w.])(\d+(?:\.\d+)?)\s*(ns|ps)\b", re.I)}
 
+# the statement itself ("output load of 0.02 pF"), never a limit ("maximum output load of …") or another load; any other value nearby leaves it out
+_ENV_STATED = {key: re.compile(r"(?<!max )(?<!max\. )(?<!maximum )\b" + name + r"(?:\s+of|\s+is|\s*[:=])\s*\d", re.I)
+               for key, name in (("load_pf", "output load"), ("input_transition_ns", "input transition"))}
+
 
 def env_from_spec(text: str) -> dict[str, float]:
-    """The output load (pF) and the input transition (ns) the spec states; one it states with different values is left out (the ports differ)."""
+    """The output load (pF) and the input transition (ns) the spec states; one it states with different values is left out (the ports differ, or one is a limit)."""
     out = {}
     for key, pattern in _ENV_SPEC.items():
         found = {round(float(n) / (1000 if unit.lower() in ("ff", "ps") else 1), 6) for n, unit in pattern.findall(text)}
-        if len(found) == 1:
+        if len(found) == 1 and _ENV_STATED[key].search(text):
             out[key] = found.pop()
     return out
 

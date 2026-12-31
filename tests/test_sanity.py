@@ -1216,6 +1216,8 @@ def test_the_sdc_takes_the_load_and_transition_the_spec_states():
     text = "All outputs drive an output load of 20 fF. Inputs have an input transition of 0.1 ns.\nmax transition 0.5 ns"
     assert sdc.env_from_spec(text) == {"load_pf": 0.02, "input_transition_ns": 0.1}
     assert sdc.env_from_spec("output load of 0.02 pF\noutput load of 0.05 pF\ninput transition: TBD ns; load the counter in 5 ns") == {}
+    for limit in ("maximum load 0.5 pF", "Maximum output load of 0.5 pF", "decoupling load 100 pF", "max input transition of 0.5 ns", "input transition limit 0.5 ns"):
+        assert sdc.env_from_spec(limit) == {}  # (a limit or another load is not the environment)
     cfg = sdc.SdcConfig()
     assert len(sdc.take_env(cfg, text)) == 2 and sdc.take_env(cfg, text) == []
     assert "set_load 0.02 [all_outputs]" in sdc._env_tcl(cfg) and "set_input_transition 0.1 [all_inputs]" in sdc._env_tcl(cfg)
