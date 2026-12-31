@@ -197,6 +197,19 @@ def test_the_formality_script(tmp_path):
     assert "set_top i:/WORK/blk" in t and "Q3TUI_LEC_RESULT" in t
 
 
+def test_formality_r053_accepts_only_real_top_inputs_for_constants(tmp_path):
+    rtl = tmp_path / "blk.sv"
+    rtl.write_text("module blk(input wire mode, output wire done); "
+                   "wire internal_mode; assign internal_mode = mode; assign done = internal_mode; endmodule\n")
+    clean = "set_constant r:/WORK/blk/mode 0"
+    assert clean in fm.script_text([rtl], "blk", [], tmp_path / "net.v", None, tmp_path, {"extra_tcl": [clean]})
+    for command in ("set_constant r:/WORK/blk/internal_mode 0", "set_constant i:/WORK/blk/u_core/state 0",
+                    "set_constant r:/WORK/blk/done 1", "if {1} { set_cutpoint r:/WORK/blk/state }",
+                    "force r:/WORK/blk/internal_mode 0", "assume r:/WORK/blk/internal_mode 0"):
+        with pytest.raises(ValueError, match="R-053"):
+            fm.script_text([rtl], "blk", [], tmp_path / "net.v", None, tmp_path, {"extra_tcl": [command]})
+
+
 def test_formality_results():
     real = fm.parse_result((DATA / "fm_pass.log").read_text())  # a recorded run
     assert real == {"status": "equivalent", "passing": 1807, "unmatched": 1, "rtl_messages": True}

@@ -21,6 +21,7 @@ class Step(AsicStep):
     title = "Logic equivalence check"
     deps = ("asic_synth",)
     tool_roles = ("asic_lec",)
+    checks_version = 1  # recheck prior LEC evidence under the R-053 setup rule
     hashed_options = ("message_filter", "extra_tcl", "defines")  # (staleness: these change the result)
 
     def inputs(self, engine) -> list[Path]:
@@ -50,12 +51,16 @@ class Step(AsicStep):
         except ToolUnavailable as exc:
             raise StepFailed(f"equivalence check not run: {exc}") from exc
         work = self.workdir(engine)
-        for n in ("lec.rpt", "fm.log"):
-            (work / n).unlink(missing_ok=True)
         svf = self.asic_dir(engine) / "netlist" / f"{top}.svf"
         script = self.asic_dir(engine) / "lec.tcl"
+        try:
+            setup = fm.script_text(self.rtl_files(engine), top, libs, self.netlist(engine), svf, work, self.options)
+        except ValueError as exc:
+            raise StepFailed(str(exc)) from exc
+        for n in ("lec.rpt", "fm.log"):
+            (work / n).unlink(missing_ok=True)
         project.backup([script])
-        script.write_text(fm.script_text(self.rtl_files(engine), top, libs, self.netlist(engine), svf, work, self.options))
+        script.write_text(setup)
         ctx.emit("log", message=f"checking {top}: RTL against {project.rel(self.netlist(engine))}…")
         t0 = time.monotonic()
         res = await anyio.to_thread.run_sync(lambda: toolmod.run_role(

@@ -76,6 +76,16 @@ placement: these are post-synthesis numbers, and power has no switching activity
 
 ## Equivalence (`asic_lec`)
 
+For R-053, the generated sign-off script checks explicit overrides in
+`options.extra_tcl`. A simple `set_constant r:/WORK/<top>/<port> <value>`
+(or the implementation path with `i:`) is accepted only for a recognized RTL
+top input. The project review records its specification source. Internal or
+unresolved targets, force, assume and cut commands are rejected. Review any
+indirect Tcl or sourced scripts for the same boundary. If an override is
+needed for diagnosis, document the affected compare points and alternatives,
+ask the user first, and keep the diagnostic result separate from LEC sign-off.
+Existing LEC results are rechecked under this setup rule before reuse.
+
 Formality reads the RTL as the reference and the netlist (with the library) as the implementation, sets the SVF, runs `match` and `verify`.
 Equivalent → done. Not equivalent, inconclusive or no verdict is a failed step, never waived (the failing points are in
 `build/syn/asic/reports/lec.rpt`). When Formality refuses to link the RTL on an interpretation message (for example `FMR_ELAB-147`, an index that
