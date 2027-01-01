@@ -66,6 +66,8 @@ def describe_changes(old: dict, new: dict) -> list[str]:
             out.append(f"the file of child/package `{c}` changed: read it again (ports, types)")
     if old.get("answers") != new.get("answers"):
         out.append("your answers to its questions changed (see below)")
+    if old.get("capability") != new.get("capability"):
+        out.append("the R-110 capability contract changed: review the effective parameter wiring")
     if old.get("rules") != new.get("rules"):
         out.append("the RTL rules changed: re-check the file against them")
     return out

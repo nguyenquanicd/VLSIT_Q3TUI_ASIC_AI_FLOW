@@ -14,11 +14,13 @@ flows/rtl/lib/patches.py): when the register map changes, the csr step makes the
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from q3tui.core.project import sha256_file, sha256_json
 
-from q3tui.flows.rtl.lib import csr, patches, rules
+from q3tui.flows.rtl.lib import capabilities, csr, patches, rules
+from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.rtl.rtl.plan import PlanModule, RtlPlan
 from q3tui.flows.rtl.rtl.gen import RtlGenStep
 from q3tui.pipeline.base import StepContext, StepFailed
@@ -38,7 +40,7 @@ class Step(RtlGenStep):
         user = rules.user_file(self._project)
         rtl = self.lay(engine).rtl
         prov = csr.provided_file(rtl)
-        return [*super().inputs(engine), *([user] if user.is_file() else []), *([prov] if prov.is_file() else []),
+        return [*super().inputs(engine), *capabilities.linked_sources(self._project), *([user] if user.is_file() else []), *([prov] if prov.is_file() else []),
                 *[rtl / f"{n}.sv" for n in self._provided(engine) if (rtl / f"{n}.sv").is_file()]]
 
     def outputs(self, engine) -> list[Path]:
@@ -48,6 +50,12 @@ class Step(RtlGenStep):
     async def run(self, ctx: StepContext) -> None:
         self._project = ctx.project
         self._provided_now = set(self._provided(ctx.engine))
+        spec = artifacts.read(ctx.project, "structured_spec.json") or {}
+        try:
+            doc = capabilities.approved(ctx.project, spec)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise StepFailed(f"R-093: invalid capability contract: {exc}") from exc
+        self._capability = doc if doc and doc["capabilities"]["mode"] != "none" else None
         await super().run(ctx)
 
     async def _plan(self, ctx: StepContext, spec: dict, reqs: dict[str, str], spec_files: list[str]) -> RtlPlan:
@@ -71,10 +79,22 @@ class Step(RtlGenStep):
         return RtlPlan(top=plan.top, modules=list(mods.values()))
 
     def _keep_generated(self) -> bool:
-        return bool(self.options.get("keep_generated"))
+        return bool(getattr(self, "_capability", None) or self.options.get("keep_generated"))
+
+    def _stage(self, run, pm: PlanModule, prompt: str):
+        if getattr(self, "_capability", None):
+            prompt += ("\n\n## R-110 Capability wiring\n"
+                       "Keep the IP top structural. In the CSR-owning child, or named wrapper, drive generated RO "
+                       "inputs from the same effective elaboration parameters or constants as the implemented feature. "
+                       "Do not use default literals for overridable values or gate them with runtime enable. "
+                       "Preserve the generated CSR module and use the approved tie-cell implementation where required.\n"
+                       + json.dumps(self._capability, indent=2))
+        return super()._stage(run, pm, prompt)
 
     def _snapshot(self, run, pm: PlanModule) -> dict:
         snap = super()._snapshot(run, pm)
+        if getattr(self, "_capability", None):
+            snap["capability"] = sha256_json(self._capability)
         for c in set(snap["children"]) & getattr(self, "_provided_now", set()):  # a generated child: its ports, not its text
             f = run.file(c)  # (a lint fix inside the CSR module is no change for the parent that instantiates it)
             snap["children"][c] = sha256_json(csr.ports(f.read_text())) if f.is_file() else ""
@@ -97,8 +117,10 @@ class Step(RtlGenStep):
         asked = run.feedback_unit.get(pm.name, [])
         if self._keep_generated():
             if asked:
-                ctx.emit("warning", message=f"{pm.name} (generated): {len(asked)} change request(s) not applied — Settings → rtl \"Never edit generated RTL\" "
-                                            f"is on: fix the generator or the spec, or turn it off: " + "; ".join(a[:120] for a in asked))
+                reason = ("R-110 capability wiring belongs in the owning child or wrapper" if self._capability
+                          else 'the "Never edit generated RTL" setting is on')
+                ctx.emit("warning", message=f"{pm.name} (generated): {len(asked)} change request(s) not applied — "
+                                            + reason + ": " + "; ".join(a[:120] for a in asked))
             ctx.emit("log", message=f"{pm.name}: provided by the csr step (generated: not written or checked here)")
             return []
         if patches.unrecorded(ctx.project, run.lay.rtl, pm.name):

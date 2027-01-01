@@ -50,7 +50,12 @@ Thêm một vài câu hỏi kỹ thuật:
 7. Có reset không? Active-high hay active-low?
 8. Clock domain: 1 hay nhiều?
 9. Có interrupt / status register không?
-10. Có CSR / register map không?
+10. Có CSR / register map không? Áp dụng R-093. Phân loại mọi parameter phần 8 và khai báo
+    trường capability RO ở địa chỉ cố định, khác VERSION. Ghi đơn vị, default,
+    option hợp lệ, encoding và cách software đọc giá trị. Phần 11.3 liên kết
+    JSON nguồn bằng dòng **Capability contract:** [CSR source](regs.json).
+    Nếu CSR thuộc wrapper, chỉ rõ wrapper và instance. Nếu IP không có software
+    consumer, ghi mode none, lý do và người phê duyệt. Hỏi khi chưa có quyết định.
 ```
 
 Nếu user không biết → dùng default hợp lý cho domain, ghi chú rõ.

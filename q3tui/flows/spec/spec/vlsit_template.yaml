@@ -181,6 +181,12 @@ sections:
       partial-strobe writes) is recorded as a decision in section 20. 11.2 Software sequences, using register and field
       names exactly as written in the workbook: initialization, enable/disable, interrupt service, error clearing, safe
       reconfiguration, ordering, completion polling, updates while active.
+      11.3 Build capabilities (R-093): link the approved source JSON with a standalone line
+      "**Capability contract:** [CSR source](relative/path.json)". Classify every section 8 parameter.
+      Keep RO offsets, encodings, defaults, legal options and units in the linked JSON and workbook.
+      Keep capabilities separate from live state, readable when disabled, and preserve VERSION at zero and the existing driver ABI.
+      For wrapper ownership identify the wrapper CSR and IP instance. For an IP with no software
+      consumer link a mode-none record with its approval and reason. Resolve missing information with the user.
     fields:
       - {name: CSR workbook file, required: false, guidance: "name and location of the project copy of VLSIT_CSR_Specification_Template.xlsx"}
       - {name: Sheet used for this IP, required: false, guidance: "sheet name"}

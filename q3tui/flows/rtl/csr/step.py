@@ -19,7 +19,7 @@ import anyio
 
 from q3tui.core.project import read_json, sha256_file, sha256_json, write_json
 from q3tui.flows import skill_sections
-from q3tui.flows.rtl.lib import csr, patches
+from q3tui.flows.rtl.lib import capabilities, csr, patches
 from q3tui.flows.rtl.lib import skills as skillmod
 from q3tui.flows.rtl.lib.base import RtlFlowStep
 from q3tui.flows.rtl.lib.models import CsrMap
@@ -57,7 +57,7 @@ class Step(RtlFlowStep):
         p = engine.project
         f = self._files(engine)["map"]
         return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), *([f] if f.is_file() else []),
-                self._q_paths(engine)[1]]
+                self._q_paths(engine)[1], *capabilities.linked_sources(p)]
 
     def outputs(self, engine) -> list[Path]:
         return [*self._generated(engine), *[f for k, f in self._files(engine).items() if f.is_file()]]
@@ -93,7 +93,11 @@ class Step(RtlFlowStep):
     def _snapshot(self, engine) -> dict:
         p = engine.project
         spec = artifacts.read(p, "structured_spec.json") or {}
-        return {"spec": {p.rel(f): sha256_file(f) for f in p.spec_documents()},
+        try:
+            capability = capabilities.approved(p, spec)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise StepFailed(f"R-093: invalid capability contract: {exc}") from exc
+        return {**({"capability": capability} if capability else {}), "spec": {p.rel(f): sha256_file(f) for f in p.spec_documents()},
                 "modules": [{"name": m.get("name"), "description": m.get("description"), "reqs": m.get("req_ids")} for m in spec.get("modules") or [] if isinstance(m, dict)],
                 "top": (spec.get("metadata") or {}).get("top_module"), "answers": load_answers(self._q_paths(engine)[1])}
 
@@ -107,6 +111,10 @@ class Step(RtlFlowStep):
         params = "\n".join(f"- {k} = {(v or {}).get('value')}" for k, v in (config.get("parameters") or {}).items())
         parts = ["# Task: give the register map of this design for the APB-CSR-Generator", "", "## Specification", block, "", "## Requirements", reqs or "(none)", "",
                  f"## Module map of the design (top: {snap['top']})", mods or "(none: name the module `<top>_csr`)", "", "## Parameters", params or "(none)"]
+        if snap.get("capability"):
+            parts += ["", "## Approved capability contract (R-093)", json.dumps(snap["capability"], indent=2),
+                      "For local mode use the approved addresses, bit ranges and encoded defaults as ordinary RO fields. "
+                      "For wrapper mode generate only the IP's own map, if any. The wrapper owns its capability fields."]
         if snap["answers"]:
             parts += ["", "## Your earlier answers (settled)", *[f"- {k}: {v}" for k, v in snap["answers"].items()]]
         if current is not None:
@@ -129,12 +137,11 @@ class Step(RtlFlowStep):
                           cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], sdk_tools=csr_tools(ts, self.tool(engine), work), add_dirs=skillmod.add_dirs(skills),
                           output_model=CsrMap, deny_dirs=[project.tb_dir, project.model_dir, project.build_dir, project.src_dir / "tb", project.src_dir / "sva", self.rtl_dir(engine)])
             m: CsrMap = (await ctx.llm(stage)).output
-            if not m.has_registers:
-                return m
-            if not m.module_name:
-                m.module_name = f"{snap['top'] or 'design'}_csr"
-            csr.complete(m)
-            problems = csr.validate(m)
+            if m.has_registers:
+                if not m.module_name:
+                    m.module_name = f"{snap['top'] or 'design'}_csr"
+                csr.complete(m)
+            problems = csr.validate(m) + capabilities.map_errors(m, snap.get("capability"))
             if not problems:
                 return m
         raise StepFailed("the register map has problems after 3 tries: " + "; ".join(problems[:6]) + f" (edit {engine.project.rel(self._files(engine)['map'])} and run again)")
@@ -154,12 +161,17 @@ class Step(RtlFlowStep):
                 current = CsrMap.model_validate(read_json(f["map"], {}))
             except Exception as exc:  # noqa: BLE001
                 raise StepFailed(f"{project.rel(f['map'])} is not a register map ({str(exc).splitlines()[0]}): fix it, or delete it to have it drafted again") from exc
+        capability_mode = (snap.get("capability") or {}).get("capabilities", {}).get("mode")
+        if self.mode() == "off" and capability_mode == "local":
+            raise StepFailed("R-093: CSR generation is disabled for a local capability contract")
         if self.mode() == "off":
             self._none(ctx, "mode: off")
             return
-        if self.mode() == "auto" and current is None and not csr.mentions_registers(text):
-            write_json(f["map"], CsrMap(has_registers=False, summary="the spec names no register").model_dump(exclude={"questions"}))
-            self._none(ctx, "the spec names no register")
+        if current is None and (capability_mode == "none" or (
+                self.mode() == "auto" and capability_mode != "local" and not csr.mentions_registers(text))):
+            why = "approved capability mode none" if capability_mode == "none" else "the spec names no register"
+            write_json(f["map"], CsrMap(has_registers=False, summary=why).model_dump(exclude={"questions"}))
+            self._none(ctx, why)
             meta["snapshot"] = snap
             return
         spec_changed = meta.get("snapshot") != snap
@@ -172,6 +184,9 @@ class Step(RtlFlowStep):
             write_json(f["map"], m.model_dump(exclude={"questions"}))
             meta["snapshot"] = snap
             current = m
+        capability_errors = capabilities.map_errors(current, snap.get("capability"))
+        if capability_errors:
+            raise StepFailed(f"{project.rel(f['map'])}: " + "; ".join(capability_errors))
         if not current.has_registers:
             self._none(ctx, current.summary or "the spec has no software-visible registers")
             return

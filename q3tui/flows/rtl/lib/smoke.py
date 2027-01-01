@@ -36,6 +36,8 @@ def parse_run(text: str, returncode: int | None, timed_out: bool, log: str = "")
     s = _SUMMARY.search(text)
     if failed:
         return Outcome("fail", results, f"{len(failed)} of {len(results)} behaviour(s) failed: {', '.join(failed)}", log)
+    if returncode not in (None, 0):
+        return Outcome("fail", results, f"simulation exited with code {returncode}", log)
     if s and (int(s.group(2)) or int(s.group(1)) != len(results)):
         return Outcome("fail", results, f"SMOKE_SUMMARY ({s.group(0)}) does not match the {len(results)} result line(s)", log)
     return Outcome("pass", results, "", log)

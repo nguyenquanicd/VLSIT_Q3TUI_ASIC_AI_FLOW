@@ -219,3 +219,20 @@ The top of a new design holds connections and instances only (HIE-02): the spec 
 from the syntax tree at the end of the `rtl` step (default rule profile, tops with at least one instance) and lists what it finds in a warning and in `top_logic` of
 `schemas/synth_report.json`. It never fails the step and starts no fix round: a fix session changes one file and cannot create the child module; moving the logic is a change of
 the specification's hierarchy, and existing or imported RTL keeps its hierarchy.
+
+### Capability registers (R-093 and R-110)
+
+Use the companion skill's capability JSON in the approved HDS, with a line such
+as `**Capability contract:** [CSR source](regs.json)` in section 11.3. The
+CSR step compares the local workbook inputs with the approved RO layout before
+generation. For wrapper mode the linked contract identifies the owning bus.
+Registerless designs record approved mode `none`. Existing specifications
+without a capability declaration keep the legacy flow.
+
+The RTL step uses the existing generator interface and routes the effective
+instance parameters to the RO inputs in the owning module. The smoke test
+drives the software-visible interface of the default and legal override
+instances. It prints one `CAPABILITY_RUN <JSON>` record per instance using the
+companion skill's measured run format. The smoke step validates these records
+against the HDS and retains the measured results in the smoke report. Missing
+configurations, incorrect values and failed RO write probes fail the check.

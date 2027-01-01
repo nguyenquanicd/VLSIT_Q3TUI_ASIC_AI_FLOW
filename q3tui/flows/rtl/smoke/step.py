@@ -9,12 +9,13 @@ from (the spec, the requirements, the parameters, your answers) changed, or a ch
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import anyio
 
 from q3tui.core.project import sha256_file, sha256_json, write_json
 from q3tui.flows import skill_sections
-from q3tui.flows.rtl.lib import csr
+from q3tui.flows.rtl.lib import capabilities, csr
 from q3tui.flows.rtl.lib import skills as skillmod
 from q3tui.flows.rtl.lib import smoke
 from q3tui.flows.rtl.lib.base import RtlFlowStep
@@ -56,7 +57,7 @@ class Step(RtlFlowStep):
     def inputs(self, engine) -> list[Path]:
         p = engine.project
         return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), *self.design_files(engine),
-                self._q_paths(engine)[1]]
+                self._q_paths(engine)[1], *capabilities.linked_sources(p)]
 
     def outputs(self, engine) -> list[Path]:
         return [f for k, f in self._files(engine).items() if f.is_file()]
@@ -82,7 +83,11 @@ class Step(RtlFlowStep):
         p = engine.project
         spec = artifacts.read(p, "structured_spec.json") or {}
         config = artifacts.read(p, "final_config.json") or {}
-        return {"spec": {p.rel(f): sha256_file(f) for f in p.spec_documents()},
+        try:
+            capability = capabilities.approved(p, spec)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise StepFailed(f"R-093: invalid capability contract: {exc}") from exc
+        return {**({"capability": capability} if capability else {}), "spec": {p.rel(f): sha256_file(f) for f in p.spec_documents()},
                 "reqs": {r["req_id"]: r.get("text", "") for r in spec.get("requirements", []) if r.get("req_id")},
                 "params": {k: str((v or {}).get("value")) for k, v in (config.get("parameters") or {}).items()},
                 "answers": load_answers(self._q_paths(engine)[1]), "top": (spec.get("metadata") or {}).get("top_module")}
@@ -94,6 +99,18 @@ class Step(RtlFlowStep):
         parts = ["# Task: write the smoke testbench", f"Write it to `{engine.project.rel(tb)}`. The design under test is the module `{snap['top'] or '(see the spec)'}`.", "",
                  "## Specification", block, "", "## Requirements", "\n".join(f"- {k}: {v}" for k, v in snap["reqs"].items()) or "(none)", "",
                  "## Configuration (parameter values to instantiate with)", "\n".join(f"- {k} = {v}" for k, v in snap["params"].items()) or "(none)"]
+        capability = snap.get("capability")
+        if capability and capability["capabilities"]["mode"] != "none":
+            parts += ["", "## R-110 capability readback", json.dumps(capability, indent=2),
+                      "Instantiate the default DUT without overrides and legal override instances to cover every listed option, "
+                      "range boundary, documented representative value and required combination. Check readback with each applicable "
+                      "runtime enable state and confirm reads have no side effects. "
+                      "Use the owning top-level software bus (the wrapper bus for wrapper mode). For each address perform a completed read, a full-width "
+                      "write challenging every capability bit, and a second completed read. Observe the write response. Report errors on failed reads. "
+                      'Print one line per elaborated instance with prefix CAPABILITY_RUN followed by JSON, for example '
+                      'CAPABILITY_RUN {"id":"default","parameters":{"PARA_DEPTH":16},"registers":{"0x4":'
+                      '{"before":"0x10","write":"0xffffffef","write_result":"ignored","after":"0x10"}}}. '
+                      "Fill the values from bus transactions and the actual instance parameters. Use unique instance IDs."]
         if old is not None and tb.is_file():
             ch = describe_changes(old, snap)
             parts += ["", "## Update: the testbench exists and was written from earlier inputs. Change only what these require", *map("- {}".format, ch or ["(nothing new in the inputs)"]),
@@ -160,6 +177,13 @@ class Step(RtlFlowStep):
         report = {"tool": {"sim": ts.roles["sim"].cmd.split()[0], "run": ts.roles["run"].cmd.split()[0]}, "rtl_files": [p.name for p in rtl],
                   "compile": {"ok": not errors, "errors": errors[:20]}, "run": out.to_dict(), "status": out.status if not errors else "compile_error",
                   "rounds": meta["rounds"], "triage": []}
+        capability = snap.get("capability")
+        if capability and capability["capabilities"]["mode"] != "none" and not errors and out.status == "pass":
+            try:
+                report["capability"] = capabilities.measured(capability, out.log)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                out.status, out.reason = "fail", f"R-110: {exc}"
+                report.update(status="fail", run=out.to_dict())
         ctx.unchanged = not wrote and out.status == "pass"
         if out.status == "pass" and not errors:
             meta["rounds"] = 0
