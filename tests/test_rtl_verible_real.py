@@ -8,7 +8,7 @@ from pathlib import Path
 import anyio
 import pytest
 
-from q3tui.core.project import Project
+from q3tui.core.project import Project, sha256_file
 from q3tui.flows.rtl.lib import verible
 from q3tui.flows.rtl.lib.tools import verible_tools
 from q3tui.pipeline.engine import Engine
@@ -19,6 +19,8 @@ LINT = shutil.which("verible-verilog-lint", path=BIN or os.environ.get("PATH"))
 FORMAT = shutil.which("verible-verilog-format", path=BIN or os.environ.get("PATH"))
 pytestmark = pytest.mark.skipif(not (LINT and FORMAT), reason="Verible is not installed")
 
+RTL = Path("src/rtl")
+
 BAD = "module Bad_Mod (input logic clk, input logic rst_n, output logic [3:0] q);\n  parameter Width = 4;\n\tlogic [3:0] cnt;   \n" \
       "  always_ff @(posedge clk) if (!rst_n) cnt <= '0; else cnt <= cnt + 1;\n  assign q = cnt;\nendmodule\n"
 
@@ -28,14 +30,14 @@ def proj(tmp_path):
     (tmp_path / "q3tui.yaml").write_text(f"pipeline: {{flow: rtl}}\ntools:\n  roles:\n"
                                          f"    verible_lint: {{cmd: '{LINT} {{args}} {{files}}', parse: verible, ok_returncodes: [0, 1]}}\n"
                                          f"    verible_format: {{cmd: '{FORMAT} {{args}} {{files}}', parse: verible}}\n")
-    (tmp_path / "rtl").mkdir()
-    (tmp_path / "rtl" / "Bad_Mod.sv").write_text(BAD)
+    (tmp_path / RTL).mkdir(parents=True)
+    (tmp_path / RTL / "Bad_Mod.sv").write_text(BAD)
     return tmp_path, Engine(Project.open(tmp_path))
 
 
 def lint(eng, root, flags):
     ts = eng.by_name["style_lint"].tools(eng)
-    return verible.run_lint(ts, root / ".q3tui" / "w", [root / "rtl" / "Bad_Mod.sv"], flags), ts
+    return verible.run_lint(ts, root / ".q3tui" / "w", [root / RTL / "Bad_Mod.sv"], flags), ts
 
 
 def test_lint_findings_and_exit_codes(proj):
@@ -70,10 +72,10 @@ def test_naming_rule_with_your_regex_needs_the_style_emptied(proj):
 def test_the_tools_the_llm_gets(proj):
     root, eng = proj
     ts = eng.by_name["style_lint"].tools(eng)
-    flags = root / "rtl" / "style_lint" / "verible.flags"
+    flags = root / RTL / "style_lint" / "verible.flags"
     flags.parent.mkdir()
     flags.write_text("--ruleset=none\n--rules=+no-tabs\n")
-    tools = {t.name: t for t in verible_tools(ts, root / ".q3tui" / "w", root, lambda: sorted((root / "rtl").glob("*.sv")), flags)}
+    tools = {t.name: t for t in verible_tools(ts, root / ".q3tui" / "w", root, lambda: sorted((root / RTL).glob("*.sv")), flags)}
 
     def call(name, **args):
         return anyio.run(lambda: tools[name].handler(args))["content"][0]["text"]
@@ -87,15 +89,15 @@ def test_the_tools_the_llm_gets(proj):
 
 def test_format_changes_whitespace_only_and_a_syntax_error_is_seen(proj):
     root, eng = proj
-    f = root / "rtl" / "Bad_Mod.sv"
-    (root / "rtl" / "syn.sv").write_text("module x;\n  wire a\nendmodule\n")
-    eng.state.steps["rtl"] = StepRecord(status="done", outputs={"rtl/Bad_Mod.sv": __import__("q3tui.core.project", fromlist=["x"]).sha256_file(f)})
+    f = root / RTL / "Bad_Mod.sv"
+    (root / RTL / "syn.sv").write_text("module x;\n  wire a\nendmodule\n")
+    eng.state.steps["rtl"] = StepRecord(status="done", outputs={eng.project.rel(f): sha256_file(f)})
     step = eng.by_name["format"]
-    (root / "rtl" / "style_lint").mkdir()
-    (root / "rtl" / "style_lint" / "format.flags").write_text("--indentation_spaces=4\n")
+    (root / RTL / "style_lint").mkdir()
+    (root / RTL / "style_lint" / "format.flags").write_text("--indentation_spaces=4\n")
     changed, rejected, syntax = step.apply(eng, step.rtl_files(eng), [])
     assert changed == ["Bad_Mod.sv"] and rejected == [] and list(syntax) == ["syn.sv"]  # (the formatter exits 0 on the syntax error: still seen)
     text = f.read_text()
     assert "    input logic clk," in text and "\t" not in text and not any(ln != ln.rstrip() for ln in text.splitlines())
-    assert verible.same_code(BAD, text) and (root / "rtl" / "syn.sv").read_text().startswith("module x;")
-    assert list((root / ".q3tui" / "bkp").glob("*/rtl/Bad_Mod.sv"))
+    assert verible.same_code(BAD, text) and (root / RTL / "syn.sv").read_text().startswith("module x;")
+    assert list((root / ".q3tui" / "bkp").glob(f"*/{RTL.as_posix()}/Bad_Mod.sv"))

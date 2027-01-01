@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from q3tui.flows.rtl.lib.models import CsrField, CsrMap
+from q3tui.flows.rtl.lib.rules_check import strip_comments
 
 REPO = "https://github.com/nguyenquanicd/APB-CSR-Generator.git"
 SCRIPT = "CSR_Generation.py"
@@ -197,7 +198,7 @@ BUS_PORTS = {"i_clk_apb", "i_rst_n_apb", "i_clk_reg", "i_rst_n_reg", *(f"i_apb_{
 def ports(sv: str) -> list[tuple[str, str, str]]:
     """(direction, width, name) of the ports of a generated module, in order; a width written with the module's localparams (v2.x:
     `[LPARA_ADDR_W-1:0]`) is given in numbers (`[15:0]`)."""
-    head = sv.split(");", 1)[0]
+    head = strip_comments(sv).split(");", 1)[0]
     params = dict(_LPARA.findall(head))
     return [(d, _width(w or "", params), n) for d, w, n in _PORT.findall(head)]
 

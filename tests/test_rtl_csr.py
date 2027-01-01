@@ -120,7 +120,9 @@ def test_ports_are_read_from_the_generated_text():
     assert "register ports:\n input i_x_a\n output [1:0] o_x_b" in csr.port_summary(sv, "m_x").replace("  ", " ")
     assert csr.stable("// Generator: a\n// Date and time: 5\nmodule m;") == "\n\nmodule m;" and csr.mentions_registers("see the Register map") and not csr.mentions_registers("a fifo")
     # version 2.x of the tool: `wire` / `logic`, widths written with its localparams, new bus names, a block-comment header
-    sv2 = ("module m_x #(\n  localparam logic [31:0] LPARA_ADDR_W = 32'd16,\n  localparam logic [31:0] LPARA_X_OFFSET = 32'h0004\n) (\n  // APB clock and reset\n"
+    sv2 = ("/* A generated header with ); */\nmodule m_x #(\n"
+           "  // Parameter values: 0 (synchronous) or 1 (asynchronous); default follows the workbook.\n"
+           "  localparam logic [31:0] LPARA_ADDR_W = 32'd16,\n  localparam logic [31:0] LPARA_X_OFFSET = 32'h0004\n) (\n  // APB clock and reset\n"
            "  input  wire                     i_clk_apb,\n  input  wire  [LPARA_ADDR_W-1:0] i_apb_paddr,\n  output logic                    o_apb_pready,\n\n"
            "  // Register x\n  input  wire                     i_x_a,\n  output logic [1:0]              o_x_b\n);\nendmodule\n")
     assert csr.ports(sv2) == [("input", "", "i_clk_apb"), ("input", "[15:0]", "i_apb_paddr"), ("output", "", "o_apb_pready"), ("input", "", "i_x_a"), ("output", "[1:0]", "o_x_b")]
